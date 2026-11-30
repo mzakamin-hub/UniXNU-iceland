@@ -1,0 +1,18 @@
+# Never commit build outputs, firmware or Apple inputs.
+out/
+build/
+*.o
+*.a
+*.bin
+*.fw
+*.mbn
+*.elf
+*.img
+*.ipsw
+*.dmg
+*.macho
+*.metallib
+*.zst
+native_*_addresses_*.s
+native_*_stubs_*.s
+local.env
