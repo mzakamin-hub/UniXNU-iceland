@@ -1,0 +1,43 @@
+diff --git a/base/docs/ARM64E.md b/base/docs/ARM64E.md
+index 38e54a94b71f32be785bbafebc1ee5bd2bb707c0..0e13e1c59fb1df6f36ded1b531f9891a3e02a490 100644
+--- a/base/docs/ARM64E.md
++++ b/base/docs/ARM64E.md
+@@ -46,9 +46,35 @@ Done and checked in QEMU (`QEMU_CPU=cortex-a710`, macOS host): the arm64e kernel
+   entry path puts the kernel's back after `SPILL_REGISTERS`. `ml_enable_user_jop_key` swaps IA/DA
+   for `pmap_sign_user_ptr`.
+ 
+-Still simplified: `XNU_PTRAUTH_SIGNED_PTR` fields are plain pointers in this tree
+-(`libkern/os/base.h`), so kernel data pointers are not authenticated; user pointers are signed
+-regardless (milestone 3).
++The macOS target signs them: `base/xnu-build.sh` builds the kernel with
++`-DXNU_PTRAUTH_SIGNED_DATA_PTRS=1`, so `XNU_PTRAUTH_SIGNED_PTR` fields are qualified and
++authenticated as on Apple builds. Nothing has to hand-sign the linker's signed fixups any more:
++the loader makes the keys per boot, and the kernel signs its own `MH_FILESET` collection in
++`kernel_collection_slide()`, which is what Apple kexts in that collection expect. The iOS target
++still leaves those fields plain (`XNU_PTRAUTH_DATA_PTRS_PLAIN`, `libkern/os/base.h`); user
++pointers are signed on both (milestone 3).
++
++### Deviations the macOS target carries (M3)
++
++- **The auth-null qualifier, three operands (xnu-macos 1625e47).** Apple clang takes a fourth clause
++  for `OS_PTRAUTH_SIGNED_PTR_AUTH_NULL`, `"authenticates-null-values"`; upstream clang 22.1.8 rejects
++  it (`'__ptrauth' qualifier must take between 1 and 3 arguments`), so the macOS target uses the
++  three-operand form. It signs and authenticates non-null values identically and differs only for
++  NULL, which it stores as 0 and reads back as null without authenticating (Apple's clause signs null
++  too, so a bare zero does not read as null there). The fields are `ucred.cr_label` (KERNEL-visible:
++  kexts reach it through `mac_cred_label()`), `task.twe_pdrequest`,
++  `ipc_port.ip_destination`/`ip_twe`/`ip_pdrequest` and `ipc_service_port_label.ispl_sblabel`; with
++  `CONFIG_MACF` a live credential always has a label, so a kext never sees the NULL case. Revert
++  1625e47 once the toolchain parses the four-operand form (probe:
++  `clang -target arm64e-apple-macos13 -fsyntax-only` on
++  `int * __ptrauth(2,1,0,"authenticates-null-values") p;`).
++- **kalloc_type signatures are stubbed (toolchain gap to watch).**
++  `xnu-deps/hostinc/xnu_clang_compat.h` supplies `__builtin_xnu_type_signature()` and
++  `__builtin_xnu_type_summary()` for stock clang, describing every kernel type as `"12"` (mixed
++  pointers and data); Apple's kexts in the collection carry the real signatures of their own types.
++  Where the kernel records one signature and frees a type another image named, the zone differs: the
++  symptom is `zfree ... element in wrong zone` on a `kalloc.type` zone. That is the trigger to adopt
++  UniXNU's LLVM (its 58c46bae plus `llvm-xnu-builtin-type.patch`), which implements the builtins.
+ 
+ ## What milestone 3 took
+ 

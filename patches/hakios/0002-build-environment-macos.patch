@@ -1,0 +1,539 @@
+diff --git a/base/.gitignore b/base/.gitignore
+index 3dcaac14b418b0efb333a8a9ef758ecbe7acc12f..3f6abaedae270919a602c0088cee8fac183ee207 100644
+--- a/base/.gitignore
++++ b/base/.gitignore
+@@ -11,14 +11,22 @@
+ !/mkxnuimg.py
+ !/xnu-build.sh
+ !/xnu-env.sh
++!/corecrypto/
++!/corecrypto/*.py
+ !/xnuloader/
+ !/qemu/
+ !/tools/
+ !/xnu/
+ !/xnu-deps/
++!/storage/
++!/storage/*.h
++!/storage/*.cpp
++!/configs/
++!/configs/*.config
+ !/uefi/
+ !/prebuilt/
+ !/wifi/
++!/softmetal/
+ 
+ __pycache__/
+ *~
+diff --git a/base/xnu-build.sh b/base/xnu-build.sh
+index d0db4278f0ba0c2f250f0ba2028140ed75a722df..c08881e4dfacdade19ef72f4e776e73a15aac253 100755
+--- a/base/xnu-build.sh
++++ b/base/xnu-build.sh
+@@ -1,35 +1,369 @@
+ #!/bin/bash
+ # Build XNU for redwood on Linux. Extra make args are passed through.
+-source "$(dirname "${BASH_SOURCE[0]}")/xnu-env.sh"
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source "$SCRIPT_DIR/xnu-env.sh"
+ cd "$XNU_SRC" || exit 1
+-# The Wi-Fi driver's object is linked into the kernel when it is there; make does not see it change, so the linked
+-# kernel is thrown away when it has. redwood's is ath11k (tools/mk-ath11k.sh, WCN6750), dada's is ath12k
+-# (tools/mk-ath12k.sh, peach); each build has at most one.
+-LX=$XNUDEPS/build/ath11k/out/ath11k.o
+-[ -f "$LX" ] || LX=$XNUDEPS/build/ath12k/out/ath12k.o
++# The Wi-Fi driver's object is linked into the kernel only when XNU_LINK_ATH=1 asks for it; make does not see it
++# change, so the linked kernel is thrown away when it has. redwood's is ath11k (tools/mk-ath11k.sh, WCN6750), dada's
++# and iceland's is ath12k (tools/mk-ath12k.sh); each build has at most one. The object holds GPL code (Linux's MHI
++# host and QMI library), so it belongs in a private build and nowhere else: when it was linked whenever the file was
++# there, every kernel built beside an xnu-deps that had made it carried it (xnu merge1's weak build: 876 _ath12k_
++# symbols). Unset (the default): no driver object; the macOS kernel has weak inert nw_wifi_* of its own
++# (xnu bsd/dev/hakios_iceland_pcie.c) and says "no driver object in this kernel". The iOS target has no such
++# definitions and does not link without the object: its builds set XNU_LINK_ATH=1.
++LX=
++if [ "${XNU_LINK_ATH:-0}" = 1 ]; then
++	LX=$XNUDEPS/build/ath11k/out/ath11k.o
++	[ -f "$LX" ] || LX=$XNUDEPS/build/ath12k/out/ath12k.o
++	[ -f "$LX" ] || { echo "xnu-build.sh: XNU_LINK_ATH=1: no ath11k.o / ath12k.o under $XNUDEPS/build (tools/mk-ath1*k.sh)" >&2; exit 1; }
++fi
++# The build tools of SETUP/ are compiled for this machine: on Linux with glibc stand-ins for BSD
++# and Mach calls, on macOS against the system's own headers.
++if [ -n "$XNU_HOST_DARWIN" ]; then
++	HOSTCC="clang -I$XNUDEPS/hostinc-darwin -Wno-unused-command-line-argument"
++else
++	HOSTCC="clang -include $XNUDEPS/hostinc/hostcompat.h -I$XNUDEPS/hostinc -Wno-unused-command-line-argument -Wno-error=implicit-function-declaration"
++fi
++# What the stamp below has to see change: the driver object with its modification time, or nothing.
++if [ -f "$LX" ]; then now="$LX $(stat -c %Y "$LX" 2>/dev/null || stat -f %m "$LX")"; else LX= now=; fi
++# (S11 g5, owner decision 1) The GPU firmware images as strong symbols over the weak empty defaults in
++# bsd/dev/hakios_iceland_gpu.c: XNU_GPU_FIRMWARE_OBJECT names a C object written by
++# base/tools/mk-adreno-firmware-object.py from base/configs/gpu-firmware.pins (the bytes stay outside every
++# repository). Empty - the default, and what base/configs/macos-qemu.config pins - links no firmware: the weak
++# defaults stay, the images are 0 bytes and the driver reports no firmware and refuses to start the GPU. Read from
++# the environment here, before the config file, so the same variable also works with XNU_CONFIG_OVERRIDE=1.
++GPU_FIRMWARE=${XNU_GPU_FIRMWARE_OBJECT:-}
++if [ -n "$GPU_FIRMWARE" ]; then
++	[ -f "$GPU_FIRMWARE" ] || { echo "xnu-build.sh: XNU_GPU_FIRMWARE_OBJECT=$GPU_FIRMWARE: no such file" >&2; exit 1; }
++	now="$now $GPU_FIRMWARE $(stat -c %Y "$GPU_FIRMWARE" 2>/dev/null || stat -f %m "$GPU_FIRMWARE")"
++fi
++# The private Wi-Fi pack (the WCN7860 firmware, optionally the PMK record), the same way: XNU_WIFI_PACK_OBJECT
++# names an object made outside every repository whose native_wifi_pack / native_wifi_pack_size are strong over the
++# weak empty defaults in xnu bsd/dev/hakios_iceland_pcie.c. Empty (the default): no pack, the driver is not started.
++WIFI_PACK=${XNU_WIFI_PACK_OBJECT:-}
++if [ -n "$WIFI_PACK" ]; then
++	[ -f "$WIFI_PACK" ] || { echo "xnu-build.sh: XNU_WIFI_PACK_OBJECT=$WIFI_PACK: no such file" >&2; exit 1; }
++	now="$now $WIFI_PACK $(stat -c %Y "$WIFI_PACK" 2>/dev/null || stat -f %m "$WIFI_PACK")"
++fi
++# The source crypto provider (UniXNU's scripts/build-xnu-4k-baseline.sh:603-610,793-795): a plain archive
++# made outside this tree, linked into the macOS kernel and started from prng_random.c. Only ICELAND_OS=macos
++# links it; the iOS command line below does not mention it.
++CRYPTO_ARCHIVE=${ICELAND_ROOT}/build/corecrypto-2023/out/libcorecrypto_kernel_noasm-namespaced.a
++# The source storage archive (deviation D10) is built outside this tree by
++# base/tools/build-source-storage.sh from pinned sources and linked by path. Its bsd_init.o hook is
++# the verified-root probe: the archive carries the anchor, so it stays private under build/.
++# SOURCE_STORAGE_ARCHIVE in the environment names another archive (a work branch's, built with --out).
++SOURCE_STORAGE_ARCHIVE=${SOURCE_STORAGE_ARCHIVE:-${ICELAND_ROOT}/build/source-storage/libsourcestorage.a}
++# The pthread kext is linked in as a static archive from the shared xnu-deps SDK, which was built without
++# the arm64e type-discrimination ABI (xnu-deps/build/pthread/build.sh, 95 discriminator-0 calls through
++# pthread_functions_t, which bsd/pthread/pthread_shims.c:624-634 registers and calls). This copy is the same
++# sources built with base/xnu-clang-ld956 (which carries the flag); its -L goes first so it wins over the SDK's.
++PTHREAD_ARCHIVE=${ICELAND_ROOT}/build/pthread-macos/libpthread_kext.a
++# The macOS build's per-object values live in a committed config file, as UniXNU keeps them in
++# profiles/os/<os>/configs/*.config. The file is read here, before any object flag is built; the
++# environment overrides a value only with XNU_CONFIG_OVERRIDE=1, so a run cannot silently drift from the
++# committed set. The resolved set is printed below and belongs in the run's build log.
++XNU_CONFIG_FILE=${XNU_CONFIG_FILE:-$SCRIPT_DIR/configs/macos-qemu.config}
++CONFIG_RESOLVED=""
++if [ "${ICELAND_OS:-ios}" = macos ]; then
++	[ -f "$XNU_CONFIG_FILE" ] || { echo "xnu-build.sh: no build config at $XNU_CONFIG_FILE" >&2; exit 1; }
++	while IFS= read -r config_line || [ -n "$config_line" ]; do
++		case "$config_line" in ''|'#'*) continue;; esac
++		config_key=${config_line%%=*}
++		config_value=${config_line#*=}
++		config_key=$(printf '%s' "$config_key" | tr -d '[:space:]')
++		config_value=$(printf '%s' "$config_value" | sed 's/[[:space:]]*$//')
++		[ -n "$config_key" ] || continue
++		if [ "${XNU_CONFIG_OVERRIDE:-0}" = 1 ] && [ -n "${!config_key:-}" ]; then
++			echo "xnu-build: $config_key from the environment overrides the config (XNU_CONFIG_OVERRIDE=1)"
++		else
++			printf -v "$config_key" '%s' "$config_value"
++			export "${config_key?}"
++		fi
++		CONFIG_RESOLVED="$CONFIG_RESOLVED $config_key=${!config_key}"
++	done < "$XNU_CONFIG_FILE"
++	echo "xnu-build: $(basename "$XNU_CONFIG_FILE"):$CONFIG_RESOLVED"
++	echo "xnu-build: GPU firmware: ${GPU_FIRMWARE:-none linked (the weak empty defaults stay: the driver reports no firmware)}"
++	echo "xnu-build: Wi-Fi driver object: ${LX:-none linked (XNU_LINK_ATH is not 1)}; Wi-Fi pack: ${WIFI_PACK:-none linked}"
++fi
++# The platform of the SDK is the iOS one; ICELAND_OS=macos asks for the macOS target instead: -DXNU_TARGET_OS_OSX
++# defines __XNU_TARGET_OS_OSX (osfmk/mach/arm/vm_types.h), and a command-line DEPLOYMENT_TARGET_FLAGS replaces both
++# the platform's own flags and the -DXNU_TARGET_OS_IOS that makedefs/MakeInc.def adds for embedded platforms.
++# Unset or ios keeps the command line exactly as it was.
++MAKEARGV=(make REDWOOD_OBJECTS="$LX $GPU_FIRMWARE $WIFI_PACK" SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=${MACHINE:-BCM2837} KERNEL_CONFIGS=DEVELOPMENT \
++  ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=${XNU_ARCH:-arm64} BUILD_WERROR=0 BUILD_LTO=0 DO_CTFMERGE=0 BUILD_DSYM=0 \
++  HOST_CC="$HOSTCC" HOST_FLEX=flex HOST_BISON=bison HOST_GM4=m4 CC=xnu-clang CXX=xnu-clang++ PLUTIL=plutil LOGCOLORS=n "$@")
++# The DriverKit headers come from iig. The shim in xnu-deps cannot run Apple's iig on Linux - it copies a
++# pre-generated header - so the macOS build runs the real iig, built as UniXNU does from Nyktis/iig-port
++# (commit ea6d147, scripts/linux/setup-toolchain.py:308-317) plus base/tools/iig-port-member-function-cast.patch
++# (kernel member-function casts through OSMemberFunctionCast: clang 22 has no
++# __builtin_load_member_function_pointer, and iig's union fallback signs with the wrong type discriminator).
++# base/tools/build-iig-macos.sh builds and installs it. Only the macOS build uses it.
++IIG_TAG=stock
++if [ "${ICELAND_OS:-ios}" = macos ]; then
++	# The 3x boot-progress asset (pexpert/pexpert/GearImage.h:7) is 54 KiB of __TEXT the macOS kernel does not have,
++	# and Apple's own switch turns it off; the 1x and 2x gears stay.
++	# ld64-956.6 (cctools-port 1030.6.3, UniXNU's pin, scripts/linux/setup-toolchain.py:28) instead of the shared
++	# xnu-deps ld64-609: 609 encodes a pointer naming the address one past a section's end (__copyio_vectors,
++	# __commpage_text) as offset 0 of that section, and XnuPrelink's split-segment check rejects the collection for
++	# it. The wrappers are xnu-deps' xnu-clang with that one linker path changed; the iOS target keeps ld64-609.
++	MAKEARGV+=("CC=$SCRIPT_DIR/xnu-clang-ld956" "CXX=$SCRIPT_DIR/xnu-clang++-ld956")
++	# Signed data pointers: OS_PTRAUTH_SIGNED_PTR fields (sysctl_oid.oid_parent among them) are qualified
++	# only when XNU_PTRAUTH_SIGNED_DATA_PTRS is defined (libkern/os/base.h:354-389, with the asm mirror in
++	# osfmk/arm64/proc_reg.h:84-94); otherwise they hold plain pointers. The qualifiers used to be left out
++	# because the loader had no keys to apply the linker's signed fixups with; it now makes per-boot keys,
++	# and the kernel signs its own MH_FILESET collection in kernel_collection_slide(), as Apple's and
++	# UniXNU's builds do. The collection's Apple kexts initialise such fields signed and our kernel reads
++	# them (run 14: AppleImage4's static sysctl oid, read raw by sysctl_register_oid_locked). It sits in
++	# DEPLOYMENT_TARGET_FLAGS because that reaches CFLAGS and SFLAGS and, through the C++ rule
++	# (MakeInc.rule:543), C++ as well: the assembler's data-pointer auth must gate on the same define the
++	# C field qualifiers do, or it authenticates a field that was stored plain (FPAC).
++	MAKEARGV+=("DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=$XNU_SDK_VERSION -DXNU_TARGET_OS_OSX -DPEXPERT_NO_3X_IMAGES=1 -DXNU_PTRAUTH_SIGNED_DATA_PTRS=1")
++	# The provider's entry point in prng_random.c is compiled in (source bootstrap mode: the object keeps
++	# the define, UniXNU passes -U only for a prelinked original), and the archive goes after the kernel's
++	# own archives. The -L flags stay the makefile's ($(LDFLAGS_KERNEL_SDK)), so this does not duplicate them.
++	MAKEARGV+=("CFLAGS_EXTRA=-DXNU_SOURCE_CORECRYPTO14=1" "prng_random.o_CFLAGS_ADD=")
++	# The user map is 4 KiB here while the signed collection is 16 KiB: ubc_subr.c derives the 4 KiB
++	# code-signing hashes from the verified 16 KiB blocks (xnu-macos ff1005e).
++	MAKEARGV+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=1")
++	# bsd_init.c calls the verified-root probe before bsd_autoconf() when offline-owner-root-check=1
++	# (xnu-macos 3bd5b6c, UniXNU's offline-owner-root-crypto-probe). The probe and everything it
++	# authenticates against live in the source storage archive below, so the flag is set for this one
++	# object and the linker resolves the call there. The same object starts the source storage runtime
++	# after vfsinit() (XNU_SOURCE_STORAGE, q24): Apple's IOStorageFamily base compiled as
++	# UniXNUBlockStorageDevice plus the verified virtio block transport, behind
++	# native-source-storage=1 (UniXNU-sheng c5ffb46, source-storage-runtime.patch).
++	# q27: the owner root binding audit, for bsd_init.o alone, as UniXNU passes it
++	# (scripts/build-xnu-4k-baseline.sh:371: bsd_init.o_CFLAGS_ADD=... -DXNU_OWNER_ROOT_AUDIT=$OWNER_ROOT_AUDIT
++	# -DXNU_OWNER_ROOT_TRUST=$OWNER_ROOT_TRUST). UniXNU sets it for this object and no other, so
++	# vfs_syscalls.c stays flag-blind (deviation D17 covers the two globals it reads).
++	# The values come from base/configs/macos-qemu.config (read above).
++	OWNER_ROOT_AUDIT=${XNU_OWNER_ROOT_AUDIT:-0}
++	OWNER_ROOT_TRUST=${XNU_OWNER_ROOT_TRUST:-0}
++	ROOT_PROBE=${XNU_VERIFIED_ROOT_PROBE:-0}
++	SOURCE_STORAGE=${XNU_SOURCE_STORAGE:-0}
++	# The whole per-object flag string is what the stamp covers: every -D here (the verified-root probe,
++	# the source storage start, the audit, trust, and anything added later), so a change to any of them
++	# drops the object. The stored string is exactly what the compiler is given.
++	BSDINIT_FLAGS_ADD="-DXNU_VERIFIED_ROOT_PROBE=$ROOT_PROBE -DXNU_SOURCE_STORAGE=$SOURCE_STORAGE -DXNU_OWNER_ROOT_AUDIT=$OWNER_ROOT_AUDIT -DXNU_OWNER_ROOT_TRUST=$OWNER_ROOT_TRUST"
++	MAKEARGV+=("bsd_init.o_CFLAGS_ADD=$BSDINIT_FLAGS_ADD")
++	# XNU_SOURCE_MOCKFS and XNU_SOURCE_INTREE_APFS gate vfs_conf.c's vfsconf entries for mockfs and for
++	# our in-tree APFS (the plan's q28b/q28c: vfs_mountroot and mount("apfs") take the first match).
++	# XNU_SOURCE_MOCKFS is UniXNU's own switch
++	# (scripts/build-xnu-4k-baseline.sh:253-269, -DMOCKFS=$XNU_SOURCE_MOCKFS, default 0). The config
++	# defines MOCKFS too, so the per-object value is a redefinition the later flag wins; that is UniXNU's
++	# arrangement as well. Its stamp is separate, so a change drops vfs_conf.o on its own.
++	MOCKFS=${XNU_SOURCE_MOCKFS:-0}
++	INTREE_APFS=${XNU_SOURCE_INTREE_APFS:-1}
++	VFS_CONF_FLAGS_ADD="-DMOCKFS=$MOCKFS -DAPFS=$INTREE_APFS"
++	MAKEARGV+=("vfs_conf.o_CFLAGS_ADD=$VFS_CONF_FLAGS_ADD")
++	# make cannot see a per-object variable change (the object's timestamp does not move), so each string
++	# is kept in a stamp and the object is dropped when it changes, as UniXNU does with its
++	# .owner-boot-manifest-mode stamp. The q27 stamp (two owner values only) is retired. Not in echo
++	# mode: XNU_BUILD_ECHO promises to print the command line and stop before anything is written into
++	# BUILD/, and an echo must not drop an object or rewrite a stamp.
++	stamp_object_flags() {   # <stamp tag> <object> <flags>
++		local tag="$1" object="$2" flags="$3" stamp="BUILD/obj/redwood-$1-flags"
++		[ "${XNU_BUILD_ECHO:-}" = 1 ] && return 0
++		if [ "$(cat "$stamp" 2>/dev/null)" != "$flags" ]; then
++			# A .cpo object is IOKitBSDInit.cpo with its .json and the older .cpd beside it; a .o object
++			# has its .d. Removing the output is what makes make rebuild it.
++			case "$object" in
++			*.cpo) rm -f BUILD/obj/*/*/DEVELOPMENT/"$object" BUILD/obj/*/*/DEVELOPMENT/"$object".json BUILD/obj/*/*/DEVELOPMENT/"${object%.cpo}".cpd ;;
++			*) rm -f BUILD/obj/*/*/DEVELOPMENT/"$object".o BUILD/obj/*/*/DEVELOPMENT/"$object".d ;;
++			esac
++			echo "$flags" > "$stamp"
++		fi
++	}
++	rm -f BUILD/obj/redwood-bsdinit-owner
++	stamp_object_flags bsdinit bsd_init "$BSDINIT_FLAGS_ADD"
++	stamp_object_flags vfsconf vfs_conf "$VFS_CONF_FLAGS_ADD"
++	# q30: the owner SystemOS cache mount and its union on "/" - kern_exec.o, as UniXNU passes them
++	# (build-xnu-4k-baseline.sh:398-500: the flags on kern_exec.o, the UUID in a generated header the
++	# object is compiled with). Its dependency checks are mirrored below; the union's CACHE_STARTUP
++	# clause (:499) is the one we do not enforce, because the plan puts the startup in q31 and the
++	# kernel code requires only CACHE_MOUNT and CONFIG_UNION_MOUNTS (deviation D19).
++	CACHE_MOUNT=${XNU_OWNER_CACHE_MOUNT:-0}
++	UNION_SYSTEMOS=${XNU_OWNER_UNION_SYSTEMOS:-0}
++	CACHE_STARTUP=${XNU_OWNER_CACHE_STARTUP:-0}
++	CACHE_UUID=${XNU_OWNER_CACHE_VOLUME_UUID:-}
++	case "$CACHE_MOUNT" in 0|1) ;; *) echo "xnu-build.sh: XNU_OWNER_CACHE_MOUNT must be 0 or 1" >&2; exit 1;; esac
++	case "$UNION_SYSTEMOS" in 0|1) ;; *) echo "xnu-build.sh: XNU_OWNER_UNION_SYSTEMOS must be 0 or 1" >&2; exit 1;; esac
++	if [ "$CACHE_MOUNT" = 1 ] && [ "$OWNER_ROOT_TRUST" != 1 ]; then
++		echo "xnu-build.sh: the SystemOS mount requires owner root trust (XNU_OWNER_ROOT_TRUST=1)" >&2; exit 1
++	fi
++	case "$CACHE_STARTUP" in 0|1) ;; *) echo "xnu-build.sh: XNU_OWNER_CACHE_STARTUP must be 0 or 1" >&2; exit 1;; esac
++	if [ "$CACHE_STARTUP" = 1 ] && [ "$CACHE_MOUNT" != 1 ]; then
++		echo "xnu-build.sh: the owner dyld startup requires XNU_OWNER_CACHE_MOUNT=1" >&2; exit 1
++	fi
++	if [ "$UNION_SYSTEMOS" = 1 ] && [ "$CACHE_MOUNT" != 1 ]; then
++		echo "xnu-build.sh: the SystemOS union requires XNU_OWNER_CACHE_MOUNT=1" >&2; exit 1
++	fi
++	if [ "$UNION_SYSTEMOS" = 1 ] && [ "$CACHE_STARTUP" != 1 ]; then
++		echo "xnu-build.sh: the SystemOS union requires XNU_OWNER_CACHE_STARTUP=1" >&2; exit 1
++	fi
++	if [ "$UNION_SYSTEMOS" = 1 ] && ! grep -q config_union_mounts config/MASTER.arm64.bcm2837; then
++		echo "xnu-build.sh: the SystemOS union needs CONFIG_UNION_MOUNTS (config/MASTER's FILESYS_DEV)" >&2; exit 1
++	fi
++	# q32b: the owner boot manifest (UniXNU's offline-owner-boot-manifest) - IOKitBSDInit.cpo publishes
++	# it and kern_exec.o calls the publisher after the SystemOS mount, as UniXNU passes them
++	# (build-xnu-4k-baseline.sh:417-432: the define on IOKitBSDInit.cpo and its stamp, "requires
++	# CACHE_STARTUP" at :422). The root UUID is the other half: kern_exec.c passes
++	# XNU_OWNER_ROOT_VOLUME_UUID to native_owner_publish_boot_manifest, so it comes from the generated
++	# header the same way the SystemOS UUID does.
++	BOOT_MANIFEST=${XNU_OWNER_BOOT_MANIFEST:-0}
++	ROOT_UUID=${XNU_OWNER_ROOT_VOLUME_UUID:-}
++	# q33d: the owner Data volume mounted at /System/Volumes/Data and firmlinked (kern_exec.c's
++	# native_owner_macos_data_prepare). UniXNU's dependencies, mirrored: the mount requires the
++	# authenticated boot manifest (:434), and with the IOKit RAM block the volume UUID is what the
++	# driver's lookup takes (kern_exec.c:8477-8481).
++	DATA_MOUNT=${XNU_OWNER_DATA_MOUNT:-0}
++	DATA_UUID=${XNU_OWNER_DATA_VOLUME_UUID:-}
++	case "$DATA_MOUNT" in 0|1) ;; *) echo "xnu-build.sh: XNU_OWNER_DATA_MOUNT must be 0 or 1" >&2; exit 1;; esac
++	if [ "$DATA_MOUNT" = 1 ] && [ "$BOOT_MANIFEST" != 1 ]; then
++		echo "xnu-build.sh: the Data mount requires the authenticated boot manifest (XNU_OWNER_BOOT_MANIFEST=1)" >&2; exit 1
++	fi
++	if [ "$DATA_MOUNT" = 1 ] && [ -z "$DATA_UUID" ]; then
++		echo "xnu-build.sh: the Data mount needs XNU_OWNER_DATA_VOLUME_UUID (the seed's volume UUID)" >&2; exit 1
++	fi
++	case "$BOOT_MANIFEST" in 0|1) ;; *) echo "xnu-build.sh: XNU_OWNER_BOOT_MANIFEST must be 0 or 1" >&2; exit 1;; esac
++	if [ "$BOOT_MANIFEST" = 1 ] && [ "$CACHE_STARTUP" != 1 ]; then
++		echo "xnu-build.sh: the owner boot manifest requires real authenticated owner root/cache startup (XNU_OWNER_CACHE_STARTUP=1)" >&2; exit 1
++	fi
++	if [ "$BOOT_MANIFEST" = 1 ] && [ -z "$ROOT_UUID" ]; then
++		echo "xnu-build.sh: the owner boot manifest needs XNU_OWNER_ROOT_VOLUME_UUID (kern_exec.c passes it to the publisher)" >&2; exit 1
++	fi
++	OWNER_UUID_HEADER=${ICELAND_ROOT}/build/xnu/owner-data-volume.h
++	python3 - "$OWNER_UUID_HEADER" "$CACHE_UUID" "$ROOT_UUID" "$DATA_MOUNT" "$DATA_UUID" <<'PY_OWNER_UUID'
++import sys, uuid
++from pathlib import Path
++path, cache, root = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
++data_mount, data_uuid = sys.argv[4], sys.argv[5]
++text = ''
++if data_mount == '1':
++    try:
++        text += '#define XNU_OWNER_DATA_VOLUME_UUID "' + str(uuid.UUID(data_uuid)).upper() + '"\n'
++    except ValueError:
++        raise SystemExit('xnu-build.sh: set XNU_OWNER_DATA_VOLUME_UUID to the seed volume UUID')
++if cache:
++    try:
++        text += '#define XNU_OWNER_CACHE_VOLUME_UUID "' + str(uuid.UUID(cache)).upper() + '"\n'
++    except ValueError:
++        raise SystemExit('xnu-build.sh: set XNU_OWNER_CACHE_VOLUME_UUID to the SystemOS volume UUID of the signed policy')
++if root:
++    try:
++        text += '#define XNU_OWNER_ROOT_VOLUME_UUID "' + str(uuid.UUID(root)).upper() + '"\n'
++    except ValueError:
++        raise SystemExit('xnu-build.sh: set XNU_OWNER_ROOT_VOLUME_UUID to the root volume UUID of the signed policy')
++path.parent.mkdir(parents=True, exist_ok=True)
++if not path.exists() or path.read_text() != text:
++    path.write_text(text)
++PY_OWNER_UUID
++	# q33c: the owner's RAM block Data seed - the driver is in the source-storage archive, and kern_exec.o
++	# is the one object UniXNU passes the define to (build-xnu-4k-baseline.sh:522), because the Data
++	# mount's two prepare functions are guarded by it. UniXNU's check at :222: with source storage the
++	# RAM disk is part of that archive, which also starts it, so the two go together.
++	NATIVE_RAM_BLOCK=${XNU_NATIVE_RAM_BLOCK:-0}
++	case "$NATIVE_RAM_BLOCK" in 0|1) ;; *) echo "xnu-build.sh: XNU_NATIVE_RAM_BLOCK must be 0 or 1" >&2; exit 1;; esac
++	if [ "$NATIVE_RAM_BLOCK" = 1 ] && [ "$SOURCE_STORAGE" != 1 ]; then
++		echo "xnu-build.sh: the RAM block requires the source storage archive (XNU_SOURCE_STORAGE=1), which also starts it" >&2; exit 1
++	fi
++	KERN_EXEC_FLAGS_ADD="-DXNU_OWNER_CACHE_MOUNT=$CACHE_MOUNT -DXNU_OWNER_UNION_SYSTEMOS=$UNION_SYSTEMOS -DXNU_OWNER_CACHE_STARTUP=$CACHE_STARTUP -DXNU_OWNER_BOOT_MANIFEST=$BOOT_MANIFEST -DXNU_NATIVE_RAM_BLOCK=$NATIVE_RAM_BLOCK -DXNU_OWNER_DATA_MOUNT=$DATA_MOUNT"
++	MAKEARGV+=("kern_exec.o_CFLAGS_ADD=$KERN_EXEC_FLAGS_ADD -include $OWNER_UUID_HEADER")
++	stamp_object_flags kernexec kern_exec "$KERN_EXEC_FLAGS_ADD uuid=$(sha256sum "$OWNER_UUID_HEADER" | cut -d' ' -f1)"
++	echo "xnu-build.sh: owner cache mount=$CACHE_MOUNT union=$UNION_SYSTEMOS startup=$CACHE_STARTUP uuid=$(grep -o '"[0-9A-F-]*"' "$OWNER_UUID_HEADER" | tr -d '\"')"
++	# The publisher itself: one define on IOKitBSDInit.cpo, with its own stamp, as UniXNU does
++	# (the .owner-boot-manifest-mode stamp, build-xnu-4k-baseline.sh:421-427).
++	IOKITBSD_FLAGS_ADD="-DXNU_OWNER_BOOT_MANIFEST=$BOOT_MANIFEST"
++	MAKEARGV+=("IOKitBSDInit.cpo_CFLAGS_ADD=$IOKITBSD_FLAGS_ADD")
++	stamp_object_flags iokitbsd IOKitBSDInit.cpo "$IOKITBSD_FLAGS_ADD"
++	echo "xnu-build.sh: owner boot manifest=$BOOT_MANIFEST root uuid=$(printf '%s' "$ROOT_UUID" | tr 'a-f' 'A-F')"
++	echo "xnu-build.sh: owner RAM block=$NATIVE_RAM_BLOCK (from the source storage archive)"
++	echo "xnu-build.sh: owner Data mount=$DATA_MOUNT uuid=$(printf '%s' "$DATA_UUID" | tr 'a-f' 'A-F')"
++	# Our pthread archive is named by path, not via -L: the link line puts $(LDFLAGS_KERNEL), which carries
++	# $(LDFLAGS_KERNEL_SDK) and both SDK -L dirs (MakeInc.def:1133), before $(LD_KERNEL_ARCHIVES)
++	# (MakeInc.kernel:236), so a -L here would still let the SDK's libpthread_kext.a win. The source
++	# storage archive goes last: nothing in it is a candidate for an earlier name.
++	MAKEARGV+=('LD_KERNEL_ARCHIVES=$(LDFLAGS_KERNEL_SDK) -lfirehose_kernel '"$PTHREAD_ARCHIVE"' $(REDWOOD_OBJECTS) '"$CRYPTO_ARCHIVE $SOURCE_STORAGE_ARCHIVE")
++	export IIG=${IIG_BIN:-${ICELAND_ROOT}/build/iig-port/iig}
++	IIG_TAG=iig-port-ea6d147+memfncast1
++fi
++# XNU_BUILD_ECHO=1 prints the command line that would be run, one argument per line, and stops before
++# anything is written into BUILD/.
++if [ "${XNU_BUILD_ECHO:-}" = 1 ]; then
++	printf '%s\n' "${MAKEARGV[@]}"
++	exit 0
++fi
++# Fail before BUILD/ is touched, not halfway through the build.
++if [ "${ICELAND_OS:-ios}" = macos ] && [ ! -x "$IIG" ]; then
++	echo "xnu-build.sh: no iig at '$IIG': build it with base/tools/build-iig-macos.sh, or set IIG_BIN" >&2
++	exit 1
++fi
++if [ "${ICELAND_OS:-ios}" = macos ] && [ ! -f "$CRYPTO_ARCHIVE" ]; then
++	echo "xnu-build.sh: no crypto archive at '$CRYPTO_ARCHIVE': build it with base/corecrypto/build-corecrypto-14.py --namespace" >&2
++	exit 1
++fi
++if [ "${ICELAND_OS:-ios}" = macos ] && [ ! -f "$PTHREAD_ARCHIVE" ]; then
++	echo "xnu-build.sh: no macOS pthread archive at '$PTHREAD_ARCHIVE': build it from xnu-deps/libpthread with base/xnu-clang-ld956" >&2
++	exit 1
++fi
++if [ "${ICELAND_OS:-ios}" = macos ] && [ ! -f "$SOURCE_STORAGE_ARCHIVE" ]; then
++	echo "xnu-build.sh: no source storage archive at '$SOURCE_STORAGE_ARCHIVE': build it with base/tools/build-source-storage.sh" >&2
++	exit 1
++fi
+ # The objects of arm64 and arm64e builds land in the same directory (the machine configuration, not
+ # the architecture, names it), and make cannot tell them apart: start over when the architecture
+ # changes. The kernel's own static libraries (xnu-deps/setup.sh) need the same architecture; see
+ # xnu-deps/setup.sh --rebuild-libs.
++# The target comes along in the stamp: ICELAND_OS=macos swaps the iOS define for the macOS one, which
++# every object in the build depends on, and its iig wrapper rewrites a generated DriverKit header, which
++# make cannot see either - bump $IIG_TAG when the lines base/iig-macos.sh inserts change.
+ ARCHSTAMP=BUILD/obj/redwood-arch
+-if [ -d BUILD/obj ] && [ "$(cat $ARCHSTAMP 2>/dev/null)" != "${XNU_ARCH:-arm64}" ]; then
+-	echo "xnu-build.sh: architecture changed to ${XNU_ARCH:-arm64}: discarding BUILD/obj"
++ARCHMARK="${XNU_ARCH:-arm64}/${ICELAND_OS:-ios}/$IIG_TAG"
++if [ -d BUILD/obj ] && [ "$(cat $ARCHSTAMP 2>/dev/null)" != "$ARCHMARK" ]; then
++	echo "xnu-build.sh: architecture changed to $ARCHMARK: discarding BUILD/obj"
+ 	rm -rf BUILD/obj
+ fi
+-mkdir -p BUILD/obj && echo "${XNU_ARCH:-arm64}" > $ARCHSTAMP
++mkdir -p BUILD/obj && echo "$ARCHMARK" > $ARCHSTAMP
+ STAMP=BUILD/obj/redwood-objects
+-if [ -f "$LX" ]; then now="$LX $(stat -c %Y "$LX" 2>/dev/null || stat -f %m "$LX")"; else LX= now=; fi
+ if [ -d BUILD/obj ] && [ "$(cat $STAMP 2>/dev/null)" != "$now" ]; then
+-	rm -f BUILD/obj/*/mach.*.unstripped
++	# both link outputs: without the .noctf the kernel is not linked again when only an external object changed
++	# (the GPU firmware object of S11 g5 is exactly that; found when the strong-symbol build came out identical)
++	rm -f BUILD/obj/*/mach.*.unstripped BUILD/obj/*/mach.*.unstripped.noctf
+ 	echo "$now" > $STAMP
+ fi
+-# The build tools of SETUP/ are compiled for this machine: on Linux with glibc stand-ins for BSD
+-# and Mach calls, on macOS against the system's own headers.
+-if [ -n "$XNU_HOST_DARWIN" ]; then
+-	HOSTCC="clang -I$XNUDEPS/hostinc-darwin -Wno-unused-command-line-argument"
+-else
+-	HOSTCC="clang -include $XNUDEPS/hostinc/hostcompat.h -I$XNUDEPS/hostinc -Wno-unused-command-line-argument -Wno-error=implicit-function-declaration"
++# The provider archive is a link input make cannot see (UniXNU keeps it in KERNEL_ARCHIVE_DEPENDENCIES):
++# when its modification time changes, drop the link outputs so the kernel is linked again.
++if [ "${ICELAND_OS:-ios}" = macos ]; then
++	CRYPTO_STAMP=BUILD/obj/redwood-crypto
++	CRYPTO_MARK="$CRYPTO_ARCHIVE $(stat -c %Y "$CRYPTO_ARCHIVE" 2>/dev/null || stat -f %m "$CRYPTO_ARCHIVE") $PTHREAD_ARCHIVE $(stat -c %Y "$PTHREAD_ARCHIVE" 2>/dev/null || stat -f %m "$PTHREAD_ARCHIVE") $SOURCE_STORAGE_ARCHIVE $(stat -c %Y "$SOURCE_STORAGE_ARCHIVE" 2>/dev/null || stat -f %m "$SOURCE_STORAGE_ARCHIVE")"
++	if [ -d BUILD/obj ] && [ "$(cat $CRYPTO_STAMP 2>/dev/null)" != "$CRYPTO_MARK" ]; then
++		rm -f BUILD/obj/*/mach.*.unstripped BUILD/obj/*/mach.*.unstripped.noctf
++		echo "$CRYPTO_MARK" > $CRYPTO_STAMP
++	fi
++	# Source bootstrap mode: prng_random.c keeps XNU_SOURCE_CORECRYPTO14. An object built in another
++	# mode carries the other define, which make cannot see, so it is dropped when the mode differs.
++	CRYPTO_DIR=BUILD/obj/DEVELOPMENT_ARM64_${MACHINE:-BCM2837}/osfmk/DEVELOPMENT
++	if [ -d "$CRYPTO_DIR" ]; then
++		if [ "$(cat "$CRYPTO_DIR/.crypto-bootstrap-mode" 2>/dev/null || echo source)" != source ]; then
++			rm -f "$CRYPTO_DIR/prng_random.o"
++		fi
++		echo source > "$CRYPTO_DIR/.crypto-bootstrap-mode"
++	fi
+ fi
+-exec make REDWOOD_OBJECTS="$LX" SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=${MACHINE:-BCM2837} KERNEL_CONFIGS=DEVELOPMENT \
+-  ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=${XNU_ARCH:-arm64} BUILD_WERROR=0 BUILD_LTO=0 DO_CTFMERGE=0 BUILD_DSYM=0 \
+-  HOST_CC="$HOSTCC" HOST_FLEX=flex HOST_BISON=bison HOST_GM4=m4 CC=xnu-clang CXX=xnu-clang++ LOGCOLORS=n "$@"
++# The macOS build fills the provider's POST HMAC field after the final link (UniXNU's
++# build-xnu-4k-baseline.sh:845-848). Only a kernel linked by this run is sealed, and both the link
++# output the prelink reads and its .unstripped copy are.
++if [ "${ICELAND_OS:-ios}" = macos ]; then
++	touch BUILD/obj/redwood-link
++	"${MAKEARGV[@]}"
++	status=$?
++	for KERNEL in BUILD/obj/DEVELOPMENT_ARM64_${MACHINE:-BCM2837}/mach.development.*.unstripped.noctf \
++	              BUILD/obj/DEVELOPMENT_ARM64_${MACHINE:-BCM2837}/mach.development.*.unstripped; do
++		if [ -f "$KERNEL" ] && [ "$KERNEL" -nt BUILD/obj/redwood-link ]; then
++			python3 "$SCRIPT_DIR/corecrypto/seal-source-crypto-kernel.py" "$KERNEL" || status=1
++		fi
++	done
++	exit $status
++fi
++exec "${MAKEARGV[@]}"
+diff --git a/base/xnu-deps/build/pthread/build.sh b/base/xnu-deps/build/pthread/build.sh
+index 401462b29eeeb41ce91297fc82109e2db52f6311..95ad8647592cfaea39cc45d4aaeb748bb577ffbb 100755
+--- a/base/xnu-deps/build/pthread/build.sh
++++ b/base/xnu-deps/build/pthread/build.sh
+@@ -11,7 +11,7 @@ X=$XNU_SRC; E=$X/BUILD/obj/EXPORT_HDRS; P=$XNUDEPS/libpthread
+ [ -d $E/osfmk ] || { echo "pthread kext: no exported kernel headers in $E (run: xnu-build.sh exporthdrs)" >&2; exit 1; }
+ mkdir -p $XNU_SDK_PATH/usr/local/lib/kernel
+ for f in kern_init kern_support kern_synch; do
+-  xnu-clang -arch ${XNU_ARCH:-arm64} -c -Os -mkernel -nostdinc -fno-builtin -fno-common -Wno-int-conversion \
++  xnu-clang -arch ${XNU_ARCH:-arm64} -c -Os -mkernel -nostdinc -isystem /usr/lib/llvm-22/lib/clang/22/include -fno-builtin -fno-common -Wno-int-conversion \
+     -DKERNEL=1 -DKERNEL_PRIVATE=1 -DPRIVATE=1 -D__PTHREAD_EXPOSE_INTERNALS__=1 -Dpthread_kern=pthread_kext_kern -Dcurrent_uthread=pthread_kext_current_uthread -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \
+     -Iinc -I$P -I$E/osfmk -I$E/bsd -I$E/libkern -I$E/pexpert -I$E/iokit -I$E/security -I$X/EXTERNAL_HEADERS \
+     -I$P/include -I$P/private -o pthread_$f.o $P/kern/$f.c
+diff --git a/base/xnu-deps/host/bin/iig b/base/xnu-deps/host/bin/iig
+index 9859dc38bb58d294719c95f00efadf474db0a735..c158b66913234243e93f30f4faaed523e3331173 100755
+--- a/base/xnu-deps/host/bin/iig
++++ b/base/xnu-deps/host/bin/iig
+@@ -27,7 +27,12 @@ if [ -x "$REAL_IIG" ] && "$REAL_IIG" "${ARGS[@]}" >/dev/null 2>&1 && [ -s "$hdr"
+ fi
+ 
+ # 2. Fallback: a pre-generated header.
+-src="$(find "$SDKH" -name "$name.h" -path '*DriverKit*' | head -1)"
++# iceland: prefer the macOS 26.1 SDK (xnu-12377 generation) over 13.3
++SDKH26="$XNUDEPS/MacOSX26.1.sdk/System/Library/Frameworks/Kernel.framework/Headers"
++src=""
++[ -f "$XNUDEPS/iig-hdr/$name.h" ] && src="$XNUDEPS/iig-hdr/$name.h"
++[ -z "$src" ] && [ -d "$SDKH26" ] && src="$(find "$SDKH26" -name "$name.h" -path '*DriverKit*' | head -1)"
++[ -z "$src" ] && src="$(find "$SDKH" -name "$name.h" -path '*DriverKit*' | head -1)"
+ [ -z "$src" ] && src="$(find "$SDKH" -name "$name.h" | xargs grep -l 'iig(DriverKit' 2>/dev/null | head -1)"
+ if [ -z "$src" ]; then
+   XC="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null)"
+diff --git a/base/xnu-deps/host/bin/xnu-clang b/base/xnu-deps/host/bin/xnu-clang
+index 6ea04a7023eaabaf6576e5b2fb8ee7465fcc5f9a..5c94f54d885101434f306f0c354d970ca1904675 100755
+--- a/base/xnu-deps/host/bin/xnu-clang
++++ b/base/xnu-deps/host/bin/xnu-clang
+@@ -10,6 +10,7 @@ for a in "$@"; do
+   case "$a" in
+     -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang) ;;
+     -fapple-kext-vtable-verify|-Wno-vla-cxx-extension) ;;
++    -mno-implicit-sme|-mnocrc) ;;
+     -Werror|-Werror=*|-Weverything|-pedantic-errors) ;;
+     *) args+=("$a");;
+   esac
+diff --git a/base/xnu-deps/hostinc/xnu_clang_compat.h b/base/xnu-deps/hostinc/xnu_clang_compat.h
+index 8d280f46bfe530a596c551e8fd13119aaf98c1b4..deb37321a51e39fb485a63263bb84ad93c342f21 100644
+--- a/base/xnu-deps/hostinc/xnu_clang_compat.h
++++ b/base/xnu-deps/hostinc/xnu_clang_compat.h
+@@ -7,6 +7,13 @@
+ #ifndef XNU_CLANG_COMPAT_H
+ #define XNU_CLANG_COMPAT_H
+ #if !defined(ASSEMBLER) && !defined(__ASSEMBLER__)
++/* upstream clang enables __has_feature(ptrauth_calls) on arm64e but never
++   defines __PTRAUTH_INTRINSICS__ (Apple clang does), so ptrauth.h would
++   fall back to statement-expression stubs that cannot appear at file
++   scope. Force the builtin section on; all needed builtins exist. */
++#if !defined(__PTRAUTH_INTRINSICS__) && __has_feature(ptrauth_calls)
++#define __PTRAUTH_INTRINSICS__ 1
++#endif
+ #if !__has_builtin(__builtin_xnu_type_signature)
+ #define XNU_NO_TYPE_BUILTINS                     1
+ #define __builtin_xnu_type_signature(type)       "12"
+diff --git a/base/xnu-deps/iig-impl/OSObject.iig.cpp b/base/xnu-deps/iig-impl/OSObject.iig.cpp
+index 02053f02d210d8bb1a5bea24af354600cb592aa4..960cbd3383a86cacac8884478ae912e0d1c7fcba 100644
+--- a/base/xnu-deps/iig-impl/OSObject.iig.cpp
++++ b/base/xnu-deps/iig-impl/OSObject.iig.cpp
+@@ -137,4 +137,8 @@ kern_return_t __iig_stub_42(void) __asm__("__ZN9IOService8DispatchE5IORPC");
+ kern_return_t __iig_stub_42(void) { return kIOReturnUnsupported; }
+ kern_return_t __iig_stub_43(void) __asm__("__ZN9IOService9MetaClass8DispatchE5IORPC");
+ kern_return_t __iig_stub_43(void) { return kIOReturnUnsupported; }
++kern_return_t __iig_stub_44(void) __asm__("__ZN20IOExtensiblePaniclog8DispatchE5IORPC");
++kern_return_t __iig_stub_44(void) { return kIOReturnUnsupported; }
++kern_return_t __iig_stub_45(void) __asm__("__ZN20IOExtensiblePaniclog9MetaClass8DispatchE5IORPC");
++kern_return_t __iig_stub_45(void) { return kIOReturnUnsupported; }
+ }
+diff --git a/base/xnu-deps/iig-impl/undefined-all.txt b/base/xnu-deps/iig-impl/undefined-all.txt
+index 77fcb732dcddd256a7427a71853aceb59b3eec21..ce6ced0279e30f9020fc1677be3a8847640e4860 100644
+--- a/base/xnu-deps/iig-impl/undefined-all.txt
++++ b/base/xnu-deps/iig-impl/undefined-all.txt
+@@ -103,3 +103,5 @@ __ZN9IOService5StartEPS_PFiP15OSMetaClassBase5IORPCE
+ __ZN9IOService8DispatchE5IORPC
+ __ZN9IOService9MetaClass8DispatchE5IORPC
+ __ZTV16IODispatchSource
++__ZN20IOExtensiblePaniclog8DispatchE5IORPC
++__ZN20IOExtensiblePaniclog9MetaClass8DispatchE5IORPC
+diff --git a/base/xnu-deps/setup.sh b/base/xnu-deps/setup.sh
+index cba17701b46e919137bf91e55f000a47ea657e7a..eeadf603460cd22cb6c16121093a0787fcefb102 100755
+--- a/base/xnu-deps/setup.sh
++++ b/base/xnu-deps/setup.sh
+@@ -231,8 +231,8 @@ stage2() {
+ 	if [ ! -f $lib/libfirehose_kernel.a ]; then
+ 		log "building libfirehose_kernel.a"
+ 		mkdir -p build/firehose
+-		xnu-clang -arch ${XNU_ARCH:-arm64} -c -Os -mkernel -nostdinc -fno-builtin \
+-			-DKERNEL=1 -DKERNEL_PRIVATE=1 -DXNU_KERNEL_PRIVATE=0 -DPRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 \
++		xnu-clang -arch ${XNU_ARCH:-arm64} -c -Os -mkernel -nostdinc -isystem /usr/lib/llvm-22/lib/clang/22/include -fno-builtin \
++			-DKERNEL=1 -DKERNEL_PRIVATE=1 -DXNU_KERNEL_PRIVATE=1 -DPRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 \
+ 			-DDISPATCH_USE_DTRACE=0 -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 \
+ 			-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 -DOS_FIREHOSE_SPI=1 -DARM64_BOARD_CONFIG_BCM2837 \
+ 			-Ilibdispatch -Ilibdispatch/src -Ilibdispatch/src/firehose \
+diff --git a/base/xnu-env.sh b/base/xnu-env.sh
+index ba43e817e069866c1abbf6452cb5889a4f656499..eaacefea7101dedc80e5a2ece2dc5d2a5ec3f377 100644
+--- a/base/xnu-env.sh
++++ b/base/xnu-env.sh
+@@ -5,7 +5,7 @@ DARWIN_REDWOOD=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ export DARWIN_REDWOOD
+ export THEOS=${THEOS:-$HOME/theos}
+ export XNU_SRC=${XNU_SRC:-$DARWIN_REDWOOD/xnu-src/xnu-8796.121.2}
+-export XNUDEPS=$DARWIN_REDWOOD/xnu-deps
++export XNUDEPS=${XNUDEPS:-$DARWIN_REDWOOD/xnu-deps}
+ export PATH=$XNUDEPS/host/bin:$PATH
+ export XNU_SDK_PATH=$XNUDEPS/sdk/iPhoneOS16.5.xnu.sdk
+ export XNU_SDK_VERSION=16.5
+@@ -15,4 +15,4 @@ export XNU_PLATFORM_PATH=$XNUDEPS/sdk/Platforms/iPhoneOS.platform
+ export XNU_ARCH=${XNU_ARCH:-arm64}
+ # On macOS the cctools, mig, unifdef and csh come from Xcode and the system instead of theos and
+ # sources built here; the scripts look at this to choose.
+-[ "$(uname -s)" = Darwin ] && export XNU_HOST_DARWIN=1
++if [ "$(uname -s)" = Darwin ]; then export XNU_HOST_DARWIN=1; fi

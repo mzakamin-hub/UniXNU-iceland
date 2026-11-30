@@ -1,0 +1,2853 @@
+diff --git a/base/xnuloader/build.sh b/base/xnuloader/build.sh
+index d2a3129c7af5624fc65afcc3ae770bc0aa2add12..f2e5a87c2ea07096280398e590895242df584f2d 100755
+--- a/base/xnuloader/build.sh
++++ b/base/xnuloader/build.sh
+@@ -1,10 +1,26 @@
+ #!/bin/bash
+ # Build the XNU loader as a freestanding AArch64 UEFI application.
++#   build.sh            loader.efi (QEMU, the phones)
++#   build.sh iceland    loader-iceland.efi (OnePlus Pad 4, started by U-Boot -> GRUB)
+ set -e
+ cd "$(dirname "$0")"
+-clang --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
+-  -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter -c loader.c -o loader.obj
++OUT=loader BASE=0xA1000000
+ # /base: UEFI loads an image at its preferred address when that is free. The PE default (0x140000000)
+-# is in the middle of the phone's largest block of RAM, which XNU needs in one piece.
+-lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /base:0xA1000000 /out:loader.efi loader.obj
+-ls -la loader.efi
++# is in the middle of the phone's largest block of RAM, which XNU needs in one piece. On iceland
++# 0xA1000000 is near reserved RAM (0xa1380000-0xa63fffff); 0xB0000000 is inside a large free run.
++[ "${1:-}" = iceland ] && OUT=loader-iceland BASE=0xB0000000 DEFS="-DICELAND=1"
++# IDENTITY=FILE: a local identity header instead of identity.h (Apple's data: made from the IPSW's device tree by
++# tools/iceland/mk-identity.sh, never committed), IDENTITY_IPAD=1 with it for an iPad's iBoot values. iceland
++# takes the iPad (iPad17,3 / J820AP) by default when its header is there.
++J820=$HOME/ipsw/work/ipad-root/identity/identity-j820ap.h
++if [ "${1:-}" = iceland ] && [ -z "${IDENTITY+x}" ] && [ -f "$J820" ]; then
++	IDENTITY=$J820 IDENTITY_IPAD=1
++fi
++ID=()
++[ -n "${IDENTITY:-}" ] && ID+=("-DIDENTITY_H=\"$IDENTITY\"") && echo "identity: $IDENTITY${IDENTITY_IPAD:+ (iPad)}${IDENTITY_MAC:+ (Mac)}"
++[ -n "${IDENTITY_IPAD:-}" ] && ID+=(-DIDENTITY_IPAD=1)
++[ -n "${IDENTITY_MAC:-}" ] && ID+=(-DIDENTITY_MAC=1)
++clang --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
++  -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter "${ID[@]}" ${DEFS:-} -c loader.c -o $OUT.obj
++lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /base:$BASE /out:$OUT.efi $OUT.obj
++ls -la $OUT.efi
+diff --git a/base/xnuloader/efi.h b/base/xnuloader/efi.h
+index 14c7b625539fbd1a22a8b87ca0efbdfe52e4cd36..0ed3795333dae8a73b8df3fa9632bfb3b2167c13 100644
+--- a/base/xnuloader/efi.h
++++ b/base/xnuloader/efi.h
+@@ -248,6 +248,41 @@ typedef struct {
+ 	efi_status (*start_ex)(usb_device_descriptor_set *set);
+ } usb_device_protocol;
+ 
++/* Loaded Image, Simple File System, File (iceland: the payload and the log file live on the ESP) */
++typedef struct {
++	uint32_t revision; uint32_t pad;
++	efi_handle parent_handle;
++	void *system_table;
++	efi_handle device_handle;       /* the volume this image was loaded from: the ESP */
++	void *file_path, *reserved;
++	uint32_t load_options_size; uint32_t pad2;
++	void *load_options, *image_base;
++	uint64_t image_size;
++} efi_loaded_image;
++
++typedef struct efi_file {
++	uint64_t revision;
++	efi_status (EFIAPI *open)(struct efi_file *self, struct efi_file **out, const char16 *name, uint64_t mode,
++	    uint64_t attributes);
++	efi_status (EFIAPI *close)(struct efi_file *self);
++	void *delete_file;
++	efi_status (EFIAPI *read)(struct efi_file *self, uint64_t *size, void *buf);
++	void *write;                    /* never used: U-Boot here has no FAT write */
++	void *get_position;
++	efi_status (EFIAPI *set_position)(struct efi_file *self, uint64_t position);
++	efi_status (EFIAPI *get_info)(struct efi_file *self, const efi_guid *type, uint64_t *size, void *buf);
++} efi_file;
++
++typedef struct efi_simple_fs {
++	uint64_t revision;
++	efi_status (EFIAPI *open_volume)(struct efi_simple_fs *self, efi_file **root);
++} efi_simple_fs;
++
++#define EFI_FILE_MODE_READ      1ULL
++#define EFI_LOADED_IMAGE_GUID   { 0x5b1b31a1, 0x9562, 0x11d2, { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
++#define EFI_SIMPLE_FS_GUID      { 0x964e5b22, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
++#define EFI_FILE_INFO_GUID      { 0x09576e92, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
++
+ #define EFI_CPU_ARCH_GUID       { 0x26baccb1, 0x6f42, 0x11d4, { 0xbc, 0xe7, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } }
+ #define QCOM_USB_DEVICE_GUID    { 0xd9d9ce48, 0x44b8, 0x4f49, { 0x8e, 0x3e, 0x2a, 0x3b, 0x92, 0x7d, 0xc6, 0xc1 } }
+ #define QCOM_USB_INIT_EVENT_GUID { 0x1c0cffce, 0xfc8d, 0x4e44, { 0x8c, 0x78, 0x9c, 0x9e, 0x5b, 0x53, 0x0d, 0x36 } }
+diff --git a/base/xnuloader/loader.c b/base/xnuloader/loader.c
+index 0fe54e229aa6e21b369d28501a4feb7bd85f5ab7..fb576e9b54d61f7bbb073b557f5fba10647da0c9 100644
+--- a/base/xnuloader/loader.c
++++ b/base/xnuloader/loader.c
+@@ -10,7 +10,64 @@
+  *   - exits boot services, turns the MMU off and jumps to the kernel entry
+  */
+ #include "efi.h"
++#ifdef IDENTITY_H
++#include IDENTITY_H           /* a local identity (build.sh IDENTITY=...): Apple's data, generated, never committed */
++#else
+ #include "identity.h"         /* who iOS shall think we are: from the iPhone's own device tree (mkidentity.py) */
++#endif
++/* What iBoot adds on a real device, for the identity above (IDENTITY_IPAD: iPad17,3 / J820AP, the iPadOS 26 port;
++ * IDENTITY_MAC: Mac17,11 / K114c, the macOS identity, with no SEP and no Apple PMGR) */
++#ifdef IDENTITY_IPAD
++#define ID_PLATFORM_NAME "t8142"         /* the M5 */
++#define ID_CHIP_ID       0x8142
++#define ID_BOARD_ID      0x0C            /* J820AP */
++#define ID_DISPLAY_SCALE 2               /* iPad: 2 device pixels per point */
++#define ID_SERIAL        "ICELAND00001"  /* made up: never the tablet's own serial */
++#define ID_MLB_SERIAL    "ICELAND00001MLB00"
++#define ID_MODEL_NUMBER  "MDYJ4"         /* the part number (Settings: MDYJ4LL/A), the owner's (30 Oct 2026) */
++#define ID_REGULATORY    "A3360"         /* iPad Pro 13-inch (M5) Wi-Fi (Apple's identification page) */
++#define ID_FIRMWARE      "mBoot-18000.162.10"  /* the iBoot of 26.6.2 (23G90) for j820, as its image names itself */
++#define ID_ECID          0x00001CE1A4D00001ULL /* made up ("iceland"), not any real device's */
++#define ID_MAC_PREFIX    0x1c, 0xe1, 0xa4      /* 02:1c:e1:a4:00:0n, locally administered, made up */
++#define ID_PRODUCTION    0                     /* see the security tuple in /chosen */
++#define PHONE_WIDTH      2064            /* QEMU's screen: the iPad Pro 13-inch's portrait */
++#define PHONE_HEIGHT     2752
++#elif defined(IDENTITY_MAC)
++/*
++ * The Mac identity (macOS on the Pad 4, M3): Mac17,11 / K114c, chip 0x6050, from
++ * DeviceTree.k114cap of the 27.3 (26C5035r) restore image (mkidentity.py, Apple's data, never committed).
++ * The values iBoot fills on a Mac are made up here, as the iPad ones are.
++ */
++#define ID_PLATFORM_NAME "t6050"         /* the chip of Mac17,11 (chip-id 0x6050) */
++#define ID_CHIP_ID       0x6050
++#define ID_BOARD_ID      4               /* UniXNU's macOS profile, [adt.chosen.u32] board-id */
++#define ID_DISPLAY_SCALE 2               /* the Mac's artwork-scale-factor */
++#define ID_SERIAL        "ICELANDMAC001" /* made up: never a real Mac's serial */
++#define ID_MLB_SERIAL    "ICELANDMAC001MLB00"
++#define ID_MODEL_NUMBER  "MRW03"         /* made up part number, in the Macs' form */
++#define ID_REGULATORY    "A3401"         /* made up */
++#define ID_FIRMWARE      "iBoot-18000.0.0"
++#define ID_ECID          0x00000605C1140001ULL /* made up ("iceland", chip 0x6050), not any real Mac's */
++#define ID_MAC_PREFIX    0x06, 0x05, 0xc1      /* 02:06:05:c1:00:0n, locally administered, made up */
++#define ID_PRODUCTION    0                     /* see the security tuple in /chosen */
++#define PHONE_WIDTH      1440            /* a QEMU ramfb mode for the Mac identity; no panel here yet */
++#define PHONE_HEIGHT     900
++#else
++#define ID_PLATFORM_NAME "t8150"         /* the A19 Pro of the iPhone 17 Pro (identity.h, from its device tree) */
++#define ID_CHIP_ID       0x8015
++#define ID_BOARD_ID      0x06
++#define ID_DISPLAY_SCALE 3
++#define ID_SERIAL        "RDW00POCOX5P"
++#define ID_MLB_SERIAL    "RDW00POCOX5PMLB00"
++#define ID_MODEL_NUMBER  "MQAC2"         /* the iPhone X's (HakiOS) */
++#define ID_REGULATORY    "A1865"
++#define ID_FIRMWARE      "iBoot-8422.100.650"
++#define ID_ECID          0x000052445730001ULL
++#define ID_MAC_PREFIX    0x52, 0x44, 0x57
++#define ID_PRODUCTION    1
++#define PHONE_WIDTH      1125            /* the screen of the iPhone X, whose identity we carry */
++#define PHONE_HEIGHT     2436
++#endif
+ 
+ /* ------------------------------------------------------------------------ */
+ /* Fixed conventions shared with the boot shim, the packer and the kernel   */
+@@ -21,6 +78,10 @@
+ #define PAYLOAD_BASE        0xF0000000ULL
+ #endif
+ #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
++/* QEMU test builds only (-DESP_FILES_TEST=1): the ESP file paths of iceland, on QEMU's platform values */
++#ifndef ESP_FILES_TEST
++#define ESP_FILES_TEST 0
++#endif
+ 
+ struct payload_header { uint32_t magic; uint32_t size; };
+ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+@@ -55,6 +116,8 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+ #ifndef PAYLOAD_MAX_SIZE
+ #define PAYLOAD_MAX_SIZE    0x04000000ULL
+ #endif
++/* where the payload is: PAYLOAD_BASE (boot shim, QEMU), or iceland's file read from the ESP (esp_load_payload) */
++static uint64_t payload_pa = PAYLOAD_BASE, payload_bytes = PAYLOAD_MAX_SIZE;
+ 
+ /* ------------------------------------------------------------------------ */
+ /* XNU structures (pexpert/pexpert/arm64/boot.h, mach-o/loader.h)           */
+@@ -88,9 +151,12 @@ struct boot_args {
+ };
+ 
+ #define MH_MAGIC_64      0xFEEDFACFu
++#define MH_FILESET       0xCu             /* a boot kernel collection: the kernel is one entry of it */
++#define MH_DYLIB_IN_CACHE 0x80000000u     /* the kernel's own header says it lives in a fileset (kernel_mach_header.h) */
+ #define LC_SEGMENT_64    0x19
+ #define LC_UNIXTHREAD    0x5
+ #define LC_DYLD_CHAINED_FIXUPS 0x80000034u
++#define LC_FILESET_ENTRY 0x80000035u
+ 
+ struct mach_header_64 { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; };
+ struct load_command { uint32_t cmd, cmdsize; };
+@@ -105,6 +171,16 @@ struct section_64 {
+ 	uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3;
+ };
+ struct linkedit_data_command { uint32_t cmd, cmdsize, dataoff, datasize; };
++/*
++ * A boot kernel collection's entry (mach-o/loader.h, fileset_entry_command): the Mach-O of one image of
++ * the collection, entry_id being an offset from the command to its name (an lc_str, not an inline array).
++ */
++struct fileset_entry_command {
++	uint32_t cmd, cmdsize;
++	uint64_t vmaddr, fileoff;
++	uint32_t entry_id;
++	uint32_t reserved;
++};
+ struct chained_fixups_header {
+ 	uint32_t fixups_version, starts_offset, imports_offset, symbols_offset;
+ 	uint32_t imports_count, imports_format, symbols_format;
+@@ -295,6 +371,563 @@ clean_dcache(uint64_t start, uint64_t end)
+ 	__asm__ volatile ("dsb sy");
+ }
+ 
++/* ------------------------------------------------------------------------ */
++/* iceland: the payload and the log are files on the ESP                     */
++/*                                                                          */
++/* U-Boot's EFI here reads FAT but cannot write it (no CONFIG_FAT_WRITE), and */
++/* its block writes go only to the blkmap disk, which holds the ESP. So      */
++/* Fedora makes \EFI\iceland-xnu\xnulog.bin once, contiguous, with a header  */
++/* in its first sector: a magic, its own place on the ESP and a random tag.  */
++/* The loader reads that header through the file system, reads the sector    */
++/* it names through the ESP's block device, and writes the log only when the */
++/* two are byte for byte the same, and only into the file's own blocks after */
++/* the header. Nothing else on the storage is ever written.                  */
++
++#define XNULOG_MAGIC "ICELAND-XNULOG01"
++struct xnulog_header {
++	char magic[16];
++	uint64_t first_lba;             /* the header's own block, in units of block_size, on the ESP */
++	uint64_t blocks;                /* the file's length in blocks, header included */
++	uint32_t block_size;            /* the ESP's logical block size as Linux saw it */
++	uint32_t reserved;
++	uint8_t tag[32];                /* random, made with the file: no other block holds it */
++};
++static int esp_files_mode;           /* set for a platform with esp_files (iceland): never a partition */
++static efi_block_io *esp_log_bio;     /* set only once the header was found where it says it is */
++static struct xnulog_header esp_log_hdr;
++static uint64_t esp_log_data_lba, esp_log_data_blocks;   /* the file's blocks after its header, in the ESP's own blocks */
++static uint8_t esp_block[4096] __attribute__((aligned(4096)));
++/*
++ * "esplog=1" from U-Boot v8 (patch 0022): a run armed from Fedora over the network (reboot-reason cell, ESP files),
++ * with no PC on USB. The log then goes into the pre-made xnulog.bin as on the GRUB route: Fedora reads it after the
++ * run. The USB route (iceland.xnu= in the boot image) never says it, and writes nothing.
++ */
++static int uboot_esplog;
++/*
++ * "esplog=1" in the payload's own line (pack_esplog): the same file on the USB route (iceland.xnu=once, the pack from
++ * the PC), where U-Boot passes no esplog=. What it adds there: the loader's log is in the file before the jump
++ * (flush_log before jump_to_kernel), so a run that never comes back still leaves it after the power hold; a run that
++ * does come back writes the kernel's log too. The PC is there to read `fastboot oem console`, so the kernel's log is
++ * also put on the console as before (write_logs): the file is a second copy, never the only one.
++ */
++static int pack_esplog;
++/* test only, "prejump_test_range=PA,SIZE" in U-Boot's loader options: one synthetic range for the pre-jump clean */
++static uint64_t prejump_test_pa, prejump_test_size;
++/*
++ * The kernel may be using the UFS controller through U-Boot's own transfer slot (iceufs=N): while it runs, and after
++ * a run it did not hand back cleanly, U-Boot's UFS driver must not be used, so no log write goes through it.
++ */
++static int esp_log_hold;
++static int esp_log_said;                /* the first good write is reported once (in the log of the next write) */
++/* a kernel core may still be running when the loader goes back to U-Boot: it says so in its exit status */
++static int run_dirty;
++
++/* the file on one volume, or NULL (with the step that failed, when `say`) */
++static efi_file *
++esp_open_on(efi_handle h, const char16 *path, int say)
++{
++	static const efi_guid fs_guid = EFI_SIMPLE_FS_GUID;
++	efi_simple_fs *fs;
++	efi_file *root, *file;
++	efi_status s;
++
++	if (EFI_ERROR(s = BS->handle_protocol(h, &fs_guid, (void **)&fs))) {
++		if (say) print("esp:   handle %x: no file system (%x)\n", (uint64_t)(uintptr_t)h, s);
++		return NULL;
++	}
++	if (EFI_ERROR(s = fs->open_volume(fs, &root))) {
++		if (say) print("esp:   handle %x: open_volume %x\n", (uint64_t)(uintptr_t)h, s);
++		return NULL;
++	}
++	s = root->open(root, &file, path, EFI_FILE_MODE_READ, 0);
++	root->close(root);
++	if (EFI_ERROR(s)) {
++		if (say) print("esp:   handle %x: open %x\n", (uint64_t)(uintptr_t)h, s);
++		return NULL;
++	}
++	return file;
++}
++
++/*
++ * The ESP is the volume the loader came from -- but under U-Boot -> GRUB that handle may have no file
++ * system (GRUB loads the image from memory). Then every volume U-Boot offers is tried, and the first that
++ * has \EFI\iceland-xnu\payload.bin is the one; it is remembered for the log file too.
++ */
++static efi_handle esp_handle;
++
++static efi_file *
++esp_open(const char16 *path, efi_handle *device_out)
++{
++	static const efi_guid li_guid = EFI_LOADED_IMAGE_GUID, fs_guid = EFI_SIMPLE_FS_GUID;
++	efi_loaded_image *li;
++	efi_file *file = NULL;
++
++	if (esp_handle == NULL) {
++		efi_status s = BS->handle_protocol(IMAGE, &li_guid, (void **)&li);
++		print("esp: loaded image %x, its device %x\n", s, EFI_ERROR(s) ? 0 : (uint64_t)(uintptr_t)li->device_handle);
++		/*
++		 * (the file asked for marks the volume: payload.bin on the GRUB route, xnulog.bin on U-Boot's route armed
++		 * from Fedora, where payload and loader may also come from the Fedora btrfs instead of the ESP)
++		 */
++		if (!EFI_ERROR(s) && li->device_handle != NULL && ESP_FILES_TEST != 2 &&   /* (2: test the search) */
++		    esp_open_on(li->device_handle, path, 1) != NULL) {
++			esp_handle = li->device_handle;
++		} else {
++			efi_handle *handles;
++			uint64_t count;
++			if (EFI_ERROR(s = BS->locate_handle_buffer(ByProtocol, &fs_guid, NULL, &count, &handles))) {
++				print("esp: no file systems at all (%x)\n", s);
++				return NULL;
++			}
++			print("esp: looking through %d file systems\n", count);
++			for (uint64_t i = 0; i < count && esp_handle == NULL; i++) {
++				efi_file *probe = esp_open_on(handles[i], path, 1);
++				if (probe != NULL) {
++					probe->close(probe);
++					esp_handle = handles[i];
++					print("esp: found \\EFI\\iceland-xnu on handle %x\n", (uint64_t)(uintptr_t)handles[i]);
++				}
++			}
++		}
++		if (esp_handle == NULL) {
++			return NULL;
++		}
++	}
++	file = esp_open_on(esp_handle, path, 1);
++	if (file != NULL && device_out != NULL) {
++		*device_out = esp_handle;
++	}
++	return file;
++}
++
++/*
++ * Started by U-Boot v8's "iPadOS test" entry (stage 1b): U-Boot has loaded payload.bin itself and says where in
++ * the loader's options ("payload=0x..." from its bootargs). Then nothing is read from the ESP, nothing is
++ * written anywhere, and at the end the loader returns to U-Boot (which offers its console log over fastboot).
++ */
++static int uboot_mode;
++/* "rootimg=<address>,<size>" there too: U-Boot has put the iPadOS root image (md0) at the resident address itself */
++static uint64_t uboot_root_pa, uboot_root_size;
++/*
++ * "adspfw=<address>,<size>" and "adspdtb=<address>,<size>": the audio DSP's images (adsp.mbn, adsp_dtb.mbn) U-Boot
++ * loaded from the Fedora root into RAM outside the kernel's window (iceland.xnu=rootdsp). Passed on in /chosen as
++ * "hakios,adsp-fw" / "hakios,adsp-dtb" (two 64-bit words each) for the kernel's icedsp kit; dropped if they would lie
++ * in the kernel's window.
++ */
++static uint64_t uboot_adsp_pa, uboot_adsp_size, uboot_adspdtb_pa, uboot_adspdtb_size;
++
++/* "KEY<hex>[,<hex>]" in the loader's options, each number with or without 0x; 1 if KEY is there */
++static int
++load_option_hex(const char16 *o, uint64_t n, const char *key, uint64_t *v1, uint64_t *v2)
++{
++	uint64_t klen = 0;
++	while (key[klen]) {
++		klen++;
++	}
++	for (uint64_t i = 0; i + klen < n; i++) {
++		uint64_t k = 0, j;
++		while (k < klen && o[i + k] == (char16)key[k]) {
++			k++;
++		}
++		if (k != klen || (i > 0 && o[i - 1] != ' ')) {
++			continue;
++		}
++		j = i + klen;
++		for (int which = 0; which < 2; which++) {
++			uint64_t v = 0;
++			if (j + 1 < n && o[j] == '0' && (o[j + 1] == 'x' || o[j + 1] == 'X')) {
++				j += 2;
++			}
++			for (; j < n; j++) {
++				char16 c = o[j];
++				int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
++				    c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
++				if (d < 0) {
++					break;
++				}
++				v = v * 16 + (uint64_t)d;
++			}
++			*(which ? v2 : v1) = v;
++			if (v2 == NULL || j >= n || o[j] != ',') {
++				break;
++			}
++			j++;
++		}
++		return 1;
++	}
++	return 0;
++}
++
++/*
++ * A firmware image U-Boot loaded ("adspfw=", "adspdtb="): kept only if page-aligned, of a sane size, clear of the
++ * window a root image would get and of the payload, and reserved - by us now, or U-Boot's already (its `load` is an
++ * LMB reservation, which UEFI's map shows). Then written back from this core's caches to memory: the kernel reads it
++ * on another core through a mapping of its own, and the DSP kit copies it into the DSP's region uncached.
++ */
++static void
++uboot_firmware(const char16 *o, uint64_t n, const char *key, const char *what, uint64_t *pa, uint64_t *size)
++{
++	uint64_t lo, hi, at;
++
++	if (!load_option_hex(o, n, key, pa, size)) {
++		*pa = *size = 0;
++		return;
++	}
++	lo = *pa;
++	hi = (*pa + *size + 0xFFF) & ~0xFFFULL;
++	if (*size == 0 || *size > 0x8000000ULL || (lo & 0xFFF) != 0 || hi < lo) {
++		print("u-boot: %s at %x size %x unusable: dropped\n", what, lo, *size);
++		*pa = *size = 0;
++		return;
++	}
++	if (uboot_root_size != 0 && lo < uboot_root_pa - RESIDENT_RD_OFFSET + MAX_MEM_SIZE &&
++	    hi > uboot_root_pa - RESIDENT_RD_OFFSET) {
++		print("u-boot: %s %x..%x lies where the kernel's window goes: dropped\n", what, lo, hi);
++		*pa = *size = 0;
++		return;
++	}
++	if (lo < payload_pa + payload_bytes && hi > payload_pa) {
++		print("u-boot: %s %x..%x overlaps the payload: dropped\n", what, lo, hi);
++		*pa = *size = 0;
++		return;
++	}
++	at = lo;
++	if (EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, (hi - lo) >> 12, &at))) {
++		static uint8_t map[65536];
++		uint64_t msize = sizeof(map), key_, dsize;
++		uint32_t dver;
++		int free_part = 1;
++		if (!EFI_ERROR(BS->get_memory_map(&msize, map, &key_, &dsize, &dver))) {
++			free_part = 0;
++			for (uint64_t off = 0; off < msize; off += dsize) {
++				efi_memory_descriptor *d = (efi_memory_descriptor *)(map + off);
++				uint64_t dlo = d->phys_start, dhi = dlo + (d->pages << 12);
++				if (d->type == EfiConventionalMemory && dlo < hi && dhi > lo) {
++					free_part = 1;
++				}
++			}
++		}
++		if (free_part) {
++			print("u-boot: %s %x..%x cannot be reserved: dropped\n", what, lo, hi);
++			*pa = *size = 0;
++			return;
++		}
++	}
++	flush_dcache(lo, lo + *size);
++	print("u-boot: %s loaded by U-Boot at %x, %d bytes (reserved, written back)\n", what, lo, *size);
++}
++
++static int
++uboot_payload(void)
++{
++	static const efi_guid li_guid = EFI_LOADED_IMAGE_GUID;
++	efi_loaded_image *li;
++	const char16 *o;
++	uint64_t n, addr = 0, size, at;
++
++	if (EFI_ERROR(BS->handle_protocol(IMAGE, &li_guid, (void **)&li)) || li->load_options == NULL) {
++		return 0;
++	}
++	o = (const char16 *)li->load_options;
++	n = li->load_options_size / 2;
++	/* "payload=<hex>", with or without 0x: U-Boot's env_set_hex() writes ramdisk_addr_r without it */
++	load_option_hex(o, n, "payload=", &addr, NULL);
++	if (addr == 0 || (addr & 0xFFF) != 0) {
++		return 0;
++	}
++	if (load_option_hex(o, n, "rootimg=", &uboot_root_pa, &uboot_root_size)) {
++		/* the window is built around it (choose_window): it must leave RESIDENT_RD_OFFSET below it, BASE_ALIGN'd */
++		if (uboot_root_size == 0 || ((uboot_root_pa - RESIDENT_RD_OFFSET) & (BASE_ALIGN - 1)) != 0) {
++			print("u-boot: root image %x size %x unusable (its address - %x must be %x-aligned)\n", uboot_root_pa,
++			    uboot_root_size, RESIDENT_RD_OFFSET, BASE_ALIGN);
++			uboot_root_pa = uboot_root_size = 0;
++		} else {
++			print("u-boot: root image loaded by U-Boot at %x, %d bytes\n", uboot_root_pa, uboot_root_size);
++		}
++	}
++	uboot_mode = 1;
++	{
++		uint64_t v = 0;
++		if (load_option_hex(o, n, "esplog=", &v, NULL) && v == 1) {
++			uboot_esplog = 1;
++			print("u-boot: armed from Fedora (esplog=1): the log goes into \\EFI\\iceland-xnu\\xnulog.bin\n");
++		}
++	}
++	if (load_option_hex(o, n, "prejump_test_range=", &prejump_test_pa, &prejump_test_size)) {
++		/* Test only: one synthetic range at the end of the pre-jump clean list, so the skip path can be
++		 * exercised where the firmware maps everything (QEMU). U-Boot's loader options, never the kernel's
++		 * line: it never reaches the kernel. */
++		print("u-boot: pre-jump clean test range %x + %x (prejump_test_range=, test only)\n",
++		    prejump_test_pa, prejump_test_size);
++	}
++	if (((struct payload_header *)addr)->magic != PAYLOAD_MAGIC) {
++		print("u-boot: no payload at %x\n", addr);
++		return -1;
++	}
++	size = sizeof(struct payload_header) + ((struct payload_header *)addr)->size;
++	/* U-Boot's load does not tell UEFI: keep the kernel window and the low DMA memory off it */
++	at = addr;
++	if (EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, (size + 0xFFF) >> 12, &at))) {
++		/* fine if U-Boot keeps it already (its ramdisk_addr_r area is an LMB allocation, which UEFI's map shows) */
++		static uint8_t map[65536];
++		uint64_t msize = sizeof(map), key, dsize;
++		uint32_t dver;
++		int free_part = 1;
++		if (!EFI_ERROR(BS->get_memory_map(&msize, map, &key, &dsize, &dver))) {
++			free_part = 0;
++			for (uint64_t off = 0; off < msize; off += dsize) {
++				efi_memory_descriptor *d = (efi_memory_descriptor *)(map + off);
++				uint64_t lo = d->phys_start, hi = lo + (d->pages << 12);
++				if (d->type == EfiConventionalMemory && lo < addr + size && hi > addr) {
++					free_part = 1;
++				}
++			}
++		}
++		if (free_part) {
++			print("u-boot: the payload's memory %x (%d bytes) cannot be reserved\n", addr, size);
++			return -1;
++		}
++		print("u-boot: the payload's memory is U-Boot's own reservation\n");
++	}
++	payload_pa = addr;
++	payload_bytes = size;
++	print("u-boot: payload loaded by U-Boot at %x, %d bytes\n", addr, size);
++	uboot_firmware(o, n, "adspfw=", "ADSP image adsp.mbn", &uboot_adsp_pa, &uboot_adsp_size);
++	uboot_firmware(o, n, "adspdtb=", "ADSP image adsp_dtb.mbn", &uboot_adspdtb_pa, &uboot_adspdtb_size);
++	return 1;
++}
++
++static int starts_with(const char *s, const char *prefix);
++
++/*
++ * Is WORD a word of the payload's own line (its "cmdline" entry)? Read before parse_payload(), which comes after the
++ * ESP log must be set up (pack_esplog). Bounded by the payload's own size; a word is space-delimited, as run_kernel's.
++ */
++static int
++payload_line_has(const char *word)
++{
++	const struct payload_header *ph = (const struct payload_header *)payload_pa;
++	uint64_t wlen = 0;
++
++	while (word[wlen]) {
++		wlen++;
++	}
++	if (ph->magic != PAYLOAD_MAGIC || ph->size > 0x40000000u) {
++		return 0;
++	}
++	const uint8_t *p = (const uint8_t *)(ph + 1), *pend = p + ph->size;
++	while (p + sizeof(struct payload_entry) <= pend) {
++		const struct payload_entry *e = (const struct payload_entry *)p;
++		const char *text = (const char *)(p + sizeof(*e)), *tend = text + e->size;
++
++		if (e->name[0] == 0 || (const uint8_t *)tend > pend) {
++			return 0;
++		}
++		if (str_eq(e->name, "cmdline")) {
++			for (const char *c = text; c + wlen <= tend && *c; c++) {
++				if ((c == text || c[-1] == ' ') && starts_with(c, word) && (c + wlen == tend || c[wlen] == 0 ||
++				    c[wlen] == ' ')) {
++					return 1;
++				}
++			}
++			return 0;
++		}
++		p += sizeof(*e) + ((e->size + 15) & ~15u);
++	}
++	return 0;
++}
++
++static int
++esp_load_payload(void)
++{
++	static const efi_guid info_guid = EFI_FILE_INFO_GUID;
++	static uint8_t info[512];
++	uint64_t info_size = sizeof(info), size, addr, got;
++	efi_file *f = esp_open(u"\\EFI\\iceland-xnu\\payload.bin", NULL);
++
++	if (f == NULL) {
++		print("esp: no \\EFI\\iceland-xnu\\payload.bin\n");
++		return 0;
++	}
++	if (EFI_ERROR(f->get_info(f, &info_guid, &info_size, info))) {
++		f->close(f);
++		return 0;
++	}
++	size = *(uint64_t *)(info + 8);   /* EFI_FILE_INFO.FileSize */
++	if (EFI_ERROR(BS->allocate_pages(0 /* AllocateAnyPages */, 2 /* EfiLoaderData */, (size + 0xFFF) >> 12, &addr))) {
++		print("esp: no memory for a %d-byte payload\n", size);
++		f->close(f);
++		return 0;
++	}
++	got = size;
++	efi_status s = f->read(f, &got, (void *)addr);
++	f->close(f);
++	if (EFI_ERROR(s) || got != size || ((struct payload_header *)addr)->magic != PAYLOAD_MAGIC) {
++		print("esp: payload read failed (%x, %d of %d bytes)\n", s, got, size);
++		return 0;
++	}
++	payload_pa = addr;
++	payload_bytes = size;
++	print("esp: payload.bin, %d bytes, at %x\n", size, addr);
++	return 1;
++}
++
++static void
++esp_log_init(void)
++{
++	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
++	struct xnulog_header h;
++	uint64_t n = sizeof(h);
++	efi_handle device;
++	efi_block_io *bio;
++	efi_file *f = esp_open(u"\\EFI\\iceland-xnu\\xnulog.bin", &device);
++
++	if (f == NULL) {
++		print("esp log: no \\EFI\\iceland-xnu\\xnulog.bin: the log stays on the screen\n");
++		return;
++	}
++	efi_status s = f->read(f, &n, &h);
++	f->close(f);
++	if (EFI_ERROR(s) || n != sizeof(h) || memcmp(h.magic, XNULOG_MAGIC, 16) != 0 || h.blocks < 2 ||
++	    h.block_size == 0 || h.block_size > sizeof(esp_block)) {
++		print("esp log: the file has no valid header\n");
++		return;
++	}
++	/*
++	 * In bytes: Linux may count the ESP in 4096-byte blocks and U-Boot in 512-byte ones (or the other way
++	 * round). Both the header and the data after it must start on a block of U-Boot's.
++	 */
++	uint64_t mbs, off, data_off, end;
++	if (EFI_ERROR(BS->handle_protocol(device, &blk_guid, (void **)&bio)) || (mbs = bio->media->block_size) == 0 ||
++	    mbs > sizeof(esp_block)) {
++		print("esp log: no block device for the ESP\n");
++		return;
++	}
++	off = h.first_lba * h.block_size;
++	data_off = off + h.block_size;
++	end = off + h.blocks * h.block_size;
++	if (off % mbs != 0 || data_off % mbs != 0 || end % mbs != 0 || end / mbs > bio->media->last_block + 1) {
++		print("esp log: the file's place does not fit the ESP's %d-byte blocks\n", mbs);
++		return;
++	}
++	/* the block the header names must hold that very header: then the file's blocks are known */
++	if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, off / mbs, mbs, esp_block)) ||
++	    memcmp(esp_block, &h, sizeof(h)) != 0) {
++		print("esp log: byte %x of the ESP is not the file's header: not writing\n", off);
++		return;
++	}
++	esp_log_hdr = h;
++	esp_log_data_lba = data_off / mbs;
++	esp_log_data_blocks = (end - data_off) / mbs;
++	esp_log_bio = bio;
++	print("esp log: xnulog.bin verified at byte %x of the ESP (%d KB for the log, %d-byte blocks)\n", off,
++	    (end - data_off) >> 10, mbs);
++}
++
++/* the log as it stands, into the file's blocks after its header; returns 1 when written */
++static int
++esp_log_write(const char *data, uint64_t len, uint64_t room)
++{
++	efi_block_io *bio = esp_log_bio;
++	uint64_t bs, blocks;
++
++	if (bio == NULL || esp_log_hold) {
++		return 0;
++	}
++	bs = bio->media->block_size;
++	blocks = (len + 1 + bs - 1) / bs;               /* + the NUL that ends it */
++	if (blocks > esp_log_data_blocks) {
++		blocks = esp_log_data_blocks;
++	}
++	if (blocks * bs > room) {                       /* the caller's buffer, zero after the text, is that long */
++		blocks = room / bs;
++	}
++	efi_status s = bio->write_blocks(bio, bio->media->media_id, esp_log_data_lba, blocks * bs, (void *)data);
++	if (!EFI_ERROR(s)) {
++		s = bio->flush_blocks(bio);
++	}
++	if (EFI_ERROR(s)) {
++		/* (iceland under U-Boot v7: its blkmap is a linear map onto the UFS, which it never writes) */
++		print("esp log: write failed (%x): the log stays on the screen\n", s);
++		esp_log_bio = NULL;     /* said once; no more tries */
++		return 0;
++	}
++	/*
++	 * Never more than the file's own blocks (capped above), never its header, never the FAT: the file keeps its
++	 * size and place. The first write's first block is read back once, through the same driver, and the result goes
++	 * into the log (esp_block: bs <= its size, checked in esp_log_init).
++	 */
++	if (!esp_log_said) {
++		efi_status r = bio->read_blocks(bio, bio->media->media_id, esp_log_data_lba, bs, esp_block);
++		esp_log_said = 1;
++		print("esp log: %d blocks written into xnulog.bin, first block read back %s (%x)\n", blocks,
++		    EFI_ERROR(r) ? "FAILED" : memcmp(esp_block, data, bs) == 0 ? "the same" : "DIFFERENT", r);
++	}
++	return 1;
++}
++
++/*
++ * 20pc: the render server's pipeline cache, packed by the kernel (RedwoodGPU, gpu_export_mb + gpu_export_z: "SHEXP001"),
++ * into the same file's second half. The log is composed in out_buf (4 MB) and so never reaches past the first 4 MB of
++ * the file's data; the pack goes from there: one block with a header (magic, length, FNV-1a 64 of the bytes), then the
++ * bytes. Only the file's own data blocks, as the log: a pack that does not fit is not written (the log says so). The
++ * host reads it back with tools/iceland/xnulog.py export.
++ */
++#define XNUEXP_MAGIC "ICELAND-XNUEXP01"
++#define XNUEXP_AT (4ULL << 20)
++static void
++esp_export_write(const char *data, uint64_t len)
++{
++	efi_block_io *bio = esp_log_bio;
++	uint64_t bs, at, need, whole, sum = 0xcbf29ce484222325ULL;
++	efi_status s;
++
++	if (bio == NULL || esp_log_hold) {
++		print("esp export: no verified xnulog.bin (or the UFS is held): %d bytes not written\n", len);
++		return;
++	}
++	if (len < 16 || memcmp(data, "SHEXP001", 8) != 0) {
++		print("esp export: the kernel's recording is not a packed pipeline cache: not written\n");
++		return;
++	}
++	bs = bio->media->block_size;
++	at = XNUEXP_AT / bs;
++	need = 1 + (len + bs - 1) / bs;
++	if (XNUEXP_AT % bs != 0 || at + need > esp_log_data_blocks) {
++		print("esp export: %d bytes do not fit in xnulog.bin's second half (%d bytes there): not written\n", len,
++		    esp_log_data_blocks > at + 1 ? (esp_log_data_blocks - at - 1) * bs : 0);
++		return;
++	}
++	for (uint64_t i = 0; i < len; i++) {
++		sum = (sum ^ (uint8_t)data[i]) * 0x100000001b3ULL;
++	}
++	memset(esp_block, 0, bs);
++	memcpy(esp_block, XNUEXP_MAGIC, 16);
++	memcpy(esp_block + 16, &len, 8);
++	memcpy(esp_block + 24, &sum, 8);
++	s = bio->write_blocks(bio, bio->media->media_id, esp_log_data_lba + at, bs, esp_block);
++	whole = len / bs;
++	if (!EFI_ERROR(s) && whole != 0) {
++		s = bio->write_blocks(bio, bio->media->media_id, esp_log_data_lba + at + 1, whole * bs, (void *)data);
++	}
++	if (!EFI_ERROR(s) && len % bs != 0) {
++		memset(esp_block, 0, bs);
++		memcpy(esp_block, data + whole * bs, len % bs);
++		s = bio->write_blocks(bio, bio->media->media_id, esp_log_data_lba + at + 1 + whole, bs, esp_block);
++	}
++	if (!EFI_ERROR(s)) {
++		s = bio->flush_blocks(bio);
++	}
++	if (EFI_ERROR(s)) {
++		print("esp export: write failed (%x)\n", s);
++		return;
++	}
++	s = bio->read_blocks(bio, bio->media->media_id, esp_log_data_lba + at, bs, esp_block);
++	print("esp export: the pipeline cache, %d bytes (fnv %x), into xnulog.bin at %d MB, %d blocks; header read back %s\n",
++	    len, sum, XNUEXP_AT >> 20, need, EFI_ERROR(s) ? "FAILED" : memcmp(esp_block, XNUEXP_MAGIC, 16) == 0 ? "the same" :
++	    "DIFFERENT");
++}
++
+ /* ------------------------------------------------------------------------ */
+ /* Log persistence: raw write to a GPT partition (phone only)               */
+ 
+@@ -307,6 +940,10 @@ find_log_partition(void)
+ 	efi_handle *handles;
+ 	uint64_t count;
+ 
++	if (esp_files_mode) {
++		return NULL;            /* iceland: logdump and every other partition stay untouched */
++	}
++
+ 	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
+ 		return NULL;
+ 	}
+@@ -336,7 +973,13 @@ find_log_partition(void)
+  * last run. It is what gets written to the log partition and what the host
+  * fetches over USB (fastboot get_staged).
+  */
+-static char out_buf[2 * 1024 * 1024];
++/*
++ * 4 MB: the loader's log (32 KB) and the iceland kernel's whole log (head 512 KB + ring 1 MB + kept lines 384 KB).
++ * Aligned to the largest block size: it is the buffer of the log file's WriteBlocks, and U-Boot's EFI disk refuses a
++ * buffer that is not aligned to the medium's io_align (= its block size, 4096 on the UFS) with EFI_INVALID_PARAMETER
++ * (seen in QEMU with U-Boot, 31 Oct; most likely why the GRUB-route run 3 never got its log into xnulog.bin).
++ */
++static char out_buf[4 * 1024 * 1024] __attribute__((aligned(4096)));
+ /* the storage's reads for the kernel land here (block_poll); also where the log is read back */
+ #define BLOCK_BUFFER_SIZE  (4u << 20)
+ static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
+@@ -374,6 +1017,29 @@ static void hc_take_back(const char *when);
+ static void
+ write_logs(const char *klog, uint64_t klog_len)
+ {
++	if (esp_files_mode) {
++		/* the kernel's log, once there is one, goes along every later write (reboot() flushes without it) */
++		static const char *last_klog;
++		static uint64_t last_klog_len;
++		if (klog != NULL) {
++			last_klog = klog;
++			last_klog_len = klog_len;
++		}
++		compose_logs(last_klog, last_klog_len);
++		/* (pack_esplog: the console too, where the PC reads it - the file is the second copy) */
++		if ((!esp_log_write(out_buf, staged_len, sizeof(out_buf)) || pack_esplog) && klog != NULL) {
++			print("\n== KERNEL LOG ==\n");         /* no log file: the console (U-Boot's record) is all there is */
++			for (uint64_t i = 0; i < klog_len; i++) {
++				char c = klog[i];
++				/* text only: the panic's stackshot is binary, and every byte costs a character on the screen */
++				if (c == '\n' || c == '\t' || (c >= 32 && c < 127)) {
++					put_char(c);
++				}
++			}
++			print("\n== END OF LOG ==\n");
++		}
++		return;
++	}
+ 	efi_block_io *bio = find_log_partition();
+ 
+ 
+@@ -556,6 +1222,63 @@ dt_end(struct dt_writer *w)
+ 	w->depth--;
+ }
+ 
++/*
++ * QEMU virt's virtio-mmio transports: 32 of them, 0x200 apart from 0x0a000000 (hw/arm/virt.c,
++ * VIRTIO_MMIO region). Only the identity registers are read: magic, version, device id.
++ */
++#define VIRTIO_MMIO_BASE      0x0A000000ULL
++#define VIRTIO_MMIO_SLOT      0x200
++#define VIRTIO_MMIO_SLOTS     32
++#define VIRTIO_MAGIC          0x74726976      /* "virt", little endian */
++#define VIRTIO_VERSION_MODERN 2               /* 2: the modern register layout (1 is the legacy one) */
++#define VIRTIO_ID_BLOCK       2
++
++/*
++ * The virtio-mmio block devices as top-level nodes. IODTPlatformExpert::processTopLevel() publishes
++ * every child of the ADT root as an IOPlatformDevice nub, so a block device described here reaches
++ * IOKit without an /arm-io publisher (deviation D11, which follows from D9). The node's values are
++ * UniXNU's (scripts/qemu-entry/make-dt.py): compatible exactly "virtio,mmio" (12 bytes, NUL
++ * included), one reg window, and an empty dma-coherent. The root describes addresses in 2/2 cells,
++ * so reg holds the absolute base (UniXNU's node is under /arm-io and stores it relative to its
++ * parent's ranges).
++ */
++static int
++dt_virtio_mmio_nodes(struct dt_writer *w)
++{
++	int found = 0;
++
++	for (uint32_t slot = 0; slot < VIRTIO_MMIO_SLOTS; slot++) {
++		uint64_t base = VIRTIO_MMIO_BASE + (uint64_t)slot * VIRTIO_MMIO_SLOT;
++		volatile const uint32_t *mmio = (volatile const uint32_t *)(uintptr_t)base;
++		uint64_t reg[2] = { base, VIRTIO_MMIO_SLOT };
++		uint32_t magic = mmio[0], version = mmio[1], id = mmio[2];
++		char name[16];
++		int n = 0;
++
++		if (magic != VIRTIO_MAGIC || version != VIRTIO_VERSION_MODERN || id != VIRTIO_ID_BLOCK) {
++			continue;
++		}
++		/* "virtio-mmio-" and the slot's decimal number: the name processTopLevel() publishes */
++		for (const char *c = "virtio-mmio-"; *c; c++) {
++			name[n++] = *c;
++		}
++		if (slot >= 10) {
++			name[n++] = (char)('0' + slot / 10);
++		}
++		name[n++] = (char)('0' + slot % 10);
++		name[n] = 0;
++
++		dt_begin(w, name);
++		dt_prop(w, "compatible", "virtio,mmio", 12);
++		dt_prop(w, "reg", reg, sizeof(reg));
++		dt_prop(w, "dma-coherent", "", 0);
++		dt_end(w);
++		print("%s: virtio block device at %x\n", name, base);
++		found++;
++	}
++	return found;
++}
++
+ /* ------------------------------------------------------------------------ */
+ /* Platform description                                                     */
+ 
+@@ -573,6 +1296,17 @@ struct platform {
+ 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
+ 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
+ 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
++	uint32_t fb_width, fb_height;    /* and its size, where another device has the same base (0: any) */
++	/*
++	 * U-Boot boots this device through GRUB, with no boot shim: the payload is a file on the ESP
++	 * (\EFI\iceland-xnu\payload.bin), the log goes only into the pre-made \EFI\iceland-xnu\xnulog.bin,
++	 * never into a partition, and there is no hypervisor watchdog to arm.
++	 */
++	int esp_files;
++	/* cores outside the core_shift numbering, offered last (a second cluster at MPIDR Aff2 = 1: dada, iceland) */
++	uint64_t extra_cores[2];
++	int n_extra_cores;
++	uint64_t cpu_hz[2];               /* each cluster's top sustained clock, by MPIDR Aff2 (0: the 1.8 GHz placeholder) */
+ };
+ 
+ static const struct platform platform_qemu_virt = {
+@@ -616,6 +1350,7 @@ static const struct platform platform_dada = {
+ 	.cores = 8, .core_shift = 8,                        /* Qualcomm numbers cores in MPIDR Aff1 (shift 8) */
+ 	.small_cores = 0x0,                                 /* bring-up: no slow-core special-casing */
+ 	.fb_base = 0xFC800000,                              /* GOP framebuffer (1200x2670, stride 0x12c0) */
++	.extra_cores = { 0x10000, 0x10100 }, .n_extra_cores = 2,  /* the two prime cores (Aff2 = 1) */
+ };
+ 
+ /*
+@@ -623,9 +1358,33 @@ static const struct platform platform_dada = {
+  * device adds its description here (common/new-device.sh writes a starting point, docs/PORTING.md says
+  * where each value comes from); a display that matches none is QEMU's ramfb.
+  */
++/*
++ * iceland (OnePlus Pad 4, Snapdragon 8 Elite Gen 5 / SM8850P "kaanapali"), started by our U-Boot (boot_b)
++ * -> GRUB. Values from the tablet's mainline device tree and live system (ICELAND-PLAN.md section 9):
++ * GICv3 at 0x17000000, redistributors from 0x17080000 every 0x40000; PSCI 1.1 by SMC; eight Oryon
++ * cores, six at MPIDR Aff1 0..5 and the two prime ones at Aff2 = 1 (0x10000, 0x10100) as on dada.
++ * U-Boot's framebuffer has dada's base, so the size tells the two apart.
++ */
++static const struct platform platform_iceland = {
++	.name = "iceland",
++	.io_base = 0x00400000, .io_size = 0x3FC00000,       /* the SoC peripherals below DRAM (0x80000000) */
++	.gic_dist = 0x17000000, .gic_redist = 0x17080000,
++	.gic_redist_size = 0x200000, .gic_redist_stride = 0x40000,
++	.uart = 0, .psci_hvc = 0, .log_other_cpu = 1,       /* the GENI UARTs are not PL011s: the log goes to the ESP */
++	.cores = 8, .core_shift = 8,
++	.small_cores = 0x0,
++	.fb_base = 0xFC800000, .fb_width = 3392, .fb_height = 2400,
++	.esp_files = 1,
++	/* the prime pair, cpu6/cpu7 = cpu@10000 / cpu@10100 in the Pad's kaanapali.dtsi (scmi_perf domain 1) */
++	.extra_cores = { 0x10000, 0x10100 }, .n_extra_cores = 2,
++	/* the firmware's sustained levels (SCMI perf, PDP0 level 27 / PDP1 level 26; as Linux's cpuinfo_max_freq) */
++	.cpu_hz = { 3628800000ULL, 4396800000ULL },
++};
++
+ static const struct platform *const platforms[] = {
+ 	&platform_redwood,
+ 	&platform_dada,
++	&platform_iceland,
+ };
+ 
+ /* ------------------------------------------------------------------------ */
+@@ -663,7 +1422,7 @@ enum {
+ 	CTX_ICC_PMR, CTX_ICC_IGRPEN1, CTX_ICC_BPR1, CTX_COUNT
+ };
+ uint64_t loader_ctx[CTX_COUNT];
+-int loader_save_ctx(void);
++int loader_save_ctx(void) __attribute__((returns_twice));
+ void loader_return_stub(void);
+ 
+ __asm__ (
+@@ -769,10 +1528,15 @@ __asm__ (
+         "  ldp x25, x26, [x10, #168]\n"
+         "  ldp x27, x28, [x10, #184]\n"
+         "  ldp x29, x30, [x10, #200]\n"
++        /* reason 3: this core comes back from the kernel it joined (joincore=1); the log slots are the
++         * boot processor's to fill (other_cpu_return_stub), not ours */
++        "  cmp x2, #3\n"
++        "  b.eq 3f\n"
+         "  stp x0, x1, [x10, #216]\n"   /* kernel log PA and length, stored with caches on */
+         "  stp x2, x3, [x10, #232]\n"   /* reason, ESR */
+         "  stp x4, x5, [x10, #248]\n"   /* ELR, FAR */
+         "  stp x6, x7, [x10, #264]\n"   /* LR, SP */
++        "3:\n"
+         "  ldr x9, [x10, #64]\n  msr daif, x9\n"
+         "  mov x0, #1\n"
+         "  ret\n"
+@@ -2676,13 +3440,402 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
+  * return). `live` is where the kernel shows its signs of life, if it has such a place;
+  * `budget` is how many seconds it has said it will run.
+  */
+-static int64_t
+-run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
+-    uint64_t budget)
+-{
+-	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+-	int64_t status;
+-	int arrived = 0, watching_only = 0;
++/*
++ * joincore=1 (with bootcpu= and cpus=): this core, the one the loader watches from, is offered to the kernel
++ * as its last processor (XNU osfmk/arm64/psci_smp.c). The kernel cannot have the firmware start a core that
++ * runs; it asks here, and this core enters the kernel the way a core started by PSCI would
++ * (secondary_cpu_entry, MMU and caches off), after saving UEFI's state (loader_save_ctx). Where the kernel's
++ * other cores switch themselves off at its end, this one comes back to loader_return_stub (reason 3) and
++ * watches again, so the boot processor's return and its log are taken as always. While it is in the kernel
++ * nothing watches: no hang detection, no USB, no block service (so not with ufs=/battery=).
++ */
++static struct {
++	volatile uint64_t request, entry, back, state, mpidr, pac_seen, pac_want, spare;
++} join_box __attribute__((aligned(64)));
++static int join_active;
++static void pac_program_keys(const uint64_t *k);
++static uint64_t g_pac_ref;      /* pacib(0xfffffff007004000, 0x1234) on this core while it signed the kernel */
++static uint64_t win_base, win_size; /* XNU's physical memory window, claimed once */
++
++static void
++join_box_publish(void)
++{
++	clean_dcache((uint64_t)(uintptr_t)&join_box, (uint64_t)(uintptr_t)&join_box + sizeof(join_box));
++	__asm__ volatile ("dsb sy");
++}
++
++/*
++ * The kernel's keys once more, and the same pacib fingerprint this core made while it signed the kernel
++ * (g_pac_ref): the signatures the kernel's other cores authenticate. (secondary_probe[6] is no reference:
++ * those cores make it before the kernel turns pointer authentication on, so it comes out unsigned.)
++ */
++static int
++join_pac_ok(void)
++{
++	uint64_t v;
++
++	pac_program_keys((const uint64_t *)(uintptr_t)g_probe_keys_pa);
++	(void)psci_call(0x84000000u, 0, 0, 0);         /* PSCI_VERSION: the hypervisor takes the keys as they are */
++	__asm__ volatile (".arch_extension pauth\n\tpacib %0, %1" : "=r" (v) : "r" ((uint64_t)0x1234), "0" (0xfffffff007004000ULL));
++	join_box.pac_seen = v;
++	join_box.pac_want = g_pac_ref;
++	return v == g_pac_ref && v != 0xfffffff007004000ULL;
++}
++
++/*
++ * This core's stage 1 translation of va for an EL1 data read, as PAR_EL1: bit 0 set = none (a fault, its status in
++ * bits 6:1). EL1, because run_kernel goes no further at any other EL; a read, because a `dc cvac` at EL1 needs a
++ * translation but no write permission (of the by-VA cache instructions only `dc ivac` is checked for write), so a
++ * read-only page, which can still hold lines written before it was made read-only, must count as cleanable.
++ * The isb makes the AT's result visible to the read of PAR_EL1, and interrupts are masked from the AT to that
++ * read: PAR_EL1 is no part of an exception's saved state, and a handler in between could replace it.
++ */
++static uint64_t
++va_par(uint64_t va)
++{
++	uint64_t par, daif = READ_SYSREG(DAIF);
++
++	__asm__ volatile ("msr daifset, #0xf\n\tat s1e1r, %1\n\tisb\n\tmrs %0, par_el1\n\tmsr daif, %2"
++	    : "=&r" (par) : "r" (va), "r" (daif));
++	return par;
++}
++
++static int
++va_mapped(uint64_t va)
++{
++	return (va_par(va) & 1) == 0;
++}
++
++/* UEFI's memory written back before this core's MMU goes off (page by page: U-Boot leaves parts unmapped) */
++static void
++join_clean_uefi(void)
++{
++	static uint8_t jmap[64 * 1024];
++	uint64_t size = sizeof(jmap), key, dsize;
++	uint32_t dver;
++
++	if (EFI_ERROR(BS->get_memory_map(&size, (efi_memory_descriptor *)jmap, &key, &dsize, &dver))) {
++		return;
++	}
++	for (uint64_t off = 0; off < size; off += dsize) {
++		efi_memory_descriptor *d = (efi_memory_descriptor *)(jmap + off);
++		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
++
++		if (!((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) ||
++		    (lo < win_base + win_size && hi > win_base)) {
++			continue;
++		}
++		for (uint64_t pg = lo; pg < hi; pg += 4096) {
++			if (va_mapped(pg)) {
++				clean_dcache(pg, pg + 4096);
++			}
++		}
++	}
++	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
++	clean_dcache((uint64_t)(uintptr_t)&loader_return_stub, (uint64_t)(uintptr_t)&loader_return_stub + 0x400);
++}
++
++/*
++ * The pre-jump clean of the firmware's own memory, done only where this core maps it (a deviation from
++ * DarwinBoot, plan section 9: the loader stays resident for the timed return).
++ *
++ * DarwinBoot starts XNU on the loader's own core and never returns: after ExitBootServices it cleans only XNU's
++ * window, by its usable ranges, and leaves the rest of the firmware's map alone: "An excluded range is not
++ * touched: the firmware may not even map it." (DarwinBootPkg/Driver/DarwinBoot.c:1133-1140; `dc civac` in
++ * DarwinFlush, Entry.S:9-25). We keep UEFI resident for the timed return (loader_save_ctx), so everything UEFI
++ * owns must be in RAM before this core's MMU goes off - but U-Boot's page tables do not map every page its own
++ * memory map describes, and a `dc cvac` there is a translation fault (iceland P4-1: "Synchronous Abort" from
++ * U-Boot, esr 0x96000146, far 0xd79c0000, before the kernel ran).
++ *
++ * An address this core cannot translate cannot hold a dirty line of this core's, so the rule is DarwinBoot's,
++ * applied to the page tables instead of the map: probe each 4 KiB page (va_par: AT S1E1R) and clean only the
++ * runs it maps. The probe runs before "jumping to", so its summary is in the log; the cleaning pass walks the map
++ * again after the last firmware write (a clean before a write would not keep that write).
++ */
++#define PREJUMP_SKIP_SHOWN 4
++
++static uint64_t prejump_runs, prejump_probe_bytes, prejump_clean_bytes, prejump_skip_bytes, prejump_skip_runs;
++/* the first skipped runs, and the one being grown (size 0: none) */
++static struct { uint64_t pa, size, par; } prejump_skip[PREJUMP_SKIP_SHOWN], prejump_open;
++/* what the return path prints, written back to RAM by prejump_clean: this core's caches do not outlive the jump */
++static struct { uint64_t runs, probe_us, clean_us; } prejump_kept;
++
++/* the descriptors whose memory UEFI keeps: loader/boot-services/runtime code and data, ACPI tables */
++static int
++prejump_qualifies(const efi_memory_descriptor *d)
++{
++	if (!((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10)) {
++		return 0;
++	}
++	/* XNU's window is cleaned by flush_dcache() below, by content, not here */
++	return !(d->phys_start >= win_base && d->phys_start < win_base + win_size);
++}
++
++static void
++prejump_close_skip(void)
++{
++	if (prejump_open.size == 0) {
++		return;
++	}
++	if (prejump_skip_runs < PREJUMP_SKIP_SHOWN) {
++		prejump_skip[prejump_skip_runs].pa = prejump_open.pa;
++		prejump_skip[prejump_skip_runs].size = prejump_open.size;
++		prejump_skip[prejump_skip_runs].par = prejump_open.par;
++	}
++	prejump_skip_runs++;
++	prejump_open.size = 0;
++}
++
++/* skipped runs that touch are one, also across descriptors */
++static void
++prejump_add_skip(uint64_t pa, uint64_t size, uint64_t par)
++{
++	if (prejump_open.size == 0 || prejump_open.pa + prejump_open.size != pa) {
++		prejump_close_skip();
++		prejump_open.pa = pa;
++		prejump_open.par = par;
++	}
++	prejump_open.size += size;
++	prejump_skip_bytes += size;
++}
++
++static void
++prejump_flush_run(uint64_t *pa, uint64_t *size, int clean)
++{
++	if (*size == 0) {
++		return;
++	}
++	prejump_runs++;
++	prejump_clean_bytes += *size;
++	if (clean) {
++		clean_dcache(*pa, *pa + *size);
++	}
++	*pa = 0;
++	*size = 0;
++}
++
++/*
++ * [lo, hi), one probe per 4 KiB page: the page holding lo is probed even when lo is not page-aligned (the test
++ * range may not be), and a run never reaches past [lo, hi) or into a page that was not probed.
++ */
++static void
++prejump_walk_range(uint64_t lo, uint64_t hi, int clean)
++{
++	uint64_t run_pa = 0, run_size = 0;
++
++	for (uint64_t pg = lo & ~0xFFFULL; pg < hi; pg += 4096) {
++		uint64_t a = pg < lo ? lo : pg, b = hi - pg > 4096 ? pg + 4096 : hi;
++		uint64_t par = va_par(pg);
++
++		prejump_probe_bytes += b - a;
++		if ((par & 1) == 0) {
++			if (run_size == 0 || run_pa + run_size != a) {
++				prejump_flush_run(&run_pa, &run_size, clean);
++				run_pa = a;
++			}
++			run_size += b - a;
++			prejump_close_skip();
++		} else {
++			prejump_flush_run(&run_pa, &run_size, clean);
++			prejump_add_skip(a, b - a, par);
++		}
++	}
++	prejump_flush_run(&run_pa, &run_size, clean);
++}
++
++/* the walk both passes share; returns 0 when the map could not be read (nothing is cleaned then) */
++static int
++prejump_walk(int clean)
++{
++	static uint8_t pre_map[64 * 1024];
++	uint64_t size = sizeof(pre_map), key, dsize;
++	uint32_t dver;
++
++	prejump_runs = prejump_probe_bytes = prejump_clean_bytes = prejump_skip_bytes = prejump_skip_runs = 0;
++	prejump_open.size = 0;
++	if (EFI_ERROR(BS->get_memory_map(&size, (efi_memory_descriptor *)pre_map, &key, &dsize, &dver))) {
++		return 0;
++	}
++	for (uint64_t off = 0; off < size; off += dsize) {
++		efi_memory_descriptor *d = (efi_memory_descriptor *)(pre_map + off);
++
++		if (prejump_qualifies(d)) {
++			prejump_walk_range(d->phys_start, d->phys_start + (d->pages << 12), clean);
++		}
++	}
++	if (prejump_test_size != 0) {
++		/* test only (prejump_test_range=PA,SIZE, U-Boot's loader options; checked by prejump_probe): one more range */
++		prejump_walk_range(prejump_test_pa, prejump_test_pa + prejump_test_size, clean);
++	}
++	prejump_close_skip();
++	return 1;
++}
++
++/* phase A: probe and report, before "jumping to" */
++static void
++prejump_probe(void)
++{
++	uint64_t t0;
++
++	if (prejump_test_size != 0 && (prejump_test_pa + prejump_test_size < prejump_test_pa ||
++	    prejump_test_size > (1ULL << 30) ||
++	    (prejump_test_pa < win_base + win_size && prejump_test_pa + prejump_test_size > win_base))) {
++		print("pre-jump clean: test range %x + %x refused (it wraps, is over 1 GB or is in the kernel's window)\n",
++		    prejump_test_pa, prejump_test_size);
++		prejump_test_pa = prejump_test_size = 0;
++	}
++	t0 = READ_SYSREG(CNTVCT_EL0);
++	if (!prejump_walk(0)) {
++		print("pre-jump clean: no memory map: nothing probed, nothing cleaned\n");
++		return;
++	}
++	prejump_kept.probe_us = (READ_SYSREG(CNTVCT_EL0) - t0) * 1000000 / READ_SYSREG(CNTFRQ_EL0);
++	print("pre-jump clean: %d ranges, %d MB cleaned, %d MB skipped (unmapped, %d KB), probed in %d us\n", prejump_runs,
++	    prejump_clean_bytes >> 20, prejump_skip_bytes >> 20, prejump_skip_bytes >> 10, prejump_kept.probe_us);
++	for (uint64_t i = 0; i < prejump_skip_runs && i < PREJUMP_SKIP_SHOWN; i++) {
++		print("pre-jump clean: skipped %x + %x (unmapped, par %x)\n", prejump_skip[i].pa, prejump_skip[i].size,
++		    prejump_skip[i].par);
++	}
++	if (prejump_skip_runs > PREJUMP_SKIP_SHOWN) {
++		print("pre-jump clean: %d skipped runs in all\n", prejump_skip_runs);
++	}
++	if (prejump_test_size != 0) {
++		print("pre-jump clean: the test range %x + %x is in these counts (prejump_test_range, test only)\n",
++		    prejump_test_pa, prejump_test_size);
++	}
++}
++
++/* phase B: the same walk, cleaning the runs this core maps, after the last firmware write */
++static void
++prejump_clean(void)
++{
++	uint64_t t0 = READ_SYSREG(CNTVCT_EL0);
++
++	if (!prejump_walk(1)) {
++		return;
++	}
++	prejump_kept.runs = prejump_runs;
++	prejump_kept.clean_us = (READ_SYSREG(CNTVCT_EL0) - t0) * 1000000 / READ_SYSREG(CNTFRQ_EL0);
++	/* written after the walk cleaned their lines, and this core leaves with its caches off: into RAM now */
++	clean_dcache((uint64_t)(uintptr_t)&prejump_kept, (uint64_t)(uintptr_t)&prejump_kept + sizeof(prejump_kept));
++}
++
++/* returns once this core is back from the kernel (1), or when it declined (0) */
++static int
++join_kernel(void)
++{
++	if (!join_pac_ok()) {
++		join_box.state = 2;
++		join_box_publish();
++		print("core %x: not joining the kernel: PAC check %x, the kernel's cores %x\n", join_box.mpidr,
++		    join_box.pac_seen, join_box.pac_want);
++		return 0;
++	}
++	join_box.state = 1;
++	join_box_publish();
++	print("core %x joins the kernel as its last processor (PAC check %x as the other cores)\n", join_box.mpidr,
++	    join_box.pac_seen);
++	flush_log();
++	__asm__ volatile ("msr daifset, #0xf");
++	if (loader_save_ctx() == 0) {
++		join_clean_uefi();
++		jump_to_kernel((uint64_t)(uintptr_t)&secondary_cpu_entry, join_box.entry);
++	}
++	join_box.state = 3;
++	join_box_publish();
++	print("core %x is back from the kernel\n", join_box.mpidr);
++	return 1;
++}
++
++/*
++ * iceland: the APSS watchdog, opt-in with "wdog=1" in the kernel's command line (the pack), only while this core
++ * watches a kernel on another one (no joincore). It is the block Linux's qcom_wdt drives on this tablet (Fedora:
++ * "Using hardware watchdog /dev/watchdog0: 'qcom_wdt'", 30 s): the Pad's DT watchdog@17600000, compatible
++ * "qcom,apss-wdt-kaanapali", "qcom,kpss-wdt", clock sleep_clk = 32764 Hz (kaanapali-oneplus-iceland.dts). Register
++ * layout reg_offset_data_kpss of drivers/watchdog/qcom-wdt.c: RST +0x4, EN +0x8, STS +0xc, BARK_TIME +0x10,
++ * BITE_TIME +0x14; match_data_kpss.max_tick_count 0xFFFFF = 32.0 s at 32764 Hz, so 30 s (as Linux's and U-Boot's
++ * default). Start, feed and stop exactly as qcom_wdt_start / _ping / _stop (bark = bite: no pre-timeout; the bark
++ * interrupt, SPI 0, is not enabled by anyone here). Only these five registers of the first page are touched (the
++ * pdp0 mailbox's RX block at 0x17610000 is a different page). Fed from the watch loop; if this core itself stops,
++ * the watchdog bites and the tablet resets. Stopped before anything else happens after the loop.
++ */
++#define APSS_WDT_BASE           0x17600000ULL
++#define APSS_WDT_RST            0x4
++#define APSS_WDT_EN             0x8
++#define APSS_WDT_STS            0xc
++#define APSS_WDT_BARK_TIME      0x10
++#define APSS_WDT_BITE_TIME      0x14
++#define APSS_WDT_HZ             32764u          /* sleep_clk */
++#define APSS_WDT_MAX_TICKS      0xFFFFFu        /* match_data_kpss.max_tick_count */
++#define APSS_WDT_SECONDS        30u
++#define APSS_WDT_PET_SECONDS    2u
++
++static int apss_wdt_requested;          /* "wdog=1" in this run's command line */
++static int apss_wdt_on;
++
++static inline void
++apss_wdt_w(uint32_t reg, uint32_t v)
++{
++	*(volatile uint32_t *)(uintptr_t)(APSS_WDT_BASE + reg) = v;
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++static inline uint32_t
++apss_wdt_r(uint32_t reg)
++{
++	return *(volatile uint32_t *)(uintptr_t)(APSS_WDT_BASE + reg);
++}
++
++static void
++apss_wdt_arm(void)
++{
++	uint32_t ticks = APSS_WDT_SECONDS * APSS_WDT_HZ, sts, en;
++
++	if (!apss_wdt_requested || PLAT != &platform_iceland || ticks > APSS_WDT_MAX_TICKS) {
++		return;
++	}
++	sts = apss_wdt_r(APSS_WDT_STS);
++	en = apss_wdt_r(APSS_WDT_EN);
++	apss_wdt_w(APSS_WDT_EN, 0);
++	apss_wdt_w(APSS_WDT_RST, 1);
++	apss_wdt_w(APSS_WDT_BARK_TIME, ticks);
++	apss_wdt_w(APSS_WDT_BITE_TIME, ticks);
++	apss_wdt_w(APSS_WDT_EN, 1);
++	apss_wdt_on = (apss_wdt_r(APSS_WDT_EN) & 1) != 0;
++	print("wdog: APSS watchdog %x: was en %x sts %x; bite after %d s (%d ticks of %d Hz), fed every %d s: %s\n",
++	    APSS_WDT_BASE, (uint64_t)en, (uint64_t)sts, (uint64_t)APSS_WDT_SECONDS, (uint64_t)ticks, (uint64_t)APSS_WDT_HZ,
++	    (uint64_t)APSS_WDT_PET_SECONDS, apss_wdt_on ? "ARMED" : "did not take (left off)");
++	if (!apss_wdt_on) {
++		apss_wdt_w(APSS_WDT_EN, 0);
++	}
++}
++
++static void
++apss_wdt_pet(void)
++{
++	if (apss_wdt_on) {
++		apss_wdt_w(APSS_WDT_RST, 1);
++	}
++}
++
++static void
++apss_wdt_disarm(const char *when)
++{
++	if (!apss_wdt_on) {
++		return;
++	}
++	apss_wdt_w(APSS_WDT_EN, 0);
++	apss_wdt_on = 0;
++	print("wdog: APSS watchdog stopped %s (en %x)\n", when, (uint64_t)apss_wdt_r(APSS_WDT_EN));
++}
++
++static int64_t
++run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
++    uint64_t budget)
++{
++	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
++	int64_t status;
++	int arrived = 0, watching_only = 0;
+ 
+ 	running_live = live;
+ 	running_slide = slide;
+@@ -2712,15 +3865,31 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
+ 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + 64);
+ 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
+ 
++	/*
++	 * wdog=1: only while this core stays outside the kernel (join_kernel takes it into the kernel for the kernel's
++	 * whole life, and nothing would feed the watchdog then)
++	 */
++	if (apss_wdt_requested && join_active) {
++		print("wdog: not armed: joincore=1 takes this core into the kernel (no watcher left to feed it)\n");
++	} else {
++		apss_wdt_arm();
++	}
++
+ 	/* the last argument arrives in that core's x0 */
+ 	status = psci_call(PSCI_CPU_ON, mpidr, (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
+ 
+ 	started = last_pet = last_battery = last_beat_at = READ_SYSREG(CNTVCT_EL0);
++	uint64_t last_wdog = started;
+ 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
+ 	if (PLAT->log_other_cpu) {
+ 		flush_log();
+ 	}
+ 	while (status == 0) {
++		/* the APSS watchdog (wdog=1): fed from this loop only, so it bites only if this core stops going round */
++		if (apss_wdt_on && seconds_since(last_wdog) >= APSS_WDT_PET_SECONDS) {
++			apss_wdt_pet();
++			last_wdog = READ_SYSREG(CNTVCT_EL0);
++		}
+ 		/*
+ 		 * The first seconds are the ones in which a new arrangement goes wrong, and a machine
+ 		 * that resets takes this loader's memory with it: where there is storage for the log,
+@@ -2778,11 +3947,27 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
+ 			charger_poll();
+ 			last_battery = READ_SYSREG(CNTVCT_EL0);
+ 		}
++		if (join_active && arrived) {
++			flush_dcache((uint64_t)(uintptr_t)&join_box, (uint64_t)(uintptr_t)&join_box + sizeof(join_box));
++			if (join_box.request == 1 && join_box.state == 0) {
++				if (!watching_only) {   /* the kernel owns the interrupt controller from here, as after NOTE_SECONDS */
++					watching_only = 1;
++					daif = READ_SYSREG(DAIF);
++					__asm__ volatile ("msr daifset, #0xf");
++					group1 = READ_SYSREG(S3_0_C12_C12_7);
++					__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
++				}
++				if (join_kernel()) {
++					last_beat_at = READ_SYSREG(CNTVCT_EL0);     /* (it was away: no silence to count) */
++				}
++			}
++		}
+ 		if (arrived && live != NULL) {
+ 			if (live->heartbeat != last_beat) {
+ 				last_beat = live->heartbeat;
+ 				last_beat_at = READ_SYSREG(CNTVCT_EL0);
+ 			} else if (seconds_since(last_beat_at) >= SILENCE_SECONDS) {
++				apss_wdt_pet();         /* (the log's reordering below takes a moment) */
+ 				log_of_hung_kernel(live, slide);
+ 				status = OTHER_CPU_HUNG;
+ 			}
+@@ -2808,6 +3993,8 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
+ 		}
+ 	}
+ 	running_live = NULL;
++	apss_wdt_disarm(status == 0 ? "(the kernel is back)" : status == OTHER_CPU_HUNG ? "(the kernel hung)" :
++	    "(the kernel did not start)");
+ 
+ 	if (watching_only) {
+ 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
+@@ -2885,8 +4072,8 @@ wdt_arm(void)
+ {
+ 	uint64_t ctl = 0, since = 0;
+ 
+-	if (PLAT == &platform_qemu_virt || (PLAT == &platform_dada && getenv_wdt_off)) {
+-		return; /* SMC is not routed anywhere useful on QEMU virt */
++	if (PLAT == &platform_qemu_virt || (PLAT == &platform_dada && getenv_wdt_off) || PLAT->esp_files) {
++		return; /* SMC is not routed anywhere useful on QEMU virt; iceland: no hypervisor watchdog calls at all */
+ 	}
+ 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
+ 	uint64_t r_time = smc_call(VIRT_WDT_SET_TIME, WDT_BITE_MS, WDT_BITE_MS, NULL, NULL);
+@@ -2941,7 +4128,16 @@ struct payload_info {
+ 	const uint8_t *kernel;
+ 	const uint8_t *ramdisk;
+ 	uint32_t ramdisk_size;
++	const uint8_t *trustcache;      /* the bundle iBoot hands over: count, offsets, version-2 modules */
++	uint32_t trustcache_size;
++	const uint8_t *rootpolicies;    /* the owner's VerifiedRoot bundle: VROOTB01, count, sizes, envelopes */
++	uint32_t rootpolicies_size;
++	const uint8_t *dataseed;        /* the packed Data seed (DBRDISK1): /chosen/memory-map/PackedRAMDisk */
++	uint32_t dataseed_size;
++	const uint8_t *gpuaddon;        /* the GPU/boot-shim addon (NGPUADD2): /chosen/memory-map/GpuAddon */
++	uint32_t gpuaddon_size;
+ 	const char *cmdline;
++	const char *rootuuid;           /* the root volume's UUID, as an APFS volume prints it */
+ 	uint64_t checkpoint;
+ 	uint64_t forced_base;
+ 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
+@@ -2965,14 +4161,24 @@ parse_number(const char *c, unsigned base)
+ static int
+ parse_payload(struct payload_info *pi, int verbose)
+ {
+-	struct payload_header *ph = (struct payload_header *)PAYLOAD_BASE;
++	struct payload_header *ph = (struct payload_header *)payload_pa;
+ 
+ 	memset(pi, 0, sizeof(*pi));
+ 	pi->cmdline = "";
+ 	if (ph->magic != PAYLOAD_MAGIC) {
+-		print("no payload at %x (magic %x)\n", PAYLOAD_BASE, (uint64_t)ph->magic);
++		print("no payload at %x (magic %x)\n", payload_pa, (uint64_t)ph->magic);
+ 		return 0;
+ 	}
++	/*
++	 * The payload's real extent, from its own header. On the routes that read a file (the ESP, U-Boot)
++	 * the size was known already; under QEMU `-device loader` it was not, and choose_window() would keep
++	 * the kernel's window off the first PAYLOAD_MAX_SIZE bytes only -- for a 143 MB kernel collection the
++	 * rest of it would be handed out as free RAM. Never shrink what a route already knows.
++	 */
++	if (ph->size >= sizeof(struct payload_entry) && ph->size < 0x40000000u &&
++	    sizeof(*ph) + (uint64_t)ph->size > payload_bytes) {
++		payload_bytes = sizeof(*ph) + (uint64_t)ph->size;
++	}
+ 	const uint8_t *p = (const uint8_t *)(ph + 1), *pend = p + ph->size;
+ 	while (p + sizeof(struct payload_entry) <= pend) {
+ 		const struct payload_entry *e = (const struct payload_entry *)p;
+@@ -2988,8 +4194,28 @@ parse_payload(struct payload_info *pi, int verbose)
+ 			pi->ramdisk_size = e->size;
+ 		} else if (str_eq(e->name, "kernel")) {
+ 			pi->kernel = p + sizeof(*e);
++		} else if (str_eq(e->name, "trustcache")) {
++			/* iBoot's own form: u32 count, u32 offsets[count], then the modules, offset 0 first */
++			pi->trustcache = p + sizeof(*e);
++			pi->trustcache_size = e->size;
++		} else if (str_eq(e->name, "gpuaddon")) {
++			/* q33e: the addon the kernel installs into /private/var/ngpu (the boot shim) or /Library/GPUBundles
++			 * (the Metal plugin), read from /chosen/memory-map/GpuAddon by NativeRamBlock. */
++			pi->gpuaddon = p + sizeof(*e);
++			pi->gpuaddon_size = e->size;
++		} else if (str_eq(e->name, "dataseed")) {
++			/* q33b: the packed Data seed, handed over as PackedRAMDisk (never RAMDisk: that would
++			 * make an md0). NativeRamBlock reads it from /chosen/memory-map and imports its extents. */
++			pi->dataseed = p + sizeof(*e);
++			pi->dataseed_size = e->size;
++		} else if (str_eq(e->name, "rootpolicies")) {
++			/* the owner's VerifiedRoot bundle: 8s "VROOTB01", u64 version, u64 count, u64 total */
++			pi->rootpolicies = p + sizeof(*e);
++			pi->rootpolicies_size = e->size;
+ 		} else if (str_eq(e->name, "cmdline")) {
+ 			pi->cmdline = text;
++		} else if (str_eq(e->name, "rootuuid")) {
++			pi->rootuuid = text;                       /* 36 characters, like the cmdline as text */
+ 		} else if (str_eq(e->name, "physbase")) {
+ 			pi->forced_base = parse_number(text, 16); /* testing aid; must be free RAM */
+ 		} else if (str_eq(e->name, "rdres")) {
+@@ -3059,7 +4285,7 @@ static struct {
+ 	uint64_t base;
+ 	uint32_t width, height, stride;
+ } SCREEN;
+-static uint64_t win_base, win_size; /* XNU's physical memory window, claimed once */
++/* (win_base, win_size: declared with join_box) */
+ static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
+ static uint64_t download_ramdisk_patch; /* "oem ramdisk patch": where the next download goes in it */
+ #define RAMDISK_CRC_CHUNK (256ULL << 20)
+@@ -3080,6 +4306,218 @@ set_result(const char *what, uint64_t a, uint64_t b)
+ 	log_len = saved;
+ }
+ 
++
++/*
++ * M3: free memory outside the kernel's window, for the kernel's adoption (UniXNU window-outside-memory-adoption.patch):
++ * /chosen/darwinboot-memory-outside, (base, size) pairs of 64-bit values, ascending. As DarwinBoot's DarwinOutsideRanges
++ * (github.com/UniXNU/DarwinBoot 5243c68, read only): the largest runs of EfiConventionalMemory outside the window,
++ * aligned inward to 64 KB, at least 1 MB each, at most 8 of them (sheng's owned_memory_outside_ranges = 8). What the
++ * loader itself uses and the map still calls free (the payload, the loader's own image) is taken out of the runs and
++ * named in darwinboot-memory-outside-kept, so the kernel leaves it alone whatever the map said.
++ */
++#define OUTSIDE_RANGES_MAX      8
++#define OUTSIDE_ALIGN           0x10000ULL      /* 64 KB, DarwinBoot's Align */
++#define OUTSIDE_MIN             0x100000ULL     /* 1 MB, its Minimum */
++#define OUTSIDE_KEPT_MAX        4
++
++struct outside_range {
++	uint64_t base, size;
++};
++
++static unsigned outside_kept_n;
++static struct outside_range outside_kept[OUTSIDE_KEPT_MAX];
++
++/* This image's size, from its own PE headers: SizeOfImage at OptionalHeader + 56 (PE32 and PE32+ alike). */
++static uint64_t
++loader_image_bytes(void)
++{
++	const uint8_t *base = (const uint8_t *)(uintptr_t)&__ImageBase;
++	uint32_t pe = *(const uint32_t *)(base + 0x3c);
++
++	return *(const uint32_t *)(base + pe + 24 + 56);
++}
++
++static void
++outside_add(struct outside_range *table, unsigned *count, uint64_t base, uint64_t size)
++{
++	unsigned least = 0;
++
++	if (*count < OUTSIDE_RANGES_MAX) {
++		table[(*count)++] = (struct outside_range){ base, size };
++		return;
++	}
++	for (unsigned i = 1; i < OUTSIDE_RANGES_MAX; i++) {
++		if (table[i].size < table[least].size) {
++			least = i;
++		}
++	}
++	if (size > table[least].size) {
++		table[least] = (struct outside_range){ base, size };
++	}
++}
++
++/* Take [base, base+size) out of a run: the pieces before and after it, aligned and filtered like the runs themselves. */
++static void
++outside_piece(struct outside_range *table, unsigned *count, uint64_t lo, uint64_t hi, uint64_t keep_lo, uint64_t keep_hi)
++{
++	uint64_t from[2] = { lo, keep_hi };
++	uint64_t to[2] = { keep_lo, hi };
++
++	for (int p = 0; p < 2; p++) {
++		uint64_t a = from[p], b = to[p];
++
++		if (p == 0 && keep_lo <= lo) {
++			continue;
++		}
++		if (p == 1 && keep_hi >= hi) {
++			continue;
++		}
++		a = (a + OUTSIDE_ALIGN - 1) & ~(OUTSIDE_ALIGN - 1);
++		b &= ~(OUTSIDE_ALIGN - 1);
++		if (a < b && b - a >= OUTSIDE_MIN) {
++			outside_add(table, count, a, b - a);
++		}
++	}
++}
++
++static unsigned
++outside_runs(struct outside_range *table, uint64_t *bytes)
++{
++	static uint8_t map_buf[65536];
++	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
++	uint32_t desc_ver;
++	uint64_t win_hi = win_base + win_size;
++	uint64_t own_lo[2] = { payload_pa, (uint64_t)(uintptr_t)&__ImageBase };
++	uint64_t own_hi[2] = { payload_pa + payload_bytes, (uint64_t)(uintptr_t)&__ImageBase + loader_image_bytes() };
++	unsigned count = 0;
++
++	*bytes = 0;
++	outside_kept_n = 0;
++	if (win_size == 0 || EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
++		return 0;
++	}
++	for (uint64_t off = 0; off < map_size; off += desc_size) {
++		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
++		uint64_t lo, hi;
++
++		if (d->type != EfiConventionalMemory) {
++			continue;
++		}
++		lo = d->phys_start;
++		hi = lo + (d->pages << 12);
++		/* the parts of the run below and above the window */
++		for (int p = 0; p < 2; p++) {
++			uint64_t from = p == 0 ? lo : (lo > win_hi ? lo : win_hi);
++			uint64_t to = p == 0 ? (hi < win_base ? hi : win_base) : hi;
++
++			if (from >= to) {
++				continue;
++			}
++			for (int o = 0; o < 2; o++) {
++				if (own_lo[o] < to && own_hi[o] > from) {
++					uint64_t klo = own_lo[o] > from ? own_lo[o] : from;
++					uint64_t khi = own_hi[o] < to ? own_hi[o] : to;
++
++					if (outside_kept_n < OUTSIDE_KEPT_MAX) {
++						outside_kept[outside_kept_n++] = (struct outside_range){ klo, khi - klo };
++					}
++					outside_piece(table, &count, from, to, klo, khi);
++					to = from;      /* the piece is handled (below and above the kept range) */
++					break;
++				}
++			}
++			if (from >= to) {
++				continue;
++			}
++			from = (from + OUTSIDE_ALIGN - 1) & ~(OUTSIDE_ALIGN - 1);
++			to &= ~(OUTSIDE_ALIGN - 1);
++			if (from < to && to - from >= OUTSIDE_MIN) {
++				outside_add(table, &count, from, to - from);
++			}
++		}
++	}
++	/* ascending by base (a handful of entries: insertion sort) */
++	for (unsigned i = 1; i < count; i++) {
++		for (unsigned j = i; j > 0 && table[j - 1].base > table[j].base; j--) {
++			struct outside_range t = table[j];
++
++			table[j] = table[j - 1];
++			table[j - 1] = t;
++		}
++	}
++	for (unsigned i = 0; i < count; i++) {
++		*bytes += table[i].size;
++	}
++	return count;
++}
++
++
++/*
++ * D1: DRAM's own base and size, as iBoot reports them (osfmk/arm/arm_init.c:582-603: /chosen/dram-base and dram-size
++ * are "the actual DRAM base address and size", and the kernel's gPhysBase/gPhysSize are the window it manages).
++ * The whole span of the memory map's RAM descriptors: the lowest and the highest address of the conventional,
++ * loader and boot-services code and data, runtime code and data, ACPI reclaim and NVS, reserved-RAM and unusable
++ * types - everything that is DRAM by the firmware's account; the MMIO, MMIO port space and PAL types are not DRAM.
++ * Logged with the descriptor types counted.
++ */
++static int
++dram_is_ram_type(uint32_t type)
++{
++	switch (type) {
++	case 0:         /* EfiReservedMemoryType: RAM the firmware reserved */
++	case 1:         /* EfiLoaderCode */
++	case 2:         /* EfiLoaderData */
++	case 3:         /* EfiBootServicesCode */
++	case 4:         /* EfiBootServicesData */
++	case 5:         /* EfiRuntimeServicesCode */
++	case 6:         /* EfiRuntimeServicesData */
++	case 7:         /* EfiConventionalMemory */
++	case 8:         /* EfiUnusableMemory: RAM, bad */
++	case 9:         /* EfiACPIReclaimMemory */
++	case 10:        /* EfiACPIMemoryNVS */
++	case 14:        /* EfiPersistentMemory */
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static int
++dram_span(uint64_t *base, uint64_t *size)
++{
++	static uint8_t map_buf[65536];
++	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
++	uint32_t desc_ver, types = 0;
++	uint64_t lo = ~0ULL, hi = 0;
++
++	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
++		return 0;
++	}
++	for (uint64_t off = 0; off < map_size; off += desc_size) {
++		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
++		uint64_t d_lo = d->phys_start, d_hi = d_lo + (d->pages << 12);
++
++		if (!dram_is_ram_type(d->type) || d->pages == 0) {
++			continue;
++		}
++		types++;
++		if (d_lo < lo) {
++			lo = d_lo;
++		}
++		if (d_hi > hi) {
++			hi = d_hi;
++		}
++	}
++	if (types == 0 || hi <= lo) {
++		return 0;
++	}
++	*base = lo;
++	*size = hi - lo;
++	print("dram: base %x size %x (%d RAM descriptors of %d in the map)\n", lo, hi - lo, types,
++	    map_size / (desc_size ? desc_size : 1));
++	return 1;
++}
++
+ /* Every range of the firmware's memory map of 1 MB or more, and the total of each type. */
+ static void
+ print_memory_map(void)
+@@ -3122,7 +4560,7 @@ choose_window(const struct payload_info *pi)
+ 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
+ 	uint32_t desc_ver;
+ 	uint64_t best_base = 0, best_size = 0;
+-	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
++	uint64_t pay_lo = payload_pa, pay_hi = payload_pa + payload_bytes;
+ 
+ 	if (win_size != 0) {
+ 		return 1;
+@@ -3157,12 +4595,57 @@ choose_window(const struct payload_info *pi)
+ 		best_base = pi->forced_base;
+ 		best_size = MAX_MEM_SIZE;
+ 	}
++	/*
++	 * A root image U-Boot loaded itself (rootimg=): its load reserved those pages and told UEFI, so they split
++	 * the free RAM. The window is then free RAM from RESIDENT_RD_OFFSET below the image, the image, and the free
++	 * RAM right after it: the image is used where it lies, as the resident root (md0).
++	 */
++	uint64_t root_lo = 0, root_hi = 0;
++	if (uboot_root_size != 0) {
++		uint64_t base = uboot_root_pa - RESIDENT_RD_OFFSET, end = 0;
++		int under = 0;
++		root_lo = uboot_root_pa;
++		root_hi = (uboot_root_pa + uboot_root_size + 0xFFF) & ~0xFFFULL;
++		for (uint64_t off = 0; off < map_size; off += desc_size) {
++			efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
++			uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
++			if (d->type != EfiConventionalMemory) {
++				continue;
++			}
++			if (lo <= base && hi >= root_lo) {
++				under = 1;      /* free from the window's base up to the image */
++			}
++			if (lo <= root_hi && hi > root_hi) {
++				end = hi;       /* free RAM after the image (or one free range under and after it) */
++			}
++		}
++		end &= ~(BASE_ALIGN - 1);
++		if (!under || end <= root_hi) {
++			print("root image %x..%x: no free RAM around it for the kernel's window\n", root_lo, root_hi);
++			return 0;
++		}
++		best_base = base;
++		best_size = end - base;
++	}
+ 	if (best_size > MAX_MEM_SIZE) {
+ 		best_size = MAX_MEM_SIZE;
+ 	}
++	if (root_hi > best_base + best_size) {
++		print("root image %x..%x does not fit the %x-byte window at %x\n", root_lo, root_hi, best_size, best_base);
++		return 0;
++	}
+ 	/* UEFI stays alive while the kernel runs, so the kernel must own all of its window. */
+ 	uint64_t claim = best_base;
+ 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
++	if (EFI_ERROR(s) && root_hi != 0) {
++		/* the image's own pages are U-Boot's already: claim the free RAM under and after it */
++		claim = best_base;
++		s = BS->allocate_pages(AllocateAddress, EfiLoaderData, (root_lo - best_base) >> 12, &claim);
++		if (!EFI_ERROR(s) && best_base + best_size > root_hi) {
++			claim = root_hi;
++			s = BS->allocate_pages(AllocateAddress, EfiLoaderData, (best_base + best_size - root_hi) >> 12, &claim);
++		}
++	}
+ 	print("phys window %x size %x, claim status %x\n", best_base, best_size, s);
+ 	if (EFI_ERROR(s)) {
+ 		return 0;
+@@ -3327,6 +4810,43 @@ find_segment(const struct mach_header_64 *mh, const char *name)
+ 	return NULL;
+ }
+ 
++/*
++ * The entry of a boot kernel collection (MH_FILESET) with this name, or NULL. The kernel's own Mach-O is
++ * entry "com.apple.kernel": its header carries the load commands (LC_SEGMENT_64 with sections, the
++ * LC_UNIXTHREAD entry point) that the kernel proper uses, while the collection's header describes the
++ * whole image. An MH_FILESET has no per-entry chained fixups: the collection's LC_DYLD_CHAINED_FIXUPS
++ * covers every segment and the kernel rebases and signs it after entry (osmfk/arm/arm_init.c,
++ * kernel_collection_slide()), so the loader must not sign those chains itself.
++ */
++static const struct fileset_entry_command *
++find_fileset_entry(const struct mach_header_64 *mh, const char *name)
++{
++	if (mh->filetype != MH_FILESET) {
++		return NULL;
++	}
++	const struct load_command *lc = (const struct load_command *)(mh + 1);
++
++	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
++		if (lc->cmd != LC_FILESET_ENTRY) {
++			continue;
++		}
++		const struct fileset_entry_command *fe = (const void *)lc;
++		if (fe->entry_id == 0 || fe->entry_id >= lc->cmdsize) {
++			continue;
++		}
++		const char *id = (const char *)lc + fe->entry_id;
++		const char *want = name;
++		while (*id && *id == *want) {
++			id++;
++			want++;
++		}
++		if (*id == *want) {              /* both ended */
++			return fe;
++		}
++	}
++	return NULL;
++}
++
+ /*
+  * Walks one fixup chain, starting at byte offset `off` into segment `sg`, to its end (next == 0),
+  * signing auth fixups and resolving plain ones in place.  The slot's link-time virtual address is
+@@ -3393,11 +4913,18 @@ pac_sign_chain(const struct segment_command_64 *sg, uint64_t off, uint64_t imgba
+  * one that does not authenticate pointers -- is left alone.
+  */
+ static void
+-kernel_pac_setup(const uint8_t *file, const struct mach_header_64 *mh, uint64_t slide)
++kernel_pac_setup(const uint8_t *file, const struct mach_header_64 *mh, const struct mach_header_64 *kmh, uint64_t slide)
+ {
+-	const struct load_command *lc = (const struct load_command *)(mh + 1);
++	/*
++	 * mh describes the image that was copied (the kernel itself, or a whole MH_FILESET collection);
++	 * kmh is the kernel's own Mach-O (the same header when the payload is a single kernel). Its
++	 * sections hold __DATA,__pac_keys, and its LC_UNIXTHREAD the entry point. A fileset collection's
++	 * chained fixups are the collection's and are signed by the kernel after entry, not here.
++	 */
++	const int fileset = (mh->filetype == MH_FILESET);
++	const struct load_command *lc = (const struct load_command *)(kmh + 1);
+ 	const struct linkedit_data_command *fixups = NULL;
+-	const struct segment_command_64 *text = find_segment(mh, "__TEXT");
++	const struct segment_command_64 *text = find_segment(kmh, "__TEXT");
+ 	uint64_t keys_pa = 0;
+ 	uint64_t imgbase;
+ 
+@@ -3406,7 +4933,7 @@ kernel_pac_setup(const uint8_t *file, const struct mach_header_64 *mh, uint64_t
+ 		return;
+ 	}
+ 	imgbase = text->vmaddr;
+-	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
++	for (uint32_t i = 0; i < kmh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+ 		if (lc->cmd == LC_SEGMENT_64) {
+ 			const struct segment_command_64 *sg = (const void *)lc;
+ 			const struct section_64 *sc = (const void *)(sg + 1);
+@@ -3420,10 +4947,13 @@ kernel_pac_setup(const uint8_t *file, const struct mach_header_64 *mh, uint64_t
+ 					keys_pa = sc->addr + slide;
+ 				}
+ 			}
+-		} else if (lc->cmd == LC_DYLD_CHAINED_FIXUPS) {
++		} else if (lc->cmd == LC_DYLD_CHAINED_FIXUPS && !fileset) {
+ 			fixups = (const void *)lc;
+ 		}
+ 	}
++	if (fileset) {
++		print("pac: fileset collection: its fixup chains are the collection's; the kernel rebases and signs them after entry\n");
++	}
+ 	if (keys_pa == 0) {
+ 		print("pac: the kernel has no __DATA,__pac_keys section: no keys, nothing to sign\n");
+ 		return;
+@@ -3446,6 +4976,8 @@ kernel_pac_setup(const uint8_t *file, const struct mach_header_64 *mh, uint64_t
+ 	uint64_t tcr_before = pac_match_kernel_tcr();
+ 	uint64_t tcr_after;
+ 	__asm__ volatile("mrs %0, TCR_EL1" : "=r"(tcr_after));
++	/* what this core's IB key makes of a fixed pointer now, as it signs the kernel (joincore=1 compares) */
++	g_pac_ref = pac_sign(0xfffffff007004000ULL, 0x1234, 1);
+ 
+ 	uint32_t signed_count = 0, rebased_count = 0, skipped = 0;
+ 	if (fixups != NULL) {
+@@ -3571,10 +5103,18 @@ static int starts_with(const char *s, const char *prefix);
+ static int
+ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ {
+-	static uint8_t map_buf[65536];
+-	uint64_t map_size, map_key, desc_size;
+-	uint32_t desc_ver;
+ 	struct payload_info pi;
++	const uint64_t el = READ_SYSREG(CurrentEL) >> 2;
++
++	/*
++	 * G2: the kernel is entered at EL1 (U-Boot hands us EL1; QEMU's firmware too). Entering it from another level
++	 * would run it with an exception model it does not expect, so say which level and stop before the jump.
++	 */
++	if (el != 1) {
++		print("CurrentEL=%d, not EL1: not entering the kernel; back to U-Boot\n", el);
++		set_result("el", el, 0);
++		return 1;
++	}
+ 
+ 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
+ 		print("no kernel in payload\n");
+@@ -3589,6 +5129,27 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		print("kernel is not a 64-bit Mach-O\n");
+ 		return 0;
+ 	}
++	/*
++	 * A boot kernel collection (MH_FILESET): the payload is the whole collection, and the kernel is its
++	 * com.apple.kernel entry. The collection's own header describes every segment to copy; the entry's
++	 * header is where the kernel's sections (__DATA,__pac_keys) and its LC_UNIXTHREAD are.
++	 */
++	const struct mach_header_64 *kmh = mh;
++	if (mh->filetype == MH_FILESET) {
++		const struct fileset_entry_command *fe = find_fileset_entry(mh, "com.apple.kernel");
++
++		if (fe == NULL || fe->fileoff + sizeof(struct mach_header_64) > payload_bytes) {
++			print("fileset collection without a usable com.apple.kernel entry\n");
++			return 0;
++		}
++		kmh = (const struct mach_header_64 *)(kernel + fe->fileoff);
++		if (kmh->magic != MH_MAGIC_64) {
++			print("com.apple.kernel is not a 64-bit Mach-O\n");
++			return 0;
++		}
++		print("fileset collection: com.apple.kernel at fileoff %x, vmaddr %x, %u load commands\n",
++		    fe->fileoff, fe->vmaddr, kmh->ncmds);
++	}
+ 
+ 	/* --- kernel extent -------------------------------------------------- */
+ 	uint64_t vm_lo = ~0ULL, vm_hi = 0, entry_va = 0;
+@@ -3610,6 +5171,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 			entry_va = ((const uint64_t *)((const uint8_t *)lc + 16))[32];
+ 		}
+ 	}
++	if (kmh != mh) {
++		/* the entry point is the kernel entry's own LC_UNIXTHREAD, not the collection header's */
++		entry_va = 0;
++		lc = (const struct load_command *)(kmh + 1);
++		for (uint32_t i = 0; i < kmh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
++			if (lc->cmd == LC_UNIXTHREAD) {
++				entry_va = ((const uint64_t *)((const uint8_t *)lc + 16))[32];
++			}
++		}
++	}
+ 	print("kernel va %x..%x entry %x\n", vm_lo, vm_hi, entry_va);
+ 	if (vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET || entry_va == 0) {
+ 		print("unexpected kernel layout\n");
+@@ -3631,6 +5202,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 
+ 	if (pi.resident_rd != 0) {
+ 		resident_rd_size = pi.resident_rd;
++	} else if (uboot_root_size != 0) {
++		resident_rd_size = uboot_root_size;     /* choose_window put the window's base RESIDENT_RD_OFFSET under it */
+ 	}
+ 	if (resident_rd_size != 0) {
+ 		uint64_t res_pa = phys_base + RESIDENT_RD_OFFSET;
+@@ -3650,7 +5223,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		}
+ 	}
+ 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
+-	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
++	/* the packed Data seed, page aligned where the trust cache would otherwise start, so the window's
++	 * accounting below still covers it (the kernel must not get it as free memory) */
++	uint64_t seed_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
++	uint64_t seed_size = ((uint64_t)pi.dataseed_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
++	/* the GPU/boot-shim addon, page aligned right after the seed */
++	uint64_t addon_pa = seed_pa + seed_size;
++	uint64_t addon_size = ((uint64_t)pi.gpuaddon_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
++	/* ... and the trust cache bundle, page aligned after the disks, the seed and the addon (the kernel maps it by phystokv) */
++	uint64_t tc_pa = addon_pa + addon_size;
++	uint64_t tc_size = ((uint64_t)pi.trustcache_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
++	/* the owner's VerifiedRoot policies, page aligned after the trust cache (D12) */
++	uint64_t rp_pa = tc_pa + tc_size;
++	uint64_t rp_size = ((uint64_t)pi.rootpolicies_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
++	uint64_t dt_pa = rp_pa + rp_size;
+ 	uint64_t dt_max = 0x10000;
+ 	uint64_t ba_pa = dt_pa + dt_max;
+ 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
+@@ -3671,7 +5257,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		memcpy((void *)(sg->vmaddr + slide), kernel + sg->fileoff, sg->filesize);
+ 	}
+ 	print("kernel loaded at pa %x..%x\n", kern_lo, kern_hi);
+-	kernel_pac_setup(kernel, mh, slide);
++	kernel_pac_setup(kernel, mh, kmh, slide);
+ 	if (rd_resident) {
+ 		print("resident ramdisk at pa %x size %x\n", rd_pa, rd_size);
+ 	} else if (rd_size != 0) {
+@@ -3682,6 +5268,28 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	if (rd1_size != 0) {
+ 		print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
+ 	}
++	if (seed_size != 0) {
++		memset((void *)seed_pa, 0, seed_size);
++		memcpy((void *)seed_pa, pi.dataseed, pi.dataseed_size);
++		print("packed data seed at pa %x size %x (DBRDISK1)\n", seed_pa, pi.dataseed_size);
++	}
++	if (addon_size != 0) {
++		memset((void *)addon_pa, 0, addon_size);
++		memcpy((void *)addon_pa, pi.gpuaddon, pi.gpuaddon_size);
++		print("gpu addon at pa %x size %x (NGPUADD2)\n", addon_pa, pi.gpuaddon_size);
++	}
++	if (tc_size != 0) {
++		memset((void *)tc_pa, 0, tc_size);
++		memcpy((void *)tc_pa, pi.trustcache, pi.trustcache_size);
++		print("trust cache at pa %x size %x (%d modules)\n", tc_pa, tc_size,
++		    (uint64_t)(pi.trustcache_size >= 4 ? *(const uint32_t *)pi.trustcache : 0));
++	}
++	if (rp_size != 0) {
++		memset((void *)rp_pa, 0, rp_size);
++		memcpy((void *)rp_pa, pi.rootpolicies, pi.rootpolicies_size);
++		print("root policies at pa %x size %x (%d policies)\n", rp_pa, rp_size,
++		    (uint64_t)(pi.rootpolicies_size >= 24 ? *(const uint64_t *)(pi.rootpolicies + 16) : 0));
++	}
+ 
+ 	/* "bootcpu=N" among the kernel's arguments: run it on core N (see run_on_other_cpu) */
+ 	uint64_t this_mpidr = READ_SYSREG(MPIDR_EL1) & 0xFFFFFF, kernel_mpidr = this_mpidr;
+@@ -3697,11 +5305,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 * loader asked for (the loader stays resident across runs) */
+ 	block_write_requested = 0;
+ 	block_write_part = -1;
++	int join_requested = 0, iceufs_requested = 0;
++	/* "secentry=0" there too: no /chosen/hakios,secondary-entry, so the kernel starts its other cores
++	 * at its own reset vector (PSCI CPU_ON straight in) and writes their PAC keys itself (T3, review F14) */
++	int secentry_off = 0;
++	join_active = 0;
++	apss_wdt_requested = 0;
++	run_dirty = 0;
+ 	for (const char *c = pi.cmdline; *c; c++) {
++		join_requested |= starts_with(c, "joincore=1") && (c == pi.cmdline || c[-1] == ' ') && (c[10] == 0 || c[10] == ' ');
++		/* wdog=1: the APSS watchdog while this core watches (iceland only, not with joincore=1; see apss_wdt_arm) */
++		apss_wdt_requested |= starts_with(c, "wdog=1") && (c == pi.cmdline || c[-1] == ' ') && (c[6] == 0 || c[6] == ' ');
++		/* iceufs=N (N > 0): the kernel's UFS kit borrows U-Boot's transfer slot: no log write through U-Boot meanwhile */
++		iceufs_requested |= starts_with(c, "iceufs=") && (c == pi.cmdline || c[-1] == ' ') && c[7] >= '1' && c[7] <= '9';
+ 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
+ 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+ 		}
+ 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
++		secentry_off |= starts_with(c, "secentry=0") && (c == pi.cmdline || c[-1] == ' ') && (c[10] == 0 || c[10] == ' ');
+ 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
+ 		    (c[9] == 0 || c[9] == ' ');
+ 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
+@@ -3732,6 +5353,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	if (checkpoint == CHECKPOINT_SELFTEST) {
+ 		kernel_mpidr = this_mpidr;
+ 	}
++	if (join_requested) {
++		if (kernel_mpidr != this_mpidr && more_cores && !block_enabled && !charger_enabled) {
++			join_active = 1;
++			join_box.request = join_box.entry = join_box.state = join_box.pac_seen = join_box.pac_want = 0;
++			join_box.back = (uint64_t)(uintptr_t)&loader_return_stub;
++			join_box.mpidr = this_mpidr;
++			join_box_publish();
++		} else {
++			print("joincore=1 ignored: it needs bootcpu= and cpus=, and no ufs=/battery= (nothing would serve them)\n");
++		}
++	}
+ 
+ 	/* where the kernel will show its signs of life, and how long it has said it will run */
+ 	const struct kernel_live *kernel_live = NULL;
+@@ -3879,6 +5511,28 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+ 	}
++	/*
++	 * SIZE1 C2 (30 Nov 2026, owner OD-SZ5): the payload's line goes whole or the boot is REFUSED, never cut. The loop
++	 * below used to stop at BOOT_LINE_LENGTH - 1 and drop the rest silently (36dp1: 33an8 / 31hk3 / ... lost their last
++	 * words; data-a-live lost pandora_slot the same way). pudding refuses instead (drivers/boot/run.c:351-361, APSL
++	 * kernel parts: the idea, not its code); DarwinBoot refuses an index >= 1023 (DarwinBoot.c:841-850). Our prefix
++	 * above (debug= serial= lowdma= lowdma_mb= cpus= rd= hv_wdt_pet= ufs_shared_pa= battery_shared_pa=) is up to ~148 B,
++	 * so a payload line on this route has at most 1023 - that.
++	 */
++	{
++		uint64_t own = 0;
++
++		for (const char *c = pi.cmdline; *c; c++) {
++			own++;
++		}
++		if (n + own > BOOT_LINE_LENGTH - 1) {
++			print("boot line: the loader's %d bytes + the payload's %d = %d, over %d: REFUSED (nothing is cut; shorten the payload's line)\n", (uint64_t)n, own, (uint64_t)n + own, (uint64_t)(BOOT_LINE_LENGTH - 1));
++			set_result("cmdline", (uint64_t)n + own, BOOT_LINE_LENGTH - 1);
++			return 0;
++		}
++		print("boot line: the loader's %d bytes + the payload's %d = %d of %d\n", (uint64_t)n, own, (uint64_t)n + own,
++		    (uint64_t)(BOOT_LINE_LENGTH - 1));
++	}
+ 	for (const char *c = pi.cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+ 		ba->commandLine[n++] = *c;
+ 	}
+@@ -3904,30 +5558,94 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 * those of that phone. XNU itself does not care; the hardware is described further down.
+ 	 */
+ 	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data);
+-	dt_prop_str(&w, "platform-name", "t8150");   /* the A19 Pro of the iPhone 17 Pro (identity.h, from its device tree) */
++	dt_prop_str(&w, "platform-name", ID_PLATFORM_NAME);
+ 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
+-	dt_prop_padded(&w, "serial-number", "RDW00POCOX5P", 32);
+-	dt_prop_padded(&w, "mlb-serial-number", "RDW00POCOX5PMLB00", 32);
+-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
++	dt_prop_padded(&w, "serial-number", ID_SERIAL, 32);
++	dt_prop_padded(&w, "mlb-serial-number", ID_MLB_SERIAL, 32);
++	dt_prop_padded(&w, "model-number", ID_MODEL_NUMBER, 32);
+ 	dt_prop_padded(&w, "region-info", "LL/A", 32);
+-	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
++	dt_prop_padded(&w, "regulatory-model-number", ID_REGULATORY, 32);
+ 	dt_prop_u32(&w, "#address-cells", 2);
+ 	dt_prop_u32(&w, "#size-cells", 2);
+ 
+ 	dt_begin(&w, "chosen");
+ 	dt_prop(&w, "random-seed", seed, sizeof(seed));
+-	dt_prop_u64(&w, "dram-base", phys_base);
+-	dt_prop_u64(&w, "dram-size", win_size);
++	/* D1: DRAM's own span, not the window's (see dram_span). */
++	{
++		uint64_t dram_base = phys_base, dram_size = win_size;
++
++		if (!dram_span(&dram_base, &dram_size)) {
++			print("dram: no RAM in the map: dram-base/size stay the window's\n");
++		}
++		dt_prop_u64(&w, "dram-base", dram_base);
++		dt_prop_u64(&w, "dram-size", dram_size);
++	}
++	/* M3: the free memory outside the window, and the parts of it the loader keeps (see outside_runs). */
++	{
++		struct outside_range runs[OUTSIDE_RANGES_MAX];
++		uint64_t bytes = 0;
++		unsigned n = outside_runs(runs, &bytes);
++		uint64_t pairs[OUTSIDE_RANGES_MAX * 2];
++
++		for (unsigned i = 0; i < n; i++) {
++			pairs[i * 2] = runs[i].base;
++			pairs[i * 2 + 1] = runs[i].size;
++			print("outside %d: %x + %x\n", (uint64_t)i, runs[i].base, runs[i].size);
++		}
++		print("outside: %d ranges, %d MB\n", (uint64_t)n, bytes >> 20);
++		if (n != 0) {
++			dt_prop(&w, "darwinboot-memory-outside", pairs, n * 16);
++		}
++		if (outside_kept_n != 0) {
++			uint64_t kept[OUTSIDE_KEPT_MAX * 2];
++
++			for (unsigned i = 0; i < outside_kept_n; i++) {
++				kept[i * 2] = outside_kept[i].base;
++				kept[i * 2 + 1] = outside_kept[i].size;
++				print("outside kept %d: %x + %x\n", (uint64_t)i, outside_kept[i].base, outside_kept[i].size);
++			}
++			dt_prop(&w, "darwinboot-memory-outside-kept", kept, outside_kept_n * 16);
++		}
++	}
++	/* the audio DSP's images U-Boot loaded (adspfw=, adspdtb=): {address, size}, never inside the kernel's window */
++	{
++		const struct { const char *prop; uint64_t pa, size; } fw[2] = {
++			{ "hakios,adsp-fw", uboot_adsp_pa, uboot_adsp_size },
++			{ "hakios,adsp-dtb", uboot_adspdtb_pa, uboot_adspdtb_size },
++		};
++		for (int i = 0; i < 2; i++) {
++			if (fw[i].size == 0) {
++				continue;
++			}
++			if (fw[i].pa < phys_base + win_size && fw[i].pa + fw[i].size > phys_base) {
++				print("%s %x (%d bytes) is inside the kernel's window: not passed\n", fw[i].prop, fw[i].pa, fw[i].size);
++				continue;
++			}
++			uint64_t v[2] = { fw[i].pa, fw[i].size };
++			dt_prop(&w, fw[i].prop, v, sizeof(v));
++			print("/chosen/%s = %x, %d bytes\n", fw[i].prop, fw[i].pa, fw[i].size);
++		}
++	}
+ 	dt_prop_u32(&w, "debug-enabled", 1);
+ 	/* what MobileGestalt answers "main screen scale" from: 3 device pixels per point */
+-	dt_prop_u32(&w, "display-scale", 3);
++	dt_prop_u32(&w, "display-scale", ID_DISPLAY_SCALE);
+ 	dt_prop_u32(&w, "display-rotation", 0);
+ 	/* how the kernel is to ask the firmware for more cores (PSCI) */
+ 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
+-	/* where the kernel is to start its other cores: the PAC keys first (secondary_cpu_entry) */
+-	dt_prop_u64(&w, "hakios,secondary-entry", (uint64_t)(uintptr_t)&secondary_cpu_entry);
++	/* where the kernel is to start its other cores: the PAC keys first (secondary_cpu_entry);
++	 * with secentry=0 nowhere in particular: psci_smp_start_cpu() then has the firmware start them at the
++	 * kernel's own reset vector, LowResetVectorBase, and start.s writes their keys */
++	if (!secentry_off) {
++		dt_prop_u64(&w, "hakios,secondary-entry", (uint64_t)(uintptr_t)&secondary_cpu_entry);
++	} else {
++		print("secentry=0: no /chosen/hakios,secondary-entry: the kernel starts its other cores at its own reset vector\n");
++	}
+ 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
++	if (join_active) {
++		dt_prop_u64(&w, "hakios,join-box", (uint64_t)(uintptr_t)&join_box);
++	}
+ 	uint64_t epoch = firmware_epoch();
++	print("firmware time (EFI GetTime): %d\n", epoch);
+ 	if (epoch != 0) {
+ 		dt_prop_u64(&w, "boot-epoch", epoch);
+ 	}
+@@ -3936,22 +5654,99 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 * (UDID) from the serial number, the chip ID and the two addresses; when one is missing it
+ 	 * asks its helper for the factory data, is refused and waits forever (and lsd with it).
+ 	 */
+-	static const uint8_t wifi_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x01 };
+-	static const uint8_t bluetooth_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x02 };
++	/* (locally administered addresses, 02:..., made up: never the tablet's own) */
++	static const uint8_t wifi_address[6] = { 0x02, ID_MAC_PREFIX, 0x00, 0x01 };
++	static const uint8_t bluetooth_address[6] = { 0x02, ID_MAC_PREFIX, 0x00, 0x02 };
++#ifndef IDENTITY_MAC
++	/* D16: the iPad identity's placeholder; a Mac's manifest is the owner chain's (q32b). */
+ 	static const uint8_t manifest_hash[48] = { 0x72, 0x65, 0x64, 0x77, 0x6f, 0x6f, 0x64 };
++#endif
+ 	static const uint8_t no_behavior[16];
+-	dt_prop_u64(&w, "unique-chip-id", 0x000052445730001ULL);
+-	dt_prop_u32(&w, "chip-id", 0x8015);
+-	dt_prop_u32(&w, "board-id", 0x06);
++	dt_prop_u64(&w, "unique-chip-id", ID_ECID);
++	dt_prop_u32(&w, "chip-id", ID_CHIP_ID);
++	dt_prop_u32(&w, "board-id", ID_BOARD_ID);
+ 	dt_prop(&w, "mac-address-wifi0", wifi_address, sizeof(wifi_address));
+ 	dt_prop(&w, "mac-address-bluetooth0", bluetooth_address, sizeof(bluetooth_address));
++#ifdef IDENTITY_IPAD
++	/* the iPad's device tree has two more address placeholders (its USB-C Ethernet): filled like the others */
++	static const uint8_t ethernet0_address[6] = { 0x02, ID_MAC_PREFIX, 0x00, 0x03 };
++	static const uint8_t ethernet1_address[6] = { 0x02, ID_MAC_PREFIX, 0x00, 0x04 };
++	dt_prop(&w, "mac-address-ethernet0", ethernet0_address, sizeof(ethernet0_address));
++	dt_prop(&w, "mac-address-ethernet1", ethernet1_address, sizeof(ethernet1_address));
++#endif
++	/*
++	 * D16: a Mac leaves boot-manifest-hash to the owner chain. UniXNU's macOS runs publish it with
++	 * offline-owner-boot-manifest (q32b), which refuses when one is already there (status 3), and a
++	 * placeholder would also hide a real manifest behind a fake identity. The iPad identity keeps its
++	 * placeholder (its runs have no owner kernel to publish one).
++	 */
++#ifndef IDENTITY_MAC
+ 	dt_prop(&w, "boot-manifest-hash", manifest_hash, sizeof(manifest_hash));
++#endif
+ 	dt_prop(&w, "software-behavior", no_behavior, sizeof(no_behavior));
+-	dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
+-	dt_prop_u32(&w, "certificate-production-status", 1);
++	dt_prop_str(&w, "firmware-version", ID_FIRMWARE);
++	/*
++	 * The security tuple. iPad: production status 0, security mode 1, as the other ports of iOS 26 / iPadOS do
++	 * (UniXNU zeta, ios-sailfish, data-a-live): mobileactivationd then treats the device as activated without an
++	 * activation record instead of a production-fused one that must have one.
++	 */
++	dt_prop_u32(&w, "certificate-production-status", ID_PRODUCTION);
+ 	dt_prop_u32(&w, "certificate-security-mode", 1);
+-	dt_prop_u32(&w, "effective-production-status-ap", 1);
++	dt_prop_u32(&w, "effective-production-status-ap", ID_PRODUCTION);
+ 	dt_prop_u32(&w, "effective-security-mode-ap", 1);
++#ifdef IDENTITY_IPAD
++	/*
++	 * ... and the SEP's half of it, which is what mobileactivationd's DeviceType looks at (through MobileGestalt) before
++	 * it takes its "Hactivation" branch: activated without an activation record. Without it (run ipad6): "MobileActivation
++	 * says the device is: [Unactivated]" and SpringBoard puts the Setup assistant over the lock screen on every unlock.
++	 * As data-a-live / ios-sweet (tools/mkadt.py), which reached the home screen with it; also their
++	 * mix-n-match-prevention-status 0 (AppleImage4 reads it) and osenvironment "main".
++	 */
++	dt_prop_u32(&w, "effective-security-mode-sep", 1);
++	dt_prop_u32(&w, "mix-n-match-prevention-status", 0);
++	dt_prop_str(&w, "osenvironment", "main");
++#endif
++#ifdef IDENTITY_MAC
++	/*
++	 * A Mac's iBoot values that XNU or its user space read, as UniXNU's macOS profile sets them
++	 * (profiles/os/macos-27.3-26C5035r/profile.toml, [adt.chosen]): the cryptex and secure-boot
++	 * schemes, the boot type, and the local boot policy csr_bootstrap reads (bsd/kern/kern_csr.c):
++	 * lp-sip0 keeps every SIP protection, lp-sip1 adds CSR_ALLOW_UNAUTHENTICATED_ROOT.
++	 */
++	dt_prop_str(&w, "crypto-hash-method", "sha2-384");
++	dt_prop_str(&w, "cryptex1-certificate-format", "x509");
++	dt_prop_str(&w, "cryptex1-key-scheme", "rsa4096");
++	dt_prop_str(&w, "secureboot-certificate-format", "x509");
++	dt_prop_str(&w, "secureboot-key-scheme", "rsa4096");
++	dt_prop_str(&w, "boot-type", "local");
++	dt_prop_u32(&w, "security-domain", 1);
++	dt_prop_u32(&w, "amfi-only-platform-code", 1);
++	dt_prop_u32(&w, "mix-n-match-prevention-status", 0);
++	dt_prop_u32(&w, "effective-security-mode-sep", 1);
++	dt_prop_str(&w, "osenvironment", "main");
++	/*
++	 * The root volume, as iBoot names it (UniXNU profile.toml [adt.chosen] boot-uuid, apfs-preboot-uuid,
++	 * [payload.adt] root_match_volume_uuid): kern.bootuuid and kern.apfsprebootuuid, and the match
++	 * dictionary IOFindBSDRoot unserialises (iokit/bsddev/IOKitBSDInit.cpp:779).
++	 */
++	if (pi.rootuuid != NULL && str_len(pi.rootuuid) >= 36) {
++		static const char head[] = "<dict><key>IOProviderClass</key><string>IOMedia</string>"
++		    "<key>IOPropertyMatch</key><dict><key>UUID</key><string>";
++		static const char tail[] = "</string></dict></dict>";
++		char uuid[37], matching[sizeof(head) + 36 + sizeof(tail)];
++		for (int i = 0; i < 36; i++) {
++			uuid[i] = pi.rootuuid[i] >= 'a' && pi.rootuuid[i] <= 'f' ? (char)(pi.rootuuid[i] - 32) : pi.rootuuid[i];
++		}
++		uuid[36] = 0;
++		memcpy(matching, head, sizeof(head) - 1);
++		memcpy(matching + sizeof(head) - 1, uuid, 36);
++		memcpy(matching + sizeof(head) - 1 + 36, tail, sizeof(tail));
++		dt_prop_str(&w, "boot-uuid", uuid);
++		dt_prop_str(&w, "apfs-preboot-uuid", uuid);
++		dt_prop_str(&w, "root-matching", matching);
++		print("/chosen root volume %s\n", uuid);
++	}
++#endif
+ 	dt_prop_u32(&w, "secure-boot", 1);
+ 	dt_prop_u32(&w, "production-cert", 1);
+ 	dt_prop_u32(&w, "development-cert", 0);
+@@ -3978,6 +5773,30 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		uint64_t second[2] = { rd_pa, rd_size };
+ 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
+ 	}
++	if (tc_size != 0) {
++		/* bsd/sys/trust_caches.h:60-63, the struct kern_trustcache.c reads: address, exact length */
++		uint64_t tc[2] = { tc_pa, pi.trustcache_size };
++		dt_prop(&w, "TrustCache", tc, sizeof(tc));
++	}
++	if (rp_size != 0) {
++		/* VerifiedRoot's handoff (deviation D12): address, exact length; the envelope carries its own
++		 * block table, so the kernel authenticates from these bytes and checks every 4 KiB block. */
++		uint64_t rp[2] = { rp_pa, pi.rootpolicies_size };
++		dt_prop(&w, "RootPolicies", rp, sizeof(rp));
++	}
++	if (addon_size != 0) {
++		/* q33e, UniXNU's form: NativeRamBlock reads GpuAddon from /chosen/memory-map as {pa, size}; the kernel
++		 * decompresses every file and writes only what differs into Data before the addon mounts. */
++		uint64_t addon[2] = { addon_pa, pi.gpuaddon_size };
++		dt_prop(&w, "GpuAddon", addon, sizeof(addon));
++	}
++	if (seed_size != 0) {
++		/* q33b, UniXNU's and DarwinBoot's form: NativeRamBlock reads PackedRAMDisk from
++		 * /chosen/memory-map as {pa, size} (16 bytes) and imports the DBRDISK1 extents itself; the size
++		 * is the packed one, as DarwinBoot writes it. RAMDisk is deliberately not written. */
++		uint64_t seed[2] = { seed_pa, pi.dataseed_size };
++		dt_prop(&w, "PackedRAMDisk", seed, sizeof(seed));
++	}
+ 	dt_end(&w);
+ 	if (more_cores && plat->timeout_scale != 0) {
+ 		/* multiplies every "machine timeout" of the kernel (machine_timeout_init_with_suffix()) */
+@@ -3985,6 +5804,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		dt_prop_u32(&w, "global-scale", plat->timeout_scale);
+ 		dt_end(&w);
+ 	}
++#ifdef IDENTITY_MAC
++	/*
++	 * The node comes after every /chosen property: in this tree a node's children follow all of its
++	 * properties, so a node opened between them would be read back as a property.
++	 */
++	/* AppleImage4's start() looks the node up and panics without it ("failed to get manifest
++	 * properties"); iBoot fills it with the manifest's tags, UniXNU leaves it empty. */
++	dt_begin(&w, "manifest-properties");
++	dt_end(&w);
++	dt_begin(&w, "asmb");
++	dt_prop_u64(&w, "lp-sip0", 0);
++	dt_prop_u32(&w, "lp-sip1", 1);
++	dt_end(&w);
++#endif
+ 	dt_end(&w);
+ 
+ 	/*
+@@ -3994,6 +5827,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 */
+ 	dt_begin(&w, "defaults");
+ 	dt_prop_u32(&w, "kern.vm_compressor", 2);
++#ifdef IDENTITY_MAC
++	/*
++	 * There is no Apple PMGR and no SEP here: report a virtual platform, so AMFI does not wait for an
++	 * ApplePMGRNub (UniXNU-sheng board.toml [adt.defaults]). XNU reads it at pexpert/arm/pe_init.c
++	 * (PE_vmm_present) and bsd/kern/hvg_sysctl.c.
++	 */
++	dt_prop_u32(&w, "vmm-present", 1);
++#endif
+ 	dt_end(&w);
+ 
+ 	/* the product: screen class, artwork scale, name ... as on the real phone */
+@@ -4005,9 +5846,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 * hands them to the kernel's motor driver); without it iOS looks for an IOKit vibration motor
+ 	 * that the iPhone X does not have, and nothing vibrates.
+ 	 */
++#ifndef IDENTITY_NO_HAPTICS
+ 	dt_begin(&w, "haptics");
+ 	dt_identity(&w, identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data);
+ 	dt_end(&w);
++#endif
+ 	/*
+ 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
+ 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
+@@ -4075,17 +5918,19 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 			}
+ 		}
+ 		/* dada's two prime cores are a cluster of their own (MPIDR Aff2 = 1): 0x10000 and 0x10100, last */
+-		if (str_eq(plat->name, "dada")) {
+-			static const uint64_t prime[] = { 0x10000, 0x10100 };
+-
+-			for (int i = 0; i < 2 && cpu_count < 8; i++) {
+-				int64_t state = prime[i] == this_mpidr ? -1 : psci_call(PSCI_AFFINITY_INFO, prime[i], 0, 0);
++		/* (the platform's extra cores: the prime pair at Aff2 = 1 on dada and iceland) */
++		for (int i = 0; i < plat->n_extra_cores && cpu_count < 8; i++) {
++			uint64_t m = plat->extra_cores[i];
++			int64_t state = m == this_mpidr ? -1 : psci_call(PSCI_AFFINITY_INFO, m, 0, 0);
+ 
+-				if (state == 1) {
+-					cpu_mpidr[cpu_count++] = prime[i];
+-				}
++			if (state == 1) {
++				cpu_mpidr[cpu_count++] = m;
+ 			}
+ 		}
++		/* joincore=1: this core last (the kernel asks for it in join_box, see join_kernel) */
++		if (join_active && cpu_count < 8) {
++			cpu_mpidr[cpu_count++] = this_mpidr;
++		}
+ 		print("cores for the kernel, in the order it takes them:");
+ 		for (int i = 0; i < cpu_count; i++) {
+ 			print(" %x", cpu_mpidr[i]);
+@@ -4104,7 +5949,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		dt_prop_u32(&w, "cpu-id", (uint32_t)i);
+ 		dt_prop_u64(&w, "timebase-frequency", cntfrq);
+ 		dt_prop_u64(&w, "fixed-frequency", cntfrq);
+-		dt_prop_u64(&w, "clock-frequency", 1800000000ULL);
++		uint64_t aff2 = (cpu_mpidr[i] >> 16) & 0xff;
++		dt_prop_u64(&w, "clock-frequency", aff2 < 2 && plat->cpu_hz[aff2] ? plat->cpu_hz[aff2] : 1800000000ULL);
++#ifdef LOADER_AMP
++		/* kit 20aa (a loader built with LOADER_AMP, for a kernel with two clusters / Edge): the prime pair (MPIDR Aff2 1)
++		 * is the P cluster, the six others the E cluster (osfmk/arm64/machine_routines.c ml_parse_cpu_topology) */
++		dt_prop_str(&w, "cluster-type", aff2 == 1 ? "P" : "E");
++#endif
+ 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
+ 		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
+ 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+@@ -4152,6 +6003,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	}
+ 	dt_end(&w);
+ 
++	/*
++	 * QEMU's virtio-mmio block devices, as top-level nodes (deviation D11). QEMU only: the
++	 * phones' ADT must stay as it is.
++	 */
++	if (PLAT == &platform_qemu_virt && dt_virtio_mmio_nodes(&w) == 0) {
++		print("no virtio-mmio block device\n");
++	}
++
+ 	dt_end(&w);
+ 
+ 	uint32_t dt_len = (uint32_t)(w.cur - w.base);
+@@ -4159,11 +6018,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	ba->deviceTreeLength = dt_len;
+ 	print("device tree %x len %x, boot_args %x, top %x\n", dt_pa, (uint64_t)dt_len, ba_pa, top);
+ 	print("cmdline: %s\n", ba->commandLine);
++	print("cpu id: midr %x mmfr0 %x mmfr1 %x mmfr2 %x pfr0 %x isar1 %x\n", READ_SYSREG(MIDR_EL1),
++	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(ID_AA64MMFR1_EL1), READ_SYSREG(ID_AA64MMFR2_EL1),
++	    READ_SYSREG(ID_AA64PFR0_EL1), READ_SYSREG(ID_AA64ISAR1_EL1));
+ 	if (kernel_mpidr != this_mpidr) {
+ 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
+ 	}
++	/*
++	 * The firmware's memory, probed before the jump so the summary is in the log first; the cleaning pass
++	 * runs after the last firmware write (see prejump_probe). Only for a same-core jump: with the kernel on
++	 * another core this one keeps its MMU and caches (run_on_other_cpu, join_clean_uefi).
++	 */
++	if (kernel_mpidr == this_mpidr) {
++		prejump_probe();
++	}
+ 	print("jumping to %x\n", entry_va + slide);
+ 	flush_log();
++	if (iceufs_requested && esp_log_bio != NULL) {
++		print("esp log: iceufs= borrows U-Boot's UFS slot: no log write until the kernel has handed it back\n");
++	}
++	esp_log_hold = iceufs_requested;
+ 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
+ 	if (PLAT != &platform_dada) {
+ 		wdt_set_ms(60000);
+@@ -4174,21 +6048,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		/*
+ 		 * On real hardware (under the Qualcomm hypervisor) dirty data-cache
+ 		 * lines do not survive the MMU-off round trip. UEFI stays resident,
+-		 * so everything it owns must be written back to RAM first: clean
+-		 * every allocated region in the memory map, then this stack again.
++		 * so everything it owns must be written back to RAM first: the
++		 * memory map's firmware regions, cleaned where this core maps them
++		 * (prejump_probe, prejump_clean), then this stack again.
++		 *
++		 * Only when this core itself goes through the MMU-off round trip:
++		 * with the kernel on another core this one keeps its MMU and caches,
++		 * and what the other core reads uncached is cleaned piece by piece
++		 * (run_on_other_cpu, join_clean_uefi).
+ 		 */
+-		map_size = sizeof(map_buf);
+-		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+-			for (uint64_t off = 0; off < map_size; off += desc_size) {
+-				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+-				/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
+-				if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
+-					continue;
+-				}
+-				if ((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) {
+-					clean_dcache(d->phys_start, d->phys_start + (d->pages << 12));
+-				}
+-			}
++		if (kernel_mpidr == this_mpidr) {
++			prejump_clean();
+ 		}
+ 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+ 		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+@@ -4205,10 +6075,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 				/* a kernel that hung may have left its own transfer list in the controller */
+ 				hc_take_back(status == OTHER_CPU_HUNG ? "the kernel hung" : "the kernel did not start");
+ 			}
++			/* the kernel may still be running on its cores (U-Boot resets instead of booting Fedora on top of it) */
++			run_dirty = status == OTHER_CPU_HUNG || status == OTHER_CPU_NOT_STARTED;
++			if (!run_dirty) {
++				esp_log_hold = 0;       /* (a PSCI refusal: the kernel never ran) */
++			}
+ 			if (status == OTHER_CPU_HUNG) {
+ 				/* the kernel still has that core; what it logged can be had all the same */
+ 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
+ 				    (uint64_t)SILENCE_SECONDS);
++				if (esp_log_hold) {
++					print("esp log: not written: the hung kernel may still hold U-Boot's UFS slot (iceufs=)\n");
++				}
+ 				set_result("hung", loader_ctx[CTX_LOG_LEN], 0);
+ 				write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
+ 				return 1;
+@@ -4230,6 +6108,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 
+ 	/* --- the kernel came back ------------------------------------------- */
+ 	wdt_set_ms(WDT_BITE_MS);
++	esp_log_hold = 0;               /* (iceufs: the kernel closed its use of the slot before its cores stopped) */
+ 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
+ 	if (hc_known) {
+ 		flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+@@ -4243,9 +6122,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	}
+ 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
+ 	for (int i = 1; i < cpu_count; i++) {
++		if (cpu_mpidr[i] == this_mpidr) {
++			continue;       /* (joincore=1: this one, back) */
++		}
+ 		int64_t state = psci_call(PSCI_AFFINITY_INFO, cpu_mpidr[i], 0, 0);
+ 
+ 		if (state != 1 && state != PSCI_NOT_SUPPORTED) {
++			run_dirty = 1;
+ 			print("THE KERNEL LEFT CORE %x RUNNING (the firmware says %d): restart before running another\n", cpu_mpidr[i],
+ 			    (uint64_t)state);
+ 		}
+@@ -4296,6 +6179,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 			set_result("returned", klog_len, 0);
+ 		}
+ 	}
++	if (prejump_kept.clean_us != 0) {
++		/* the pre-jump clean's cost, measured after the last firmware write, so only now in the log.
++		 * The leading newline: set_result() above ends its line without one. */
++		print("\npre-jump clean: %d ranges cleaned in %d us (%d us to probe)\n", prejump_kept.runs,
++		    prejump_kept.clean_us, prejump_kept.probe_us);
++	}
+ 	write_logs(klog, klog_len);
+ 	return 1;
+ }
+@@ -5020,8 +6909,6 @@ usb_command_loop(void)
+  * is simply replaced). In QEMU the display is then exactly what iOS expects; on the real phone
+  * the kernel's display driver scales that picture to the panel.
+  */
+-#define PHONE_WIDTH     1125            /* the screen of the iPhone X, whose identity we carry */
+-#define PHONE_HEIGHT    2436
+ /* HAKIOS_RAMFB_HEIGHT: QEMU's ramfb refuses a mode taller than 2048 (bochs-vbe's
+  * VBE_DISPI_MAX_YRES), so the panel is asked for 2048 rows and the kernel scales the
+  * 1125x2436 display into it -- the same thing it does on a real phone. */
+@@ -5116,22 +7003,92 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
+ 
+ 	PLAT = &platform_qemu_virt;
+-	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
+-	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
+-		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
++	/*
++	 * G2: every GOP, not the first one (donyanchen/UniXNU-piano c1683c7, a508f38): a machine can have more than one
++	 * display, and the first handle is not necessarily the one with a framebuffer. Each is described in the log -
++	 * pixel format, the four channel masks, the stride, the base and the size - and the first with a base is used.
++	 */
++	{
++		efi_handle *gops = NULL;
++		uint64_t gops_n = 0;
++
++		GOP = NULL;
++		if (!EFI_ERROR(BS->locate_handle_buffer(2 /* ByProtocol */, &gop_guid, NULL, &gops_n, &gops))) {
++			print("gop: %d handle(s)\n", gops_n);
++			for (uint64_t i = 0; i < gops_n; i++) {
++				efi_gop *g = NULL;
++
++				if (EFI_ERROR(BS->handle_protocol(gops[i], &gop_guid, (void **)&g)) || g == NULL ||
++				    g->mode == NULL || g->mode->info == NULL) {
++					print("gop %d: no protocol or no mode\n", i);
++					continue;
++				}
++				const efi_gop_mode_info *in = g->mode->info;
++				print("gop %d: %dx%d fmt %d masks %x %x %x %x stride %d fb %x size %x\n", i,
++				    (uint64_t)in->width, (uint64_t)in->height, (uint64_t)in->pixel_format,
++				    (uint64_t)in->pixel_mask[0], (uint64_t)in->pixel_mask[1], (uint64_t)in->pixel_mask[2],
++				    (uint64_t)in->pixel_mask[3], (uint64_t)in->pixels_per_scanline, g->mode->fb_base,
++				    g->mode->fb_size);
++				if (GOP == NULL && g->mode->fb_base != 0) {
++					GOP = g;        /* the first display with a framebuffer */
++				}
++			}
++			if (gops != NULL) {
++				BS->free_pool(gops);
++			}
++		}
++	}
++	if (GOP == NULL) {
++		/* no display (QEMU without -device ramfb) */
+ 	} else {
+ 		SCREEN.base = GOP->mode->fb_base;
+ 		SCREEN.width = GOP->mode->info->width;
+ 		SCREEN.height = GOP->mode->info->height;
+ 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
+-		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
+-			if (platforms[i]->fb_base == SCREEN.base)
+-				PLAT = platforms[i];
++		/* a device whose size matches too wins over one known by the base alone (iceland and dada share it) */
++		for (int exact = 0; exact < 2; exact++)
++			for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
++				if (platforms[i]->fb_base == SCREEN.base && (exact ? platforms[i]->fb_width == SCREEN.width &&
++				    platforms[i]->fb_height == SCREEN.height : platforms[i]->fb_width == 0))
++					PLAT = platforms[i];
+ 		if (PLAT == &platform_qemu_virt)
+ 			ramfb_phone_screen();
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
++#if defined(ICELAND)
++	/*
++	 * G2: an iceland build is for the Pad. If its framebuffer did not match, the machine is not the one this build
++	 * describes, and carrying on as qemu_virt would hand the kernel QEMU's GIC and PSCI values on hardware: say so
++	 * loudly and go back to U-Boot. (The QEMU build keeps its behaviour.)
++	 */
++	if (PLAT == &platform_qemu_virt) {
++		print("iceland: no platform match (display %x %dx%d, %s): not running as qemu_virt, back to U-Boot\n",
++		    (uint64_t)SCREEN.base, (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, GOP == NULL ? "no GOP" : "GOP");
++		return 0;
++	}
++#endif
++	if (PLAT->esp_files || ESP_FILES_TEST) {
++		esp_files_mode = 1;
++		int up = uboot_payload();
++		if (up < 0) {
++			print("nothing to run: back to U-Boot\n");
++			return 0;               /* (no kernel core was used: U-Boot may go on to Fedora) */
++		}
++		if (up > 0 && !uboot_esplog && payload_line_has("esplog=1")) {
++			uboot_esplog = pack_esplog = 1;
++			print("esplog=1 in the payload's line: the log goes into \\EFI\\iceland-xnu\\xnulog.bin too\n");
++		}
++		if (up == 0 || uboot_esplog) {
++			esp_log_init();         /* first: whatever happens next can then be kept */
++		}
++		if (up == 0 && !esp_load_payload()) {
++			print("nothing to run: hold the power key to restart\n");
++			flush_log();
++			for (;;) {
++			}
++		}
++	}
+ 
+ 	install_exception_hook();
+ 	wdt_arm();
+@@ -5146,6 +7103,21 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	if (have_payload) {
+ 		run_kernel(0, 0);
+ 	}
++	if (uboot_mode) {
++		/* U-Boot has the whole log in its console record: it offers it over fastboot, then boots Fedora */
++		print("== XNULOADER: done, back to U-Boot%s ==\n", run_dirty ? " (A KERNEL CORE MAY STILL RUN: U-Boot resets)" : "");
++		if (uboot_esplog) {
++			if (recording_data != NULL) {
++				esp_export_write(recording_data, recording_len);        /* 20pc */
++			}
++			flush_log();    /* the file gets these last lines too (with the kernel's log of this run) */
++		}
++		/*
++		 * The exit status tells U-Boot (patch 0022) whether a kernel core may still be running (a hung kernel, a core
++		 * that never arrived, one left on): then it resets instead of starting Fedora on top of it.
++		 */
++		return run_dirty ? (EFI_ERROR_BIT | 21) /* EFI_ABORTED */ : 0;
++	}
+ 	reboot();
+ 	return 0;
+ }
+diff --git a/base/xnuloader/mkidentity.py b/base/xnuloader/mkidentity.py
+index b689490bdac6cc2a6a323396985bf971db40b254..8e23825a7d548d65d89b7d748eadd834e217a48a 100755
+--- a/base/xnuloader/mkidentity.py
++++ b/base/xnuloader/mkidentity.py
+@@ -1,7 +1,11 @@
+ #!/usr/bin/env python3
+ """Take the identity of an iPhone from its real device tree, for the loader to hand to XNU.
+ 
+-usage: mkidentity.py DeviceTree.<board>.bin > identity.h
++usage: mkidentity.py DeviceTree.<board>.bin [--zero PROP,PROP...] > identity.h
++
++--zero: /product properties written as 0 instead (an iPad's has-exclaves / exclaves-enabled: with them iOS 26's
++CoreAnimation builds exclave-backed indicators that need Apple silicon's secure monitors, and backboardd aborts).
++An iPad has no /product/haptics node: then the header says IDENTITY_NO_HAPTICS and the loader writes none.
+ 
+ The input is the device tree itself, i.e. the payload of Firmware/all_flash/DeviceTree.<board>.im4p
+ of the IPSW, decompressed: "ipsw img4 im4p extract DeviceTree.d22ap.im4p -o DeviceTree.d22ap.bin".
+@@ -62,6 +66,7 @@ def emit(label, props, skip):
+ 
+ def main():
+     raw = open(sys.argv[1], 'rb').read()
++    zero = sys.argv[3].split(',') if len(sys.argv) > 3 and sys.argv[2] == '--zero' else []
+     root, _ = parse(raw)
+     children = {name_of(c): c for c in root[1]}
+     print('/* Generated by mkidentity.py from the device tree of the iOS firmware. Do not edit. */')
+@@ -69,9 +74,13 @@ def main():
+     # of the root: who we are. Addresses, the phandle and what iBoot fills in stay ours.
+     emit('identity_root', root[0], ('name', '#address-cells', '#size-cells', 'AAPL,phandle', 'clock-frequency',
+                                     'platform-name', 'time-stamp', 'secure-root-prefix'))
+-    emit('identity_product', children['product'][0], ('name', 'AAPL,phandle'))
++    emit('identity_product', [(n, bytes(len(v)) if n in zero else v) for n, v in children['product'][0]],
++         ('name', 'AAPL,phandle'))
+     product = {name_of(c): c for c in children['product'][1]}
+-    emit('identity_haptics', product['haptics'][0], ('name', 'AAPL,phandle'))
++    if 'haptics' in product:
++        emit('identity_haptics', product['haptics'][0], ('name', 'AAPL,phandle'))
++    else:
++        print('#define IDENTITY_NO_HAPTICS 1   /* no /product/haptics (an iPad) */\n')
+     # (the camera's: the loader takes from it what the hardware here has, the flash so far)
+     emit('identity_camera', product['camera'][0], ('name', 'AAPL,phandle'))
+ 
+diff --git a/base/xnuloader/mkpayload.py b/base/xnuloader/mkpayload.py
+index 9afa17e8b10234bf8f1adbf680a1129b968a60b9..ff93b9dc95e3da8b50a60152f65c4dd8416e47d9 100755
+--- a/base/xnuloader/mkpayload.py
++++ b/base/xnuloader/mkpayload.py
+@@ -16,7 +16,12 @@ ap.add_argument('--cmdline', default='')
+ ap.add_argument('--physbase', default='', help='hex: force XNU physical base (testing)')
+ ap.add_argument('--usb', action='store_true', help='make the loader stay resident and take commands over USB')
+ ap.add_argument('--rdres', default='', help='hex size of a root image already placed at the resident address (QEMU)')
++ap.add_argument('--trustcache', default='', help='trust cache bundle: check it, then add it as trustcache')
++ap.add_argument('--rootpolicies', default='', help='VerifiedRoot policy bundle: check it, then add it as rootpolicies')
++ap.add_argument('--rootuuid', default='', help="the root APFS volume's UUID (8-4-4-4-12, 36 characters): add it as rootuuid")
+ ap.add_argument('--checkpoint', default='', help='kernel checkpoint to stop at; 999 = loader self test')
++ap.add_argument('--dataseed', default='', help='the packed Data seed (DBRDISK1): check it, then add it as dataseed, which the loader hands over as /chosen/memory-map/PackedRAMDisk')
++ap.add_argument('--gpuaddon', default='', help='the GPU/boot-shim addon (NGPUADD2): check it, then add it as gpuaddon, which the loader hands over as /chosen/memory-map/GpuAddon')
+ ap.add_argument('items', nargs='*')
+ args = ap.parse_args()
+ 
+@@ -28,6 +33,66 @@ def add(name, data):
+ for item in args.items:
+     name, path = item.split('=', 1)
+     add(name, open(path, 'rb').read())
++if args.trustcache:
++    # the loader copies it whole and the kernel reads "u32 count, u32 offsets[count], modules"
++    # (trust_cache_offsets_t, bsd/sys/trust_caches.h): refuse a bundle whose offsets do not hold
++    data = open(args.trustcache, 'rb').read()
++    count, = struct.unpack_from('<I', data)
++    if not 1 <= count <= 15:
++        raise SystemExit(f'{args.trustcache}: {count} trust caches')
++    offsets = struct.unpack_from(f'<{count}I', data, 4)
++    if offsets[0] < 4 + 4 * count or any(b <= a for a, b in zip(offsets, offsets[1:])) or offsets[-1] >= len(data):
++        raise SystemExit(f'{args.trustcache}: offsets {offsets} do not fit {len(data)} bytes')
++    add('trustcache', data)
++if args.rootpolicies:
++    # the loader copies it whole and the kernel reads "8s VROOTB01, u64 version, u64 count, u64
++    # total, count * (u64 offset, u64 size), envelopes" (VerifiedRoot, deviation D12): refuse a
++    # bundle whose magic, header or member table does not hold
++    data = open(args.rootpolicies, 'rb').read()
++    if len(data) < 32:
++        raise SystemExit(f'{args.rootpolicies}: {len(data)} bytes is shorter than the bundle header')
++    magic, version, count, total = struct.unpack_from('<8sQQQ', data)
++    if magic != b'VROOTB01' or version != 1 or not 1 <= count <= 15:
++        raise SystemExit(f'{args.rootpolicies}: {magic!r} version {version} count {count} is not a VROOTB01 bundle')
++    if total != len(data) or 32 + 16 * count > len(data):
++        raise SystemExit(f'{args.rootpolicies}: total {total}, {len(data)} bytes, {count} members do not fit')
++    for index in range(count):
++        offset, size = struct.unpack_from('<QQ', data, 32 + 16 * index)
++        if offset < 32 + 16 * count or offset + size > total or size < 544:
++            raise SystemExit(f'{args.rootpolicies}: member {index} ({offset}, {size}) does not fit')
++    add('rootpolicies', data)
++if args.dataseed:
++    # q33b, UniXNU's handoff: a DBRDISK1 image, handed over packed (NativeRamBlock.cpp reads the extent
++    # table) as /chosen/memory-map/PackedRAMDisk; the ADT property is 16 bytes, {physical, size}. Refuse a
++    # header the loader or the driver would refuse rather than boot into a silent failure.
++    data = open(args.dataseed, 'rb').read()
++    magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', data)
++    if magic != b'DBRDISK1' or version != 1 or page != 4096 or not 0 < logical <= 1 << 40 or logical % page:
++        raise SystemExit(f'{args.dataseed}: not a DBRDISK1 image ({magic!r} version {version} page {page} logical {logical})')
++    if count > 65536 or 32 + 16 * count > len(data):
++        raise SystemExit(f'{args.dataseed}: {count} extents do not fit {len(data)} bytes')
++    add('dataseed', data)
++if args.gpuaddon:
++    # q33e, UniXNU's addon form (scripts/make-gpu-addon.py): "NGPUADD2", u32 count, u32 0, u64 total,
++    # then per file a u32 path length, u32 mode, u64 size, u64 packed size, the zlib stream. Refuse a file
++    # the kernel's installer would refuse rather than boot into a silent failure.
++    data = open(args.gpuaddon, 'rb').read()
++    if len(data) < 24 or data[:8] != b'NGPUADD2':
++        raise SystemExit(f'{args.gpuaddon}: not an NGPUADD2 addon')
++    count, _reserved = struct.unpack_from('<II', data, 8)
++    total, = struct.unpack_from('<Q', data, 16)
++    if not 1 <= count <= 4096 or total != len(data):
++        raise SystemExit(f'{args.gpuaddon}: {count} files, header total {total}, {len(data)} bytes')
++    add('gpuaddon', data)
++if args.rootuuid:
++    # the loader writes this text as /chosen boot-uuid, apfs-preboot-uuid and root-matching, the IOMedia
++    # match dictionary IOFindBSDRoot unserialises (loader.c:5145-5161); it uppercases a-f itself, needs
++    # the full 36 characters, and prints the value it used, so refuse anything that is not a volume UUID
++    uuid = args.rootuuid.strip().upper()
++    groups = uuid.split('-')
++    if [len(g) for g in groups] != [8, 4, 4, 4, 12] or any(c not in '0123456789ABCDEF' for g in groups for c in g):
++        raise SystemExit(f'{args.rootuuid}: not an 8-4-4-4-12 hexadecimal volume UUID')
++    add('rootuuid', uuid.encode() + b'\0')
+ if args.cmdline:
+     add('cmdline', args.cmdline.encode() + b'\0')
+ if args.physbase:

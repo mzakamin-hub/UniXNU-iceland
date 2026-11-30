@@ -1,0 +1,4 @@
+# Applied with -p1 to superboyyy/hakios-arm64e-dada at 85896d8 (base/ = HakiOS, APSL-2.0).
+0001-xnuloader-iceland-macos.patch
+0002-build-environment-macos.patch
+0003-docs-arm64e.patch
