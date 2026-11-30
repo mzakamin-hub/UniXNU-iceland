@@ -1,0 +1,1659 @@
+diff --git a/iokit/DriverKit/IOService.iig b/iokit/DriverKit/IOService.iig
+index 4180871282feb0da245d596f442f97557c73d2da..86ac8f2140a3a359cea53f2b079c690a1a4797a4 100644
+--- a/iokit/DriverKit/IOService.iig
++++ b/iokit/DriverKit/IOService.iig
+@@ -38,6 +38,7 @@
+ #include <DriverKit/OSObject.iig>
+ 
+ class IOMemoryDescriptor;
++class OSString;
+ class IOBufferMemoryDescriptor;
+ class IOUserClient;
+ class OSAction;
+@@ -591,6 +592,22 @@ public:
+ 	virtual kern_return_t
+ 	ReleasePMAssertion(uint64_t assertionID);
+ 
++   /*!
++    * @function CallPlatformFunction
++    * @abstract Calls the platform function with the given name.
++    * @param    functionName Name of the function to be called.
++    * @param    waitForFunction If <code>true</code>, <code>CallPlatformFunction</code> will not
++    *           return until the function has been called.
++    * @param    inParam Dictionary containing the input parameters.
++    * @param    outParam Pointer to a storage that will contain the output parameters.
++    * @result   An IOReturn code; <code>kIOReturnSuccess</code> if the function was successfully
++    *           executed, <code>kIOReturnUnsupported</code> if a service to execute the function
++    *           could not be found. Other return codes may be returned by the function.
++	*/
++	virtual kern_return_t
++	CallPlatformFunction(OSString * functionName, bool waitForFunction,
++		OSDictionary * inParam, OSDictionary ** outParam) LOCAL SERIALIZABLE;
++
+ private:
+ 	virtual void
+ 	Stop_async(
+diff --git a/iokit/DriverKit/OSObject.iig b/iokit/DriverKit/OSObject.iig
+index cb6b015eb63e9d64fa0e122d21472739deb8fbe6..a2789a0172f4e6222dbb599c13ba4f3cc97e0139 100644
+--- a/iokit/DriverKit/OSObject.iig
++++ b/iokit/DriverKit/OSObject.iig
+@@ -82,6 +82,7 @@ typedef OSObject * OSObjectPtr;
+ #define NATIVE					IIG_NATIVE
+ #define LOCAL					IIG_LOCAL
+ #define LOCALONLY				IIG_LOCALONLY
++#define SERIALIZABLE			IIG_SERIALIZABLE
+ #define REMOTE					IIG_REMOTE
+ #define LOCALHOST				IIG_LOCALHOST
+ #define INVOKEREPLY				IIG_INVOKEREPLY
+diff --git a/iokit/Kernel/GenericARMPE.cpp b/iokit/Kernel/GenericARMPE.cpp
+index da265697b599ccabcfabdffd9f39d262bffc4306..e87705be24b6b743e986c71bb5ad99a284ed1c95 100644
+--- a/iokit/Kernel/GenericARMPE.cpp
++++ b/iokit/Kernel/GenericARMPE.cpp
+@@ -10,9 +10,11 @@
+ extern "C" {
+ #include <pexpert/pexpert.h>
+ 
+-extern int master_cpu;   /* redwood: boot CPU number, set by arm_init(); not in a C++-visible header on xnu-12377 */
+ #include <pexpert/arm64/board_config.h>
+ #include <kern/cpu_number.h>
++void hakios_iceland_usbcon_init(void);
++void hakios_iceland_cpu_init(void);
++void hakios_iceland_gpu_init_early(void);
+ }
+ #include <machine/machine_routines.h>
+ #include <IOKit/IOPlatformExpert.h>
+@@ -35,6 +37,13 @@ kern_return_t psci_smp_start_cpu(int cpu);
+ void psci_smp_cpu_running(void);
+ void psci_smp_cpu_off(void) __dead2;
+ void gic_v3_irq_signal(uint32_t phys_id);
++
++/* kit1-sleep: osfmk/arm64/platform_sleep.c (boot-arg platform-sleep=1) and the board's half, iokit/Native/IcelandSleep */
++boolean_t platform_sleep_install(void);
++boolean_t platform_sleep_installed(void);
++void platform_sleep_cpu_resume(boolean_t boot_cpu);
++void ml_arm_sleep(void) __attribute__((noreturn));
++void IcelandSleepStart(void);
+ }
+ 
+ /*
+@@ -65,6 +74,8 @@ public:
+ 	virtual const OSSymbol * getCPUName(void) APPLE_KEXT_OVERRIDE;
+ 
+ 	static int cpuNumberOfNub(IOService * nub);
++	bool registerProcessor(int cpu);
++	bool takeTurn(int cpu);
+ 	void run(void);
+ };
+ 
+@@ -82,21 +93,115 @@ GenericARMCPU::cpuNumberOfNub(IOService * nub)
+ 	return ml_get_cpu_number(*(const uint32_t *)reg->getBytesNoCopy());
+ }
+ 
+-/* Registers the processor; run() starts it. */
++/*
++ * IOKit matches this driver to the /cpus nubs itself (iokit/KernelConfigTables.cpp, IOProbeScore
++ * 2000), as UniXNU's ArmCpu is matched: a prelinked collection brings Apple's AppleARMCPU
++ * (IOPlatformDevice, IONameMatch "cpu", IOProbeScore 100, the same match category), and a driver
++ * attached by hand does not hold the category. The starts are serialized.
++ *
++ * The boot processor registers first. IOKit matches the nubs in no fixed order, each on an
++ * IOConfigThread of its own, and on xnu-12377 ml_processor_register() boots the processor it
++ * registers (processor_boot(), osfmk/arm64/machine_routines.c; processor_start() is
++ * processor_start_from_kext(), a no-op). A secondary registered first was started at once while
++ * the boot processor's cpu_data still had no cpu_id, and the boot processor's first IPI to it,
++ * PE_cpu_signal_deferred(getCpuDatap()->cpu_id, ...) (osfmk/arm/cpu_common.c), called through
++ * that NULL: a data abort at PE_cpu_signal_deferred with x0 0 (QEMU cpus=2, runs/t3-prep). The
++ * hand-attached drivers before 775d9e9 went in /cpus order, the boot processor first. As UniXNU's
++ * ArmCpu does it (github.com/UniXNU/ArmCpu d90e457, BSD-2-Clause-Patent: ArmCpu.cpp:275-278 gPending
++ * and gBootRegistered, 529-541 a secondary's start(), 578-623 the boot nub's start() and
++ * drainPending(); the same in UniXNU's pin 93a5030, which piano boots 8 CPUs with): a secondary
++ * that starts before the boot processor has registered waits in gGenericARMCPUsWaiting without
++ * blocking its thread (it must not sleep for the boot processor), and the boot processor registers
++ * it right after itself; a later one registers itself.
++ */
++static IOLock * gGenericARMCPULock;                 /* allocated by GenericARMPE::start() before the nubs exist */
++static GenericARMCPU * gGenericARMCPUs[MAX_CPUS];   /* kept: the kernel has the address as the cpu's id */
++static GenericARMCPU * gGenericARMCPUsWaiting[MAX_CPUS];    /* started before the boot processor's turn */
++static bool gGenericARMCPUsBootTurn;                /* the boot processor has had its turn */
++static unsigned int gGenericARMCPUsTried;
++static unsigned int gGenericARMCPUsRegistered;
++
++static void GenericARMCPUsRegistered(unsigned int count);
++
++/* Every processor the kernel has a number for has had its turn: the count is settled. */
++static void
++GenericARMCPUsCountTurn(void)
++{
++	if (++gGenericARMCPUsTried == ml_get_topology_info()->num_cpus) {
++		GenericARMCPUsRegistered(gGenericARMCPUsRegistered);
++	}
++}
++
+ bool
+ GenericARMCPU::start(IOService * provider)
+ {
+-	ml_processor_info_t info;
+-	perfmon_interrupt_handler_func pmi_handler = NULL;
+ 	int cpu = cpuNumberOfNub(provider);
++	bool ok;
+ 
+-	if (cpu < 0 || !IOCPU::start(provider)) {
++	if (cpu < 0 || cpu >= MAX_CPUS || gGenericARMCPULock == NULL) {
+ 		return false;
+ 	}
+-	const ml_topology_cpu_t * topology = &ml_get_topology_info()->cpus[cpu];
+-
+-	physID = topology->phys_id;
++	IOLockLock(gGenericARMCPULock);
++	if (gGenericARMCPUs[cpu] != NULL || gGenericARMCPUsWaiting[cpu] != NULL) {
++		IOLockUnlock(gGenericARMCPULock);
++		return false;
++	}
++	if (!IOCPU::start(provider)) {
++		GenericARMCPUsCountTurn();
++		IOLockUnlock(gGenericARMCPULock);
++		return false;
++	}
++	physID = ml_get_topology_info()->cpus[cpu].phys_id;
+ 	setCPUNumber((UInt32)cpu);
++	retain();
++	if (cpu != boot_cpu_id && !gGenericARMCPUsBootTurn) {
++		/* Not before the boot processor: it registers this one right after itself. */
++		gGenericARMCPUsWaiting[cpu] = this;
++		ok = true;
++	} else {
++		ok = takeTurn(cpu);
++		if (cpu == boot_cpu_id) {
++			gGenericARMCPUsBootTurn = true;
++			for (int number = 0; number < MAX_CPUS; number++) {
++				GenericARMCPU * waiting = gGenericARMCPUsWaiting[number];
++
++				if (waiting != NULL) {
++					gGenericARMCPUsWaiting[number] = NULL;
++					waiting->takeTurn(number);
++				}
++			}
++		}
++	}
++	IOLockUnlock(gGenericARMCPULock);
++	return ok;
++}
++
++/*
++ * With the lock held: registers the processor (which boots it), but no other before the boot processor is
++ * registered, and counts the turn. The reference start() took is kept for gGenericARMCPUs or dropped.
++ */
++bool
++GenericARMCPU::takeTurn(int cpu)
++{
++	bool ok = (cpu == boot_cpu_id || gGenericARMCPUs[boot_cpu_id] != NULL) && registerProcessor(cpu);
++
++	if (ok) {
++		gGenericARMCPUs[cpu] = this;
++		gGenericARMCPUsRegistered++;
++	} else {
++		release();
++	}
++	GenericARMCPUsCountTurn();
++	return ok;
++}
++
++/* Registers the processor, and with it boots it (ml_processor_register(): processor_boot()). */
++bool
++GenericARMCPU::registerProcessor(int cpu)
++{
++	ml_processor_info_t info;
++	perfmon_interrupt_handler_func pmi_handler = NULL;
++	const ml_topology_cpu_t * topology = &ml_get_topology_info()->cpus[cpu];
+ 
+ 	bzero(&info, sizeof(info));
+ 	info.cpu_id = (cpu_id_t)this;
+@@ -104,6 +209,15 @@ GenericARMCPU::start(IOService * provider)
+ 	info.phys_id = physID;
+ 	info.cluster_id = topology->cluster_id;
+ 	info.cluster_type = topology->cluster_type;
++	/*
++	 * S7 item B: an idle latency, so short delays spin. ml_processor_register() turns it into cpu_idle_latency
++	 * (machine_routines.c:1738), which ml_delay_should_spin() compares a delay with; at 0 every delay_for_interval/IODelay,
++	 * 1 us included, blocked on the one wait queue all delaying threads share, and the idle loop asked for no early pop.
++	 * 25 us is Droid-VM ArmCpu 5265ef1's value ("each CPU reports a 25 us idle latency, so short delays spin": with 0, its
++	 * guests' polling drivers queued on that wait queue's lock until it timed out, lock-timeout panics). Not more: a
++	 * longer one makes delays spin longer.
++	 */
++	info.powergate_latency = 25 * NSEC_PER_USEC;
+ 	if (ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler) != KERN_SUCCESS) {
+ 		IOLog("GenericARMCPU: ml_processor_register failed\n");
+ 		return false;
+@@ -129,6 +243,14 @@ GenericARMCPU::run(void)
+ void
+ GenericARMCPU::initCPU(bool boot)
+ {
++	/*
++	 * kit1-sleep: !boot is a processor back from platform sleep (no other way back here in this kernel). As ArmCpu's
++	 * initCPU(!boot) (ArmCpu #7, research/refs/armcpu-2026-11-17 ArmCpu.cpp:743-783): its GIC CPU interface on again;
++	 * gic_v3_irq_cpu_init() leaves a processor it has seen before alone. Nothing without platform-sleep=1.
++	 */
++	if (!boot) {
++		platform_sleep_cpu_resume(getCPUNumber() == (UInt32)boot_cpu_id);
++	}
+ 	/* The interrupt controller and timer were set up in arm_init / arm_init_cpu (pe_init_fiq). */
+ 	setCPUState(kIOCPUStateRunning);
+ 	if (ml_get_cpu_count() > 1) {
+@@ -146,7 +268,18 @@ GenericARMCPU::initCPU(bool boot)
+ void
+ GenericARMCPU::quiesceCPU(void)
+ {
+-	if (getCPUNumber() != (UInt32)master_cpu) {
++	/*
++	 * kit1-sleep, block 2 of 3: system sleep. Without USE_APPLEARMSMP cpu_sleep() only calls this, and the boot processor's
++	 * return was the "zombie processor" panic. As ArmCpu::quiesceCPU (ArmCpu.cpp:1212-1220): with platform sleep installed
++	 * and the system quiescing (IOCPUSleepKernel sets it, nothing else does), the timer is masked and ml_arm_sleep takes
++	 * the processor to arm64_platform_sleep_hook: the others go off, the boot processor waits and comes back through
++	 * arm_init_cpu, never here.
++	 */
++	if (platform_sleep_installed() && ml_is_quiescing()) {
++		__asm__ volatile ("msr cntv_ctl_el0, %0\n\tisb" : : "r"(2ull) : "memory");     /* masked, off */
++		ml_arm_sleep();
++	}
++	if (getCPUNumber() != (UInt32)boot_cpu_id) {
+ 		setCPUState(kIOCPUStateStopped);
+ 		psci_smp_cpu_off();
+ 	}
+@@ -161,7 +294,16 @@ GenericARMCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ void
+ GenericARMCPU::haltCPU(void)
+ {
+-	if (getCPUNumber() != (UInt32)master_cpu) {
++	/*
++	 * kit1-sleep: IOCPUSleepKernel calls this on the boot processor for each processor in turn, right before
++	 * processor_sleep() takes that one down from its own context (cpu_sleep -> quiesceCPU): as ArmCpu::haltCPU
++	 * (ArmCpu.cpp:1227-1233) only the state is recorded then; processor_exit() here as well would take it down twice.
++	 */
++	if (platform_sleep_installed() && ml_is_quiescing()) {
++		setCPUState(kIOCPUStateStopped);
++		return;
++	}
++	if (getCPUNumber() != (UInt32)boot_cpu_id) {
+ 		processor_exit(machProcessor);
+ 	}
+ }
+@@ -180,78 +322,17 @@ GenericARMCPU::getCPUName(void)
+ 	return OSSymbol::withCString(name);
+ }
+ 
+-class GenericARMPE : public IODTPlatformExpert
+-{
+-	OSDeclareDefaultStructors(GenericARMPE);
+-
+-public:
+-	virtual IOService * probe(IOService * provider, SInt32 * score) APPLE_KEXT_OVERRIDE;
+-	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+-	virtual const char * deleteList(void) APPLE_KEXT_OVERRIDE;
+-	virtual const char * excludeList(void) APPLE_KEXT_OVERRIDE;
+-	virtual bool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;
+-	virtual long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
+-	virtual void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+-};
+-
+-#define super IODTPlatformExpert
+-
+-OSDefineMetaClassAndStructors(GenericARMPE, IODTPlatformExpert);
+-
+-IOService *
+-GenericARMPE::probe(IOService * provider, SInt32 * score)
+-{
+-	/*
+-	 * IODTPlatformExpert::probe() wants an IONameMatch against the root
+-	 * node; this expert is the only one built in, so it takes any board.
+-	 */
+-	if (!IOPlatformExpert::probe(provider, score)) {
+-		return NULL;
+-	}
+-	return this;
+-}
+-
+-bool
+-GenericARMPE::start(IOService * provider)
++/*
++ * All the processors are registered (GenericARMCPU::start(), with its lock held): that settles the
++ * CPU count. Start them, the boot processor (number boot_cpu_id: master_cpu is never set on
++ * xnu-12377 and stayed -1) first.
++ */
++static void
++GenericARMCPUsRegistered(unsigned int count)
+ {
+-	if (!super::start(provider)) {
+-		return false;
+-	}
+-	IOLog("GenericARMPE: platform \"%s\"\n", provider->getName());
++	GenericARMCPU ** cpus = gGenericARMCPUs;
+ 
+-	/*
+-	 * super::start() published the /cpus children as nubs. Attach a CPU driver to each
+-	 * one the kernel has a number for, register them all -- that settles the CPU count --
+-	 * and then start them, the boot processor (number master_cpu) first.
+-	 */
+-	static GenericARMCPU * cpus[MAX_CPUS];        /* (static: the slower cores may be started later, see below) */
+-	unsigned int count = 0;
+-	OSIterator * iter = getChildIterator(gIOServicePlane);
+-	if (iter != NULL) {
+-		OSObject * obj;
+-		while ((obj = iter->getNextObject()) != NULL) {
+-			IOService * nub = OSDynamicCast(IOService, obj);
+-			int number = nub ? GenericARMCPU::cpuNumberOfNub(nub) : -1;
+-
+-			if (number < 0 || number >= MAX_CPUS || cpus[number] != NULL) {
+-				continue;
+-			}
+-			GenericARMCPU * cpu = new GenericARMCPU;
+-			if (cpu != NULL && cpu->init() && cpu->attach(nub)) {
+-				if (cpu->start(nub)) {
+-					cpus[number] = cpu;     /* kept: the kernel has its address as the cpu's id */
+-					count++;
+-					continue;
+-				}
+-				cpu->detach(nub);
+-			}
+-			if (cpu != NULL) {
+-				cpu->release();
+-			}
+-		}
+-		iter->release();
+-	}
+-	if (cpus[master_cpu] != NULL) {
++	if (cpus[boot_cpu_id] != NULL) {
+ 		/* Unblocks everything that waits for the CPU count to be known. */
+ 		ml_set_max_cpus(count);
+ 		if (count > 1) {
+@@ -269,9 +350,9 @@ GenericARMPE::start(IOService * provider)
+ 		static thread_call_t later_call;
+ 
+ 		PE_parse_boot_argn("small_cores_after", &later, sizeof(later));
+-		cpus[master_cpu]->run();
++		cpus[boot_cpu_id]->run();
+ 		for (unsigned int number = 0; number < MAX_CPUS; number++) {
+-			if (cpus[number] != NULL && number != (unsigned int)master_cpu) {
++			if (cpus[number] != NULL && number != (unsigned int)boot_cpu_id) {
+ 				if (later != 0 && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
+ 					continue;
+ 				}
+@@ -283,8 +364,8 @@ GenericARMPE::start(IOService * provider)
+ 
+ 			later_call = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+ 				for (unsigned int number = 0; number < MAX_CPUS; number++) {
+-					if (cpus[number] != NULL && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
+-						cpus[number]->run();
++					if (gGenericARMCPUs[number] != NULL && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
++						gGenericARMCPUs[number]->run();
+ 					}
+ 				}
+ 				IOLog("GenericARMPE: the slower cores started too: %u processors running\n", processor_avail_count);
+@@ -294,17 +375,133 @@ GenericARMPE::start(IOService * provider)
+ 		}
+ 		if (count > 1) {
+ 			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
++			if (count > 2) {
++				/*
++				 * S7 item 5: the two-cluster policy for 8 cores is UniXNU's 13T one, Clutch with one processor set
++				 * (UniXNU-sm8750-common sm8750-smp.patch, 37ccfbe; oneplus13t.toml:125: two psets, one per cluster,
++				 * hit Clutch's steal callback returning with pset0's lock held and thread_select taking it again; one
++				 * pset gave "CPU reg=8 online=8"). This board is not __ARM_AMP__ (board_config.h) and has no
++				 * cluster-type in its device trees, so ml_bootstrap_processors() puts every core in the boot pset
++				 * ("Non-AMP ARM platforms only support one pset") and ml_parse_cpu_topology() makes one cluster;
++				 * sched_clutch.c keeps UniXNU's multiple_psets_enabled = FALSE for the day it is not. This line shows
++				 * the cores' psets (cpu_pset_id, set at STARTUP(SCHED)) on the tablet. 1 and 2 cores: no line.
++				 */
++				const ml_topology_info_t *topo = ml_get_topology_info();
++				uint64_t psets = 0;
++				unsigned int sets = 0;
++				for (unsigned int i = 0; i < topo->num_cpus; i++) {
++					unsigned int id = topo->cpus[i].cpu_pset_id;
++					if (id < 64 && !(psets & (1ULL << id))) {
++						psets |= 1ULL << id;
++						sets++;
++					}
++				}
++				IOLog("GenericARMPE: %u cores, %u cluster%s, %u processor set%s (mask 0x%llx): Clutch, one pset (S7 item 5)\n",
++				    topo->num_cpus, topo->num_clusters, topo->num_clusters == 1 ? "" : "s", sets, sets == 1 ? "" : "s",
++				    (unsigned long long)psets);
++			}
++			hakios_iceland_cpu_init();      /* boot-arg icecpu=N (bsd/dev/hakios_iceland_cpu.c): with the cores up, before the root */
++		}
++		/*
++		 * kit1-sleep: boot-arg platform-sleep=1 (osfmk/arm64/platform_sleep.c), where ArmCpu #7 installs it: the boot
++		 * processor's driver, the processors known and the PSCI conduit read (psci_smp_init above). Then the board's wake
++		 * sources (iokit/Native/IcelandSleep/IcelandSleep.cpp, sheng's ShengSleep.cpp). Without the word: one look, nothing.
++		 */
++		if (platform_sleep_install()) {
++			IcelandSleepStart();
+ 		}
++		hakios_iceland_gpu_init_early();        /* boot-args icegpu=N icegpu_early=1 (hakios_iceland_gpu.c, S11 g6): before the root */
+ 	}
++}
++
++class GenericARMPE : public IODTPlatformExpert
++{
++	OSDeclareDefaultStructors(GenericARMPE);
++
++public:
++	virtual IOService * probe(IOService * provider, SInt32 * score) APPLE_KEXT_OVERRIDE;
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++	virtual const char * deleteList(void) APPLE_KEXT_OVERRIDE;
++	virtual const char * excludeList(void) APPLE_KEXT_OVERRIDE;
++	virtual bool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;
++	virtual long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++	virtual void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
++};
++
++#define super IODTPlatformExpert
++
++OSDefineMetaClassAndStructors(GenericARMPE, IODTPlatformExpert);
++
++IOService *
++GenericARMPE::probe(IOService * provider, SInt32 * score)
++{
++	/*
++	 * IODTPlatformExpert::probe() wants an IONameMatch against the root
++	 * node; this expert is the only one built in, so it takes any board.
++	 */
++	if (!IOPlatformExpert::probe(provider, score)) {
++		return NULL;
++	}
++	return this;
++}
++
++bool
++GenericARMPE::start(IOService * provider)
++{
++	/*
++	 * super::start() publishes the /cpus children as nubs, and IOKit matches a GenericARMCPU to
++	 * each one the kernel has a number for (iokit/KernelConfigTables.cpp); the last of them to
++	 * register starts the processors (GenericARMCPUsRegistered()). Their lock has to exist first.
++	 */
++	if (gGenericARMCPULock == NULL) {
++		gGenericARMCPULock = IOLockAlloc();
++	}
++	if (!super::start(provider)) {
++		return false;
++	}
++	IOLog("GenericARMPE: platform \"%s\"\n", provider->getName());
++	/*
++	 * boot-arg iceusb=N (bsd/dev/hakios_iceland_usbcon.c): the Pad's USB serial console. Here, before the cores and the
++	 * root wait, so that a boot that never reaches its root still streams; unset, it returns at its first test.
++	 */
++	hakios_iceland_usbcon_init();
+ 
+ 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
+ 	registerService();
++	/*
++	 * PUD-X3 (hakios-xnu-kernel-pudding 897743ce, 619cee2a), boot-arg icertc_pub=1 (default 0: as before): the time of day
++	 * is this platform expert's (getGMTTimeOfDay: the loader's boot epoch), not an RTC driver's: said as the resource
++	 * "IORTC", so IOKitInitializeTime (IOStartIOKit.cpp) does not wait rtc-wait= (30 s without it) for one that never
++	 * comes before it reads the calendar from here all the same.
++	 */
++	{
++		uint32_t rtc_pub = 0;
+ 
+-	/* Stand-ins for the closed graphics drivers that the iOS window server talks to. */
++		if (PE_parse_boot_argn("icertc_pub", &rtc_pub, sizeof(rtc_pub)) && rtc_pub != 0) {
++			publishResource("IORTC", this);
++			IOLog("GenericARMPE: icertc_pub=1: IORTC published (the clock is this platform expert's)\n");
++		}
++	}
++
++	/*
++	 * Stand-ins for the closed graphics drivers that the iOS window server talks to. Not in the macOS
++	 * kernel: the prelinked collection brings Apple's own IOSurface, IOMobileGraphicsFamily,
++	 * IONetworkingFamily, AppleMobileFileIntegrity and AppleARMPlatform, and a stand-in would make those
++	 * kexts fail on the duplicate class. The key store stays in both: no SEP answers for it either way.
++	 */
++#if !defined(XNU_TARGET_OS_OSX)
+ 	MiniIOSurfaceStart(this);
+ 	MiniIOMobileFramebufferStart(this);
++	HakiosIcelandBacklightUIStart(this);    /* boot-arg icebl_ui=1: iPadOS's brightness to the Pad's backlight */
++#endif
++#if defined(XNU_TARGET_OS_OSX)
++	HakiosIcelandBacklightUIStart(this);    /* w3-keys, boot-arg icebl_ui=1: macOS's brightness (corebrightnessd) to the Pad's backlight */
++#endif
+ 	MiniAppleKeyStoreStart();
++#if !defined(XNU_TARGET_OS_OSX)
++	HakiosIcelandAMFIStart();      /* boot-arg iceamfi=1: AppleMobileFileIntegrity for user space (kit 29hot1) */
+ 	MiniIONetworkStackStart();
++#endif
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/IOCatalogue.cpp b/iokit/Kernel/IOCatalogue.cpp
+index 459ea6fdd32c62e55575b4daff89e91d201db8e5..59e2a19c0fa96314fe104a689274b7626b24456d 100644
+--- a/iokit/Kernel/IOCatalogue.cpp
++++ b/iokit/Kernel/IOCatalogue.cpp
+@@ -407,6 +407,11 @@ finish:
+ * xxx - during safe boot. That would be better implemented here.
+ *********************************************************************/
+ 
++#if XNU_TARGET_OS_OSX
++/* iceland S7 item 9: piano's TimeSync gate for the built-in null en0 (iokit/Native/NullEthernet) */
++extern "C" void native_null_ethernet_gate(OSArray *personalities);
++#endif
++
+ bool
+ IOCatalogue::addDrivers(
+ 	OSArray * drivers,
+@@ -422,6 +427,9 @@ IOCatalogue::addDrivers(
+ 	if (!persons) {
+ 		goto finish;
+ 	}
++#if XNU_TARGET_OS_OSX
++	native_null_ethernet_gate(persons);
++#endif
+ 
+ 	set = OSOrderedSet::withCapacity( 10, IOServiceOrdering,
+ 	    (void *)(gIOProbeScoreKey.get()));
+diff --git a/iokit/Kernel/IODeviceTreeSupport.cpp b/iokit/Kernel/IODeviceTreeSupport.cpp
+index ee5edb3a44691bdbd6bca5f536aa0bb9075d03d5..c9043ceac20c65af7776340420408bdc811d63b8 100644
+--- a/iokit/Kernel/IODeviceTreeSupport.cpp
++++ b/iokit/Kernel/IODeviceTreeSupport.cpp
+@@ -104,6 +104,75 @@ static void AddPHandle( IORegistryEntry * regEntry );
+ static void FreePhysicalMemory( vm_offset_t * range );
+ static bool IODTMapInterruptsSharing( IORegistryEntry * regEntry, OSDictionary * allInts );
+ 
++/*
++ * iceland (34ux4 / 34ux7, 1 Nov 2026): entries iBoot's device tree has and our loader's does not, added to the
++ * IODeviceTree plane once it is built (the flattened tree itself stays as the loader made it). Off without the boot-args.
++ *   icedt_wlan=1  an empty node "wlan" at the tree's root. launchd's _LimitLoadToDeviceTree (com.apple.wifid: "wlan",
++ *                 "marconi-wifi", "centauri-alpha", "centauri-alpha-protium") is answered by the kernel's
++ *                 io_device_tree_entry_exists_with_name: a recursive search of this plane by name (IOUserClient.cpp,
++ *                 icedt_log=1 logs each question). No compatible and no device_type: no driver is matched to it.
++ *   def.NAME=N    the property NAME = N (32 bits) on /defaults, as iBoot's tree carries kern.maxvnodes / sleep-disabled,
++ *                 for user space; the kernel's own PE_get_default() reads come from the same boot-args (bootargs.c).
++ * Lines "icedt: ...".
++ */
++static void
++IcelandDTExtras(IORegistryEntry * root)
++{
++	uint32_t wlan = 0;
++	const char * args = PE_boot_args();
++	IORegistryEntry * defaults = NULL;
++
++	if (PE_parse_boot_argn("icedt_wlan", &wlan, sizeof(wlan)) && wlan != 0) {
++		IORegistryEntry * node = OSTypeAlloc(IORegistryEntry);
++		OSDictionary * props = OSDictionary::withCapacity(2);
++		OSData * name = OSData::withBytes("wlan", sizeof("wlan"));
++
++		if (node != NULL && props != NULL && name != NULL && props->setObject(gIODTNameKey, name) && node->init(props)) {
++			node->setName("wlan");
++			node->attachToParent(root, gIODTPlane);
++			IOLog("icedt: /wlan added to the device-tree plane (icedt_wlan=1, for launchd's _LimitLoadToDeviceTree of wifid)\n");
++		} else {
++			IOLog("icedt: /wlan NOT added (no memory)\n");
++		}
++		OSSafeReleaseNULL(name);
++		OSSafeReleaseNULL(props);
++		OSSafeReleaseNULL(node);
++	}
++	/* every "def.NAME=N" of the boot-args onto /defaults */
++	for (const char * p = args; p != NULL && *p != '\0';) {
++		const char * end;
++		const char * eq = NULL;
++		char key[64];
++		uint32_t value;
++		size_t n;
++
++		while (*p == ' ') {
++			p++;
++		}
++		for (end = p; *end != '\0' && *end != ' '; end++) {
++			if (*end == '=' && eq == NULL) {
++				eq = end;
++			}
++		}
++		if (end - p > 4 && strncmp(p, "def.", 4) == 0 && eq != NULL && (n = (size_t) (eq - p - 4)) > 0 && n < sizeof(key)) {
++			memcpy(key, p + 4, n);
++			key[n] = '\0';
++			value = (uint32_t) strtol(eq + 1, NULL, 0);
++			if (defaults == NULL) {
++				defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
++			}
++			if (defaults != NULL) {
++				defaults->setProperty(key, &value, sizeof(value));
++				IOLog("icedt: /defaults %s = %u (boot-arg def.%s)\n", key, value, key);
++			} else {
++				IOLog("icedt: no /defaults node: def.%s not published\n", key);
++			}
++		}
++		p = end;
++	}
++	OSSafeReleaseNULL(defaults);
++}
++
+ // FIXME: Implementation of this function is hidden from the static analyzer.
+ // The analyzer doesn't know that the registry holds retains, and gets confused
+ // about releases after calls to 'attachToParent'.
+@@ -312,6 +381,8 @@ IODeviceTreeAlloc( void * dtTop )
+ 		    (OSObject *) gIODTNWInterruptMappingKey );
+ 	}
+ 
++	IcelandDTExtras(parent);
++
+ 	return parent;
+ }
+ #endif
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+index 779de89b45c93d7a3bed2b82ea978b0ad856a1b6..cc2c1afef34f7d6a0884907b0a20e2822d0b9544 100644
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -33,6 +33,10 @@
+ #include <IOKit/system.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++/* Native board kernels map driver-owned (managed) pages through physical descriptors on purpose: GPU buffer views and the
++ * scanout hand-off. The DEVELOPMENT report below then ran once per segment of every such mapping, with a backtrace, hundreds of
++ * times a second while the UI animates (int-148 msgbuf), and pushed every other message out of the 128 KiB buffer. */
++#define NATIVE_QUIET_MANAGED_PAGE_REPORT 1
+ #include <IOKit/IOMapper.h>
+ #include <IOKit/IODMACommand.h>
+ #include <IOKit/IOKitKeysPrivate.h>
+@@ -5601,7 +5605,7 @@ IOMemoryDescriptor::populateDevicePager(
+ 			break;
+ 		}
+ 
+-#if DEBUG || DEVELOPMENT
++#if (DEBUG || DEVELOPMENT) && !NATIVE_QUIET_MANAGED_PAGE_REPORT
+ 		if ((kIOMemoryTypeUPL != type)
+ 		    && pmap_has_managed_page((ppnum_t) atop_64(physAddr), (ppnum_t) atop_64(physAddr + segLen - 1))) {
+ 			OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx",
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..782a76ec42e7b04f5820aac3b73adda81a77e5ae 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -574,6 +574,27 @@ static uint32_t         gNoIdleFlag = 0;
+  * Boot-arg syssleep=1 gives the old behaviour back.
+  */
+ static uint32_t         gSleepDisabledFlag = 1;
++#if defined(__arm64__)
++extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu); // osfmk/arm64/cpu.c (kit1-sleep, sheng board patch)
++/*
++ * kit1-sleep, sheng's way (sheng-platform-sleep.patch, the IOPMrootDomain hunk): platform-sleep=1 with the CPU driver's
++ * hook installed lifts sleep-disabled. Here also at the sleep check (w6-sleep d681b6a7): this port sets the flag itself
++ * (redwood, above) and its boot completion may come late or not at all, so the lift cannot wait for that event alone.
++ */
++static bool
++platformSleepLift(const char *where)
++{
++	uint32_t platformSleep = 0;
++
++	if (!gSleepDisabledFlag || arm64_platform_sleep_hook == NULL ||
++	    !PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) || platformSleep != 1) {
++		return false;
++	}
++	gSleepDisabledFlag = 0;
++	IOLog("PMRD: sleep enabled by platform-sleep (%s)\n", where);
++	return true;
++}
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -7825,6 +7846,9 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
++#if defined(__arm64__)
++		(void)platformSleepLift("sleep check");
++#endif
+ 		if (gSleepDisabledFlag) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+@@ -7835,7 +7859,22 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 			break;
+ 		}
+ 
+-		if (systemBooting || systemShutdown || gWillShutdown) {
++		bool booting = systemBooting;
++#if defined(__arm64__)
++		/*
++		 * kit1-sleep, TEST ONLY (w6-sleep 067f35a7): sleep-test-ignore-booting=1 with platform sleep installed skips the
++		 * systemBooting test (never the shutdown ones). A QEMU guest reports boot completion minutes in, if at all, and the
++		 * tablet's icesleep1 run (17 Nov) was refused with kPMSystemRestartBootingInProgress up to 307 s. Off by default.
++		 */
++		if (booting && arm64_platform_sleep_hook != NULL) {
++			uint32_t ignoreBooting = 0;
++
++			if (PE_parse_boot_argn("sleep-test-ignore-booting", &ignoreBooting, sizeof(ignoreBooting)) && ignoreBooting == 1) {
++				booting = false;
++			}
++		}
++#endif
++		if (booting || systemShutdown || gWillShutdown) {
+ 			err = kPMSystemRestartBootingInProgress; // 2. restart or shutdown in progress
+ 			break;
+ 		}
+@@ -8522,6 +8561,10 @@ IOPMrootDomain::dispatchPowerEvent(
+ 					gSleepDisabledFlag = 0;
+ 				}
+ 			}
++#if defined(__arm64__)
++			/* kit1-sleep: sheng's place for the lift (sheng-platform-sleep.patch) */
++			(void)platformSleepLift("boot completed");
++#endif
+ 
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+ 				if (lowBatteryCondition) {
+@@ -13540,3 +13583,47 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
+ 
+ #endif /* defined(__i386__) || defined(__x86_64__) */
+ 
++/*
++ * gains1 (P1, 21 Nov): display wake on input that needs no PM work queue. This kernel is built NO_KERNEL_HID, so
++ * DISPLAY_WRANGLER_PRESENT is 0 and requestUserActive() above is one synchronous messageClient(
++ * kIOPMMessageRequestUserActive) to powerd's system-capability notifier: powerd makes the user active and the render
++ * server asks for display power, which NativeLegacyDisplay applies (its watch, or the event source with U1's fix).
++ * Called from icetouch (a finger down) and the power / volume keys (bsd/dev/hakios_iceland_buttons.c), only while
++ * the primary display is dark (NativeLegacyDisplay's doPowerStateChange, disp-sleep=1), at most once per 2 s; every
++ * call is said ("icewake: ..."). The way of lenzhang/UniXNU-xiaomipad8pro's piano policy (PianoPolicy.cpp:608,
++ * BSD-2-Clause-Patent; not hardware-tested there either). Gate icewake=1 (built in for the gains kit; icewake=0 on a
++ * line turns it off).
++ */
++extern "C" bool native_legacy_display_dark(void);
++extern "C" void hakios_user_active(const char *why);
++
++static uint64_t hakios_user_active_at;
++static uint32_t hakios_user_active_calls;
++
++extern "C" void
++hakios_user_active(const char *why)
++{
++	uint32_t on = 0;
++	uint64_t now = mach_absolute_time(), ns = 0;
++
++	if (!native_legacy_display_dark()) {
++		return;
++	}
++	if (!PE_parse_boot_argn("icewake", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	absolutetime_to_nanoseconds(now - hakios_user_active_at, &ns);
++	if (hakios_user_active_at != 0 && ns < 2 * NSEC_PER_SEC) {
++		return;
++	}
++	hakios_user_active_at = now;
++	IOPMrootDomain *root = IOService::getPMRootDomain();
++	if (root == NULL) {
++		return;
++	}
++	root->requestUserActive(root, why);
++	if (++hakios_user_active_calls <= 200) {
++		IOLog("icewake: %u: the display is dark: user active requested from powerd (%s)\n", hakios_user_active_calls, why);
++	}
++}
++
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..630eeaebce38299da43fce49f67b9152b187ea3d 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -871,6 +871,8 @@ getCStringForObject(OSObject *inObj, char *outStr, size_t outStrLen)
+ 	}
+ }
+ 
++extern "C" int hakios_chk_word(const char *name, unsigned int bit);     /* CHK: pexpert/arm/pe_builtin_args.c */
++
+ /* IOShutdownNotificationsTimedOut
+  * - Called from a timer installed by PEHaltRestart
+  */
+@@ -883,6 +885,17 @@ IOShutdownNotificationsTimedOut(
+ 	thread_call_param_t p1)
+ {
+ #if !defined(__x86_64__)
++	/*
++	 * CHK S4, boot-arg iceshut_log=1 (default 0: as before): the panic names the shutdown phase that hung and the
++	 * clients it waited on (IOPMrootDomain::panicWithShutdownLog), as UniXNU-caihong 9977d5de
++	 * patches/xnu/opd2404-shutdown-phase.patch does (BSD-2-Clause-Patent). p1 is the timeout in seconds.
++	 */
++	if (hakios_chk_word("iceshut_log", 0x1)) {
++		IOPMrootDomain *domain = IOService::getPMRootDomain();
++		if (domain) {
++			domain->panicWithShutdownLog((uint32_t)(uintptr_t)p1 * 1000);
++		}
++	}
+ 	/* 30 seconds has elapsed - panic */
+ 	panic("Halt/Restart Timed Out");
+ 
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 53f7ca366bf51b3f97684167b3cf050b74072443..e9512c1ad6ca0a260a0171a4508d9400ffa6c775 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -159,6 +159,7 @@ const OSSymbol *                gIOUserClassKey;
+ const OSSymbol *                gIOUserClassesKey;
+ const OSSymbol *                gIOUserServerClassKey;
+ const OSSymbol *                gIOUserServerNameKey;
++extern "C" int hakios_chk_word(const char *name, unsigned int bit);     /* CHK: pexpert/arm/pe_builtin_args.c */
+ const OSSymbol *                gIOUserServerTagKey;
+ const OSSymbol *                gIOUserUserClientKey;
+ const OSSymbol *                gIOUserServerOneProcessKey;
+@@ -3931,6 +3932,24 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 			if (isDext && !(kIODKEnable & gIODKDebug)) {
+ 				continue;
+ 			}
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++			/*
++			 * CHK M1, boot-arg icedk_nodock=1 (default 0: as before): the DockChannel serial dext matches the global
++			 * resources, and this board has no provider for Apple's DockChannel transport: it is not started
++			 * (UniXNU-caihong 9977d5de patches/xnu/opd2404-dockchannel-match.patch, BSD-2-Clause-Patent).
++			 */
++			if (isDext && this == gIOUserResources) {
++				static int nodock = -1;
++				if (nodock < 0) {
++					nodock = hakios_chk_word("icedk_nodock", 0x2);
++				}
++				const OSString *dkBundle = OSDynamicCast(OSString, match->getObject(gIOModuleIdentifierKey));
++				if (nodock == 1 && dkBundle && dkBundle->isEqualTo("com.apple.DriverKit-IOUserDockChannelSerial")) {
++					IOLog("icedk_nodock=1: DockChannel serial dext not matched (no transport here)\n");
++					continue;
++				}
++			}
++#endif
+ 			if (isDext && !OSKext::iokitDaemonAvailable()) {
+ 				continue;
+ 			}
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567cef0e6c93c 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -61,6 +61,111 @@
+ #include "IOServicePrivate.h"
+ #include "IOServicePMPrivate.h"
+ #include "IOKitKernelInternal.h"
++#include <ptrauth.h>
++
++/*
++ * USBH-C (27 Nov 2026): deviation D8 in power management (iokit/Kernel/IOWorkLoop.cpp's note, gains1 U1). Without
++ * __builtin_load_member_function_pointer (our clang 22) OSMemberFunctionCast falls back to _ptmf2ptf, which on arm64e
++ * ignores the object and only re-signs the member pointer's virtual-call thunk (libkern/c++/OSMetaClass.cpp:205-237). So
++ * the two "does this driver override it" checks below are always "no":
++ *   - PMinit(): powerChangeDone(), so fPCDFunctionOverride stays false;
++ *   - handleRegisterPowerDriver(): powerStateDidChangeTo() / powerStateWillChangeTo(), so a power-controlling driver is
++ *     never made an interested driver of itself and is never told about its own power changes.
++ * Apple's kernel tells them (the 26C5035r kernel calls _ptmf2ptf nowhere: it has the builtin). macOS's USB host stack
++ * depends on it: AppleUSBHostController::powerStateDidChangeTo(.., maxPowerState() = kPowerStateOn, this) is the one place
++ * that makes the root ports (it runs createPorts() on the work loop: IOUSBHostFamily 26C5035r 0xfffffe000b24f994..fac0,
++ * the block 0xfffffe000b24fb18 -> AppleUSBXHCI vtable slot 360), and AppleUSBHostPort / IOUSBHostDevice override the same
++ * three. Our controller got to kPowerStateOn and made no ports (QEMU bars uhq / uhd1, the tablet's uh1, 27 Nov).
++ * With iceusbh 0x80 + 0x04 (macOS's USB host stack; default off) and only for a class of the USB host stack (a class in
++ * its chain from a com.apple.driver.usb.* kext, IOUSBHostFamily or IOUSBMassStorageDriver; QEMU uhc1: IcelandXhciHost,
++ * AppleUSB20XHCIPort / AppleUSB30XHCIPort, IOUSBMassStorageDriverNub), the check reads the service's OWN vtable entry
++ * of the method (its slot found once in IOService's vtable, PAC bits stripped), as iceiowl_slot_says() does for
++ * checkForWork(). Every other class, and every line without the word, keeps the check as it was.
++ */
++extern "C" const uintptr_t iceland_pm_iosvt[] __asm__("__ZTV9IOService");
++extern "C" void iceland_pm_pcd(void) __asm__("__ZN9IOService15powerChangeDoneEm");
++extern "C" void iceland_pm_did(void) __asm__("__ZN9IOService21powerStateDidChangeToEmmPS_");
++extern "C" void iceland_pm_will(void) __asm__("__ZN9IOService22powerStateWillChangeToEmmPS_");
++
++enum { kIcelandPMPcd, kIcelandPMDid, kIcelandPMWill, kIcelandPMCount };
++static int gIcelandPMOn = -1;
++static int gIcelandPMSlot[kIcelandPMCount] = { -1, -1, -1 };
++static uint32_t gIcelandPMSaid;
++/* UH10 (29 Nov 2026): iceusbh 0x2000000 PMLOOK (with 0x84; bsd/dev/hakios_iceland_usbh.h), read only: each power change of a
++ * USB host stack service as it starts (startPowerChange), changes of state only, at most 128 lines a boot */
++static uint32_t gIcelandPMTrace, gIcelandPMTraced;
++/* UH10: iceusbh 0x8000000 PORTON (with 0x84): a root port of the USB host stack (a class of iceland_pm_usb that is an
++ * AppleUSBHostPort) keeps its highest power state as its desire (computeDesiredState), so Apple's port never goes to a
++ * lower state of its own; the count of floors for the PMLOOK lines */
++static uint32_t gIcelandPMPortOn, gIcelandPMFloors;
++
++static bool
++iceland_pm_usb(const IOService *service)
++{
++	if (gIcelandPMOn < 0) {
++		uint32_t w = 0;
++
++		(void)PE_parse_boot_argn("iceusbh", &w, sizeof(w));
++		gIcelandPMOn = (w & 0x84) == 0x84;
++		gIcelandPMTrace = gIcelandPMOn && (w & 0x2000000u);
++		gIcelandPMPortOn = gIcelandPMOn && (w & 0x8000000u);
++	}
++	if (!gIcelandPMOn || !service) {
++		return false;
++	}
++	/* the host stack's kexts only: not IOUSBDeviceFamily / AppleUSBXDCI (the device side, not in this question) */
++	for (const OSMetaClass *m = service->getMetaClass(); m; m = m->getSuperClass()) {
++		const OSSymbol *kmod = m->getKmodName();
++		const char *k = kmod ? kmod->getCStringNoCopy() : NULL;
++
++		if (k && (!strncmp(k, "com.apple.driver.usb.", 21) || !strcmp(k, "com.apple.iokit.IOUSBHostFamily") ||
++		    !strcmp(k, "com.apple.iokit.IOUSBMassStorageDriver"))) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* 1: the service's class overrides IOService's method `which'; 0: it does not, or no USB host stack class, or the slot is
++ * unknown (then the caller keeps its own answer) */
++static bool
++iceland_pm_overrides(const IOService *service, int which)
++{
++	static void (*const kTarget[kIcelandPMCount])(void) = { iceland_pm_pcd, iceland_pm_did, iceland_pm_will };
++	const uintptr_t target = (uintptr_t)ptrauth_strip((void *)kTarget[which], ptrauth_key_function_pointer);
++	const uintptr_t *vt;
++	uintptr_t entry;
++
++	if (!iceland_pm_usb(service)) {
++		return false;
++	}
++	if (gIcelandPMSlot[which] == -1) {
++		int found = -2, hits = 0;
++
++		for (int i = 2; i < 2 + 400; i++) {     /* [0] offset to top, [1] type info, then the slots */
++			if ((uintptr_t)ptrauth_strip((void *)iceland_pm_iosvt[i], ptrauth_key_function_pointer) == target) {
++				found = i;
++				hits++;
++			}
++		}
++		gIcelandPMSlot[which] = hits == 1 ? found : -2;
++		IOLog("iceusbh: pm: IOService::%s is IOService's vtable entry %d%s\n",
++		    which == kIcelandPMPcd ? "powerChangeDone" : which == kIcelandPMDid ? "powerStateDidChangeTo" : "powerStateWillChangeTo",
++		    gIcelandPMSlot[which] - 2, hits == 1 ? "" : hits ? " (MORE THAN ONE: not used)" : " (NOT FOUND: not used)");
++	}
++	if (gIcelandPMSlot[which] < 0) {
++		return false;
++	}
++	vt = (const uintptr_t *)ptrauth_strip(*(void * const *)service, ptrauth_key_cxx_vtable_pointer);
++	entry = (uintptr_t)ptrauth_strip((void *)vt[gIcelandPMSlot[which] - 2], ptrauth_key_function_pointer);
++	if (entry != target && gIcelandPMSaid < 64) {
++		gIcelandPMSaid++;
++		IOLog("iceusbh: pm: %s overrides %s: told of its own power changes, as in Apple's kernel\n",
++		    service->getMetaClass()->getClassName(),
++		    which == kIcelandPMPcd ? "powerChangeDone" : which == kIcelandPMDid ? "powerStateDidChangeTo" : "powerStateWillChangeTo");
++	}
++	return entry != target;
++}
+ 
+ #if USE_SETTLE_TIMER
+ static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
+@@ -512,6 +617,8 @@ IOService::PMinit( void )
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
++		} else if (iceland_pm_overrides(this, kIcelandPMPcd)) {
++			fPCDFunctionOverride = true;    /* USBH-C: D8 (above), the USB host stack only, iceusbh 0x80 */
+ 		}
+ 
+ #if PM_VARS_SUPPORT
+@@ -1346,7 +1453,9 @@ IOService::handleRegisterPowerDriver( IOPMRequest * request )
+ 		    ((OSMemberFunctionCast(void (*)(void),
+ 		    root, &IOService::powerStateWillChangeTo)) !=
+ 		    ((OSMemberFunctionCast(void (*)(void),
+-		    this, &IOService::powerStateWillChangeTo))))) {
++		    this, &IOService::powerStateWillChangeTo)))) ||
++		    iceland_pm_overrides(this, kIcelandPMDid) ||       /* USBH-C: D8 (above), the USB host stack only, iceusbh 0x80 */
++		    iceland_pm_overrides(this, kIcelandPMWill)) {
+ 			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
+ 				PM_LOCK();
+ 				fInterestedDrivers->appendNewInformee(powerDriver);
+@@ -2914,6 +3023,16 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
+ 	newPowerState = StateMax(newPowerState, localClamp);
+ 	newPowerState = StateMax(newPowerState, fTempClampPowerState);
+ 
++	/* UH10 0x8000000 PORTON (above): Apple's root ports stay at their highest state while the bit is on */
++	if (gIcelandPMPortOn && newPowerState != fHighestPowerState && metaCast("AppleUSBHostPort") && iceland_pm_usb(this)) {
++		if (gIcelandPMFloors++ < 32) {
++			IOLog("iceusbh: uh10: pm floor %s: desire %u -> %u (driver %u device %u)\n", getMetaClass()->getClassName(),
++			    (uint32_t)newPowerState, (uint32_t)fHighestPowerState, (uint32_t)getPowerStateForClient(gIOPMPowerClientDriver),
++			    (uint32_t)fDeviceDesire);
++		}
++		newPowerState = fHighestPowerState;
++	}
++
+ 	// Limit check against max power override.
+ 
+ 	newPowerState = StateMin(newPowerState, fOverrideMaxPowerState);
+@@ -3755,6 +3874,16 @@ IOService::startPowerChange(
+ 		return IOPMAckImplied;
+ 	}
+ 
++	/* UH10 0x2000000 (above): who takes a USB host stack service where, and the desires behind it */
++	if ((gIcelandPMOn < 0 || gIcelandPMTrace) && iceland_pm_usb(this) && gIcelandPMTrace && gIcelandPMTraced < 128 &&
++	    powerState != fCurrentPowerState) {
++		gIcelandPMTraced++;
++		IOLog("iceusbh: uh10 pm %s %u -> %u flags %x: driver %u children %u device %u clamp %u\n",
++		    getMetaClass()->getClassName(), (uint32_t)fCurrentPowerState, (uint32_t)powerState, (uint32_t)changeFlags,
++		    (uint32_t)getPowerStateForClient(gIOPMPowerClientDriver), (uint32_t)getPowerStateForClient(gIOPMPowerClientChildren),
++		    (uint32_t)fDeviceDesire, (uint32_t)fTempClampPowerState);
++	}
++
+ 	// Forks to either Driver or Parent initiated power change paths.
+ 
+ 	fHeadNoteChangeFlags      = changeFlags;
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 95553a027b490c4a6904c948809b3a5e74da1452..42f6dff2f62e3c5e87a799249e49a3b90a0ec17c 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -68,13 +68,25 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
+ 
+ #include <kern/clock.h>
+ #include <sys/time.h>
++#include <pexpert/pexpert.h>
+ 
+ void
+ IOKitInitializeTime( void )
+ {
+ 	mach_timespec_t         t;
++	uint32_t                rtc_wait = 30;
+ 
+-	t.tv_sec = 30;
++	/*
++	 * iceland (hw1): boot-arg rtc-wait=S (1..30; absent: Apple's 30). Nothing on this platform publishes the "IORTC"
++	 * resource (the time of day is the platform expert's own), so bsd_init stood here for the whole 30 s of every
++	 * boot: "bsd_init: calling IOKitInitializeTime" at 14.27 s, "calling vfsinit" at 44.27 s (runs/gpufix-1/
++	 * 20261114-231349/kernel-log.txt), and the root's storage started only after it.
++	 */
++	if (PE_parse_boot_argn("rtc-wait", &rtc_wait, sizeof(rtc_wait))) {
++		rtc_wait = rtc_wait < 1 ? 1 : rtc_wait > 30 ? 30 : rtc_wait;
++		IOLog("IOKitInitializeTime: waits %u s for IORTC (rtc-wait)\n", rtc_wait);
++	}
++	t.tv_sec = rtc_wait;
+ 	t.tv_nsec = 0;
+ 
+ 	IOService::waitForService(
+@@ -174,10 +186,13 @@ ConfigureIOKit(void)
+ 	gRootNub->configureDefaults();
+ }
+ 
++extern "C" void _Block_iceland_selftest(void);   /* libkern/libclosure: iceblk_test=1 (i67hid), off by default */
++
+ void
+ StartIOKitMatching(void)
+ {
+ 	SOCD_TRACE_XNU(START_IOKIT, SOCD_TRACE_MODE_NONE);
++	_Block_iceland_selftest();
+ 	assert(gRootNub != NULL);
+ 	bool ok = gRootNub->startIOServiceMatching();
+ 	if (__improbable(!ok)) {
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 1cd1f538462793530214bd3b4f54d6ec0c0b2283..84cbcd65c7b2c920be7240ec772f8bd6be72a9f9 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4125,6 +4125,95 @@ is_io_registry_entry_get_property_bin(
+ }
+ 
+ 
++#if defined(XNU_TARGET_OS_OSX)
++/* install65 (iokit/Kernel/HakiosIcelandBacklightUI.cpp, icebl_native=1): true when the sandbox's refusal of a setProperties on
++ * our backlight service, from WindowServer or corebrightnessd, is granted (each grant logged); false for everything else. */
++extern "C" bool HakiosIcelandBacklightGrant(IORegistryEntry * entry, int refusal);
++
++/*
++ * kit2 g-gpu D5 / U8 (piano 27eaee3e + e2a50fa1, facts only; the mechanism is sheng's per-service NativeSandboxGrantProcess,
++ * written here as a function of ours): icewk_vt=1 (default 0: the owner decides, it widens a sandbox) lets Safari's GPU
++ * process open the VideoToolbox paravirtualization service, which its profile (GPUProcess.sb: system-attribute
++ * virtual-device) refuses on this tablet, so Safari plays video in software. Only when the open was refused (MACF, or the
++ * sandbox's filter), only for that service, only for a process whose name starts "com.apple.WebKit" (the kernel keeps 16
++ * characters, so WebContent and Networking match too) AND that holds com.apple.rootless.storage.WebKitGPUSandbox, which only
++ * WebKit.GPU.xpc has (piano, checked on 27.2). The first 8 decisions are logged ("icewk: ").
++ */
++extern "C" void proc_selfname(char * buf, int size);
++static bool
++IcelandWebKitVtGrant(IOService * service, task_t task)
++{
++	static int on = -1;
++	static volatile SInt32 said;
++	char name[17];
++	bool gpu;
++
++	if (on < 0) {
++		uint32_t v = 0;
++		PE_parse_boot_argn("icewk_vt", &v, sizeof(v));
++		on = v == 1;
++	}
++	if (on != 1 || service == NULL || task == NULL ||
++	    (strcmp(service->getName(), "AppleVideoToolboxParavirtualizationDriver") != 0 &&
++	    strcmp(service->getMetaClass()->getClassName(), "AppleVideoToolboxParavirtualizationDriver") != 0)) {
++		return false;
++	}
++	bzero(name, sizeof(name));
++	proc_selfname(name, sizeof(name));
++	if (strncmp(name, "com.apple.WebKit", 16) != 0) {
++		return false;
++	}
++	gpu = IOTaskHasEntitlement(task, "com.apple.rootless.storage.WebKitGPUSandbox");
++	if (OSIncrementAtomic(&said) < 8) {
++		IOLog("icewk: %s: the refused open of %s %s (WebKitGPUSandbox entitlement %d; icewk_vt=1)\n", name, service->getName(),
++		    gpu ? "GRANTED" : "stays refused", gpu);
++	}
++	return gpu;
++}
++
++/*
++ * iceland icewifi_menu (iokit/Kernel/HakiosIcelandWifiMenu.cpp): sheng's per-service NativeSandboxGrantProcess (UniXNU-sheng
++ * native_sandbox_grant, BSD-2-Clause-Patent; written here as a function of ours): a service carrying it (only en0's interface
++ * with icewifi_menu: "airportd,sharingd,wifivelocityd") has the sandbox's refusal of its open granted for a process whose
++ * name is in the comma list (the kernel's 16 characters). airportd's profile allows IO80211Family's user client class
++ * only. The first 8 grants are logged.
++ */
++extern "C" IOUserClient * HakiosIcelandWifiMenuClient(IOService * service, task_t task);
++static bool
++IcelandSandboxGrant(IOService * service)
++{
++	static volatile SInt32 said;
++	OSObject * o;
++	OSString * list;
++	char name[17];
++	bool ok = false;
++
++	if (service == NULL || (o = service->copyProperty("NativeSandboxGrantProcess")) == NULL) {
++		return false;
++	}
++	list = OSDynamicCast(OSString, o);
++	bzero(name, sizeof(name));
++	proc_selfname(name, sizeof(name));
++	for (const char * at = list ? list->getCStringNoCopy() : ""; *at && !ok;) {
++		size_t length = 0;
++		while (at[length] && at[length] != ',') {
++			length++;
++		}
++		ok = length > 0 && length == strlen(name) && strncmp(at, name, length) == 0;
++		at += length;
++		if (*at == ',') {
++			at++;
++		}
++	}
++	OSSafeReleaseNULL(o);
++	if (ok && OSIncrementAtomic(&said) < 8) {
++		IOLog("icewifi_menu: %s: the sandbox's refusal of %s granted (NativeSandboxGrantProcess)\n", name,
++		    service->getMetaClass()->getClassName());
++	}
++	return ok;
++}
++#endif
++
+ /* Routine io_registry_entry_set_properties */
+ kern_return_t
+ is_io_registry_entry_set_properties
+@@ -4139,6 +4228,9 @@ is_io_registry_entry_set_properties
+ 	IOReturn            res;
+ 	vm_offset_t         data;
+ 	vm_map_offset_t     map_data;
++#if CONFIG_MACF
++	int                 macerr;
++#endif
+ 
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
+@@ -4160,8 +4252,12 @@ is_io_registry_entry_set_properties
+ 			res = kIOReturnBadArgument;
+ 		}
+ #if CONFIG_MACF
+-		else if (0 != mac_iokit_check_set_properties(kauth_cred_get(),
+-		    registry_entry, obj)) {
++		else if (0 != (macerr = mac_iokit_check_set_properties(kauth_cred_get(),
++		    registry_entry, obj))
++#if defined(XNU_TARGET_OS_OSX)
++		    && !HakiosIcelandBacklightGrant(entry, macerr)      /* install65: icebl_native=1, our backlight only */
++#endif
++		    ) {
+ 			res = kIOReturnNotPermitted;
+ 		}
+ #endif
+@@ -4425,7 +4521,12 @@ is_io_service_open_extended(
+ 	}
+ 
+ #if CONFIG_MACF
+-	if (mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
++	if (mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0
++#if defined(XNU_TARGET_OS_OSX)
++	    && !IcelandWebKitVtGrant(service, owningTask)       /* kit2 g-gpu D5: icewk_vt=1 only */
++	    && !IcelandSandboxGrant(service)                    /* icewifi_menu: NativeSandboxGrantProcess */
++#endif
++	    ) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -4462,6 +4563,12 @@ is_io_service_open_extended(
+ 				break;
+ 			}
+ 		}
++#endif
++#if defined(XNU_TARGET_OS_OSX)
++		/* icewifi_menu: the wireless framework's connection (type 0) to en0's interface is ours */
++		if (connect_type == 0 && (client = HakiosIcelandWifiMenuClient(service, owningTask)) != NULL) {
++			res = kIOReturnSuccess;
++		} else
+ #endif
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
+@@ -4584,7 +4691,12 @@ is_io_service_open_extended(
+ 				res = kIOReturnNotPrivileged;
+ 			}
+ #if CONFIG_MACF
+-			else if (0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
++			else if (0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)
++#if defined(XNU_TARGET_OS_OSX)
++			    && !IcelandWebKitVtGrant(service, owningTask)       /* kit2 g-gpu D5: icewk_vt=1 only */
++			    && !IcelandSandboxGrant(service)                    /* icewifi_menu */
++#endif
++			    ) {
+ 				IOLog("IOUC %s failed MACF in process %s\n",
+ 				    client->getMetaClass()->getClassName(), creatorNameCStr);
+ 				res = kIOReturnNotPermitted;
+@@ -4602,6 +4714,10 @@ is_io_service_open_extended(
+ 						res = kIOReturnSuccess;
+ 					} else if (kIOReturnSuccess == res) {
+ 						client->filterForTask(owningTask, filterPolicy);
++#if defined(XNU_TARGET_OS_OSX)
++					} else if (IcelandWebKitVtGrant(service, owningTask) || IcelandSandboxGrant(service)) {
++						res = kIOReturnSuccess;         /* kit2 g-gpu D5: icewk_vt=1 only; icewifi_menu; no filter */
++#endif
+ 					} else {
+ 						IOLog("IOUC %s failed sandbox in process %s\n",
+ 						    client->getMetaClass()->getClassName(), creatorNameCStr);
+@@ -6598,11 +6714,72 @@ is_io_device_tree_entry_exists_with_name(
+ 		*exists = FALSE;
+ 	}
+ 	OSSafeReleaseNULL(iter);
++	/*
++	 * iceland (34ux4), boot-arg icedt_log=1: each question (launchd's _LimitLoadToDeviceTree / _LimitLoadFromDeviceTree:
++	 * a node name, or NODE:PROPERTY) with the answer and who asked, first 64. Line "icedt: dt query ...".
++	 */
++	{
++		static uint32_t icedtLog = 2;
++		static uint32_t icedtSaid;
++
++		if (icedtLog == 2) {
++			uint32_t v = 0;
++
++			icedtLog = PE_parse_boot_argn("icedt_log", &v, sizeof(v)) && v != 0;
++		}
++		if (icedtLog && icedtSaid < 64) {
++			char who[32] = "?";
++
++			icedtSaid++;
++			proc_selfname(who, sizeof(who));
++			IOLog("icedt: dt query '%s' -> %s, asked by %s[%d]\n", name, *exists ? "EXISTS" : "absent", who, proc_selfpid());
++		}
++	}
+ 
+ 	return kIOReturnSuccess;
+ }
+ } /* extern "C" */
+ 
++/*
++ * iceland disp2 (diagnostic): boot-arg uc-trace=<class name> logs the external methods of the user clients of that class,
++ * e.g. uc-trace=IOMobileFramebufferUserClient: per selector the first 4 calls that succeed and the first 12 that fail, with
++ * the calling process, the first two scalar inputs and the result. Without the boot-arg: one static read and a branch.
++ * The counters are plain bytes; a lost update only prints a line more or less.
++ */
++static void
++iceUCTrace(IOUserClient * client, uint32_t selector, const IOExternalMethodArguments * args, IOReturn ret)
++{
++	static int     state;           /* 0 not read yet, 1 off, 2 on */
++	static char    wanted[64];
++	static uint8_t passed[256], failed[256];
++
++	if (state == 0) {
++		state = (PE_parse_boot_arg_str("uc-trace", wanted, sizeof(wanted)) && wanted[0]) ? 2 : 1;
++	}
++	if (state != 2 || strcmp(client->getMetaClass()->getClassName(), wanted) != 0) {
++		return;
++	}
++	const uint32_t slot = selector < 256 ? selector : 255;
++	if (ret != kIOReturnSuccess) {
++		if (failed[slot] >= 12) {
++			return;
++		}
++		failed[slot]++;
++	} else {
++		if (passed[slot] >= 4) {
++			return;
++		}
++		passed[slot]++;
++	}
++	char who[32] = {};
++	proc_selfname(who, sizeof(who));
++	const uint32_t n = args->scalarInputCount;
++	IOLog("uc-trace: %s[%d] selector %u (%u scalars: %#llx %#llx; %u B in) -> %#x\n", who, proc_selfpid(), selector, n,
++	    (n > 0 && args->scalarInput) ? (unsigned long long)args->scalarInput[0] : 0ULL,
++	    (n > 1 && args->scalarInput) ? (unsigned long long)args->scalarInput[1] : 0ULL,
++	    (unsigned)args->structureInputSize, ret);
++}
++
+ IOReturn
+ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments * args)
+ {
+@@ -6616,6 +6793,7 @@ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments *
+ 	}
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 
++	iceUCTrace(this, selector, args, ret);
+ 	return ret;
+ }
+ 
+diff --git a/iokit/Kernel/IOUserServer.cpp b/iokit/Kernel/IOUserServer.cpp
+index 14d77fb67725b5e2c177a6a3eb7a41239248748d..a7a37de2952a8c9902c862279092f5c6b5c3a274 100644
+--- a/iokit/Kernel/IOUserServer.cpp
++++ b/iokit/Kernel/IOUserServer.cpp
+@@ -5639,6 +5639,22 @@ IOService::ReleasePMAssertion_Impl(uint64_t assertionID)
+ 	return reserved->uvars->userServer->serviceReleasePMAssertion(this, assertionID);
+ }
+ 
++/*
++ * A DriverKit call of a kernel platform function (macOS 27). A kernel service
++ * answers it through a user platform function handler it registers; this
++ * kernel registers none, so the call is unsupported, as for a service without
++ * a handler. Calls are not forwarded to other DriverKit processes.
++ */
++kern_return_t
++IOService::CallPlatformFunction_Impl(OSString * functionName, bool waitForFunction __unused,
++    OSDictionary * inParam __unused, OSDictionary ** outParam __unused)
++{
++	if (functionName == NULL) {
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnUnsupported;
++}
++
+ void
+ IOUserServer::serverAck(void)
+ {
+diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
+index 1d93f463c39d7bb688d7311ef411ed5ef916a147..3bddf8017136287039e006324378cb2c1fd4e0d1 100644
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -36,6 +36,67 @@
+ #include <IOKit/IOKitDebug.h>
+ #include <libkern/OSDebug.h>
+ #include <kern/thread.h>
++#include <ptrauth.h>
++
++/*
++ * gains1 (U1, 21 Nov): eventSourcePerformsWork() below tells active event sources (they override checkForWork()) from
++ * passive ones by comparing OSMemberFunctionCast(&IOEventSource::checkForWork) of the source and of the work loop's
++ * IOCommandGate. Without __builtin_load_member_function_pointer (our clang 22, deviation D8) OSMemberFunctionCast
++ * falls back to _ptmf2ptf, which on arm64e only re-signs the member pointer's virtual-call THUNK
++ * (OSMetaClass.cpp:225-237): both casts give the same thunk (in the gains1 weak kernel both _ptmf2ptf calls get the
++ * thunk at eventSourcePerformsWork+0xf0), the compare is always equal, and every source without kActive / kPassive
++ * lands on the passive chain, whose checkForWork() runWorkLoop never calls: IOServicePM's request / work / completion
++ * queues, IOInterruptEventSource, IOCommandQueue, Apple kexts' completers (UKE-PIANO-SWEEP-2026-11-21 U1; uke saw the PM
++ * queue 40 in / 0 out). The fix, iceiowl_active=1 (built in for the gains kit; iceiowl_active=0 on a line restores
++ * the compare as it was): when the two casts are equal, the source's OWN vtable slot for checkForWork() decides -- the
++ * slot index found once in the command gate's vtable (the entry that is IOEventSource::checkForWork itself), each
++ * source's entry at that index compared with it (PAC bits stripped). If the slot cannot be found, a source counts as
++ * active unless it is an IOCommandGate. iceiowl_log=1 (built in too) says the first 200 decisions: the class, active
++ * or passive, and why.
++ */
++extern "C" void iceland_ioes_checkForWork(void) __asm__("__ZN13IOEventSource12checkForWorkEv");
++
++static int iceiowl_fix = -1, iceiowl_slot = -1;
++static uint32_t iceiowl_said;
++
++static bool
++iceiowl_fix_on(void)
++{
++	if (iceiowl_fix < 0) {
++		uint32_t v = 0;
++
++		(void)PE_parse_boot_argn("iceiowl_active", &v, sizeof(v));
++		iceiowl_fix = v != 0;
++	}
++	return iceiowl_fix != 0;
++}
++
++/* 1: the source overrides checkForWork(); 0: it inherits IOEventSource's; -1: the slot is unknown */
++static int
++iceiowl_slot_says(const IOEventSource *source, const IOEventSource *gate)
++{
++	const uintptr_t target = (uintptr_t)ptrauth_strip((void *)&iceland_ioes_checkForWork, ptrauth_key_function_pointer);
++	const uintptr_t *vt;
++
++	if (iceiowl_slot == -1) {
++		iceiowl_slot = -2;
++		vt = (const uintptr_t *)ptrauth_strip(*(void * const *)gate, ptrauth_key_cxx_vtable_pointer);
++		for (int i = 0; i < 96; i++) {
++			if ((uintptr_t)ptrauth_strip((void *)vt[i], ptrauth_key_function_pointer) == target) {
++				iceiowl_slot = i;
++				break;
++			}
++		}
++		IOLog("iceiowl: IOEventSource::checkForWork %#lx is the command gate's vtable slot %d%s\n",
++		    (unsigned long)VM_KERNEL_UNSLIDE(target), iceiowl_slot,
++		    iceiowl_slot < 0 ? " (NOT FOUND: sources count as active unless they are command gates)" : "");
++	}
++	if (iceiowl_slot < 0) {
++		return -1;
++	}
++	vt = (const uintptr_t *)ptrauth_strip(*(void * const *)source, ptrauth_key_cxx_vtable_pointer);
++	return (uintptr_t)ptrauth_strip((void *)vt[iceiowl_slot], ptrauth_key_function_pointer) != target;
++}
+ 
+ #define super OSObject
+ 
+@@ -593,7 +654,25 @@ IOWorkLoop::_maintRequest(void *inC, void *inD, void *, void *)
+ 			inEvent->setNext(NULL);
+ 
+ 			/* Check if this is a passive or active event source being added */
+-			if (eventSourcePerformsWork(inEvent)) {
++			const bool performs = eventSourcePerformsWork(inEvent);
++
++			if (iceiowl_said < 200) {
++				uint32_t on = 0;
++
++				(void)PE_parse_boot_argn("iceiowl_log", &on, sizeof(on));
++				if (on != 0) {
++					/* gains1 (U1): the first 200 decisions */
++					const int says = controlG != NULL ? iceiowl_slot_says(inEvent, controlG) : -1;
++
++					iceiowl_said++;
++					IOLog("iceiowl: %u: %s %s (%s; its vtable slot says %s; fix %s)\n", iceiowl_said,
++					    inEvent->getMetaClass()->getClassName(), performs ? "ACTIVE" : "passive",
++					    (IOEventSource::kPassive & inEvent->flags) ? "kPassive" : (IOEventSource::kActive & inEvent->flags) ?
++					    "kActive" : controlG == NULL ? "no command gate yet" : "by checkForWork",
++					    says > 0 ? "overrides" : says == 0 ? "inherits" : "unknown", iceiowl_fix_on() ? "on" : "off");
++				}
++			}
++			if (performs) {
+ 				if (!eventChain) {
+ 					eventChain = inEvent;
+ 				} else {
+@@ -715,6 +794,12 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 
+ 		if (ptr1 == ptr2) {
+ 			result = false;
++			if (iceiowl_fix_on()) {
++				/* gains1 (U1): equal thunks say nothing on this toolchain; the source's own vtable slot decides */
++				const int says = iceiowl_slot_says(inEventSource, controlG);
++
++				result = says > 0 || (says < 0 && OSDynamicCast(IOCommandGate, inEventSource) == NULL);
++			}
+ 		}
+ 	}
+ 
+diff --git a/iokit/Kernel/MiniDrivers.h b/iokit/Kernel/MiniDrivers.h
+index 1a35381fc1752035520b5688dd82b1c60ba7a970..05bf05c9d282e468d08d4bdd4d69f3f364638a60 100644
+--- a/iokit/Kernel/MiniDrivers.h
++++ b/iokit/Kernel/MiniDrivers.h
+@@ -7,6 +7,7 @@
+  *   MiniIOMobileFramebuffer.cpp    IOMobileFramebuffer: the display (the boot framebuffer)
+  *   MiniAppleKeyStore.cpp          AppleKeyStore: the keybag of a device without a passcode
+  *   MiniIONetworkStack.cpp         IONetworkStack: what configd's interface namer waits for
++ *   HakiosIcelandAMFI.cpp          AppleMobileFileIntegrity: the trust-cache query answered (iceamfi=1)
+  */
+ #ifndef _IOKIT_MINIDRIVERS_H
+ #define _IOKIT_MINIDRIVERS_H
+@@ -17,5 +18,7 @@ void MiniIOSurfaceStart(IOService * provider);
+ void MiniIOMobileFramebufferStart(IOService * provider);
+ void MiniAppleKeyStoreStart(void);
+ void MiniIONetworkStackStart(void);
++void HakiosIcelandAMFIStart(void);          /* HakiosIcelandAMFI.cpp, boot-arg iceamfi=1 (kit 29hot1) */
++void HakiosIcelandBacklightUIStart(IOService * provider);    /* HakiosIcelandBacklightUI.cpp, boot-arg icebl_ui=1 */
+ 
+ #endif /* _IOKIT_MINIDRIVERS_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 49b97956c79a688e47502bc091bda36bc88a73c7..7d0367add31244ce86b35bdfd59ae8c563a3c149 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -54,5 +54,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 1000:32;"
+     "   }"
++    "   ,{"
++    "     'IOClass'         = GenericARMCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'cpu';"
++    "     'IOProbeScore'    = 2000:32;"
++    "   }"
+ #endif
+     ")";
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..2d434194a234334ee2f79bec48ac72b6ac9caeac 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -113,10 +113,39 @@ thread_call_t corefile_open_call = NULL;
+ SECURITY_READ_ONLY_LATE(const char*) kdp_corefile_path = kIOCoreDumpPath;
+ #endif
+ 
++#if XNU_TARGET_OS_OSX
++/* iceland S7 item 8: UniXNU SoftwareAES's IOAESAccelerator, which AppleImage4 waits for (iokit/Native/SoftwareAES) */
++extern "C" void native_software_aes_probe(void);
++/* iceland S7 item 9: piano's null en0, the built-in interface TimeSync takes its clock id from (iokit/Native/NullEthernet) */
++extern "C" void native_null_ethernet_probe(void);
++/* iceland disp-1: piano's NativeSoftGpu, the Metal accelerator without a GPU (iokit/Native/SoftGpu, soft-gpu=1) */
++extern "C" void native_soft_gpu_probe(void);
++/* iceland disp-1: UniXNU GopFramebuffer's display on the boot framebuffer (iokit/Native/GopFramebuffer, offline-legacy-gop=1) */
++extern "C" void native_gop_display_probe(void);
++/* iceland input step 1-2: a keyboard for macOS typed from the PC, and the side keys (iokit/Native/IcelandHid, icehid=1) */
++extern "C" void native_iceland_hid_probe(void);
++/* iceland audio stage 1: the speakers as an IOAudio2Device on a null transport (iokit/Native/IcelandAudio, icesnddev=1) */
++extern "C" void native_iceland_audio_probe(void);
++#endif
++
+ kern_return_t
+ IOKitBSDInit( void )
+ {
+ 	IOService::publishResource("IOBSD");
++#if XNU_TARGET_OS_OSX
++	/* where UniXNU's own NativeAES personality matches: IOResources, IOResourceMatch IOBSD (native-aes-personality) */
++	native_software_aes_probe();
++	/* where piano's PianoNullEthernet personality matches: IOResources, IOResourceMatch IOBSD */
++	native_null_ethernet_probe();
++	/* where piano's NativeSoftGpu personality matches: IOResources (its own match category) */
++	native_soft_gpu_probe();
++	/* the IOSurface root matches on IOBSD; the display's start needs it (UniXNU-sheng LegacyDisplayProbe.cpp's late probe) */
++	native_gop_display_probe();
++	/* IOHIDFamily has no personality on this board: the keyboard's worker loads it once launchd runs */
++	native_iceland_hid_probe();
++	/* IOAudio2Family is in the collection for IOAVFamily: the device's worker links under it once launchd runs */
++	native_iceland_audio_probe();
++#endif
+ 
+ #if IOPOLLED_COREFILE
+ 	corefile_open_call = thread_call_allocate_with_options(IOOpenPolledCoreFile, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+@@ -572,6 +601,69 @@ IOGetBootManifestHash(char *hash_data, size_t *hash_data_size)
+ 	return result;
+ }
+ 
++#if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
++#if !DEVELOPMENT && !DEBUG
++#error Owner image-set metadata is an offline development instrument
++#endif
++#include <libkern/crypto/sha2.h>
++extern "C" int native_verified_block_manifest_sha384(dev_t, const char *, uint8_t[48]);
++extern "C" int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
++extern "C" {
++volatile int native_owner_boot_manifest_status = -1;
++uint8_t native_owner_boot_manifest_hash[48];
++}
++
++extern "C" int
++native_owner_publish_boot_manifest(dev_t rootDevice, const char *rootUUID,
++    dev_t cacheDevice, const char *cacheUUID)
++{
++	static const char domain[] = "VerifiedRoot.OwnerBootSet.v1";
++	uint8_t rootDigest[48], cacheDigest[48], digest[48];
++	uint8_t rootRole = 1, cacheRole = 2;
++	if (rootDevice == cacheDevice ||
++	    !native_verified_block_manifest_sha384(rootDevice, rootUUID, rootDigest) ||
++	    !native_verified_block_manifest_sha384(cacheDevice, cacheUUID, cacheDigest)) {
++		native_owner_boot_manifest_status = 1;
++		return 0;
++	}
++	SHA384_CTX context;
++	SHA384_Init(&context);
++	SHA384_Update(&context, domain, sizeof(domain));
++	SHA384_Update(&context, &rootRole, sizeof(rootRole));
++	SHA384_Update(&context, rootDigest, sizeof(rootDigest));
++	SHA384_Update(&context, &cacheRole, sizeof(cacheRole));
++	SHA384_Update(&context, cacheDigest, sizeof(cacheDigest));
++	SHA384_Final(digest, &context);
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (!chosen) { native_owner_boot_manifest_status = 2; return 0; }
++	// Never replace an existing firmware/Apple identity with an owner identity.
++	if (chosen->getProperty("boot-manifest-hash") || chosen->getProperty("owner-boot-manifest-domain")) {
++		chosen->release();
++		native_owner_boot_manifest_status = 3;
++		return 0;
++	}
++	OSData *value = OSData::withBytes(digest, sizeof(digest));
++	OSData *tag = OSData::withBytes(domain, sizeof(domain));
++	bool tagged = tag && chosen->setProperty("owner-boot-manifest-domain", tag);
++	bool published = tagged && value && chosen->setProperty("boot-manifest-hash", value);
++	uint8_t actual[48];
++	size_t actualSize = sizeof(actual);
++	bool result = published && IOGetBootManifestHash(reinterpret_cast<char *>(actual), &actualSize) &&
++	    actualSize == sizeof(digest) && !memcmp(actual, digest, sizeof(digest));
++	if (!result) {
++		if (published) chosen->removeProperty("boot-manifest-hash");
++		if (tagged) chosen->removeProperty("owner-boot-manifest-domain");
++	} else {
++		memcpy(native_owner_boot_manifest_hash, actual, sizeof(actual));
++	}
++	OSSafeReleaseNULL(tag);
++	OSSafeReleaseNULL(value);
++	chosen->release();
++	native_owner_boot_manifest_status = result ? 0 : 4;
++	return result;
++}
++#endif
++
+ /*
+  * Set NVRAM to boot into the right flavor of Recovery,
+  * optionally passing a UUID of a volume that failed to boot.
+@@ -719,6 +811,39 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		OSSafeReleaseNULL(service);
+ 	} else {
+ 		IOLog("!BSD\n");
++		/*
++		 * hakios: which services keep the IOBSD resource from matching: every busy service in the
++		 * service plane with its clients, at most 80 lines so a stuck boot still shows the tail.
++		 */
++		OSPtr<IORegistryIterator> busyIter = IORegistryIterator::iterateOver(gIOServicePlane,
++		    kIORegistryIterateRecursively);
++		unsigned int lines = 0;
++		IORegistryEntry * entry;
++		while (busyIter && lines < 80 && (entry = busyIter->getNextObject())) {
++			IOService * svc = OSDynamicCast(IOService, entry);
++			if (!svc || svc->getBusyState() == 0) {
++				continue;
++			}
++			IOService * prov = svc->getProvider();
++			IOLog("busy: %s (%s) busy %u state 0x%x provider %s\n",
++			    svc->getName(), svc->getMetaClass()->getClassName(),
++			    (unsigned int)svc->getBusyState(), (unsigned int)svc->getState(),
++			    prov ? prov->getName() : "-");
++			lines++;
++			OSPtr<OSIterator> clients = svc->getClientIterator();
++			OSObject * obj;
++			while (clients && lines < 80 && (obj = clients->getNextObject())) {
++				IOService * cl = OSDynamicCast(IOService, obj);
++				if (!cl) {
++					continue;
++				}
++				IOLog("  client: %s (%s) state 0x%x busy %u%s\n",
++				    cl->getName(), cl->getMetaClass()->getClassName(),
++				    (unsigned int)cl->getState(), (unsigned int)cl->getBusyState(),
++				    cl->isInactive() ? " inactive" : "");
++				lines++;
++			}
++		}
+ 	}
+ 	matching->release();
+ 	matching = NULL;

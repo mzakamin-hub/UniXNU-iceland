@@ -1,0 +1,18 @@
+# Applied in this order to xnu-12377.121.6 + hakios-arm64e-dada 85896d8 kernel patch, after drivers/xnu/ is copied in.
+0001-build-config.patch
+0002-wifi-network.patch
+0003-gpu.patch
+0004-display-console.patch
+0005-audio.patch
+0006-camera.patch
+0007-input-touch.patch
+0008-bluetooth-battery.patch
+0009-storage-filesystems.patch
+0010-codesign-security-keystore.patch
+0011-bsd-process-exec-sysctl.patch
+0012-iokit-core-power.patch
+0013-libkern.patch
+0014-cpu-platform-arm64.patch
+0015-vm-pmap.patch
+0016-scheduler-ipc-debug.patch
+0017-pexpert-boot-arguments.patch

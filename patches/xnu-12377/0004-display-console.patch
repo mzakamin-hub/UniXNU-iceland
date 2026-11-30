@@ -1,0 +1,4034 @@
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 78a3b141472984d990cec1d76ddd3baa344576dd..36b15fdccc02aa4551ca304fa99103de42cdad44 100644
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -10,6 +10,17 @@
+  * user-space side of iOS 16.5. Everything not implemented is logged once.
+  */
+ 
++/*
++ * The iOS window server's view of this class is the stand-in's; the macOS kernel takes the same class
++ * from Apple's kext in the prelinked collection (com.apple.iokit.IOSurface,
++ * com.apple.iokit.IOMobileGraphicsFamily, com.apple.driver.AppleMobileFileIntegrity,
++ * com.apple.iokit.IONetworkingFamily, com.apple.driver.AppleARMPlatform), and a second registration of
++ * the class name would make that kext fail to load. So the body is built for the iOS target only; the
++ * file stays in the build (nothing but these two lines), because the hardware code that calls into it is
++ * the same in both and is gated where it calls (see RedwoodGPU.cpp, redwood_adreno.c,
++ * osfmk/arm64/loader_return.c).
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOKitKeys.h>
+@@ -48,11 +59,612 @@ uint8_t * hakios_dada_scanout_buffer(uint32_t bytes);
+ bool hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h);
+ void hakios_dada_scanout_panel(void);
+ void hakios_dada_scanout_end(uint8_t * fb, uint32_t row_bytes);
++int hakios_iceland_backlight_power(int on);     /* the Pad's backlight (bsd/dev/hakios_iceland_backlight.c, icebl>=2) */
++int hakios_iceland_dsi_panel(int on);           /* 25hot1: the panel off / on by DCS (bsd/dev/hakios_iceland_dsi.c) */
+ uint64_t kvtophys(vm_offset_t va);
+ }
++static TUNABLE(uint32_t, gPanelPower, "fb_panelpower", 0);     /* 25hot1 */
+ /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
+ #define IOLog(...) redwood_tl(__VA_ARGS__)
+ 
++/*
++ * iceland, boot-arg icescan=N: the display controller scans out the GPU's frames itself (kits 25a-25c), after
++ * ShueiTsuki/data-a-live wsl/pandora_dpu.c (same SoC SM8850, DPU 13.0; patches 0215/0217/0218; credited, written here) and
++ * mainline Linux dpu1 (catalog dpu_13_0_kaanapali.h, dpu_hw_sspp_v13.c, dpu_hw_ctl.c). What ABL left (run 18i, icedpu=1):
++ * CTL0 -> INTF1+INTF2 (dual DSI, video mode, 120 Hz), fetch/pipes VIG0..VIG3 (0x000f0000), each REC0 848x2400 from
++ * x 0/848/1696/2544 of one address, the boot framebuffer 0xfc800000, stride 0x3500 (13568); the display stream SID
++ * 0x800 (mask 2) -> SMR 5 -> S2CR translate -> apps-SMMU bank 4 (CBAR 0x1f000: stage 1, stage 2 bypass; CBA2R VA64;
++ * SCTLR 0xe0: translation OFF, so the pipes read physical addresses).
++ *   icescan=1 (25a): bank 4 gets 4K stage-1 tables (T0SZ 32) that map the boot framebuffer at its own address and its
++ *     translation is turned on; 200 ms later: no fault, the frame counter running, the pipes still reading 0xfc800000.
++ *     Writes (bank 4's page only; never CBAR / CBA2R / SMR / S2CR): TCR2, TTBR0 (lo, hi with ASID 9), TCR, MAIR0,
++ *     MAIR1, TLBIASID + TLBSYNC, FSR (clear), SCTLR (found | M | ASIDPNE). Any fault: back to the found values.
++ *   icescan=2 (25b, needs 25a's PASS in the same run): at the first full-screen swap after 30 s the swapped surface's
++ *     pages are mapped at IOVA 0x80000000 and the four pipes' SRC0_ADDR (REC0 + 0x4c) point there, CTL0 FLUSH (+0x18)
++ *     = VIG0 | VIG1 | VIG2 | VIG3 (bits 0, 1, 2, 18) | CTL (bit 17); checked: the flush taken and every pipe's current
++ *     address the IOVA, no fault; 2 s later the pipes back on 0xfc800000 (flush, checked), the surface unmapped.
++ *   icescan=3 (25c, needs 25b's PASS in the same run): every full-screen swap is shown so -- up to 4 surfaces mapped
++ *     (32 MB slots from 0x80000000), SRC0_ADDR x4 + flush per frame, the flush waited for (the surface before is no
++ *     longer read when the swap returns) -- and the processor's copy into the panel memory is skipped; any fault or a
++ *     flush not taken in 50 ms: the panel memory again and the copy for the rest of the run.
++ * At the run's end (MiniIOMobileFramebufferEnd): the pipes on the panel memory, translation off, bank 4's registers as
++ * found. Lines "icescan: ".
++ */
++#include <vm/vm_kern_xnu.h>
++#ifndef VM_WIMG_IO
++#define VM_WIMG_IO              0x7     /* osfmk/arm/memory_types.h: coherent | not cacheable | guarded */
++#endif
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++static TUNABLE(uint32_t, gIceScan, "icescan", 0);
++
++#define SCN_MDSS_PA     0x09800000u
++#define SCN_MDSS_LEN    0x001c8800u
++#define SCN_MDP         0x1000u
++#define SCN_CTL0        (SCN_MDP + 0x1f000u)
++#define SCN_CTL_FLUSH   0x18u
++#define SCN_CTL_FETCH   0xfcu
++#define SCN_INTF1_FRAME (SCN_MDP + 0x18d000u + 0x1000u + 0xacu)
++#define SCN_REC0        0x1000u
++#define SCN_SRC0_ADDR   0x4cu
++#define SCN_SRC_YSTRIDE 0x5cu
++#define SCN_CURRENT0    0x64u
++#define SCN_FLUSH_BITS  ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 18) | (1u << 17))
++#define SCN_SMMU_PA     0x15000000u
++#define SCN_SMMU_LEN    0x100000u
++#define SCN_SID         0x800u
++#define SCN_ASID        9u
++#define SCN_FSR_FAULT   (0x1feu | (1u << 30) | (1u << 31))
++#define SCN_TABLES      128u
++#define SCN_SLOT_BASE   0x80000000ull
++#define SCN_SLOT_BYTES  0x2000000ull
++#define SCN_SLOTS       4u
++
++static const uint32_t scn_pipe[4] = { SCN_MDP + 0x2b000u + SCN_REC0, SCN_MDP + 0x34000u + SCN_REC0,
++	                              SCN_MDP + 0x3d000u + SCN_REC0, SCN_MDP + 0x46000u + SCN_REC0 };
++static struct {
++	vm_offset_t dpu, smmu, cb;
++	uint32_t bank, panel;           /* bank 4 (as found); the boot framebuffer's address the pipes read */
++	uint32_t found[8];              /* SCTLR, TCR2, TTBR0 lo, TTBR0 hi, TCR, MAIR0, MAIR1, FSR */
++	vm_offset_t pool;               /* SCN_TABLES 4K tables */
++	uint32_t used;
++	uint64_t *l1, *l2[4];
++	uint64_t *l3[4][512];
++	bool a_ok, b_done, b_ok, b_shown, c_failed;
++	uint64_t b_at;
++	MiniIOSurface *slot[SCN_SLOTS];
++	uint32_t slot_pages[SCN_SLOTS], current;        /* (current: the slot the pipes read + 1, 0: the panel) */
++	uint32_t shows, faults, said;
++	uint64_t start;
++	/*
++	 * 20f/20g: CoreAnimation draws a frame ahead into the surface the pipes still read -- the owner's "lot of glitches" of
++	 * 20e4, two surfaces in turn. Counted (20g): swaps of the surface that was on the display when the SwapEnd before
++	 * returned, i.e. drawn while the display read it. (20f counted changes of the surface's `drawn`, but Turnip names every
++	 * buffer in every submission: 3531 of 3532, meaningless.) Two cures: icesync=1 (20f): SwapEnd returns only once its
++	 * frame is on the display -- it held the frame rate to ~25 a second (35-50 ms a frame); iceinuse=1 (20g): the display's
++	 * use in the surfaces' use count (MiniIOSurfaceDisplayUse) from SwapEnd until replaced, so CoreAnimation takes another.
++	 */
++	uint32_t cur_sid, torn, synced, sync_late, inuse_marks;
++	uint64_t sync_abs;
++} scn;
++static TUNABLE(uint32_t, gIceSync, "icesync", 0);
++static TUNABLE(uint32_t, gIceInUse, "iceinuse", 0);
++
++/*
++ * 20l, icegate=N (ms): the GPU, not the render server's thread, waits for the flip. 20k: CoreAnimation asks for no
++ * notification of ours (no Notifications call at all; SwapWait is not called either), so it has no completion to throttle
++ * on, and holding SwapEnd (icesync) also held its CPU work: ~25 frames a second. Instead: once the swap being shown has its
++ * GPU work in (show()'s wait for a newer submission is over), the render server's next submissions -- its next frame, into
++ * the surface the display still reads -- wait in RedwoodGPU's submit until the flip is taken (at most N ms), and run then.
++ * Its CPU side goes on. Lines in the icescan report: "icegate".
++ */
++static TUNABLE(uint32_t, gIceGate, "icegate", 0);
++/* 20q: when the last SwapEnd came (the CPU governor's ui floor, bsd/dev/hakios_iceland_cpu.c) */
++extern "C" {
++volatile uint64_t hakios_ui_swap_at;
++}
++static IOLock *gGateLock;
++static volatile bool gGateArmed;
++static volatile int gGatePid = -1;
++static uint32_t gGateHeld, gGateLate, gGateArms;
++static uint64_t gGateAbs;
++
++void
++MiniIOMobileFramebufferGate(void)
++{
++	uint64_t began, deadline;
++	bool held = false;
++
++	if (gIceGate == 0 || gGateLock == NULL || !gGateArmed || proc_selfpid() != gGatePid) {
++		return;
++	}
++	began = mach_absolute_time();
++	clock_interval_to_deadline(gIceGate, kMillisecondScale, &deadline);
++	IOLockLock(gGateLock);
++	while (gGateArmed) {
++		held = true;
++		if (IOLockSleepDeadline(gGateLock, (void *)&gGateArmed, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && gGateArmed) {
++			gGateLate++;
++			break;
++		}
++	}
++	if (held) {
++		gGateHeld++;
++		gGateAbs += mach_absolute_time() - began;
++	}
++	IOLockUnlock(gGateLock);
++}
++
++static void
++gate_set(bool armed)
++{
++	if (gGateLock == NULL) {
++		return;
++	}
++	IOLockLock(gGateLock);
++	gGateArmed = armed;
++	gGateArms += armed;
++	if (!armed) {
++		IOLockWakeup(gGateLock, (void *)&gGateArmed, false);
++	}
++	IOLockUnlock(gGateLock);
++}
++
++static inline uint32_t scn_rd(vm_offset_t base, uint32_t off) { return *(volatile uint32_t *)(base + off); }
++
++static void
++scn_wr(vm_offset_t base, uint32_t off, uint32_t v, const char *name, bool say)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (say) {
++		IOLog("icescan: w %s = %#x\n", name, v);
++	}
++}
++
++static void
++scn_clean(vm_offset_t va, vm_size_t size)
++{
++	for (vm_offset_t l = va & ~63ul; l < va + size; l += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r" (l));
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint64_t *
++scn_table(uint64_t *pa)
++{
++	if (scn.used >= SCN_TABLES) {
++		return NULL;
++	}
++	vm_offset_t va = scn.pool + 0x1000ul * scn.used++;
++	*pa = kvtophys(va);
++	return (uint64_t *)va;
++}
++
++static void
++scn_tlb(void)
++{
++	scn_wr(scn.cb, 0x610, SCN_ASID, "CB_TLBIASID", false);
++	scn_wr(scn.cb, 0x7f0, 0, "CB_TLBSYNC", false);
++	for (int i = 0; i < 1000 && (scn_rd(scn.cb, 0x7f4) & 1); i++) {
++		IODelay(10);
++	}
++}
++
++/* NPAGES 4K pages at IOVA: page i is PA (contiguous) or the kernel VA's page (KVA != 0); read-only, normal NC */
++static bool
++scn_map(uint64_t iova, uint64_t pa, vm_offset_t kva, uint32_t npages)
++{
++	for (uint32_t i = 0; i < npages; i++) {
++		uint64_t va = iova + 0x1000ull * i, page = kva ? kvtophys(kva + 0x1000ul * i) : pa + 0x1000ull * i, tpa;
++		unsigned i1 = (unsigned)(va >> 30) & 3, i2 = (unsigned)(va >> 21) & 511, i3 = (unsigned)(va >> 12) & 511;
++
++		if (scn.l2[i1] == NULL) {
++			if ((scn.l2[i1] = scn_table(&tpa)) == NULL) {
++				return false;
++			}
++			scn.l1[i1] = tpa | 3;
++		}
++		if (scn.l3[i1][i2] == NULL) {
++			if ((scn.l3[i1][i2] = scn_table(&tpa)) == NULL) {
++				return false;
++			}
++			scn.l2[i1][i2] = tpa | 3;
++		}
++		/* page | AF | inner shareable | read-only | AttrIndx 0 (NC) | nG | XN */
++		scn.l3[i1][i2][i3] = (page & 0xfffffffff000ull) | 3 | 1ull << 10 | 3ull << 8 | 1ull << 7 | 1ull << 6 | 1ull << 11 |
++		    3ull << 53;
++	}
++	scn_clean(scn.pool, SCN_TABLES * 0x1000ul);
++	return true;
++}
++
++static void
++scn_unmap(uint64_t iova, uint32_t npages)
++{
++	for (uint32_t i = 0; i < npages; i++) {
++		uint64_t va = iova + 0x1000ull * i;
++		uint64_t *l3 = scn.l3[(va >> 30) & 3][(va >> 21) & 511];
++
++		if (l3 != NULL) {
++			l3[(va >> 12) & 511] = 0;
++		}
++	}
++	scn_clean(scn.pool, SCN_TABLES * 0x1000ul);
++	scn_tlb();
++}
++
++/* all four pipes to ADDR, CTL0 flushed, and until taken (flush bits clear, every pipe's current address ADDR) */
++static bool
++scn_point(uint32_t addr, bool say, uint32_t limit_us)
++{
++	for (uint32_t w = 0; (scn_rd(scn.dpu, SCN_CTL0 + SCN_CTL_FLUSH) & SCN_FLUSH_BITS) != 0; w += 100) {
++		if (w > limit_us) {
++			return false;
++		}
++		IODelay(100);
++	}
++	for (unsigned p = 0; p < 4; p++) {
++		scn_wr(scn.dpu, scn_pipe[p] + SCN_SRC0_ADDR, addr, "VIGn REC0 SRC0_ADDR", say);
++	}
++	scn_wr(scn.dpu, SCN_CTL0 + SCN_CTL_FLUSH, SCN_FLUSH_BITS, "CTL0 FLUSH", say);
++	for (uint32_t w = 0;; w += 100) {
++		bool taken = (scn_rd(scn.dpu, SCN_CTL0 + SCN_CTL_FLUSH) & SCN_FLUSH_BITS) == 0;
++
++		for (unsigned p = 0; taken && p < 4; p++) {
++			taken = scn_rd(scn.dpu, scn_pipe[p] + SCN_CURRENT0) == addr;
++		}
++		if (taken) {
++			return true;
++		}
++		if (w > limit_us) {
++			return false;
++		}
++		IODelay(100);
++	}
++}
++
++static bool
++scn_fault(const char *when)
++{
++	uint32_t fsr = scn_rd(scn.cb, 0x58);
++
++	if (!(fsr & SCN_FSR_FAULT)) {
++		return false;
++	}
++	scn.faults++;
++	IOLog("icescan: FAULT %s: bank %u fsr %08x far %08x%08x fsynr0 %08x\n", when, scn.bank, fsr, scn_rd(scn.cb, 0x64),
++	    scn_rd(scn.cb, 0x60), scn_rd(scn.cb, 0x68));
++	if (fsr & (1u << 30)) {         /* SS: the bank stalls on a fault (SCTLR.CFCFG as ABL left it): end the transaction */
++		scn_wr(scn.cb, 0x8, 1, "CB_RESUME (terminate the stalled transaction)", true);
++	}
++	scn_wr(scn.cb, 0x58, fsr, "CB_FSR (clear)", true);
++	return true;
++}
++
++/* bank 4's registers as found: translation off first */
++static void
++scn_bank_back(const char *why)
++{
++	static const char *const names[] = { "CB_SCTLR", "CB_TCR2", "CB_TTBR0 lo", "CB_TTBR0 hi", "CB_TCR", "CB_MAIR0", "CB_MAIR1" };
++	static const uint32_t offs[] = { 0x0, 0x10, 0x20, 0x24, 0x30, 0x38, 0x3c };
++
++	IOLog("icescan: bank %u back as found (%s)\n", scn.bank, why);
++	scn_wr(scn.cb, 0x0, scn.found[0], names[0], true);
++	scn_tlb();
++	for (unsigned i = 1; i < 7; i++) {
++		scn_wr(scn.cb, offs[i], scn.found[i], names[i], true);
++	}
++	scn.a_ok = false;
++}
++
++/* 25a, at the framebuffer's start */
++static void
++scn_init(void)
++{
++	if (gIceScan == 0) {
++		return;
++	}
++	scn.start = mach_absolute_time();
++	scn.dpu = ml_io_map_unmappable(SCN_MDSS_PA, SCN_MDSS_LEN, VM_WIMG_IO);
++	scn.smmu = ml_io_map_unmappable(SCN_SMMU_PA, SCN_SMMU_LEN, VM_WIMG_IO);
++	if (!scn.dpu || !scn.smmu) {
++		IOLog("icescan: REFUSED: MDSS / SMMU not mapped\n");
++		return;
++	}
++	/* the display as 18i found it: CTL0 fetching VIG0..3, all four from one address, its stride the framebuffer's */
++	uint32_t fetch = scn_rd(scn.dpu, SCN_CTL0 + SCN_CTL_FETCH), a = scn_rd(scn.dpu, scn_pipe[0] + SCN_SRC0_ADDR);
++	bool same = a != 0 && a == (uint32_t)kvtophys((vm_offset_t)vinfo.v_baseaddr);
++
++	for (unsigned p = 0; p < 4; p++) {
++		same = same && scn_rd(scn.dpu, scn_pipe[p] + SCN_SRC0_ADDR) == a &&
++		    (scn_rd(scn.dpu, scn_pipe[p] + SCN_SRC_YSTRIDE) & 0xffff) == (uint32_t)vinfo.v_rowbytes;
++	}
++	if ((fetch & 0x000f0000u) != 0x000f0000u || !same) {
++		IOLog("icescan: REFUSED: display not as 18i found it (ctl0 fetch %08x, vig0 %08x, framebuffer %#llx)\n", fetch, a,
++		    (uint64_t)kvtophys((vm_offset_t)vinfo.v_baseaddr));
++		return;
++	}
++	scn.panel = a;
++	/* the stream's route: SMR for SID 0x800 mask 2 -> S2CR translate -> its bank, translation off, CBAR stage 1 */
++	uint32_t id0 = scn_rd(scn.smmu, 0x20), id1 = scn_rd(scn.smmu, 0x24), nsmr = id0 & 0xff, smr = ~0u, s2cr = 0;
++	uint32_t page = (id1 >> 31) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
++
++	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
++		uint32_t s = scn_rd(scn.smmu, 0x800 + 4 * i);
++
++		if ((s >> 31) && (s & 0x7fff) == SCN_SID && ((s >> 16) & 0x7fff) == 2) {
++			smr = i;
++			s2cr = scn_rd(scn.smmu, 0xc00 + 4 * i);
++		}
++	}
++	scn.bank = s2cr & 0xff;
++	if (smr == ~0u || ((s2cr >> 16) & 3) != 0 || npage * page + (scn.bank + 1) * page > SCN_SMMU_LEN) {
++		IOLog("icescan: REFUSED: no translating stream match for %#x (SMR %u, S2CR %08x)\n", SCN_SID, smr, s2cr);
++		return;
++	}
++	scn.cb = scn.smmu + npage * page + scn.bank * page;
++	uint32_t cbar = scn_rd(scn.smmu, page + 4 * scn.bank), cba2r = scn_rd(scn.smmu, page + 0x800 + 4 * scn.bank);
++	static const uint32_t offs[] = { 0x0, 0x10, 0x20, 0x24, 0x30, 0x38, 0x3c, 0x58 };
++
++	for (unsigned i = 0; i < 8; i++) {
++		scn.found[i] = scn_rd(scn.cb, offs[i]);
++	}
++	if ((scn.found[0] & 1) || ((cbar >> 16) & 3) != 1 || !(cba2r & 1)) {
++		IOLog("icescan: REFUSED: bank %u sctlr %08x cbar %08x cba2r %08x (want translation off, stage 1, VA64)\n", scn.bank,
++		    scn.found[0], cbar, cba2r);
++		return;
++	}
++	if (kmem_alloc(kernel_map, &scn.pool, SCN_TABLES * 0x1000ul, (kma_flags_t)(KMA_KOBJECT | KMA_ZERO | KMA_DATA),
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		IOLog("icescan: REFUSED: no memory for the tables\n");
++		return;
++	}
++	uint64_t l1pa;
++
++	scn.l1 = scn_table(&l1pa);
++	uint32_t fbpages = (uint32_t)(((uint64_t)vinfo.v_rowbytes * vinfo.v_height + 0xfff) >> 12);
++
++	if (!scn_map(scn.panel & ~0xfffull, scn.panel & ~0xfffull, 0, fbpages)) {
++		IOLog("icescan: REFUSED: table pool too small\n");
++		return;
++	}
++	uint32_t f0 = scn_rd(scn.dpu, SCN_INTF1_FRAME);
++
++	IOLog("icescan: 25a: SMR %u -> bank %u (cbar %08x cba2r %08x sctlr %08x tcr %08x ttbr0 %08x%08x): the boot framebuffer "
++	    "%#x (%u pages) mapped at its own address, %u tables (L1 %#llx); turning translation on\n", smr, scn.bank, cbar, cba2r,
++	    scn.found[0], scn.found[4], scn.found[3], scn.found[2], scn.panel, fbpages, scn.used, l1pa);
++	/*
++	 * TCR2: PASIZE 40 bit and SEP = 7 ("upstream": no sign extension), as Linux arm-smmu always writes it. Run 25a (31 Oct)
++	 * wrote PASIZE alone: with SEP 0 an IOVA with bit 31 set -- the boot framebuffer at 0xfc800000 -- is taken as the
++	 * TTBR1 half, which EPD1 disables: translation fault (fsr 40000402, far 0xfe62ce00, the stream stalled). The ADSP's C2
++	 * (IOVA 0x10000000) never had bit 31 set.
++	 */
++	scn_wr(scn.cb, 0x10, 2u | 7u << 15, "CB_TCR2 (PASIZE 40 bit, SEP upstream)", true);
++	scn_wr(scn.cb, 0x20, (uint32_t)l1pa, "CB_TTBR0 lo", true);
++	scn_wr(scn.cb, 0x24, (uint32_t)(l1pa >> 32) | SCN_ASID << 16, "CB_TTBR0 hi (ASID 9)", true);
++	scn_wr(scn.cb, 0x30, 1u << 23 | 3u << 12 | 1u << 10 | 1u << 8 | 32u, "CB_TCR (EPD1, 4K, inner WBWA, T0SZ 32)", true);
++	scn_wr(scn.cb, 0x38, 0x44u | 0xffu << 8 | 0x04u << 16 | 0xf4u << 24, "CB_MAIR0", true);
++	scn_wr(scn.cb, 0x3c, 0, "CB_MAIR1", true);
++	scn_tlb();
++	scn_wr(scn.cb, 0x58, scn_rd(scn.cb, 0x58), "CB_FSR (clear)", true);
++	scn_wr(scn.cb, 0x0, scn.found[0] | 1u | 1u << 12, "CB_SCTLR (M, ASIDPNE)", true);
++	IOSleep(200);
++	uint32_t f1 = scn_rd(scn.dpu, SCN_INTF1_FRAME), fsr = scn_rd(scn.cb, 0x58);
++	bool cur = true;
++
++	for (unsigned p = 0; p < 4; p++) {
++		cur = cur && scn_rd(scn.dpu, scn_pipe[p] + SCN_CURRENT0) == scn.panel;
++	}
++	IOLog("icescan: 25a: 200 ms on: fsr %08x far %08x%08x fsynr0 %08x fsynr1 %08x, frames %u -> %u, pipes on %#x: %s\n", fsr,
++	    scn_rd(scn.cb, 0x64), scn_rd(scn.cb, 0x60), scn_rd(scn.cb, 0x68), scn_rd(scn.cb, 0x6c), f0, f1, scn.panel,
++	    cur ? "yes" : "NO");
++	if ((fsr & SCN_FSR_FAULT) || f1 == f0 || !cur) {
++		/* what our tables say for the faulting address (the CPU's view of each level) */
++		uint64_t far = scn_rd(scn.cb, 0x60) | (uint64_t)scn_rd(scn.cb, 0x64) << 32;
++		uint64_t d1 = scn.l1[(far >> 30) & 3], d2 = 0, d3 = 0;
++		uint64_t *l3 = scn.l3[(far >> 30) & 3][(far >> 21) & 511];
++
++		if (scn.l2[(far >> 30) & 3] != NULL) {
++			d2 = scn.l2[(far >> 30) & 3][(far >> 21) & 511];
++		}
++		if (l3 != NULL) {
++			d3 = l3[(far >> 12) & 511];
++		}
++		IOLog("icescan: 25a: our tables for %#llx: L1 %016llx L2 %016llx L3 %016llx; tcr2 %08x tcr %08x\n", far, d1, d2, d3,
++		    scn_rd(scn.cb, 0x10), scn_rd(scn.cb, 0x30));
++		if (fsr & (1u << 30)) {
++			scn_wr(scn.cb, 0x8, 1, "CB_RESUME (terminate the stalled transaction)", true);
++		}
++		scn_wr(scn.cb, 0x58, fsr, "CB_FSR (clear)", true);
++		scn_bank_back("25a FAILED");
++		IOLog("icescan: 25a FAIL\n");
++		return;
++	}
++	scn.a_ok = true;
++	IOLog("icescan: 25a PASS: the display reads through bank %u's tables, no fault\n", scn.bank);
++}
++
++/* the slot of S (mapped now if need be), or -1 */
++static int
++scn_slot(MiniIOSurface * s)
++{
++	int free = -1;
++
++	for (unsigned i = 0; i < SCN_SLOTS; i++) {
++		if (scn.slot[i] != NULL && scn.slot[i]->sid == s->sid) {
++			return (int)i;
++		}
++		if (scn.slot[i] == NULL && free < 0) {
++			free = (int)i;
++		}
++	}
++	if (free < 0) {
++		/* the oldest slot the pipes are not reading (the order slots were filled in) */
++		for (unsigned i = 0; i < SCN_SLOTS && free < 0; i++) {
++			if (scn.current != i + 1) {
++				free = (int)i;
++			}
++		}
++		scn_unmap(SCN_SLOT_BASE + SCN_SLOT_BYTES * (uint64_t)free, scn.slot_pages[free]);
++		MiniIOSurfaceDrop(scn.slot[free]);
++		scn.slot[free] = NULL;
++	}
++	uint32_t pages = (uint32_t)(((uint64_t)s->info.bytesPerRow * s->info.height + 0xfff) >> 12);
++	MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
++
++	if (held == NULL) {
++		return -1;
++	}
++	if (!scn_map(SCN_SLOT_BASE + SCN_SLOT_BYTES * (uint64_t)free, 0, (vm_offset_t)s->pixels(), pages)) {
++		MiniIOSurfaceDrop(held);
++		return -1;
++	}
++	scn_tlb();
++	scn.slot[free] = held;
++	scn.slot_pages[free] = pages;
++	if (scn.said++ < 12) {
++		IOLog("icescan: surface %u (%u pages) mapped at IOVA %#llx\n", s->sid, pages, SCN_SLOT_BASE + SCN_SLOT_BYTES *
++		    (uint64_t)free);
++	}
++	return free;
++}
++
++static void
++scn_panel(const char *why)
++{
++	bool back = scn_point(scn.panel, true, 50000);
++
++	if (gIceInUse && scn.current != 0) {
++		MiniIOSurfaceDisplayUse(scn.slot[scn.current - 1], -1);
++	}
++	scn.current = 0;
++	scn.cur_sid = 0;
++	IOLog("icescan: pipes back on the panel memory %#x (%s): %s\n", scn.panel, why, back ? "taken" : "NOT taken in 50 ms");
++}
++
++/* per swap, from show() with fLock held: true when the display was given S itself (no copy wanted) */
++static bool
++scn_frame(MiniIOSurface * s, uint32_t width, uint32_t height)
++{
++	uint64_t ns;
++
++	if (gIceScan < 2 || !scn.a_ok || s == NULL || s->kpixels == NULL || s->info.bytesPerElement != 4 ||
++	    s->info.planeCount != 0 || s->info.width != width || s->info.height != height ||
++	    s->info.bytesPerRow != (uint32_t)vinfo.v_rowbytes || ((uintptr_t)s->pixels() & 0xfff) != 0 ||
++	    (uint64_t)s->info.bytesPerRow * s->info.height > SCN_SLOT_BYTES) {
++		return false;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - scn.start, &ns);
++	if (!scn.b_done) {
++		/* 25b: one surface on the display for 2 s, at the first full-screen swap after 30 s */
++		if (!scn.b_shown && ns >= 30ull * NSEC_PER_SEC) {
++			int i = scn_slot(s);
++			uint32_t addr = (uint32_t)(SCN_SLOT_BASE + SCN_SLOT_BYTES * (uint64_t)(i < 0 ? 0 : i));
++
++			if (i < 0 || !scn_point(addr, true, 50000) || scn_fault("25b show")) {
++				IOLog("icescan: 25b FAIL: surface %u at %#x not taken (or a fault)\n", s->sid, addr);
++				scn_panel("25b failed");
++				scn.b_done = true;
++				return false;
++			}
++			scn.current = (uint32_t)i + 1;
++			scn.b_shown = true;
++			scn.b_at = mach_absolute_time();
++			IOLog("icescan: 25b: surface %u on the display from IOVA %#x, every pipe reading it\n", s->sid, addr);
++		} else if (scn.b_shown) {
++			uint64_t held;
++
++			absolutetime_to_nanoseconds(mach_absolute_time() - scn.b_at, &held);
++			if (held >= 2ull * NSEC_PER_SEC) {
++				bool fault = scn_fault("25b hold");
++
++				scn_panel("25b done");
++				scn.b_done = true;
++				scn.b_ok = !fault && scn.current == 0;
++				for (unsigned i = 0; i < SCN_SLOTS; i++) {
++					if (scn.slot[i] != NULL) {
++						scn_unmap(SCN_SLOT_BASE + SCN_SLOT_BYTES * (uint64_t)i, scn.slot_pages[i]);
++						MiniIOSurfaceDrop(scn.slot[i]);
++						scn.slot[i] = NULL;
++					}
++				}
++				IOLog("icescan: 25b %s\n", scn.b_ok ? "PASS: 2 s of the GPU's frame from the display's own fetch, no fault" :
++				    "FAIL");
++			}
++		}
++		return false;           /* (25b: the copy goes on meanwhile, the panel memory stays current) */
++	}
++	if (gIceScan < 3 || !scn.b_ok || scn.c_failed) {
++		return false;
++	}
++	/* 25c: every frame */
++	int i = scn_slot(s);
++	uint32_t addr = (uint32_t)(SCN_SLOT_BASE + SCN_SLOT_BYTES * (uint64_t)(i < 0 ? 0 : i));
++
++	if (i < 0 || !scn_point(addr, scn.shows < 2, 50000) || scn_fault("25c frame")) {
++		IOLog("icescan: 25c: frame %u: surface %u not taken (or a fault): the panel memory and the copy from now on\n",
++		    scn.shows, s->sid);
++		scn.c_failed = true;
++		scn_panel("25c failed");
++		return false;
++	}
++	if (scn.shows++ == 0) {
++		IOLog("icescan: 25c: the display shows the swapped surfaces itself from now on (first: surface %u)\n", s->sid);
++	}
++	/* iceinuse: the display's use moves from the surface it read to this one (both held in their slots) */
++	if (gIceInUse && scn.current != (uint32_t)i + 1) {
++		MiniIOSurfaceDisplayUse(scn.slot[i], 1);
++		if (scn.current != 0) {
++			MiniIOSurfaceDisplayUse(scn.slot[scn.current - 1], -1);
++		}
++		scn.inuse_marks++;
++	}
++	scn.current = (uint32_t)i + 1;
++	scn.cur_sid = s->sid;
++	return true;
++}
++
++static void
++scn_report(void)
++{
++	if (gIceScan != 0 && scn.dpu) {
++		uint64_t sync_ns = 0;
++
++		absolutetime_to_nanoseconds(scn.sync_abs, &sync_ns);
++		IOLog("icescan: 5 s: 25a %s, 25b %s, 25c %s; %u frames scanned out, %u faults, fsr %08x, pipes on %#x; "
++		    "%u swaps of the surface on the display at the SwapEnd before (drawn while read); icesync=%u: %u SwapEnds held to "
++		    "their flip (%llu us in all, %u past 700 ms); iceinuse=%u: %u display marks moved\n",
++		    scn.a_ok ? "on" : "off", scn.b_ok ? "PASS" : scn.b_done ? "FAIL" : "pending", scn.c_failed ? "FAILED" :
++		    scn.shows ? "on" : "off", scn.shows, scn.faults, scn.cb ? scn_rd(scn.cb, 0x58) : 0,
++		    scn_rd(scn.dpu, scn_pipe[0] + SCN_CURRENT0), scn.torn, gIceSync, scn.synced, sync_ns / 1000, scn.sync_late,
++		    gIceInUse, scn.inuse_marks);
++		if (gIceGate) {
++			uint64_t gate_ns = 0;
++
++			absolutetime_to_nanoseconds(gGateAbs, &gate_ns);
++			IOLog("icescan: icegate=%u: armed %u times, %u submissions of pid %d held to a flip (%llu us in all), %u past the cap\n",
++			    gIceGate, gGateArms, gGateHeld, gGatePid, gate_ns / 1000, gGateLate);
++		}
++	}
++}
++
++/* the run's end: the panel memory, translation off, bank 4 as found */
++static void
++scn_end(void)
++{
++	if (gIceScan == 0 || !scn.a_ok) {
++		return;
++	}
++	if (scn.current != 0 || scn_rd(scn.dpu, scn_pipe[0] + SCN_CURRENT0) != scn.panel) {
++		scn_panel("the run's end");
++	}
++	(void)scn_fault("the run's end");
++	scn_bank_back("the run's end");
++	IOLog("icescan: put back: bank %u sctlr %08x ttbr0 %08x%08x tcr %08x, pipes on %#x\n", scn.bank, scn_rd(scn.cb, 0x0),
++	    scn_rd(scn.cb, 0x24), scn_rd(scn.cb, 0x20), scn_rd(scn.cb, 0x30), scn_rd(scn.dpu, scn_pipe[0] + SCN_CURRENT0));
++}
++
+ 
+ /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
+ enum {
+@@ -92,13 +704,59 @@ enum {
+ #define SWAP_LAYERS             4
+ 
+ #define kFBNotifyVSync          5
++#define kFBNotifyFrameInfo      3
+ #define kFBNotifyTypes          8
++/*
++ * 29e, boot-arg fb_frameinfo=1: frame info, how iOS 26's CoreAnimation hears that a frame was shown. Read from the
++ * dyld cache: QuartzCore's IOMFBServer::add_vsync_source never takes IOMobileFramebuffer's vsync (its flag bit is never
++ * set: it drives frames from a CADisplayTimer at IOMFBDisplayRefresh), and its frame_info_callback (-> FlipBook::
++ * swap_completed) is fed by IOMobileFramebuffer's FrameInfoNotifyFunc, i.e. notification type 3 (NotifyCallbackFuncs[3];
++ * [7] is RelbufinfoNotifyFunc, [5] the vsync one). The framework asks selector 74 (kern_SupportedFrameInfo: in the item
++ * index; out how many, a flag, the item's name in 64 bytes), turns items on with selector 73 (kern_ChangeFrameInfo: type
++ * 3, a mask) and notifications with 72 (kern_EnableNotifications: callback, its argument, type, 0); its single port is the
++ * one registered as type 7. Each notification: args[0] the mask of items present (bit 31 clear: one 64-bit value each),
++ * args[1] the swap's id, then the values in bit order (FrameInfoNotifyFunc, numArgs >= 2). We answered 74 with no items,
++ * so none of this was asked for (20k / 20p: no selector 72 at all). Names as the framework's own strings, the ones
++ * QuartzCore looks for; values in mach absolute time, the frame-time ones as the refresh period.
++ */
++#define kFrameInfoItems         7
++static const char * const kFrameInfoNames[kFrameInfoItems] = {
++	"Presentation_time", "Requested_presentation", "Issued_time", "Last_Fence_or_Event_Time", "Vbl_FrameTime",
++	"Min_FrameTime", "Max_FrameTime",
++};
++static TUNABLE(uint32_t, gFrameInfo, "fb_frameinfo", 0);
++static IOLock * gFrameInfoLock;                 /* (made in IOMobileFramebuffer::start) */
++static uint64_t gFrameInfoSent, gFrameInfoDropped;
++/*
++ * 29e2: 29e's counts never reached the log: its IOLogs come last in a burst of long lines and the log keeps about 240
++ * characters of each (the "present copy" line cut, the one after it gone). Now short printf lines, the count first in the
++ * 5-s report, the drops by reason (closed / no callback / no port / no items), and frameInfoShown's calls counted.
++ */
++static uint64_t gFrameInfoCalls, gFrameInfoNoClient, gFrameInfoWhy[4], gFrameInfoSendErr;
++static uint32_t gFrameInfoLastErr;
++/*
++ * 36 (kit 20ac6, logging only): what this driver tells user space about display timing, next to mach_absolute_time, for
++ * hakios_prof.c's 5-s "icefbt: " lines (hakios_fb_timing): the vsync notifications (type 5: the time sent, its lateness),
++ * the frame-info ones (type 3: the presentation time sent), selector 77's answers, the notification types turned on and the
++ * selectors called in the window. Counted always (a few adds); printed only with boot-arg icetmr=.
++ */
++static uint64_t gTmVsyncSent, gTmVsyncLast, gTmVsyncLateMax, gTmFiSent, gTmFiShown, gTmFiAt, gTm77, gTm77Last;
++static uint32_t gTmNotifyOn, gTmSel[128];
++static char gTm77Who[17];
++class IOMobileFramebufferUserClient;
++static void frameInfoClient(IOMobileFramebufferUserClient * client, IOMobileFramebufferUserClient * caller);
++static void frameInfoShown(uint32_t swapId, uint64_t ready, uint64_t shown, uint64_t drawn);
+ #define kFBRefreshHz            60                      /* unless boot-arg fb_hz says otherwise */
+ 
+ #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
+ #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
+ #define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
+ #define SWAP_NEW_MS             33                      /* ... and one not yet given to the GPU at all is waited for this long (show()) */
++/* 33an (kits 33an3 / 33an4): that wait's limit (fb_newms, ms, at most 100), and fb_newauto=N: no wait for a surface whose last
++ * N waits found no new submission, until one names it again (see show()); "fbnew:" in the 5 s report when either is set */
++static TUNABLE(uint32_t, gNewMsArg, "fb_newms", SWAP_NEW_MS);
++static TUNABLE(uint32_t, gNewAuto, "fb_newauto", 0);
++#define gNewMs                  (gNewMsArg <= 100 ? gNewMsArg : 100u)
+ #define SHOWN_SLOTS             8                       /* the surfaces whose last shown submission is kept (fShown) */
+ #define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
+ 
+@@ -130,6 +788,28 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBDefaultHeight);
+ #define kFBPointsHigh           812
+ #define kFBDefaultScale         3
+ static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
++/*
++ * Boot-arg fbrotate=90 or 270: the panel is turned against the display user space is told about (the OnePlus Pad 4's
++ * panel is 3392 x 2400, landscape; an iPad's display is portrait). Every size and position below is then the upright
++ * picture's ("the panel" = the panel turned upright), and each of its rows is put on the real panel as a column:
++ * 90 with the picture's top at the panel's right edge, 270 at its left edge.
++ */
++static TUNABLE(uint32_t, gRotate, "fbrotate", 0);
++/*
++ * 20v, boot-arg fb_rottile=N (2..32; default 1 = row by row as before): with fbrotate=90/270, N upright rows are gathered
++ * and put on the panel N neighbouring pixels at a time (rotateRows), instead of one scattered store per pixel. Line
++ * "MiniIOMobileFramebuffer: present copy:" (every report) gives the processors' time per frame either way.
++ */
++static TUNABLE(uint32_t, gRotTile, "fb_rottile", 1);
++/*
++ * 28h2, boot-arg fb_thumb=1: with every 5 s report, what the panel shows as a 24 x 34 thumbnail of the upright picture
++ * (the panel's memory read back through fbrotate's own mapping; reads only): one hex digit of brightness a cell (the
++ * mean of 9 points), two lines "fbthumb: ... rows 0-16|17-33: ..." of 17 rows each separated by '/', with a checksum of
++ * the digits and the mean of the outer two rows / columns of each edge (00-ff), so a turned picture can be told from the
++ * log alone (28h's orientation script: each step's settled moment against these lines' times).
++ */
++static TUNABLE(uint32_t, gThumb, "fb_thumb", 0);
++static TUNABLE(uint32_t, gDispRot, "fb_disprot", 0);    /* 25e: /chosen display-rotation (see start()) */
+ /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
+ static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
+ 
+@@ -193,47 +873,301 @@ swapQueue(void)
+  */
+ static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
+ 
+-static inline uint64_t
+-micros(uint64_t absolute)
+-{
+-	uint64_t ns;
+-
+-	absolutetime_to_nanoseconds(absolute, &ns);
+-	return ns / 1000;
+-}
++/*
++ * iceland (ipad14q/14r: the window server composed through Metal, the panel stayed black). Boot-arg fb_check=1: what each
++ * swap is and whether its picture reaches the panel's memory -- the swaps counted on their way (SwapEnd calls, handed
++ * over, lost, shown, no bottom surface, surface not found, GPU not done), by surface; and for the bottom layer drawn by the
++ * processor, the 16 x 16 points the GPU kit's screen sampler looks at, three times: the surface as this processor's cache
++ * has it before the copy ("c", what the copy reads), the panel's memory after the copy ("f"), and the surface from
++ * memory after a clean + invalidate of just those lines ("m", what the GPU wrote). stale = c != m (the copy read old
++ * cache lines), wrong = f != c (the copy itself). Lines "fbcheck: ...": every 5 s, and at once when the surface's lit
++ * points change by 8 or more. Boot-arg fb_inval=1 (candidate fix): the whole surface cleaned + invalidated out of this
++ * processor's cache before the copy, as dada's scanout() does (what the GPU drew is in memory, not in the cache).
++ */
++static TUNABLE(uint32_t, gFbCheck, "fb_check", 0);
++static TUNABLE(uint32_t, gFbInval, "fb_inval", 0);
++/*
++ * 30sa1, boot-arg fb_anat=1: the copy's anatomy (reads only). Before the first frame and then every 5 s, the mapping
++ * attribute of the layer-0 surface's kernel VA (what the copy reads) and of the panel's (what it writes), from AT S1E1R /
++ * PAR_EL1 (stage 1 only: under the hypervisor stage 2 may change it); and, with every 5 s report, the copy's CPU time
++ * split into the read (surface rows read, scaled, into the cacheable fRotRow tile) and the rotated write onto the panel.
++ * Lines "fbanat: ". The attribute probe and its write-back test are adapted from SnapAdreno (Snapintosh/SnapAdreno,
++ * src/AdrenoDisplay/surfaces.cpp mappingAttribute / attrWriteBack, MIT licence; credited, written here).
++ * fb_inval check (30sa): fbcheckDraw's clean + invalidate already issues one DSB after the whole loop, not one a line, so
++ * SnapAdreno's "no barrier per row, one before the first read" order needs no fb_inval=2 variant.
++ */
++static TUNABLE(uint32_t, gAnat, "fb_anat", 0);
++/*
++ * 30sa4, boot-arg fb_early=1|2: pacing after SnapAdreno (src/AdrenoDisplay/presentation.cpp, ADRENO_PRESENT_EARLY_DONE;
++ * MIT licence; credited, written here). With fb_early set, the beat is armed at the copy's start, so frames follow each
++ * other at max(copy, 1 / fb_hz) instead of on fb_beat's grid; and the swap is told done (fSwapsDone, SwapEnd's icesync
++ * wait) right after its copy, before the recording and the 5 s report: fb_early=1 always, fb_early=2 only while frames
++ * are late (a frame ready after its tick), for 2 s after the last late one. Lines "fbearly: " (every 5 s) and "fblate: "
++ * (the first few late frames of each 5 s). Unset (0): show() paces as before.
++ */
++static TUNABLE(uint32_t, gEarly, "fb_early", 0);
++#define EARLY_HOLD_MS           2000
++#define EARLY_LATE_LINES        6
++extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
++/*
++ * 30sb, boot-arg fb_scanwc=1|2: the panel's memory (the boot framebuffer) mapped again for the copy, same physical
++ * address, another CPU attribute; no new hardware write. The text console keeps its own mapping. 30sa1 found the copy's
++ * reads cheap (the surface is write-back, ~1.9 ms) and its rotated writes dear (~20 ms CPU a frame): the console maps the
++ * panel VM_WIMG_WCOMB, but wimg_to_pte gives Device-GRE (MAIR 0x0c) for RAM outside gDramBase/gDramSize, as 0xfc800000 is.
++ *   fb_scanwc=1: Normal non-cacheable / write-combined (MAIR 0x44, Linux's framebuffer WC). pmap.c's second Normal-NC range
++ *     (hakios_normal_nc2_lo/hi) is set to the panel's pages first, so VM_WIMG_WCOMB really yields CACHE_ATTRINDX_WRITECOMB.
++ *   fb_scanwc=2: Normal write-back (MAIR 0xff, VM_WIMG_COPYBACK); every line written is cleaned to memory (DC CVAC) before
++ *     the frame is done: per 64-byte line in the tiled rotation (fb_rottile), the whole panel after any other write.
++ * Either way each drawer ends its share with DSB SY and the presenter issues one DSB SY after the frame's copy, before the
++ * swap is told done (fb_early) or counted shown. The new mapping's PAR is logged ("fbwc: ") and in the fbanat line.
++ */
++static TUNABLE(uint32_t, gScanWc, "fb_scanwc", 0);
++extern "C" uint64_t hakios_normal_nc2_lo, hakios_normal_nc2_hi;         /* osfmk/arm/pmap/pmap.c (30sb; pmap_paddr_t) */
++#ifndef VM_WIMG_WCOMB
++#define VM_WIMG_WCOMB           0x6     /* osfmk/arm/memory_types.h: not cacheable | coherent */
++#endif
++#ifndef VM_WIMG_COPYBACK
++#define VM_WIMG_COPYBACK        0x2     /* osfmk/arm/memory_types.h: coherent (write-back) */
++#endif
++/*
++ * 30sb, boot-arg fb_pri=N (1..95): the presenter and its fb_threads helpers started at scheduling priority N (92 =
++ * BASEPRI_PREEMPT) instead of the kernel threads' default; unset (0): as before. Approach from hakios-xnu-kernel cd8fdbb
++ * (oosexgang/hakios-xnu-kernel, MiniIOMobileFramebuffer.cpp panel_thread_start, APSL 2.0; credited, written here): at the
++ * default priority the window server's threads took the cores from the drawers, and a frame's copy had a long tail.
++ * Line "fbpri: " at start; with fb_anat the copy line gives each drawer's last CPU and the CPUs it ran on (hex mask).
++ */
++static TUNABLE(uint32_t, gFbPri, "fb_pri", 0);
++extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
++    thread_t * new_thread);
++extern "C" int cpu_number(void);
+ 
+-static inline uint32_t
+-refreshHz(void)
++static kern_return_t
++panelThreadStart(thread_continue_t continuation, void * parameter, thread_t * thread)
+ {
+-	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
++	if (gFbPri >= 1 && gFbPri <= 95) {
++		return kernel_thread_start_priority(continuation, parameter, (integer_t) gFbPri, thread);
++	}
++	return kernel_thread_start(continuation, parameter, thread);
+ }
+-static inline uint32_t
+-recStep(void)
++
++static inline void
++scanDsb(void)
+ {
+-	return gRecStep >= 2 && gRecStep <= 8 ? gRecStep : 3;
++	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+-#define REC_STEP        recStep()
+-
+-struct rec_header {
+-	char     magic[8];              /* "RWREC003" */
+-	uint32_t width, height;
+-	uint32_t frames;
+-	uint32_t oldest;                /* the place of the oldest frame (rec_ring; 0 until the memory has once been full) */
+-	uint64_t began;                 /* when the first frame was recorded, in nanoseconds of the kernel's time */
+-};
+-struct rec_frame {
+-	uint64_t nanoseconds;           /* since the first frame of the recording */
+-};
+ 
+-extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
++/*
++ * 31hk2, boot-arg gpurot=1 (with fbrotate=90 / 270 and the GPU service, icegpu=6 icegpu_persist=1): a frame whose only
++ * layer is one full-screen, unscaled 32-bit surface goes to the panel by the GPU's 2D engine, turned there
++ * (hakios_iceland_gpurot_blit, bsd/dev/hakios_iceland_gpu.c: ROTATE = gpurot_rot, default 1; 31hk1's probe says which one
++ * equals our fbrotate=270 copy), instead of the processors' copy; the presenter waits for its fence at most gpurot_ms
++ * (default 20) ms. Not done in time: this frame is copied by the CPU as before (no GPU blit while that one is in flight);
++ * three such frames in a row: gpurot off for the rest of the boot. fb_scanwc / fb_early / fb_pri / fb_rottile stay as they
++ * are for the copies. NEW KIND OF WRITE: the GPU writes the panel's memory (the display scans it) through a new GPU SMMU
++ * mapping of that range (read-write, its exact size). Lines "icegpurot:" (every 5 s: blits, fallbacks, GPU time, waits).
++ */
++static TUNABLE(uint32_t, gGpuRot, "gpurot", 0);
++static TUNABLE(uint32_t, gGpuRotTurn, "gpurot_rot", 1);
++static TUNABLE(uint32_t, gGpuRotMs, "gpurot_ms", 20);
++/*
++ * 31hk3, boot-arg gpurot_chk=N (with gpurot=1; read only): every Nth GPU blit, the whole picture checked instead of 31st's
++ * 16 x 16 points: a 64 x 48 grid of the upright surface plus its two outermost rows and columns at each edge (3520
++ * points). Before the blit: the panel there (what the frame before left) and the surface as the processor's cache has it
++ * (no cache maintenance); after the blit's fence: the panel and the surface from memory (each line out of the cache
++ * first). A point whose panel differs from the surface is: MOVING (the surface itself changed between the two reads:
++ * GPU work on it was still going on), UNWRITTEN (the panel still holds what it held before the blit: the blit did not
++ * cover it) or WRONG (the blit wrote something else: it read the source's memory while the processor's cache held a
++ * newer line, or the pixel landed elsewhere). The mismatching grid cells are joined into rectangles (upright and panel
++ * coordinates). Lines "icehk3:". Boot-arg gpurot_clean=1 (31hk3f candidate, not in 31hk3): each blit's source rows
++ * cleaned to memory (DC CVAC, then DSB) before the GPU reads them -- processor cache maintenance, no device write.
++ */
++static TUNABLE(uint32_t, gGpuRotChk, "gpurot_chk", 0);
++static TUNABLE(uint32_t, gGpuRotClean, "gpurot_clean", 0);
++#define HK3_GX          64u
++#define HK3_GY          48u
++#define HK3_POINTS      (HK3_GX * HK3_GY + 4u * HK3_GX + 4u * HK3_GY)
++static uint32_t gHkPanelBefore[HK3_POINTS], gHkCached[HK3_POINTS];     /* (presenter thread only; the object is capped at 16 KB) */
++/*
++ * 30sa3, boot-arg fb_damage=1 (CPU copy, fbrotate 90 / 270 with fb_rottile, a frame of one full-screen unscaled layer): each
++ * group of fb_rottile upright rows gets a 256-bit signature (4 lanes, 64-bit multiply-rotate over every pixel, while the
++ * rows are in the cache anyway); a group whose signature, place and size equal what the panel got last time is not written
++ * again (its rotated stores are the expensive half). 1 group in 64 is written every frame anyway (rolling: a missed change
++ * lasts at most 64 frames). Any frame that is not such a copy (more layers, the GPU's blit, the black frame, scanout)
++ * forgets every signature. Lines "fbdamage:". No device write; the panel's memory gets fewer stores.
++ */
++static TUNABLE(uint32_t, gDamage, "fb_damage", 0);
++#define DMG_ROLL        64u
++/*
++ * 30sa5, boot-arg fb_scanpos=1|2 (read only): the panel's real scan position from INTF1 (the block 31st reads: its
++ * HSYNC_CTL 0x008, VSYNC_PERIOD_F0 0x00c, DISPLAY_V_START_F0 0x01c, DISPLAY_V_END_F0 0x024, FRAME_COUNT 0x0ac,
++ * LINE_COUNT 0x0b0), mapped and read only from show() (frames come: the panel is on, the display scans), never with
++ * fb_panelpower. The timing is decoded and the counters checked against the clock once (refused: no use, logged).
++ *   1: measured only: where the scan is when each copy starts and ends ("fbscan:" every 5 s).
++ *   2: also the copy timed against the scan (fbrotate 90 / 270, fb_rottile, one full-screen unscaled layer): the panel is
++ *      written in strips of fb_scanstrip panel rows (default 64), top to bottom, the drawers taking strips in turn, and
++ *      the copy starts 0.5-4 ms before the scan's next active line 0: the rows are written after the scan before has
++ *      passed them and before the next scan reaches them (the copy, ~5 ms, is faster than the scan, ~8 ms). Each strip
++ *      reads the counters first: "overtaken" (the scan was in or past it) / "early" (the scan before had not passed it).
++ * No register is written. (fb_damage is not used with the timed copy.)
++ */
++static TUNABLE(uint32_t, gScanPos, "fb_scanpos", 0);
++static TUNABLE(uint32_t, gScanStrip, "fb_scanstrip", 64);
++#define SP_MARGIN       48u             /* lines kept between the scan and a strip (the display fetches ahead) */
++#define SP_WIN_MIN_US   500u            /* start window before the next active line 0 */
++#define SP_WIN_MAX_US   4000u
++/*
++ * 32vm5, boot-arg fb_gpufence=1: a frame goes to the panel only once ALL the GPU work given so far is done (the last
++ * submission of every ring, MiniIOSurfaceGpuIdle in RedwoodGPU.cpp), not only the surface's own last submission; not
++ * done within fb_gpufence_ms (default 50): the frame is not put on the panel at all (the panel keeps the one before)
++ * rather than shown half drawn. Waits only. Lines "fbgpufence:".
++ */
++static TUNABLE(uint32_t, gGpuFence, "fb_gpufence", 0);
++static TUNABLE(uint32_t, gGpuFenceMs, "fb_gpufence_ms", 50);
++bool MiniIOSurfaceGpuIdle(uint64_t milliseconds, uint32_t * last);
++/*
++ * 31st1 / 31st2, boot-arg fb_st=1 (read only): looking for glitches. (1) After each full-screen frame's copy (CPU or GPU)
++ * the panel's memory at 16 x 16 points against the surface's pixels there (each surface line out of the cache first:
++ * memory, as the GPU left it) and the previous frame's: ok / stale (a point that changed still shows the old frame) /
++ * torn (part of the changed points new, part old) / garbage (neither); and whether the display began a frame during the
++ * copy (INTF1's frame counter before vs after: the scan may have shown a half-copied frame). (2) At most once a second,
++ * while frames come and the panel is on: INTF1 / INTF2 frame and line counters and interrupt enable / status (DPU 13:
++ * MDP + 0x18d000 + 0x1000 * n, + 0xac / 0xb0 / 0x1c0 / 0x1c4; underrun bit 24, vsync bit 27 as Linux's DPU catalog), and
++ * both DSI links' STATUS0 / FIFO_STATUS / ACK_ERR / INTR_CTRL / CLK_STATUS (the registers hakios_iceland_dsi.c reads). No
++ * register is written (latched bits are never cleared: a change is what is logged), no sweep, no TLMM. Lines "icest:".
++ */
++static TUNABLE(uint32_t, gSt, "fb_st", 0);
++#define ST_INTF_PA      0x0998c000u     /* MDSS 0x09800000 + MDP 0x1000 + 0x18d000 = INTF0 at 0x0998e000: INTF1 +0x3000, INTF2 +0x4000 */
++#define ST_INTF_LEN     0x8000u
++#define ST_INTF(n)      (0x2000u + 0x1000u * (n))
++#define ST_DSI_PA       0x09ac0000u     /* dsi0; dsi1 at +0x3000 (hakios_iceland_dsi.c) */
++#define ST_DSI1         0x3000u
++#define ST_POINTS       256u
++extern "C" {
++bool hakios_iceland_gpurot_on(void);
++int hakios_iceland_gpurot_target(uint64_t pa, uint32_t w, uint32_t h, uint32_t pitch);
++int hakios_iceland_gpurot_blit(const void * key, uint32_t sid, const uint8_t * pixels, uint64_t bytes, uint32_t w, uint32_t h,
++    uint32_t pitch, uint32_t rot, uint32_t * fence);
++int hakios_iceland_gpurot_wait(uint32_t fence, uint32_t ms, uint64_t * gpu_us);
++bool hakios_iceland_gpurot_done(uint32_t fence);
++/* 31bm1: the touch script's phase (kern.icebench_phase, bsd/dev/hakios_iceland_gpu.c): frame statistics per phase */
++extern volatile int hakios_icebench_phase;
++extern volatile uint64_t hakios_icebench_at;
++}
++#define BENCH_MS        64              /* frame-to-frame times told apart by the millisecond (the last bucket: longer) */
+ 
+-static uint32_t
+-swapWord(const uint8_t * swap, unsigned offset)
++/* 30sa1: PAR_EL1 for a kernel VA from AT S1E1R, interrupts off so PAR_EL1 is still ours (SnapAdreno mappingAttribute, MIT) */
++static uint64_t
++anatPar(const void * va)
+ {
+-	uint32_t value;
++	uint64_t par;
++	boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+ 
+-	memcpy(&value, swap + offset, sizeof(value));
+-	return value;
++	__asm__ volatile ("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r" (par) : "r" (va) : "memory");
++	ml_set_interrupts_enabled(enabled);
++	return par;
++}
++
++/* 30sa1: PAR_EL1.ATTR (MAIR encoding, outer << 4 | inner) by kind; write-back as SnapAdreno's attrWriteBack (MIT) */
++static const char *
++anatKind(uint64_t par)
++{
++	unsigned attr = (unsigned) (par >> 56), in = attr & 15, out = (attr >> 4) & 15;
++
++	if (par & 1) {
++		return "fault";
++	}
++	if (out == 0) {
++		return "Dev";
++	}
++	if ((in & 4) && (in & 3) && (out & 4) && (out & 3)) {
++		return "WB";
++	}
++	if (in == 4 && out == 4) {
++		return "NC";
++	}
++	return "other";
++}
++
++/* 30sa1: CPU time in the rotated writes (fb_anat): added to by every drawer at once */
++static inline void
++anatAdd(uint64_t * sum, uint64_t abs)
++{
++	__atomic_fetch_add(sum, abs, __ATOMIC_RELAXED);
++}
++#define FBCHECK_IDS             8
++static struct {
++	uint32_t swapEnds, presented, lost, noBottom, missing, notDrawn, shown, other;
++	uint32_t ids[FBCHECK_IDS], idCount[FBCHECK_IDS];
++	uint32_t checked, staleFrames, stalePoints, staleMost, wrongFrames, wrongPoints, unscaledNo;
++	uint32_t litMin, litMax, litLast, fbLitLast, darkFrames;
++	uint64_t invalNanos;
++	uint32_t invalFrames;
++	int32_t prevLit;
++	uint32_t said;
++} gFbc;                                 /* (litMin and prevLit set in start()) */
++
++static void
++fbcheckCount(uint32_t sid)
++{
++	unsigned k;
++
++	for (k = 0; k < FBCHECK_IDS && gFbc.ids[k] != sid && gFbc.ids[k] != 0; k++) {
++	}
++	if (k == FBCHECK_IDS) {
++		gFbc.other++;
++		return;
++	}
++	gFbc.ids[k] = sid;
++	gFbc.idCount[k]++;
++}
++
++static inline void
++fbcheckLineOut(const void * at)
++{
++	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t) at & ~(uintptr_t) 63) : "memory");
++}
++
++static inline uint64_t
++micros(uint64_t absolute)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(absolute, &ns);
++	return ns / 1000;
++}
++
++static inline uint32_t
++refreshHz(void)
++{
++	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
++}
++static inline uint32_t
++recStep(void)
++{
++	return gRecStep >= 2 && gRecStep <= 8 ? gRecStep : 3;
++}
++#define REC_STEP        recStep()
++
++struct rec_header {
++	char     magic[8];              /* "RWREC003" */
++	uint32_t width, height;
++	uint32_t frames;
++	uint32_t oldest;                /* the place of the oldest frame (rec_ring; 0 until the memory has once been full) */
++	uint64_t began;                 /* when the first frame was recorded, in nanoseconds of the kernel's time */
++};
++struct rec_frame {
++	uint64_t nanoseconds;           /* since the first frame of the recording */
++};
++
++extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
++
++static uint32_t
++swapWord(const uint8_t * swap, unsigned offset)
++{
++	uint32_t value;
++
++	memcpy(&value, swap + offset, sizeof(value));
++	return value;
+ }
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -248,6 +1182,9 @@ public:
+ 	IOLock *        fLock;
+ 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
+ 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
++	uint32_t        fRotate;                /* fbrotate: 0, 90 or 270; fPanelWidth/Height are then the upright picture's */
++	uint32_t        fPhysWidth, fPhysHeight;        /* the panel as it is in memory */
++	uint32_t *      fRotRow[8];             /* fbrotate: a row of the upright picture, for every one who draws rows */
+ 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
+ 	MiniIOSurface * fDefaultSurface;
+ 	uint32_t        fSwapID;
+@@ -268,6 +1205,9 @@ public:
+ 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
+ 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+ 	unsigned        fSwapFirst, fSwapsWaiting;
++	uint64_t        fSwapsQueued, fSwapsDone;     /* (fSwapLock) icesync=1: SwapEnd's ticket, and the swaps show() is done with */
++	uint32_t        fSidAtReturn;                 /* (fSwapLock) 20g: the surface on the display when SwapEnd last returned */
++	bool            fSwapMarked[SWAP_QUEUE];      /* (fSwapLock) iceinuse=1: the queued swap's bottom surface marked in use */
+ 	/*
+ 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
+ 	 * (boot-arg fb_beat=0: at once): frames then follow each other at an even pace whatever
+@@ -292,15 +1232,20 @@ public:
+ 	uint64_t        fStatWaiting;           /* how long frames waited for the GPU here */
+ 	struct {
+ 		uint32_t sid, drawn;
++		uint32_t misses;                /* 33an fb_newauto: stale waits in a row that ended with no new submission */
+ 	}               fShown[SHOWN_SLOTS];    /* show(): the GPU submission each surface was last shown after */
+ 	unsigned        fShownNext;
+ 	uint32_t        fStatStale, fStatStaleShown; /* swaps of a surface not drawn again since shown; still not after SWAP_NEW_MS */
++	uint32_t        fNewSkipped, fNewWaitedMs;   /* 33an: stale waits skipped (fb_newauto), ms spent in stale waits (5 s) */
+ 	/* how the display is doing: frames and time spent drawing them here since fStatSince */
+ 	uint32_t        fStatFrames;
+ 	uint64_t        fStatSince, fStatDrawing;
+ 	/* ... and how evenly: the time from each frame to the next, counted by the millisecond (the last count: longer) */
+ 	uint64_t        fLastFrame;
+ 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
++	/* 25e2 fbpace: per frame, the wait for its GPU work (show() entered -> ready) and its present (copy or flip) */
++	uint64_t        fPaceGpuAbs, fPaceGpuMax, fPacePresentAbs, fPacePresentMax;
++	uint32_t        fPaceFrames, fPaceGpuOver, fPacePresentOver;
+ 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
+ 	bool            fDiff;
+ 	uint64_t        fDiffPixels;
+@@ -321,11 +1266,40 @@ public:
+ 	MiniIOSurface * defaultSurface(void);
+ 	void present(const uint8_t * swap);
+ 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
++	void fbcheckDraw(MiniIOSurface * s, const int32_t * src, const int32_t * dst);   /* iceland: fb_check / fb_inval */
++	void fbcheckReport(void);
+ 	void presenter(void);
+ 	static void presenterMain(void * self, wait_result_t result);
+ 	void reportFrameTimes(void);
+ 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+-	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
++	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * rotRow);
++	void rotateRow(int32_t y, int32_t x0, int32_t x1, const uint32_t * row);
++	void rotateRows(int32_t y0, uint32_t n, int32_t x0, int32_t x1, const uint32_t * rows);
++	void noteCopy(uint64_t abs);
++	void reportThumb(void);
++	uint32_t        fRotTile;               /* 20v: fb_rottile (1: row by row) */
++	uint32_t        fRotStride;             /* 20v: the pixels of one row in fRotRow[i] */
++	uint64_t        fCopyAbs, fCopyMaxAbs;  /* 20v: the processors' time putting layers on the panel, since the last report */
++	uint32_t        fCopyLayers;
++	/* 30sa1 fb_anat: the copy's CPU time (all drawers added up) in the rotated writes and in all; the last PAR lines */
++	uint64_t        fAnatWriteAbs, fAnatAllAbs, fAnatParAt;
++	void anatPars(MiniIOSurface * s);
++	/* 30sa4 fb_early (presenter thread only): early mode until fEarlyUntil (fb_early=2), this swap already told done */
++	uint64_t        fEarlyUntil;
++	bool            fEarlyDone;
++	uint32_t        fEarlyFrames, fEarlyLate, fEarlyReleased, fEarlyLines, fEarlyArrive[6];
++	uint64_t        fEarlyLateSum, fEarlyLateMax, fEarlyLastReady, fEarlyWaitAbs;
++	/* 30sb fb_scanwc: the mode in effect (0: the console's mapping), the panel's mapping, whole-panel clean due (mode 2) */
++	uint32_t        fScanWc;
++	uint64_t        fScanWcPar;
++	vm_size_t       fScanWcBytes;
++	bool            fScanWbAll;
++	void scanwcMap(void);
++	void scanwcLines(const void * first, const void * last);
++	/* 30sb (fb_anat): each drawer's last CPU (+1, 0: none yet) and the CPUs it ran on since the last report (mask) */
++	int32_t         fAnatCpu[8];
++	uint64_t        fAnatCpuMask[8];
++	void anatCpu(unsigned drawer);
+ 	static void helperMain(void * self, wait_result_t result);
+ 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
+ 	unsigned        fThreads;
+@@ -343,6 +1317,76 @@ public:
+ 	uint32_t        fScanShown, fScanCopied;
+ 	uint64_t        fScanCopying;
+ 	bool scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
++	/* 31hk2 gpurot (presenter thread only) */
++	bool            fGrOff, fGrTarget, fGrPending;
++	uint32_t        fGrPendingFence, fGrMisses, fGrSaid;
++	uint32_t        fGrBlits, fGrFallbacks, fGrTimeouts, fGrBusy, fGrRefused, fGrNotUp;
++	uint64_t        fGrGpuUs, fGrGpuMax, fGrWaitAbs, fGrWaitMax, fGrAllAbs;
++	bool gpuRotate(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t swapId);
++	void gpuRotReport(void);
++	/* 31st fb_st (presenter thread only) */
++	vm_offset_t     fStIntf, fStDsi;
++	bool            fStMapped, fStTried, fStSaidBus;
++	uint32_t        fStPrev[ST_POINTS];
++	bool            fStPrevValid;
++	uint32_t        fStChecked, fStGpu, fStOk, fStStale, fStTorn, fStGarbage, fStGarbagePts, fStSkipped, fStOverlap;
++	uint32_t        fStReads, fStFirstFrame[2], fStLastFrame[2], fStLastRegs[2][4], fStLastDsi[2][5], fStChanges;
++	uint64_t        fStRegsAt, fStGapMax, fStLastShow;
++	uint32_t stFrameCount(void);
++	void stCheck(MiniIOSurface * s, bool gpu, uint32_t frameBefore);
++	void stRegs(bool report);
++	void stReport(void);
++	/* 31bm1 frame statistics per phase of the touch script (presenter thread only) */
++	int             fBenchPhase;
++	uint64_t        fBenchSince, fBenchLast, fBenchGpuAbs, fBenchPresentAbs;
++	uint32_t        fBenchFrames, fBenchTimes[BENCH_MS + 1], fBenchLongest;
++	void benchFrame(uint64_t shown, uint64_t gpuAbs, uint64_t presentAbs);
++	void benchClose(uint64_t now);
++	/* 31hk3 gpurot_chk (presenter thread only) */
++	uint32_t        fHkBlitNo, fHkChecks, fHkClean, fHkBad, fHkMoving, fHkUnwritten, fHkWrong, fHkWorst, fHkSaid, fHkEdge[4];
++	uint32_t        fHkCleaned;
++	uint64_t        fHkCleanAbs;
++	uint32_t        fHkDrawnBefore;         /* (the points' values before the blit: gHkPanelBefore / gHkCached, file scope) */
++	bool hk3Point(uint32_t k, uint32_t w, uint32_t h, uint32_t * x, uint32_t * y);
++	uint32_t hk3Panel(uint32_t x, uint32_t y);
++	void hk3Before(MiniIOSurface * s);
++	void hk3After(MiniIOSurface * s, uint32_t swapId);
++	void hk3Report(void);
++	/* 30sa3 fb_damage: per group of rows (keyed by its first upright row) the signature the panel last got */
++	struct DmgSlot {
++		uint64_t        h[4];
++		int32_t         x0, x1;
++		uint32_t        n, gen;
++	};
++	DmgSlot *       fDmg;                   /* fPanelHeight slots (NULL: fb_damage off) */
++	uint32_t        fDmgGen, fDmgTick;
++	bool            fDmgFrame, fDmgUsed;    /* (presenter) this frame may use it; a copy did */
++	uint32_t        fDmgWritten, fDmgSkipped, fDmgRolled, fDmgFrames, fDmgForgot;   /* (atomic adds from the drawers) */
++	uint64_t        fDmgHashAbs;
++	void bandOut(const struct RowJob * job, int32_t gy0, uint32_t gn, int32_t x0, int32_t x1, uint32_t * rotRow,
++	    const uint64_t * lanes);
++	void dmgReport(void);
++	/* 30sa5 fb_scanpos */
++	vm_offset_t     fSpIntf;                /* INTF1's registers (0: not mapped) */
++	bool            fSpTried, fSpOk;
++	uint32_t        fSpHPeriod, fSpVTotal, fSpVStart, fSpVEnd;      /* decoded: pixels a line, lines a frame, active lines */
++	uint64_t        fSpLineAbs;             /* one line's time, mach units << 16 */
++	uint64_t        fSpTarget;              /* (fb_scanpos=2) this copy's scan: its active line 0 as frame * vtotal + line */
++	uint32_t        fSpCopies, fSpStartHist[6], fSpSpan[3], fSpGated, fSpNow, fSpLate;
++	uint64_t        fSpWaitAbs, fSpWaitMax;
++	uint32_t        fSpStrips, fSpOvertaken, fSpEarly;  /* (atomic adds from the drawers) */
++	uint64_t        fSpStartPos;
++	bool spMap(void);
++	uint64_t spPos(void);
++	void spGate(void);
++	void spCopyEnd(uint64_t startPos);
++	void spReport(void);
++	void drawBeam(const struct RowJob * job, unsigned drawer, uint32_t * rotRow);
++	/* 32vm5 fb_gpufence (presenter thread only) */
++	uint32_t        fGfFrames, fGfWaited, fGfDropped, fGfNoGpu;
++	uint64_t        fGfWaitAbs, fGfWaitMax;
++	bool            fGfDrop;
++	void gfReport(void);
+ };
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+@@ -516,7 +1560,19 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	}
+ 	fLock = IOLockAlloc();
+ 	fSwapLock = IOLockAlloc();
+-	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
++	gFbc.litMin = ~0u;
++	gFbc.prevLit = -1;
++	if (gFbCheck || gFbInval) {
++		IOLog("fbcheck: on (fb_check=%u, fb_inval=%u): framebuffer %#llx (phys %#llx) %ux%u, %u bytes a row\n", gFbCheck,
++		    gFbInval, (uint64_t) vinfo.v_baseaddr, (uint64_t) kvtophys((vm_offset_t) vinfo.v_baseaddr), vinfo.v_width,
++		    vinfo.v_height, vinfo.v_rowbytes);
++	}
++	/* 30sb: fb_scanwc (the panel mapped again) before any thread that draws onto it exists */
++	fBase = (uint8_t *) vinfo.v_baseaddr;
++	if (gScanWc == 1 || gScanWc == 2) {
++		scanwcMap();
++	}
++	if (panelThreadStart(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
+ 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
+ 		return false;
+ 	}
+@@ -524,17 +1580,43 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	thread_deallocate(thread);
+ 	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
+ 	fHelperLock = IOLockAlloc();
++	if (gFrameInfoLock == NULL) {
++		gFrameInfoLock = IOLockAlloc();         /* 29e (none: frame info is never turned on) */
++	}
+ 	for (unsigned i = 0; i + 1 < fThreads; i++) {
+-		if (kernel_thread_start(&IOMobileFramebuffer::helperMain, this, &thread) != KERN_SUCCESS) {
++		if (panelThreadStart(&IOMobileFramebuffer::helperMain, this, &thread) != KERN_SUCCESS) {
+ 			fThreads = i + 1;
+ 			break;
+ 		}
+ 		thread_set_thread_name(thread, "frames to the panel: a helper");
+ 		thread_deallocate(thread);
+ 	}
+-	fBase = (uint8_t *) vinfo.v_baseaddr;
+-	fPanelWidth = vinfo.v_width;
+-	fPanelHeight = vinfo.v_height;
++	if (gFbPri != 0) {
++		printf("fbpri: fb_pri=%u: the presenter and %u helpers started at %s\n", gFbPri, fThreads - 1,
++		    gFbPri <= 95 ? "that priority" : "the default priority (out of range 1..95)");
++	}
++	/* (fBase: set above, before the threads; fb_scanwc may have mapped the panel again) */
++	fPhysWidth = vinfo.v_width;
++	fPhysHeight = vinfo.v_height;
++	fRotate = gRotate == 90 || gRotate == 180 || gRotate == 270 ? gRotate : 0;
++	fRotTile = gRotTile >= 2 && gRotTile <= 32 && fRotate != 180 ? gRotTile : 1;
++	fRotStride = fPhysHeight > fPhysWidth ? fPhysHeight : fPhysWidth;
++	if (fRotate != 0) {
++		IOLog("MiniIOMobileFramebuffer: fbrotate=%u: %s\n", fRotate, fRotTile > 1 ? "rows turned in tiles (fb_rottile)" :
++		    "rows turned one by one");
++		if (fRotTile > 1) {
++			IOLog("MiniIOMobileFramebuffer: fb_rottile=%u: %u rows at a time per drawer\n", fRotTile, fRotTile);
++		}
++	}
++	for (unsigned i = 0; fRotate != 0 && i < fThreads; i++) {
++		fRotRow[i] = IONew(uint32_t, (size_t) fRotStride * fRotTile);
++		if (fRotRow[i] == NULL) {
++			IOLog("MiniIOMobileFramebuffer: no memory to turn the picture: fbrotate ignored\n");
++			fRotate = 0;
++		}
++	}
++	fPanelWidth = fRotate == 90 || fRotate == 270 ? fPhysHeight : fPhysWidth;
++	fPanelHeight = fRotate == 90 || fRotate == 270 ? fPhysWidth : fPhysHeight;
+ 	fRowBytes = vinfo.v_rowbytes;
+ 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
+ 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
+@@ -554,18 +1636,46 @@ IOMobileFramebuffer::start(IOService * provider)
+ 			}
+ 		}
+ 	}
++	/*
++	 * 25e, boot-arg fb_disprot=90|180|270: /chosen "display-rotation" (the loader writes 0, as iBoot writes the panel's
++	 * mounting), which libMobileGestalt answers MainDisplayRotation / DisplayBootRotation from and FrontBoard / CoreAnimation
++	 * take as the main display's native rotation: with a landscape framebuffer (no fbrotate) the portrait UI is then meant
++	 * to be composed already turned, on the GPU, and the panel can scan it out directly (no CPU copy).
++	 */
++	if (gDispRot == 90 || gDispRot == 180 || gDispRot == 270) {
++		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++		uint32_t rot = gDispRot;
++
++		if (chosen != NULL) {
++			chosen->setProperty("display-rotation", &rot, sizeof(rot));
++			chosen->release();
++		}
++		IOLog("MiniIOMobileFramebuffer: /chosen display-rotation = %u (fb_disprot)%s\n", rot, chosen != NULL ? "" : ": NO /chosen");
++	}
+ 	fColumn = IONewZero(uint32_t, fPanelWidth);
+ 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
+-	fDiff = gDiff != 0;
++	if (gDamage && (fRotate == 90 || fRotate == 270) && fRotTile > 1) {
++		fDmg = IONewZero(DmgSlot, fPanelHeight);        /* 30sa3 (gen 0 never valid: fDmgGen starts at 1) */
++		fDmgGen = 1;
++		printf("fbdamage: on: %u slots, groups of %u rows, 1 in %u written every frame anyway%s\n", fPanelHeight, fRotTile,
++		    DMG_ROLL, fDmg != NULL ? "" : ": NO MEMORY, off");
++	} else if (gDamage) {
++		printf("fbdamage: not used: needs fbrotate 90 / 270 with fb_rottile (rotate %u, tile %u)\n", fRotate, fRotTile);
++	}
++	fDiff = gDiff != 0 && fRotate == 0;     /* (fb_diff compares panel rows: not with a turned picture) */
+ 	fDiffLeft = fDiffTop = ~0u;
+-	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
+-	    fPanelWidth, fPanelHeight, fRowBytes);
++	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)%s\n", fWidth, fHeight,
++	    fPanelWidth, fPanelHeight, fRowBytes, fRotate == 90 ? ", turned 90 degrees" : fRotate == 180 ? ", turned 180 degrees" :
++	    fRotate == 270 ? ", turned 270 degrees" : "");
+ 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
+-	fScan = hakios_dada_scanout_init(kvtophys((vm_offset_t) vinfo.v_baseaddr), fPanelWidth, fPanelHeight, fRowBytes,
++	fScan = hakios_dada_scanout_init(kvtophys((vm_offset_t) vinfo.v_baseaddr), fPhysWidth, fPhysHeight, fRowBytes,
+ 	    ((fWidth * 4 + 255) & ~255u) * fHeight) == 0;
+ 	if (fScan) {
+ 		IOLog("MiniIOMobileFramebuffer: the display controller shows the frames from buffers of its own\n");
+ 	}
++	if (!fScan && fRotate == 0) {
++		scn_init();             /* iceland, icescan=N: kit 25a (the display's own fetch through bank 4's tables) */
++	}
+ 	gFramebuffer = this;
+ 
+ 	if (gRecSeconds != 0) {
+@@ -720,16 +1830,185 @@ struct RowJob {
+ 	uint32_t        stride;
+ 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
+ 	bool            filter, unscaled;
++	bool            damage;                 /* 30sa3 fb_damage: groups of rows compared with what the panel got */
++	bool            beam;                   /* 30sa5 fb_scanpos=2: written in strips, timed against the scan */
++	uint32_t        beamStep;               /* ... strips per drawer turn: the number of drawers sharing the job */
+ };
+ 
++/*
++ * fbrotate: row `y` of the upright picture, pixels x0 to x1, onto the real panel, where it is a column: 90, at panel
++ * column (width - 1 - y), its x going down; 270, at panel column y, its x going up.
++ */
++void
++IOMobileFramebuffer::rotateRow(int32_t y, int32_t x0, int32_t x1, const uint32_t * row)
++{
++	uint64_t anat = gAnat ? mach_absolute_time() : 0;      /* 30sa1: the write phase's time */
++
++	if (fRotate == 180) {
++		/* 180: the row is panel row (height - 1 - y), its x going right to left */
++		uint32_t * to = (uint32_t *) (fBase + (size_t) (fPhysHeight - 1 - (uint32_t) y) * fRowBytes);
++
++		for (int32_t x = x0; x < x1; x++) {
++			to[fPhysWidth - 1 - (uint32_t) x] = row[x];
++		}
++	} else if (fRotate == 90) {
++		uint8_t * column = fBase + (size_t) (fPhysWidth - 1 - (uint32_t) y) * 4;
++
++		for (int32_t x = x0; x < x1; x++) {
++			*(uint32_t *) (column + (size_t) x * fRowBytes) = row[x];
++		}
++	} else {
++		uint8_t * column = fBase + (size_t) y * 4;
++
++		for (int32_t x = x0; x < x1; x++) {
++			*(uint32_t *) (column + (size_t) (fPhysHeight - 1 - (uint32_t) x) * fRowBytes) = row[x];
++		}
++	}
++	if (anat != 0) {
++		anatAdd(&fAnatWriteAbs, mach_absolute_time() - anat);
++	}
++}
++
++/*
++ * 20v, fb_rottile=N (90 / 270): `n` upright rows y0 .. y0 + n - 1 (row k at rows + k * fRotStride), pixels x0 to x1, onto the
++ * panel. Row by row (rotateRow), every pixel of a row lands in another panel row: 2400 stores a row, each to its own cache
++ * line, and each line filled over 16 passes. Here the n rows' pixels of one x are n neighbours in one panel row and go
++ * out together (n = 16: one 64-byte line), the n source rows staying in the cache meanwhile.
++ */
++void
++IOMobileFramebuffer::rotateRows(int32_t y0, uint32_t n, int32_t x0, int32_t x1, const uint32_t * rows)
++{
++	const size_t rs = fRotStride;
++	uint64_t anat = gAnat ? mach_absolute_time() : 0;      /* 30sa1: the write phase's time */
++	const bool wb = fScanWc == 2;                           /* 30sb fb_scanwc=2: each panel run cleaned once written */
++
++	if (fRotate == 90) {
++		/* row y is panel column (width - 1 - y): the last of the n rows comes first in the panel row */
++		uint8_t * first = fBase + (size_t) (fPhysWidth - (uint32_t) y0 - n) * 4;
++
++		for (int32_t x = x0; x < x1; x++) {
++			uint32_t * __restrict to = (uint32_t *) (first + (size_t) x * fRowBytes);
++			const uint32_t * from = rows + x;
++
++			for (uint32_t k = 0; k < n; k++) {
++				to[k] = from[(size_t) (n - 1 - k) * rs];
++			}
++			if (wb) {
++				scanwcLines(to, to + n - 1);
++			}
++		}
++	} else {
++		/* 270: row y is panel column y, its x going up */
++		uint8_t * first = fBase + (size_t) y0 * 4;
++
++		for (int32_t x = x0; x < x1; x++) {
++			uint32_t * __restrict to = (uint32_t *) (first + (size_t) (fPhysHeight - 1 - (uint32_t) x) * fRowBytes);
++			const uint32_t * from = rows + x;
++
++			for (uint32_t k = 0; k < n; k++) {
++				to[k] = from[(size_t) k * rs];
++			}
++			if (wb) {
++				scanwcLines(to, to + n - 1);
++			}
++		}
++	}
++	if (anat != 0) {
++		anatAdd(&fAnatWriteAbs, mach_absolute_time() - anat);
++	}
++}
++
++/* 30sa3: one 64-bit word into a signature lane (a bijection of the lane for each word: any one changed word changes it) */
++static inline uint64_t
++dmgMix(uint64_t h, uint64_t w)
++{
++	h = (h ^ w) * 0x9e3779b97f4a7c15ull;
++	return h << 31 | h >> 33;
++}
++
++/* 30sa3: `px` pixels of a row (in the drawer's own cacheable rows) into the four lanes */
++static void
++dmgHashRow(uint64_t * lanes, const uint32_t * row, uint32_t px)
++{
++	const uint8_t * p = (const uint8_t *) row;
++	uint64_t a = lanes[0], b = lanes[1], c = lanes[2], d = lanes[3], w0, w1, w2, w3;
++	uint32_t words = px / 2, i = 0;
++
++	for (; i + 4 <= words; i += 4) {
++		memcpy(&w0, p + 8 * (size_t) i, 8);
++		memcpy(&w1, p + 8 * (size_t) i + 8, 8);
++		memcpy(&w2, p + 8 * (size_t) i + 16, 8);
++		memcpy(&w3, p + 8 * (size_t) i + 24, 8);
++		a = dmgMix(a, w0);
++		b = dmgMix(b, w1);
++		c = dmgMix(c, w2);
++		d = dmgMix(d, w3);
++	}
++	for (; i < words; i++) {
++		memcpy(&w0, p + 8 * (size_t) i, 8);
++		a = dmgMix(a, w0);
++	}
++	if (px & 1) {
++		b = dmgMix(b, row[px - 1]);
++	}
++	lanes[0] = a;
++	lanes[1] = b;
++	lanes[2] = c;
++	lanes[3] = d;
++}
++
++/*
++ * 30sa3: the group of `gn` upright rows from `gy0` onto the panel -- unless (lanes given) the panel got this very group, at
++ * this place and size, last time and it is not the group's turn in the rolling refresh. lanes NULL: written as before.
++ */
++void
++IOMobileFramebuffer::bandOut(const RowJob * job __unused, int32_t gy0, uint32_t gn, int32_t x0, int32_t x1, uint32_t * rotRow,
++    const uint64_t * lanes)
++{
++	DmgSlot * d;
++	bool same, roll;
++
++	if (lanes == NULL || fDmg == NULL || gy0 < 0 || (uint32_t) gy0 >= fPanelHeight) {
++		rotateRows(gy0, gn, x0, x1, rotRow);
++		return;
++	}
++	d = &fDmg[gy0];
++	roll = ((uint32_t) gy0 / fRotTile) % DMG_ROLL == fDmgTick % DMG_ROLL;
++	same = d->gen == fDmgGen && d->n == gn && d->x0 == x0 && d->x1 == x1 && d->h[0] == lanes[0] && d->h[1] == lanes[1] &&
++	    d->h[2] == lanes[2] && d->h[3] == lanes[3];
++	if (same && !roll) {
++		__atomic_fetch_add(&fDmgSkipped, 1, __ATOMIC_RELAXED);
++		return;
++	}
++	rotateRows(gy0, gn, x0, x1, rotRow);
++	memcpy(d->h, lanes, sizeof(d->h));
++	d->n = gn;
++	d->x0 = x0;
++	d->x1 = x1;
++	d->gen = fDmgGen;
++	__atomic_fetch_add(&fDmgWritten, 1, __ATOMIC_RELAXED);
++	if (same) {
++		__atomic_fetch_add(&fDmgRolled, 1, __ATOMIC_RELAXED);
++	}
++}
++
+ void
+-IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
++IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * rotRow)
+ {
+ 	const uint8_t * pixels = job->pixels;
+ 	uint32_t stride = job->stride;
+ 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
+ 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
+ 	bool filter = job->filter;
++	bool turned = fRotate != 0 && rotRow != NULL;
++	/* 20v, fb_rottile=N: N upright rows gathered in rotRow, then put on the panel N pixels (one cache line at 16) per column */
++	bool tiled = turned && fRotTile > 1 && fRotate != 180;
++	/* 30sa3 fb_damage: each group's signature over its rows as they are gathered (unscaled frames only) */
++	const bool dmg = tiled && job->damage && job->unscaled && fDmg != NULL;
++	uint64_t lanes[4] = { 0, 0, 0, 0 }, hashAbs = 0;
++	int32_t gy0 = 0;
++	uint32_t gn = 0;
++	uint64_t anat = gAnat ? mach_absolute_time() : 0;      /* 30sa1: this drawer's whole share (read = all - write) */
+ 
+ 	for (int32_t y = y0; y < y1; y++) {
+ 		const uint32_t * from;
+@@ -738,10 +2017,36 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
+ 			continue;
+ 		}
+-		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
++		if (tiled && gn != 0 && y != gy0 + (int32_t) gn) {
++			bandOut(job, gy0, gn, job->unscaled ? px0 : cx0, job->unscaled ? px0 + sw : cx1, rotRow, dmg ? lanes : NULL);
++			gn = 0;
++		}
++		if (tiled && gn == 0) {
++			gy0 = y;
++			lanes[0] = 0x243f6a8885a308d3ull;
++			lanes[1] = 0x13198a2e03707344ull;
++			lanes[2] = 0xa4093822299f31d0ull;
++			lanes[3] = 0x082efa98ec4e6c89ull;
++		}
++		/* turned: the row is made upright in rotRow first, then put on the panel as a column */
++		to = tiled ? rotRow + (size_t) gn * fRotStride : turned ? rotRow : (uint32_t *) (fBase + (size_t) y * fRowBytes);
+ 		if (job->unscaled) {
+ 			/* not scaled at all */
+ 			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
++			if (dmg) {
++				uint64_t h0 = mach_absolute_time();
++
++				dmgHashRow(lanes, to + px0, (uint32_t) sw);
++				hashAbs += mach_absolute_time() - h0;
++			}
++			if (tiled) {
++				if (++gn == fRotTile) {
++					bandOut(job, gy0, gn, px0, px0 + sw, rotRow, dmg ? lanes : NULL);
++					gn = 0;
++				}
++			} else if (turned) {
++				rotateRow(y, px0, px0 + sw, rotRow);
++			}
+ 			continue;
+ 		}
+ 		if (filter) {
+@@ -796,6 +2101,86 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				to[x] = from[fColumn[x]];
+ 			}
+ 		}
++		if (tiled) {
++			if (++gn == fRotTile) {
++				rotateRows(gy0, gn, cx0, cx1, rotRow);
++				gn = 0;
++			}
++		} else if (turned) {
++			rotateRow(y, cx0, cx1, rotRow);
++		}
++	}
++	if (tiled && gn != 0) {
++		bandOut(job, gy0, gn, job->unscaled ? px0 : cx0, job->unscaled ? px0 + sw : cx1, rotRow, dmg ? lanes : NULL);
++	}
++	if (hashAbs != 0) {
++		__atomic_fetch_add(&fDmgHashAbs, hashAbs, __ATOMIC_RELAXED);
++	}
++	if (fScanWc != 0) {
++		/* 30sb fb_scanwc: this drawer's stores (and cleans) complete on its own CPU before it says it is done */
++		uint64_t at = anat != 0 ? mach_absolute_time() : 0;
++
++		scanDsb();
++		if (anat != 0) {
++			anatAdd(&fAnatWriteAbs, mach_absolute_time() - at);
++		}
++	}
++	if (anat != 0) {
++		anatAdd(&fAnatAllAbs, mach_absolute_time() - anat);
++	}
++}
++
++/*
++ * 30sa5 fb_scanpos=2: drawer `drawer`'s strips of the panel (strip k = panel rows k * S .. k * S + S - 1; the drawers take
++ * them in turn, each top to bottom), every upright row's piece of the strip gathered fb_rottile rows at a time and put on
++ * the panel as rotateRows does. Before each strip the scan position is read: overtaken / early counted (reads only).
++ * (A drawer that is the only one -- helpers not all started -- takes every strip: fThreads 1 or job shared out only when
++ * all are up, as drawLayer decides.)
++ */
++void
++IOMobileFramebuffer::drawBeam(const RowJob * job, unsigned drawer, uint32_t * rotRow)
++{
++	const uint32_t strip = gScanStrip >= 16 && gScanStrip <= 512 ? gScanStrip : 64;
++	const uint32_t rows = fPhysHeight, upright = fPanelHeight, tile = fRotTile;
++	const size_t rs = fRotStride;
++	const uint32_t strips = (rows + strip - 1) / strip, step = job->beamStep >= 1 ? job->beamStep : 1;
++	const uint64_t target = fSpTarget;
++	uint32_t done = 0, over = 0, early = 0;
++	uint64_t anat = gAnat ? mach_absolute_time() : 0;
++
++	for (uint32_t k = drawer; k < strips; k += step) {
++		uint32_t r0 = k * strip, r1 = r0 + strip < rows ? r0 + strip : rows;
++		int32_t x0 = fRotate == 270 ? (int32_t) (rows - r1) : (int32_t) r0;
++		int32_t x1 = fRotate == 270 ? (int32_t) (rows - r0) : (int32_t) r1;
++
++		if (target != 0) {
++			uint64_t p = spPos();
++
++			if (p != 0 && p + SP_MARGIN >= target + r0) {
++				over++;                 /* (this copy's scan in or past the strip: it shows old rows there) */
++			} else if (p != 0 && p + fSpVTotal < target + r1 + SP_MARGIN) {
++				early++;                /* (the scan before not yet past it: that scan shows new rows there) */
++			}
++		}
++		for (uint32_t gy0 = 0; gy0 < upright; gy0 += tile) {
++			uint32_t n = gy0 + tile <= upright ? tile : upright - gy0;
++
++			for (uint32_t i = 0; i < n; i++) {
++				memcpy(rotRow + (size_t) i * rs + x0, job->pixels + (size_t) (job->sy + (int32_t) (gy0 + i) - job->py0) * job->stride +
++				    (size_t) (job->sx + x0 - job->px0) * 4, (size_t) (x1 - x0) * 4);
++			}
++			rotateRows((int32_t) gy0, n, x0, x1, rotRow);
++		}
++		done++;
++	}
++	if (fScanWc != 0) {
++		scanDsb();              /* (as drawRows: this drawer's stores complete before it says it is done) */
++	}
++	__atomic_fetch_add(&fSpStrips, done, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&fSpOvertaken, over, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&fSpEarly, early, __ATOMIC_RELAXED);
++	if (anat != 0) {
++		anatAdd(&fAnatAllAbs, mach_absolute_time() - anat);
+ 	}
+ }
+ 
+@@ -827,7 +2212,14 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+ 		y0 = job->py0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
+ 		y1 = job->py0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+ 		blend = fb->fHelperBlend[index];
+-		fb->drawRows(job, y0, y1, blend);
++		if (job->beam) {
++			fb->drawBeam(job, index + 1, fb->fRotRow[index + 1]);   /* 30sa5: strips index + 1, + fThreads, ... */
++		} else {
++			fb->drawRows(job, y0, y1, blend, fb->fRotRow[index + 1]);
++		}
++		if (gAnat) {
++			fb->anatCpu(index + 1);         /* 30sb */
++		}
+ 		IOLockLock(fb->fHelperLock);
+ 		fb->fHelpersBusy--;
+ 		if (fb->fHelpersBusy == 0) {
+@@ -923,8 +2315,47 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 	job.cx1 = cx1;
+ 	job.filter = filter;
+ 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+-	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
+-		drawRows(&job, py0, py1, fBlendRow);
++	job.damage = false;
++	job.beam = false;
++	job.beamStep = fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads ? 1 : fThreads;
++	{
++		/* 30sa3 / 30sa5: a frame of this one layer, the whole panel, unscaled, turned in tiles (fDmgFrame: show() says) */
++		const bool whole = fDmgFrame && job.unscaled && px0 == 0 && py0 == 0 && px1 == (int32_t) fPanelWidth &&
++		    py1 == (int32_t) fPanelHeight && sx == 0 && sy == 0 && (fRotate == 90 || fRotate == 270) && fRotTile > 1 && !fDiff &&
++		    fRotRow[0] != NULL;
++
++		if (whole && gScanPos >= 2 && spMap()) {
++			job.beam = true;
++		} else if (whole && fDmg != NULL) {
++			job.damage = true;
++			fDmgUsed = true;
++		}
++	}
++	if (gAnat) {
++		anatPars(s);    /* 30sa1: before the first frame, then every 5 s (reads only) */
++	}
++	if (fScanWc == 2 && !((fRotate == 90 || fRotate == 270) && fRotTile > 1)) {
++		fScanWbAll = true;      /* 30sb fb_scanwc=2: not the tiled rotation, which cleans its own lines: all, in show() */
++	}
++	if (job.beam) {
++		spGate();               /* 30sa5: the copy's start put 0.5-4 ms before the next scan's first active line */
++	}
++	uint64_t copyStart = mach_absolute_time();     /* 20v: the present copy's time */
++	if (job.damage) {
++		fDmgTick++;             /* 30sa3: the rolling refresh moves on a group a frame */
++		fDmgFrames++;
++	}
++	if (job.beamStep == 1) {
++		if (job.beam) {
++			drawBeam(&job, 0, fRotRow[0]);
++		} else {
++			drawRows(&job, py0, py1, fBlendRow, fRotRow[0]);
++		}
++		if (gAnat) {
++			anatCpu(0);     /* 30sb */
++		}
++		fSpTarget = 0;
++		noteCopy(mach_absolute_time() - copyStart);
+ 		return;
+ 	}
+ 	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
+@@ -934,12 +2365,231 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 	fHelperGeneration++;
+ 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+ 	IOLockUnlock(fHelperLock);
+-	drawRows(&job, py0, py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads), fBlendRow);
++	if (job.beam) {
++		drawBeam(&job, 0, fRotRow[0]);
++	} else {
++		drawRows(&job, py0, py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads), fBlendRow, fRotRow[0]);
++	}
++	if (gAnat) {
++		anatCpu(0);     /* 30sb */
++	}
+ 	IOLockLock(fHelperLock);
+ 	while (fHelpersBusy != 0) {
+ 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+ 	}
+ 	IOLockUnlock(fHelperLock);
++	fSpTarget = 0;
++	noteCopy(mach_absolute_time() - copyStart);
++}
++
++/* 28h2: fb_thumb (see gThumb); fLock held */
++void
++IOMobileFramebuffer::reportThumb(void)
++{
++	enum { TW = 24, TH = 34 };
++	static char digits[TH][TW + 1];
++	static uint8_t cells[TH][TW];
++	uint32_t sum = 2166136261u, edge[4] = { 0, 0, 0, 0 };     /* top, bottom, left, right */
++	uint32_t maxLuma = 0, lit = 0;
++	uint32_t pw = fPanelWidth, ph = fPanelHeight;
++	uint64_t ms;
++	/*
++	 * 25e2: with direct scanout (icescan=3) the panel memory is not what is shown: read the surface the display fetches
++	 * now, and with fb_disprot (CoreAnimation draws the portrait UI turned into a landscape surface) turn it back as
++	 * the copy path's fRotate does, so both thumbnails are the picture as the user sees it and compare cell for cell.
++	 */
++	const uint8_t *base = (const uint8_t *) fBase;
++	uint32_t rowBytes = fRowBytes, physW = fPhysWidth, physH = fPhysHeight, rot = fRotate;
++	const char *source = "panel memory";
++
++	if (gIceScan >= 3 && scn.current != 0 && !scn.c_failed) {
++		MiniIOSurface *s = scn.slot[scn.current - 1];
++
++		if (s != NULL && s->kpixels != NULL && s->info.bytesPerElement == 4) {
++			base = s->pixels();
++			rowBytes = s->info.bytesPerRow;
++			physW = s->info.width;
++			physH = s->info.height;
++			rot = gDispRot == 90 || gDispRot == 180 || gDispRot == 270 ? gDispRot : 0;
++			pw = rot == 90 || rot == 270 ? physH : physW;
++			ph = rot == 90 || rot == 270 ? physW : physH;
++			source = "scanout surface";
++		}
++	}
++	if (base == NULL || pw == 0 || ph == 0) {
++		return;
++	}
++	for (uint32_t r = 0; r < TH; r++) {
++		for (uint32_t c = 0; c < TW; c++) {
++			uint32_t luma = 0;
++
++			for (uint32_t i = 0; i < 3; i++) {
++				for (uint32_t j = 0; j < 3; j++) {
++					uint32_t x = (uint32_t) (((uint64_t) c * 3 + j) * 2 + 1) * pw / (TW * 6);
++					uint32_t y = (uint32_t) (((uint64_t) r * 3 + i) * 2 + 1) * ph / (TH * 6);
++					uint32_t mr, mc, p;
++
++					switch (rot) {
++					case 270: mr = physH - 1 - x; mc = y; break;
++					case 90: mr = x; mc = physW - 1 - y; break;
++					case 180: mr = physH - 1 - y; mc = physW - 1 - x; break;
++					default: mr = y; mc = x; break;
++					}
++					if (mr >= physH || mc >= physW) {
++						continue;
++					}
++					p = *(const volatile uint32_t *) (base + (size_t) mr * rowBytes + (size_t) mc * 4);
++					lit += (p & 0xffffff) != 0;
++					/* BGRA in memory: (2 r + 5 g + b) / 8 */
++					luma += (2 * ((p >> 16) & 0xff) + 5 * ((p >> 8) & 0xff) + (p & 0xff)) / 8;
++				}
++			}
++			luma /= 9;
++			cells[r][c] = (uint8_t) luma;
++			maxLuma = luma > maxLuma ? luma : maxLuma;
++			edge[0] += r < 2 ? luma : 0;
++			edge[1] += r >= TH - 2 ? luma : 0;
++			edge[2] += c < 2 ? luma : 0;
++			edge[3] += c >= TW - 2 ? luma : 0;
++		}
++	}
++	/*
++	 * 28h2b: auto levels. 28h2's home screen (black wallpaper, no icons yet) is nearly all under 16 of 255, which the
++	 * fixed scale (luma / 16) printed as 0 everywhere: the digits now span 0..f between black and this picture's
++	 * brightest cell ("max"), so a dark picture's layout still shows; "lit" counts the sampled pixels not black.
++	 */
++	for (uint32_t r = 0; r < TH; r++) {
++		for (uint32_t c = 0; c < TW; c++) {
++			uint32_t d = maxLuma != 0 ? (cells[r][c] * 15u + maxLuma / 2) / maxLuma : 0;
++
++			digits[r][c] = "0123456789abcdef"[d > 15 ? 15 : d];
++			sum = (sum ^ (uint32_t) digits[r][c]) * 16777619u;
++		}
++		digits[r][TW] = 0;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++	/*
++	 * 25e3: IOLog goes through redwood_tl's 192-character line: 28h2's two lines of 17 rows each were cut after ~3 rows
++	 * (20ag, 20ae3: "rows 0-16: 000.../000.../0000000000000000000fb" and the rest gone). Now printf, a header and one
++	 * short line per row ("fbthumb: <ms> r07 <24 digits>"), every third report (15 s) to keep the log's tail.
++	 */
++	{
++		static uint32_t round;
++
++		if (round++ % 3 != 0) {
++			return;
++		}
++	}
++	printf("fbthumb: at %llu ms %s rot %u %ux%u sum %08x max %02x lit %u/%u edges top %02x bottom %02x left %02x right %02x "
++	    "(%u rows follow)\n", ms / NSEC_PER_MSEC, source, rot, pw, ph, sum, maxLuma, lit, (uint32_t) (TW * TH * 9),
++	    edge[0] / (2 * TW), edge[1] / (2 * TW), edge[2] / (2 * TH), edge[3] / (2 * TH), (uint32_t) TH);
++	for (uint32_t r = 0; r < TH; r++) {
++		printf("fbthumb: %llu r%02u %s\n", ms / NSEC_PER_MSEC, r, digits[r]);
++	}
++}
++
++/*
++ * 30sa1 fb_anat: PAR_EL1 of the surface's first source pixel (the kernel VA the copy reads) and of the panel's first
++ * pixel (what it writes), before the first frame and then every 5 s; with gpu_cached / fb_inval as booted. (fLock held)
++ */
++void
++IOMobileFramebuffer::anatPars(MiniIOSurface * s)
++{
++	static uint32_t cached = ~0u;
++	uint64_t now = mach_absolute_time(), every, ms, sp, fp;
++
++	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &every);
++	if (fAnatParAt != 0 && now - fAnatParAt < every) {
++		return;
++	}
++	fAnatParAt = now;
++	if (cached == ~0u && !PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached))) {
++		cached = 0;
++	}
++	sp = anatPar(s->pixels());
++	fp = anatPar(fBase);
++	absolutetime_to_nanoseconds(now, &ms);
++	printf("fbanat: %llu ms sid %u %ux%u r%u src par %016llx a%02x %s; scan par %016llx a%02x %s; gpu_cached %u fb_inval %u "
++	    "scanwc %u pri %u\n",
++	    ms / NSEC_PER_MSEC, s->sid, s->info.width, s->info.height, s->info.bytesPerRow, sp, (unsigned) (sp >> 56),
++	    anatKind(sp), fp, (unsigned) (fp >> 56), anatKind(fp), cached, gFbInval, fScanWc, gFbPri);
++}
++
++/*
++ * 30sb fb_scanwc=1|2 (see gScanWc): the panel's pages mapped again for the copy -- same physical address, Normal
++ * non-cacheable (1) or write-back (2) -- and fBase moved there. Nothing is written to any device: a new kernel VA and its
++ * page-table entries only. Any doubt (not one physical piece, the new VA faults): fBase stays the console's mapping.
++ */
++void
++IOMobileFramebuffer::scanwcMap(void)
++{
++	vm_offset_t va = (vm_offset_t) vinfo.v_baseaddr, to;
++	vm_size_t bytes = (vm_size_t) vinfo.v_rowbytes * vinfo.v_height;
++	uint64_t pa = kvtophys(va), last = kvtophys(va + bytes - 1), was = anatPar((const void *) va), par;
++	unsigned want = gScanWc == 1 ? 0x44 : 0xff;
++
++	if (pa == 0 || bytes == 0 || last != pa + bytes - 1) {
++		printf("fbwc: mode %u: the panel is not one physical piece (%#llx, last byte %#llx): fb_scanwc not used\n", gScanWc,
++		    pa, last);
++		return;
++	}
++	if (gScanWc == 1) {
++		/* pmap.c wimg_to_pte: VM_WIMG_WCOMB in this range -> CACHE_ATTRINDX_WRITECOMB (16 KB pages: whole pages) */
++		hakios_normal_nc2_lo = pa & ~0x3fffull;
++		hakios_normal_nc2_hi = (pa + bytes + 0x3fffull) & ~0x3fffull;
++		__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	}
++	to = ml_io_map_unmappable((vm_offset_t) pa, bytes, gScanWc == 1 ? VM_WIMG_WCOMB : VM_WIMG_COPYBACK);
++	par = to != 0 ? anatPar((const void *) to) : 1;
++	printf("fbwc: mode %u: panel %#llx (%llu KB) mapped again at %#llx: par %016llx a%02x %s (want a%02x%s); the console's "
++	    "par %016llx a%02x %s\n", gScanWc, pa, (uint64_t) bytes >> 10, (uint64_t) to, par, (unsigned) (par >> 56),
++	    anatKind(par), want, (par & 1) ? ": NOT USED" : (unsigned) (par >> 56) == want ? "" : ": other attribute, used anyway",
++	    was, (unsigned) (was >> 56), anatKind(was));
++	if (to == 0 || (par & 1) || (par & ~0xff00000000000fffull) != (pa & ~0xfffull)) {
++		if (to != 0 && !(par & 1)) {
++			printf("fbwc: the new mapping's PA %#llx is not the panel's %#llx: NOT USED\n", par & ~0xff00000000000fffull,
++			    pa & ~0xfffull);
++		}
++		return;
++	}
++	fScanWcPar = par;
++	fScanWcBytes = bytes;
++	fBase = (uint8_t *) to;
++	fScanWc = gScanWc;
++}
++
++/* 30sb fb_scanwc=2: the lines from `first` to `last` (bytes, inclusive) cleaned to memory (DC CVAC; the DSB comes after) */
++void
++IOMobileFramebuffer::scanwcLines(const void * first, const void * last)
++{
++	for (uintptr_t line = (uintptr_t) first & ~(uintptr_t) 63; line <= (uintptr_t) last; line += 64) {
++		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
++	}
++}
++
++/* 30sb (fb_anat): drawer `drawer` (0: the presenter, i: helper i - 1) has just drawn its share on this CPU */
++void
++IOMobileFramebuffer::anatCpu(unsigned drawer)
++{
++	int c = cpu_number();
++
++	if (drawer < 8) {
++		fAnatCpu[drawer] = c + 1;
++		if (c >= 0 && c < 64) {
++			__atomic_fetch_or(&fAnatCpuMask[drawer], 1ull << c, __ATOMIC_RELAXED);
++		}
++	}
++}
++
++/* 20v: one layer's copy onto the panel took `abs` (wall time, all its drawers together) */
++void
++IOMobileFramebuffer::noteCopy(uint64_t abs)
++{
++	fCopyAbs += abs;
++	fCopyLayers++;
++	if (abs > fCopyMaxAbs) {
++		fCopyMaxAbs = abs;
++	}
+ }
+ 
+ /*
+@@ -953,6 +2603,26 @@ IOMobileFramebuffer::reportFrameTimes(void)
+ 	static const uint32_t limits[] = { 10, 18, 26, 35, FRAME_TIMES + 1 };
+ 	uint32_t within[sizeof(limits) / sizeof(limits[0])] = { 0 }, total = 0, sum = 0, half = 0, most = 0;
+ 
++	if (fPaceFrames != 0) {
++		/* 25e2: where a frame's time goes, in us: waiting for its GPU work, then its present (copy, or the flip) */
++		uint64_t g, gm, p, pm;
++
++		absolutetime_to_nanoseconds(fPaceGpuAbs / fPaceFrames, &g);
++		absolutetime_to_nanoseconds(fPaceGpuMax, &gm);
++		absolutetime_to_nanoseconds(fPacePresentAbs / fPaceFrames, &p);
++		absolutetime_to_nanoseconds(fPacePresentMax, &pm);
++		printf("fbpace: %u frames (%s, %u Hz): GPU wait %llu us avg / %llu max (%u over a period), present %llu us avg / %llu "
++		    "max (%u over a period)\n", fPaceFrames, gIceScan >= 3 && scn.shows != 0 && !scn.c_failed ? "scanout" : "copy",
++		    refreshHz(), g / 1000, gm / 1000, fPaceGpuOver, p / 1000, pm / 1000, fPacePresentOver);
++		fPaceFrames = fPaceGpuOver = fPacePresentOver = 0;
++		fPaceGpuAbs = fPaceGpuMax = fPacePresentAbs = fPacePresentMax = 0;
++	}
++	if (gFrameInfo) {
++		printf("fbinfo: %llu shown, %llu sent, %llu not (no client %llu, closed %llu, no callback %llu, no port %llu, no "
++		    "items %llu), send errors %llu (last %#x)\n", gFrameInfoCalls, gFrameInfoSent, gFrameInfoDropped,
++		    gFrameInfoNoClient, gFrameInfoWhy[0], gFrameInfoWhy[1], gFrameInfoWhy[2], gFrameInfoWhy[3], gFrameInfoSendErr,
++		    gFrameInfoLastErr);
++	}
+ 	for (uint32_t ms = 0; ms <= FRAME_TIMES; ms++) {
+ 		for (uint32_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+ 			if (ms < limits[i]) {
+@@ -976,6 +2646,43 @@ IOMobileFramebuffer::reportFrameTimes(void)
+ 		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", within[0], within[1],
+ 		    within[2], within[3], within[4], fFrameLongest, half, most, fFramePauses);
+ 	}
++	if (fCopyLayers != 0) {
++		uint64_t ns, maxns;
++
++		absolutetime_to_nanoseconds(fCopyAbs, &ns);
++		absolutetime_to_nanoseconds(fCopyMaxAbs, &maxns);
++		IOLog("MiniIOMobileFramebuffer: present copy: %u layers, %llu us each on average, the longest %llu us, %llu ms in all "
++		    "(%u drawers, %s)\n", fCopyLayers, ns / 1000 / fCopyLayers, maxns / 1000, ns / 1000000, fThreads,
++		    fRotate == 0 ? "not turned" : fRotTile > 1 ? "turned in tiles" : "turned row by row");
++		if (gAnat) {
++			/* 30sa1: CPU time a layer, all drawers added up: read (+ scale, into fRotRow) and the rotated write */
++			uint64_t all = __atomic_load_n(&fAnatAllAbs, __ATOMIC_RELAXED), wr = __atomic_load_n(&fAnatWriteAbs, __ATOMIC_RELAXED);
++			uint64_t alln, wrn;
++
++			absolutetime_to_nanoseconds(all, &alln);
++			absolutetime_to_nanoseconds(wr < all ? wr : all, &wrn);
++			/* 30sb: each drawer's last CPU / the CPUs it ran on since the last report (hex mask), "d<i> -" if none */
++			char cpus[8 * 24];
++			size_t used = 0;
++
++			cpus[0] = 0;
++			for (unsigned i = 0; i < fThreads && i < 8 && used < sizeof(cpus); i++) {
++				uint64_t mask = __atomic_exchange_n(&fAnatCpuMask[i], 0, __ATOMIC_RELAXED);
++				int n = fAnatCpu[i] != 0 ? snprintf(cpus + used, sizeof(cpus) - used, " d%u %d/%llx", i, fAnatCpu[i] - 1, mask) :
++				    snprintf(cpus + used, sizeof(cpus) - used, " d%u -", i);
++
++				used += n > 0 ? (size_t) n : 0;
++			}
++			printf("fbanat: copy %u layers, cpu us a layer: read %llu write %llu (all %llu, wall %llu, %u drawers, rot %u tile %u) "
++			    "scanwc %u pri %u cpus%s\n",
++			    fCopyLayers, (alln - wrn) / 1000 / fCopyLayers, wrn / 1000 / fCopyLayers, alln / 1000 / fCopyLayers,
++			    ns / 1000 / fCopyLayers, fThreads, fRotate, fRotTile, fScanWc, gFbPri, cpus);
++		}
++	}
++	__atomic_store_n(&fAnatAllAbs, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&fAnatWriteAbs, 0, __ATOMIC_RELAXED);
++	fCopyAbs = fCopyMaxAbs = 0;
++	fCopyLayers = 0;
+ 	bzero(fFrameTimes, sizeof(fFrameTimes));
+ 	fFramePauses = fFrameLongest = 0;
+ }
+@@ -988,105 +2695,1148 @@ IOMobileFramebuffer::present(const uint8_t * swap)
+ 
+ 	uint64_t now = mach_absolute_time(), period, pause;
+ 
+-	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
+-	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
+-	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+-	if (gTouchLat) {
+-		redwood_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
++	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
++	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
++	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
++	if (gTouchLat) {
++		redwood_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
++	}
++	IOLockLock(fSwapLock);
++	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
++	fSwapTime = now;
++	fStatHeld += fSwapsWaiting >= swapQueue();
++	while (fSwapsWaiting >= swapQueue()) {
++		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
++		    fSwapsWaiting >= swapQueue()) {
++			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
++			gFbc.lost++;
++			IOLockUnlock(fSwapLock);
++			return;
++		}
++	}
++	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
++
++	memcpy(fSwap[slot], swap, SWAP_SIZE);
++	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
++
++		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
++	}
++	hakios_ui_swap_at = mach_absolute_time();
++	/* 20l: icegate -- whose submissions wait for the flip: the program that swaps */
++	if (gIceGate) {
++		if (gGateLock == NULL) {
++			gGateLock = IOLockAlloc();
++		}
++		gGatePid = proc_selfpid();
++	}
++	/* 20g: drawn while the display read it (scn.torn); iceinuse=1: in use from here until shown and replaced */
++	if (gIceScan >= 3 && scn.shows != 0) {
++		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
++
++		scn.torn += sid0 != 0 && sid0 == fSidAtReturn;
++		if (gIceInUse) {
++			MiniIOSurfaceDisplayUse(fSwapSurfaces[slot][0], 1);
++			fSwapMarked[slot] = fSwapSurfaces[slot][0] != NULL;
++		}
++	}
++	fSwapsWaiting++;
++	gFbc.presented++;
++	IOLockWakeup(fSwapLock, fSwap, true);
++	uint64_t ticket = ++fSwapsQueued;
++	/* 20f, icesync=1 with the display fetching the surfaces itself: back once this frame is on the display */
++	if (gIceSync && scn.shows != 0 && !scn.c_failed) {
++		uint64_t held = mach_absolute_time();
++
++		/* 20k: icesync=N (N >= 2): held at most N ms (a short cap: most of the protection, a bounded cost) */
++		if (gIceSync >= 2) {
++			clock_interval_to_deadline(gIceSync, kMillisecondScale, &deadline);
++		}
++		while (fSwapsDone < ticket) {
++			if (IOLockSleepDeadline(fSwapLock, &fSwapsDone, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
++			    fSwapsDone < ticket) {
++				scn.sync_late++;
++				break;
++			}
++		}
++		scn.synced++;
++		scn.sync_abs += mach_absolute_time() - held;
++	}
++	fSidAtReturn = scn.cur_sid;
++	IOLockUnlock(fSwapLock);
++}
++
++void
++IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
++{
++	((IOMobileFramebuffer *) self)->presenter();
++}
++
++void
++IOMobileFramebuffer::presenter(void)
++{
++	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
++	MiniIOSurface * surfaces[SWAP_LAYERS];
++
++	for (;;) {
++		IOLockLock(fSwapLock);
++		while (fSwapsWaiting == 0) {
++			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
++		}
++		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
++		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
++		bool marked = fSwapMarked[fSwapFirst];
++		fSwapMarked[fSwapFirst] = false;
++		IOLockUnlock(fSwapLock);
++		show(swap, surfaces);
++		if (gIceGate) {
++			gate_set(false);        /* (20l: the flip is taken, or this swap was not scanned out: the GPU may go on) */
++		}
++		if (marked) {
++			MiniIOSurfaceDisplayUse(surfaces[0], -1);       /* (iceinuse: the display's own mark, if shown, stays: scn_frame) */
++		}
++		if (!fEarlyDone) {              /* (30sa4 fb_early: show() told it done already) */
++			IOLockLock(fSwapLock);
++			fSwapsDone++;
++			IOLockWakeup(fSwapLock, &fSwapsDone, false);
++			IOLockUnlock(fSwapLock);
++		}
++		fEarlyDone = false;
++		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++			if (surfaces[layer] != NULL) {
++				MiniIOSurfaceDrop(surfaces[layer]);
++			}
++		}
++		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
++	}
++}
++
++/*
++ * dada: the surface shown by the display controller from a buffer of its own, if it can be: 32 bits a pixel, one
++ * plane, of the display's whole size. False: it is drawn onto the panel as before.
++ */
++bool
++IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
++{
++	uint32_t bytes = s->info.bytesPerRow * s->info.height;
++	uint64_t began = mach_absolute_time(), nanos;
++	uint8_t * buffer;
++
++	(void) src;
++	(void) dst;
++	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight ||
++	    (buffer = hakios_dada_scanout_buffer(bytes)) == NULL) {
++		return false;
++	}
++	/*
++	 * What the GPU drew is in memory and not in this processor's cache, which may still hold lines of the surface
++	 * from before -- the zeros it was made with, or the last frame copied out of it -- and a copy would read those:
++	 * black or stale blocks that come and go as the lines do. Out of the cache first (clean and invalidate).
++	 */
++	for (uintptr_t line = (uintptr_t) s->pixels() & ~(uintptr_t) 63; line < (uintptr_t) s->pixels() + bytes; line += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	memcpy(buffer, s->pixels(), bytes);
++	fScanCopying += mach_absolute_time() - began;
++	if (!hakios_dada_scanout_show(s->info.bytesPerRow, s->info.width, s->info.height)) {
++		return false;
++	}
++	if (++fScanShown % 600 == 1) {
++		absolutetime_to_nanoseconds(fScanCopying, &nanos);
++		IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers, %llu us a copy (surface %u, %u bytes a "
++		    "row)\n", fScanShown, nanos / fScanShown / NSEC_PER_USEC, s->sid, s->info.bytesPerRow);
++	}
++	return true;
++}
++
++/*
++ * iceland, fb_check / fb_inval: drawLayer() for the bottom layer, with the surface's 16 x 16 points looked at before and the
++ * panel's after (see gFbCheck), and with fb_inval=1 the surface out of the cache first. (With fLock held, from show().)
++ */
++void
++IOMobileFramebuffer::fbcheckDraw(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
++{
++	static uint32_t c[256], m[256], f[256];
++	static int32_t sxs[16], sys_[16];
++	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
++	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
++	int32_t px0, py0, px1, py1;
++	const uint8_t * pixels = s->pixels();
++	uint32_t row = s->info.bytesPerRow, lit_c = 0, lit_m = 0, lit_f = 0, stale = 0, wrong = 0;
++	uint64_t room = s->info.allocSize > s->info.offset ? s->info.allocSize - s->info.offset : 0;
++	bool check = gFbCheck != 0 && fRotate == 0 && s->kpixels != NULL, unscaled;
++
++	if (sw <= 0 || sh <= 0) {
++		sx = sy = 0;
++		sw = (int32_t) s->info.width;
++		sh = (int32_t) s->info.height;
++	}
++	if (dw <= 0 || dh <= 0) {
++		dx = dy = 0;
++		dw = (int32_t) fWidth;
++		dh = (int32_t) fHeight;
++	}
++	px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
++	py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
++	px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
++	py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
++	unscaled = px1 - px0 == sw && py1 - py0 == sh;
++	if (px1 <= px0 || py1 <= py0) {
++		check = false;
++	}
++	/* the panel's 16 x 16 points (screen_look's grid) and the surface's pixels under them (-1: not under the layer) */
++	for (int32_t k = 0; check && k < 16; k++) {
++		int32_t x = (int32_t) ((2 * k + 1) * fPhysWidth / 32), y = (int32_t) ((2 * k + 1) * fPhysHeight / 32);
++
++		sxs[k] = x >= px0 && x < px1 ? sx + (int32_t) ((int64_t) (x - px0) * sw / (px1 - px0)) : -1;
++		sys_[k] = y >= py0 && y < py1 ? sy + (int32_t) ((int64_t) (y - py0) * sh / (py1 - py0)) : -1;
++	}
++	/* c: the surface as the cache has it, which is what the copy will read */
++	for (uint32_t j = 0; check && j < 16; j++) {
++		for (uint32_t i = 0; i < 16; i++) {
++			uint64_t at = (uint64_t) sys_[j] * row + (uint64_t) sxs[i] * 4;
++
++			c[16 * j + i] = sxs[i] < 0 || sys_[j] < 0 || at + 4 > room ? 0 : *(const volatile uint32_t *) (pixels + at);
++		}
++	}
++	if (gFbInval) {
++		uint64_t began = mach_absolute_time(), nanos;
++		uint64_t bytes = room < (uint64_t) row * s->info.height ? room : (uint64_t) row * s->info.height;
++
++		for (uintptr_t line = (uintptr_t) pixels & ~(uintptr_t) 63; line < (uintptr_t) pixels + bytes; line += 64) {
++			__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &nanos);
++		gFbc.invalNanos += nanos;
++		gFbc.invalFrames++;
++	}
++	drawLayer(s, src, dst);
++	if (!check) {
++		return;
++	}
++	/* f: the panel's memory after the copy; m: the surface from memory (those lines out of the cache first) */
++	for (uint32_t j = 0; j < 16; j++) {
++		for (uint32_t i = 0; i < 16; i++) {
++			uint32_t x = (2 * i + 1) * fPhysWidth / 32, y = (2 * j + 1) * fPhysHeight / 32;
++			uint64_t at = (uint64_t) sys_[j] * row + (uint64_t) sxs[i] * 4;
++			bool under = sxs[i] >= 0 && sys_[j] >= 0 && at + 4 <= room;
++			uint32_t k = 16 * j + i;
++
++			f[k] = *(const volatile uint32_t *) (fBase + (size_t) y * fRowBytes + 4 * (size_t) x) & 0xffffff;
++			if (under) {
++				fbcheckLineOut(pixels + at);
++			}
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (uint32_t j = 0; j < 16; j++) {
++		for (uint32_t i = 0; i < 16; i++) {
++			uint64_t at = (uint64_t) sys_[j] * row + (uint64_t) sxs[i] * 4;
++			uint32_t k = 16 * j + i;
++
++			m[k] = sxs[i] < 0 || sys_[j] < 0 || at + 4 > room ? 0 : *(const volatile uint32_t *) (pixels + at);
++			lit_c += (c[k] & 0xffffff) != 0;
++			lit_m += (m[k] & 0xffffff) != 0;
++			lit_f += f[k] != 0;
++			stale += c[k] != m[k];
++			wrong += unscaled && !gFbInval && (c[k] & 0xffffff) != f[k];
++			wrong += unscaled && gFbInval && (m[k] & 0xffffff) != f[k];
++		}
++	}
++	gFbc.checked++;
++	gFbc.unscaledNo += !unscaled;
++	gFbc.staleFrames += stale != 0;
++	gFbc.stalePoints += stale;
++	gFbc.staleMost = stale > gFbc.staleMost ? stale : gFbc.staleMost;
++	gFbc.wrongFrames += wrong != 0;
++	gFbc.wrongPoints += wrong;
++	gFbc.litMin = lit_m < gFbc.litMin ? lit_m : gFbc.litMin;
++	gFbc.litMax = lit_m > gFbc.litMax ? lit_m : gFbc.litMax;
++	gFbc.litLast = lit_m;
++	gFbc.fbLitLast = lit_f;
++	gFbc.darkFrames += lit_m < 8;
++	if (gFbc.prevLit < 0 || (int32_t) lit_m - gFbc.prevLit >= 8 || gFbc.prevLit - (int32_t) lit_m >= 8 ||
++	    (stale >= 8 && gFbc.said < 40)) {
++		uint64_t ms;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++		if (gFbc.said++ < 160) {
++			IOLog("fbcheck: at %llu ms surface %u %ux%u (rows %u%s): lit c %u m %u panel %u, stale %u, wrong %u; centre c %08x m "
++			    "%08x panel %06x; src %d,%d %dx%d -> panel %d,%d..%d,%d\n", ms / NSEC_PER_MSEC, s->sid, s->info.width,
++			    s->info.height, row, unscaled ? "" : ", scaled", lit_c, lit_m, lit_f, stale, wrong, c[8 * 16 + 8], m[8 * 16 + 8],
++			    f[8 * 16 + 8], sx, sy, sw, sh, px0, py0, px1, py1);
++		}
++		gFbc.prevLit = (int32_t) lit_m;
++	}
++}
++
++/* (every 5 s of frames, fLock held) */
++void
++IOMobileFramebuffer::fbcheckReport(void)
++{
++	char ids[160];
++	size_t used = 0;
++	uint64_t ms;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++	ids[0] = 0;
++	for (unsigned k = 0; k < FBCHECK_IDS && gFbc.ids[k] != 0 && used < sizeof(ids); k++) {
++		used += (size_t) snprintf(ids + used, sizeof(ids) - used, " %u x%u", gFbc.ids[k], gFbc.idCount[k]);
++	}
++	IOLog("fbcheck: 5 s to %llu ms: swaps: %u SwapEnd, %u handed over, %u lost, %u shown (%u no bottom surface, %u surface "
++	    "not found, %u GPU not done in %u ms); bottom surfaces%s%s\n", ms / NSEC_PER_MSEC, gFbc.swapEnds, gFbc.presented,
++	    gFbc.lost, gFbc.shown, gFbc.noBottom, gFbc.missing, gFbc.notDrawn, SWAP_GPU_MS, ids, gFbc.other ? " and others" : "");
++	IOLog("fbcheck: 5 s: %u frames checked (%u scaled): lit points (of 256, the GPU's memory) %u..%u, last %u (panel %u), %u "
++	    "frames under 8; stale cache: %u frames, %u points, most %u in one; copy wrong: %u frames, %u points; fb_inval: %u "
++	    "frames, %llu us each\n", gFbc.checked, gFbc.unscaledNo, gFbc.litMin == ~0u ? 0 : gFbc.litMin, gFbc.litMax,
++	    gFbc.litLast, gFbc.fbLitLast, gFbc.darkFrames, gFbc.staleFrames, gFbc.stalePoints, gFbc.staleMost, gFbc.wrongFrames,
++	    gFbc.wrongPoints, gFbc.invalFrames, gFbc.invalFrames ? gFbc.invalNanos / 1000 / gFbc.invalFrames : 0);
++	int32_t prev = gFbc.prevLit;
++	uint32_t said = gFbc.said;
++
++	bzero(&gFbc, sizeof(gFbc));
++	gFbc.litMin = ~0u;
++	gFbc.prevLit = prev;
++	gFbc.said = said;
++}
++
++/*
++ * 31hk2 gpurot: the bottom (only) layer turned onto the panel by the GPU's 2D engine and waited for; false: the caller
++ * copies it as before (not a full-screen unscaled 32-bit surface, the GPU service not up, the blit before still in flight,
++ * or this one not done in gpurot_ms).
++ */
++bool
++IOMobileFramebuffer::gpuRotate(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t swapId)
++{
++	uint32_t sw = s->info.width, sh = s->info.height, row = s->info.bytesPerRow, fence = 0;
++	uint64_t t0 = mach_absolute_time(), gpuUs = 0, waited;
++	uint64_t room = s->info.allocSize > s->info.offset ? s->info.allocSize - s->info.offset : 0;
++	bool fullSrc = src[2] <= 0 || src[3] <= 0 || (src[0] == 0 && src[1] == 0 && (uint32_t) src[2] == sw && (uint32_t) src[3] == sh);
++	bool fullDst = dst[2] <= 0 || dst[3] <= 0 || (dst[0] == 0 && dst[1] == 0 && (uint32_t) dst[2] == fWidth &&
++	    (uint32_t) dst[3] == fHeight);
++
++	/* (fb_scanwc=2 maps the panel write-back: the CPU's dirty lines could land over the GPU's pixels: not with it) */
++	if ((fRotate != 90 && fRotate != 270) || s->info.bytesPerElement != 4 || s->info.planeCount != 0 || sw != fWidth ||
++	    sh != fHeight || fWidth != fPanelWidth || fHeight != fPanelHeight || !fullSrc || !fullDst || (uint64_t) row * sh > room ||
++	    fScanWc == 2) {
++		fGrRefused++;
++		return false;
++	}
++	if (fGrPending) {
++		if (!hakios_iceland_gpurot_done(fGrPendingFence)) {
++			fGrBusy++;              /* (a late blit may still land on the panel: no second one meanwhile) */
++			return false;
++		}
++		fGrPending = false;
++	}
++	if (!hakios_iceland_gpurot_on()) {
++		fGrNotUp++;
++		return false;
++	}
++	if (!fGrTarget) {
++		uint64_t pa = kvtophys((vm_offset_t) vinfo.v_baseaddr);
++
++		if (hakios_iceland_gpurot_target(pa, fPhysWidth, fPhysHeight, fRowBytes) != 0) {
++			fGrRefused++;
++			return false;
++		}
++		fGrTarget = true;
++		printf("icegpurot: on from swap %u: panel %#llx %ux%u (%u bytes a row), surface %ux%u (%u bytes a row), ROTATE %u, "
++		    "fence wait %u ms, fbrotate %u\n", swapId, pa, fPhysWidth, fPhysHeight, fRowBytes, sw, sh, row, gGpuRotTurn,
++		    gGpuRotMs, fRotate);
++	}
++	/* 31hk3: this blit checked whole (the panel and the cached surface read before it) */
++	const bool chk = gGpuRotChk != 0 && fHkBlitNo++ % gGpuRotChk == 0;
++
++	if (chk) {
++		hk3Before(s);
++	}
++	if (gGpuRotClean) {
++		/* 31hk3f candidate: the source's lines cleaned to memory, so the GPU reads what the processors' caches hold */
++		const uint8_t * px = s->pixels();
++		uint64_t c0 = mach_absolute_time();
++
++		for (uintptr_t line = (uintptr_t) px & ~(uintptr_t) 63; line < (uintptr_t) px + (uint64_t) row * sh; line += 64) {
++			__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		fHkCleaned++;
++		fHkCleanAbs += mach_absolute_time() - c0;
++	}
++	if (hakios_iceland_gpurot_blit(s, s->sid, s->pixels(), (uint64_t) row * sh, sw, sh, row, gGpuRotTurn, &fence) != 0) {
++		fGrRefused++;
++		return false;
++	}
++	waited = mach_absolute_time();
++	if (hakios_iceland_gpurot_wait(fence, gGpuRotMs, &gpuUs) != 0) {
++		fGrTimeouts++;
++		fGrFallbacks++;
++		fGrMisses++;
++		fGrPending = true;
++		fGrPendingFence = fence;
++		if (fGrSaid++ < 20) {
++			printf("icegpurot: swap %u: blit fence %u not done in %u ms: the CPU copies this frame (%u in a row)\n", swapId,
++			    fence, gGpuRotMs, fGrMisses);
++		}
++		if (fGrMisses >= 3) {
++			fGrOff = true;
++			printf("icegpurot: %u timeouts in a row: gpurot OFF for the rest of the boot (the CPU copies every frame)\n",
++			    fGrMisses);
++		}
++		return false;
++	}
++	waited = mach_absolute_time() - waited;
++	fGrMisses = 0;
++	fGrBlits++;
++	fGrGpuUs += gpuUs;
++	fGrGpuMax = gpuUs > fGrGpuMax ? gpuUs : fGrGpuMax;
++	fGrWaitAbs += waited;
++	fGrWaitMax = waited > fGrWaitMax ? waited : fGrWaitMax;
++	fGrAllAbs += mach_absolute_time() - t0;
++	noteCopy(mach_absolute_time() - t0);    /* (the "present copy" line: the GPU's frames counted as copies) */
++	if (chk) {
++		hk3After(s, swapId);            /* 31hk3 (after the copy's time is taken: the check is not the blit's cost) */
++	}
++	return true;
++}
++
++/* (every 5 s of frames, fLock held) */
++void
++IOMobileFramebuffer::gpuRotReport(void)
++{
++	uint64_t wavg = 0, wmax, all = 0;
++
++	if (fGrBlits != 0) {
++		absolutetime_to_nanoseconds(fGrWaitAbs / fGrBlits, &wavg);
++		absolutetime_to_nanoseconds(fGrAllAbs / fGrBlits, &all);
++	}
++	absolutetime_to_nanoseconds(fGrWaitMax, &wmax);
++	printf("icegpurot: 5 s: %u blits (ROTATE %u), %u CPU fallbacks (%u timeouts, %u busy), %u not the GPU's (refused %u, GPU "
++	    "not up %u); GPU us avg %llu max %llu; fence wait us avg %llu max %llu; whole blit us avg %llu; gpurot %s\n", fGrBlits,
++	    gGpuRotTurn, fGrFallbacks + fGrBusy, fGrTimeouts, fGrBusy, fGrRefused + fGrNotUp, fGrRefused, fGrNotUp,
++	    fGrBlits ? fGrGpuUs / fGrBlits : 0, fGrGpuMax, wavg / 1000, wmax / 1000, all / 1000, fGrOff ? "OFF" : "on");
++	fGrBlits = fGrFallbacks = fGrTimeouts = fGrBusy = fGrRefused = fGrNotUp = 0;
++	fGrGpuUs = fGrGpuMax = fGrWaitAbs = fGrWaitMax = fGrAllAbs = 0;
++}
++
++/* 31st: INTF1's frame counter (0: not mapped) */
++uint32_t
++IOMobileFramebuffer::stFrameCount(void)
++{
++	return fStMapped ? *(volatile uint32_t *) (fStIntf + ST_INTF(1) + 0xac) : 0;
++}
++
++/*
++ * 31st: the display's status registers, read (never written) at most once a second, only from show() (frames come: the
++ * panel is on and the display scans, its blocks clocked) and never with fb_panelpower (the panel may be off). report: the
++ * 5 s line. A change in a latched error bit is logged at once (40 lines at most).
++ */
++void
++IOMobileFramebuffer::stRegs(bool report)
++{
++	static const uint32_t dsiOff[5] = { 0x008, 0x00c, 0x068, 0x110, 0x120 };   /* STATUS0, FIFO_STATUS, ACK_ERR, INTR_CTRL, CLK_STATUS */
++	uint64_t now = mach_absolute_time(), sec, ms;
++	uint32_t regs[2][4], dsi[2][5];
++
++	if (!fStTried) {
++		fStTried = true;
++		if (gPanelPower) {
++			printf("icest: registers NOT read: fb_panelpower may turn the panel off\n");
++			return;
++		}
++		fStIntf = ml_io_map_unmappable(ST_INTF_PA, ST_INTF_LEN, VM_WIMG_IO);
++		fStDsi = ml_io_map_unmappable(ST_DSI_PA, PAGE_SIZE, VM_WIMG_IO);
++		fStMapped = fStIntf != 0 && fStDsi != 0;
++		uint32_t ddr = 0;
++
++		(void) PE_parse_boot_argn("icecpu_ddr", &ddr, sizeof(ddr));
++		printf("icest: on: INTF1 / INTF2 at %#x / %#x, DSI0 / DSI1 at %#x / %#x %s; points %u a frame; bus: the display's "
++		    "interconnect vote is the boot chain's (this kernel has no ICC driver, nothing changes it), the processors' "
++		    "MC0 / SH0 vote icecpu_ddr=%u (its own \"ddr:\" lines), USB: no XNU driver (the controller as the loader left it; "
++		    "its registers not read: power state unknown)\n", ST_INTF_PA + ST_INTF(1), ST_INTF_PA + ST_INTF(2), ST_DSI_PA,
++		    ST_DSI_PA + ST_DSI1, fStMapped ? "mapped" : "NOT MAPPED (no register is read)", ST_POINTS, ddr);
++	}
++	if (!fStMapped) {
++		return;
++	}
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &sec);
++	if (!report && fStRegsAt != 0 && now - fStRegsAt < sec) {
++		return;
++	}
++	fStRegsAt = now;
++	for (unsigned n = 0; n < 2; n++) {
++		vm_offset_t intf = fStIntf + ST_INTF(n + 1), d = fStDsi + (n ? ST_DSI1 : 0);
++
++		regs[n][0] = *(volatile uint32_t *) (intf + 0xac);      /* INTF_FRAME_COUNT */
++		regs[n][1] = *(volatile uint32_t *) (intf + 0xb0);      /* INTF_LINE_COUNT */
++		regs[n][2] = *(volatile uint32_t *) (intf + 0x1c0);     /* INTR_EN */
++		regs[n][3] = *(volatile uint32_t *) (intf + 0x1c4);     /* INTR_STATUS */
++		for (unsigned k = 0; k < 5; k++) {
++			dsi[n][k] = *(volatile uint32_t *) (d + dsiOff[k]);
++		}
++	}
++	fStReads++;
++	absolutetime_to_nanoseconds(now, &ms);
++	ms /= NSEC_PER_MSEC;
++	if (fStReads == 1) {
++		fStFirstFrame[0] = regs[0][0];
++		fStFirstFrame[1] = regs[1][0];
++	} else {
++		/* latched error state that changed: underrun (INTF bit 24), DSI ACK_ERR, FIFO_STATUS, INTR_CTRL's ERROR (bit 24) */
++		for (unsigned n = 0; n < 2; n++) {
++			bool intfCh = ((regs[n][3] ^ fStLastRegs[n][3]) & (1u << 24)) != 0;
++			bool dsiCh = dsi[n][1] != fStLastDsi[n][1] || dsi[n][2] != fStLastDsi[n][2] ||
++			    ((dsi[n][3] ^ fStLastDsi[n][3]) & (1u << 24)) != 0;
++
++			if ((intfCh || dsiCh) && fStChanges++ < 40) {
++				printf("icest: at %llu ms CHANGE: intf%u intr %08x -> %08x (underrun %u); dsi%u fifo %08x -> %08x, ack_err %08x -> "
++				    "%08x, intr %08x -> %08x (error %u)\n", ms, n + 1, fStLastRegs[n][3], regs[n][3], (regs[n][3] >> 24) & 1, n,
++				    fStLastDsi[n][1], dsi[n][1], fStLastDsi[n][2], dsi[n][2], fStLastDsi[n][3], dsi[n][3], (dsi[n][3] >> 24) & 1);
++			}
++		}
++	}
++	if (report) {
++		printf("icest: regs at %llu ms: intf1 frame %u (+%u since the first read) line %u intr en %08x st %08x (underrun %u "
++		    "vsync %u); intf2 frame %u (+%u) line %u en %08x st %08x (underrun %u); dsi0 st0 %08x fifo %08x ack %08x intr %08x "
++		    "(error %u) clk %08x; dsi1 st0 %08x fifo %08x ack %08x intr %08x (error %u) clk %08x; %u reads, %u changes\n", ms,
++		    regs[0][0], regs[0][0] - fStFirstFrame[0], regs[0][1], regs[0][2], regs[0][3], (regs[0][3] >> 24) & 1,
++		    (regs[0][3] >> 27) & 1, regs[1][0], regs[1][0] - fStFirstFrame[1], regs[1][1], regs[1][2], regs[1][3],
++		    (regs[1][3] >> 24) & 1, dsi[0][0], dsi[0][1], dsi[0][2], dsi[0][3], (dsi[0][3] >> 24) & 1, dsi[0][4], dsi[1][0],
++		    dsi[1][1], dsi[1][2], dsi[1][3], (dsi[1][3] >> 24) & 1, dsi[1][4], fStReads, fStChanges);
++	}
++	memcpy(fStLastRegs, regs, sizeof(regs));
++	memcpy(fStLastDsi, dsi, sizeof(dsi));
++}
++
++/*
++ * 31st: the panel after a full-screen frame's copy (CPU or GPU) against the surface (from memory) and the frame before:
++ * ok / stale / torn / garbage, and whether INTF1 began a frame during the copy (frameBefore: its counter before). Reads only.
++ */
++void
++IOMobileFramebuffer::stCheck(MiniIOSurface * s, bool gpu, uint32_t frameBefore)
++{
++	const uint8_t * pixels = s->pixels();
++	uint32_t row = s->info.bytesPerRow, m[ST_POINTS], changed = 0, updated = 0, stale = 0, garbage = 0, bad = ~0u, badF = 0;
++	uint64_t room = s->info.allocSize > s->info.offset ? s->info.allocSize - s->info.offset : 0;
++
++	if ((fRotate != 90 && fRotate != 270) || s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth ||
++	    s->info.height != fHeight || fWidth != fPanelWidth || fHeight != fPanelHeight || (uint64_t) row * fHeight > room) {
++		fStSkipped++;
++		fStPrevValid = false;
++		return;
++	}
++	if (fStMapped && stFrameCount() != frameBefore) {
++		fStOverlap++;                   /* (the display began a frame while this one was being put in its memory) */
++	}
++	for (uint32_t k = 0; k < ST_POINTS; k++) {
++		uint32_t x = (2 * (k % 16) + 1) * fWidth / 32, y = (2 * (k / 16) + 1) * fHeight / 32;
++
++		__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t) (pixels + (size_t) y * row + 4 * (size_t) x) & ~(uintptr_t) 63) :
++		    "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (uint32_t k = 0; k < ST_POINTS; k++) {
++		uint32_t x = (2 * (k % 16) + 1) * fWidth / 32, y = (2 * (k / 16) + 1) * fHeight / 32, px, py, f;
++		bool ch;
++
++		m[k] = *(const volatile uint32_t *) (pixels + (size_t) y * row + 4 * (size_t) x) & 0xffffff;
++		if (fRotate == 270) {
++			px = y;
++			py = fPhysHeight - 1 - x;
++		} else {
++			px = fPhysWidth - 1 - y;
++			py = x;
++		}
++		f = *(const volatile uint32_t *) (fBase + (size_t) py * fRowBytes + 4 * (size_t) px) & 0xffffff;
++		ch = fStPrevValid && fStPrev[k] != m[k];
++		changed += ch;
++		if (f == m[k]) {
++			updated += ch;
++		} else {
++			if (fStPrevValid && f == fStPrev[k]) {
++				stale++;
++			} else {
++				garbage++;
++			}
++			if (bad == ~0u) {
++				bad = k;                /* (the first point that differs, for the line below) */
++				badF = f;
++			}
++		}
++	}
++	fStChecked++;
++	fStGpu += gpu;
++	if (garbage != 0) {
++		fStGarbage++;
++		fStGarbagePts += garbage;
++	} else if (stale != 0 && updated != 0) {
++		fStTorn++;
++	} else if (stale != 0) {
++		fStStale++;
++	} else {
++		fStOk++;
++	}
++	static uint32_t said;                   /* (presenter thread only) */
++
++	if (bad != ~0u && said++ < 40) {
++		uint64_t ms;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++		printf("icest: at %llu ms frame by the %s, surface %u: %s: changed %u, new %u, stale %u, garbage %u; point %u panel %06x "
++		    "surface %06x before %06x\n", ms / NSEC_PER_MSEC, gpu ? "GPU" : "CPU", s->sid, garbage ? "GARBAGE" : updated ?
++		    "TORN" : "STALE", changed, updated, stale, garbage, bad, badF, m[bad], fStPrevValid ? fStPrev[bad] : 0);
++	}
++	memcpy(fStPrev, m, sizeof(m));
++	fStPrevValid = true;
++}
++
++/* (every 5 s of frames, fLock held) */
++void
++IOMobileFramebuffer::stReport(void)
++{
++	uint64_t gap;
++
++	absolutetime_to_nanoseconds(fStGapMax, &gap);
++	printf("icest: 5 s: %u frames checked (%u by the GPU): ok %u, stale %u, torn %u, garbage %u (%u points), skipped %u; copy "
++	    "while the display began a frame %u; longest gap between frames %llu ms; gpurot CPU fallbacks %u\n", fStChecked, fStGpu,
++	    fStOk, fStStale, fStTorn, fStGarbage, fStGarbagePts, fStSkipped, fStOverlap, gap / NSEC_PER_MSEC,
++	    fGrFallbacks + fGrBusy);
++	stRegs(true);
++	fStChecked = fStGpu = fStOk = fStStale = fStTorn = fStGarbage = fStGarbagePts = fStSkipped = fStOverlap = 0;
++	fStGapMax = 0;
++}
++
++/* ---- 31hk3 gpurot_chk ---- */
++
++/* point k of the check (see gGpuRotChk) on a w x h upright surface */
++bool
++IOMobileFramebuffer::hk3Point(uint32_t k, uint32_t w, uint32_t h, uint32_t * x, uint32_t * y)
++{
++	if (w < 4 || h < 4) {
++		return false;
++	}
++	if (k < HK3_GX * HK3_GY) {
++		*x = (2 * (k % HK3_GX) + 1) * w / (2 * HK3_GX);
++		*y = (2 * (k / HK3_GX) + 1) * h / (2 * HK3_GY);
++	} else if (k < HK3_GX * HK3_GY + 4 * HK3_GX) {
++		uint32_t e = k - HK3_GX * HK3_GY, r = e / HK3_GX;        /* edge rows 0, 1, h - 2, h - 1 */
++
++		*x = (2 * (e % HK3_GX) + 1) * w / (2 * HK3_GX);
++		*y = r < 2 ? r : h - 4 + r;
++	} else if (k < HK3_POINTS) {
++		uint32_t e = k - HK3_GX * HK3_GY - 4 * HK3_GX, c = e / HK3_GY;  /* edge columns 0, 1, w - 2, w - 1 */
++
++		*x = c < 2 ? c : w - 4 + c;
++		*y = (2 * (e % HK3_GY) + 1) * h / (2 * HK3_GY);
++	} else {
++		return false;
++	}
++	return true;
++}
++
++/* the panel's pixel (24 bits) where upright x, y lands (fbrotate 270 / 90, as stCheck) */
++uint32_t
++IOMobileFramebuffer::hk3Panel(uint32_t x, uint32_t y)
++{
++	uint32_t px, py;
++
++	if (fRotate == 270) {
++		px = y;
++		py = fPhysHeight - 1 - x;
++	} else {
++		px = fPhysWidth - 1 - y;
++		py = x;
++	}
++	return *(const volatile uint32_t *) (fBase + (size_t) py * fRowBytes + 4 * (size_t) px) & 0xffffff;
++}
++
++/* before the blit: the panel there and the surface as the cache has it (no cache maintenance: nothing changed) */
++void
++IOMobileFramebuffer::hk3Before(MiniIOSurface * s)
++{
++	const uint8_t * pixels = s->pixels();
++	uint32_t row = s->info.bytesPerRow, w = s->info.width, h = s->info.height, x, y;
++
++	for (uint32_t k = 0; k < HK3_POINTS; k++) {
++		if (!hk3Point(k, w, h, &x, &y)) {
++			gHkPanelBefore[k] = gHkCached[k] = 0;
++			continue;
++		}
++		gHkPanelBefore[k] = hk3Panel(x, y);
++		gHkCached[k] = *(const volatile uint32_t *) (pixels + (size_t) y * row + 4 * (size_t) x) & 0xffffff;
++	}
++	fHkDrawnBefore = s->drawn;
++}
++
++/* after the blit's fence: every point compared, the differing grid cells joined into rectangles (reads only) */
++void
++IOMobileFramebuffer::hk3After(MiniIOSurface * s, uint32_t swapId)
++{
++	static uint8_t cell[HK3_GY][HK3_GX];
++	static uint16_t stack[HK3_GX * HK3_GY];
++	static const char * const kind[4] = { "ok", "MOVING", "UNWRITTEN", "WRONG" };
++	const uint8_t * pixels = s->pixels();
++	uint32_t row = s->info.bytesPerRow, w = s->info.width, h = s->info.height, x, y, n[4] = { 0, 0, 0, 0 }, edge[4] = { 0, 0, 0, 0 };
++	uint32_t ex[3], exp_[3], exm[3], exs = 0, bad;
++	uint64_t ms;
++
++	for (uint32_t k = 0; k < HK3_POINTS; k++) {
++		if (hk3Point(k, w, h, &x, &y)) {
++			__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t) (pixels + (size_t) y * row + 4 * (size_t) x) & ~(uintptr_t) 63) :
++			    "memory");
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (uint32_t k = 0; k < HK3_POINTS; k++) {
++		uint32_t p, m, c = 0;
++
++		if (!hk3Point(k, w, h, &x, &y)) {
++			continue;
++		}
++		p = hk3Panel(x, y);
++		m = *(const volatile uint32_t *) (pixels + (size_t) y * row + 4 * (size_t) x) & 0xffffff;
++		if (p != m) {
++			c = gHkCached[k] != m ? 1 : p == gHkPanelBefore[k] ? 2 : 3;
++			n[c]++;
++			if (exs < 3) {
++				ex[exs] = k;
++				exp_[exs] = p;
++				exm[exs] = m;
++				exs++;
++			}
++		}
++		if (k < HK3_GX * HK3_GY) {
++			cell[k / HK3_GX][k % HK3_GX] = (uint8_t) c;
++		} else if (c != 0) {
++			uint32_t e = k - HK3_GX * HK3_GY;
++
++			edge[e < 4 * HK3_GX ? (e / HK3_GX < 2 ? 0 : 1) : ((e - 4 * HK3_GX) / HK3_GY < 2 ? 2 : 3)]++;
++		}
++	}
++	bad = n[1] + n[2] + n[3];
++	fHkChecks++;
++	fHkMoving += n[1];
++	fHkUnwritten += n[2];
++	fHkWrong += n[3];
++	for (unsigned i = 0; i < 4; i++) {
++		fHkEdge[i] += edge[i];
++	}
++	if (bad == 0) {
++		fHkClean++;
++		return;
++	}
++	fHkBad++;
++	fHkWorst = bad > fHkWorst ? bad : fHkWorst;
++	if (fHkSaid >= 40) {
++		return;
++	}
++	fHkSaid++;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++	printf("icehk3: at %llu ms swap %u surface %u %ux%u (rows %u, GPU submission %u -> %u): %u of %u points differ: moving %u, "
++	    "unwritten %u, wrong %u; edges top %u bottom %u left %u right %u\n", ms / NSEC_PER_MSEC, swapId, s->sid, w, h, row,
++	    fHkDrawnBefore, s->drawn, bad, HK3_POINTS, n[1], n[2], n[3], edge[0], edge[1], edge[2], edge[3]);
++	/* the differing cells of the grid, 4-connected, as rectangles (at most 6 lines) */
++	unsigned rects = 0;
++
++	for (uint32_t j0 = 0; j0 < HK3_GY; j0++) {
++		for (uint32_t i0 = 0; i0 < HK3_GX; i0++) {
++			uint32_t sp = 0, il = i0, ir = i0, jt = j0, jb = j0, cnt = 0, cls[4] = { 0, 0, 0, 0 };
++
++			if (cell[j0][i0] == 0 || cell[j0][i0] >= 4) {
++				continue;
++			}
++			cls[cell[j0][i0]]++;
++			cell[j0][i0] += 4;      /* (visited: 5..7) */
++			stack[sp++] = (uint16_t) (j0 * HK3_GX + i0);
++			while (sp != 0) {
++				uint32_t at = stack[--sp], i = at % HK3_GX, j = at / HK3_GX;
++				static const int di[4] = { 1, -1, 0, 0 }, dj[4] = { 0, 0, 1, -1 };
++
++				cnt++;
++				il = i < il ? i : il;
++				ir = i > ir ? i : ir;
++				jt = j < jt ? j : jt;
++				jb = j > jb ? j : jb;
++				for (unsigned d = 0; d < 4; d++) {
++					int ni = (int) i + di[d], nj = (int) j + dj[d];
++
++					if (ni < 0 || nj < 0 || ni >= (int) HK3_GX || nj >= (int) HK3_GY) {
++						continue;
++					}
++					if (cell[nj][ni] != 0 && cell[nj][ni] < 4 && sp < HK3_GX * HK3_GY) {
++						cls[cell[nj][ni]]++;
++						cell[nj][ni] += 4;
++						stack[sp++] = (uint16_t) (nj * HK3_GX + ni);
++					}
++				}
++			}
++			if (rects++ < 6) {
++				uint32_t ux0 = il * w / HK3_GX, ux1 = (ir + 1) * w / HK3_GX - 1, uy0 = jt * h / HK3_GY, uy1 = (jb + 1) * h / HK3_GY - 1;
++				uint32_t qx0, qx1, qy0, qy1;
++
++				if (fRotate == 270) {
++					qx0 = uy0;
++					qx1 = uy1;
++					qy0 = fPhysHeight - 1 - ux1;
++					qy1 = fPhysHeight - 1 - ux0;
++				} else {
++					qx0 = fPhysWidth - 1 - uy1;
++					qx1 = fPhysWidth - 1 - uy0;
++					qy0 = ux0;
++					qy1 = ux1;
++				}
++				printf("icehk3:   rect %u: upright x %u..%u y %u..%u = panel x %u..%u y %u..%u: %u of %u cells (moving %u, "
++				    "unwritten %u, wrong %u)\n", rects, ux0, ux1, uy0, uy1, qx0, qx1, qy0, qy1, cnt, (ir - il + 1) * (jb - jt + 1),
++				    cls[1], cls[2], cls[3]);
++			}
++		}
++	}
++	if (rects > 6) {
++		printf("icehk3:   (%u rectangles in all)\n", rects);
++	}
++	for (uint32_t e = 0; e < exs; e++) {
++		uint32_t k = ex[e];
++
++		(void) hk3Point(k, w, h, &x, &y);
++		printf("icehk3:   point %u (%u,%u): panel %06x surface %06x, before the blit panel %06x cached %06x: %s\n", k, x, y,
++		    exp_[e], exm[e], gHkPanelBefore[k], gHkCached[k], kind[gHkCached[k] != exm[e] ? 1 : exp_[e] == gHkPanelBefore[k] ? 2 : 3]);
++	}
++}
++
++/* (every 5 s of frames, fLock held) */
++void
++IOMobileFramebuffer::hk3Report(void)
++{
++	uint64_t cleanUs = 0;
++
++	if (fHkCleaned != 0) {
++		absolutetime_to_nanoseconds(fHkCleanAbs / fHkCleaned, &cleanUs);
++	}
++	printf("icehk3: 5 s: %u checks (every %u blits, %u points each), %u clean, %u with differences (points moving %u, unwritten "
++	    "%u, wrong %u; most in one %u); edges top %u bottom %u left %u right %u; gpurot_clean %u: %u sources cleaned, %llu us "
++	    "each\n", fHkChecks, gGpuRotChk, HK3_POINTS, fHkClean, fHkBad, fHkMoving, fHkUnwritten, fHkWrong, fHkWorst, fHkEdge[0],
++	    fHkEdge[1], fHkEdge[2], fHkEdge[3], gGpuRotClean, fHkCleaned, cleanUs / 1000);
++	fHkChecks = fHkClean = fHkBad = fHkMoving = fHkUnwritten = fHkWrong = fHkWorst = fHkCleaned = 0;
++	bzero(fHkEdge, sizeof(fHkEdge));
++	fHkCleanAbs = 0;
++}
++
++/* ---- 30sa3 fb_damage: the 5 s line (fLock held) ---- */
++void
++IOMobileFramebuffer::dmgReport(void)
++{
++	uint64_t ns = 0;
++	uint32_t all = fDmgWritten + fDmgSkipped;
++
++	if (fDmgFrames != 0) {
++		absolutetime_to_nanoseconds(fDmgHashAbs / fDmgFrames, &ns);
++	}
++	printf("fbdamage: 5 s: %u frames compared, %u other frames (signatures forgotten); groups written %u, skipped %u (%u%%), "
++	    "written by the rolling refresh %u; hashing %llu us a frame (all drawers)\n", fDmgFrames, fDmgForgot, fDmgWritten,
++	    fDmgSkipped, all ? fDmgSkipped * 100 / all : 0, fDmgRolled, ns / 1000);
++	fDmgFrames = fDmgForgot = fDmgWritten = fDmgSkipped = fDmgRolled = 0;
++	fDmgHashAbs = 0;
++}
++
++/* ---- 30sa5 fb_scanpos ---- */
++
++static inline uint32_t
++spRd(vm_offset_t intf, uint32_t off)
++{
++	return *(volatile uint32_t *) (intf + off);
++}
++
++/* the first time (from show(): frames come, the panel is on): INTF1 mapped, its timing decoded and its counters checked */
++bool
++IOMobileFramebuffer::spMap(void)
++{
++	uint32_t hs, vp, vs, ve, cfg2, f0, l0, f1, l1, fa, lmax = 0, lAtChange = ~0u, frames, reads = 0;
++	uint64_t t0, t1, limit, ns, settle;
++	int64_t lines;
++	vm_offset_t m;
++	const char * why = NULL;
++
++	if (fSpTried) {
++		return fSpOk;
++	}
++	fSpTried = true;
++	if (gPanelPower) {
++		printf("fbscan: NOT USED: fb_panelpower may turn the panel off (no register read)\n");
++		return false;
++	}
++	m = ml_io_map_unmappable(ST_INTF_PA, ST_INTF_LEN, VM_WIMG_IO);
++	if (m == 0) {
++		printf("fbscan: INTF1 not mapped: NOT USED\n");
++		return false;
++	}
++	fSpIntf = m + ST_INTF(1);
++	hs = spRd(fSpIntf, 0x008);
++	vp = spRd(fSpIntf, 0x00c);
++	vs = spRd(fSpIntf, 0x01c);
++	ve = spRd(fSpIntf, 0x024);
++	cfg2 = spRd(fSpIntf, 0x060);
++	fSpHPeriod = hs >> 16;
++	fSpVTotal = fSpHPeriod ? vp / fSpHPeriod : 0;
++	fSpVStart = fSpHPeriod ? vs / fSpHPeriod : 0;
++	fSpVEnd = fSpHPeriod ? ve / fSpHPeriod : 0;
++	/* the line counter over 20 ms at most: its largest value, and its value right after the frame counter moved */
++	nanoseconds_to_absolutetime(20 * NSEC_PER_MSEC, &limit);
++	nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &settle);
++	fa = spRd(fSpIntf, 0xac);
++	t0 = mach_absolute_time();
++	for (;;) {
++		uint32_t f = spRd(fSpIntf, 0xac), l = spRd(fSpIntf, 0xb0);
++		uint64_t now = mach_absolute_time();
++
++		reads++;
++		lmax = l > lmax ? l : lmax;
++		if (f != fa && lAtChange == ~0u) {
++			lAtChange = l;
++		}
++		if (now - t0 >= limit || (lAtChange != ~0u && now - t0 >= settle)) {
++			break;
++		}
++	}
++	/* the counters against the clock over 50 ms */
++	f0 = spRd(fSpIntf, 0xac);
++	l0 = spRd(fSpIntf, 0xb0);
++	t0 = mach_absolute_time();
++	IOSleep(50);
++	f1 = spRd(fSpIntf, 0xac);
++	l1 = spRd(fSpIntf, 0xb0);
++	t1 = mach_absolute_time();
++	frames = f1 - f0;
++	lines = (int64_t) frames * fSpVTotal + (int64_t) l1 - (int64_t) l0;
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	if (fSpHPeriod == 0 || fSpVTotal == 0) {
++		why = "no line period / frame length";
++	} else if (fSpVEnd < fSpVStart || fSpVEnd - fSpVStart + 1 + 16 < fPhysHeight || fSpVEnd - fSpVStart + 1 > fPhysHeight + 16) {
++		why = "active lines are not the panel's rows";
++	} else if (fSpVTotal <= fSpVEnd || fSpVTotal > fSpVEnd + 1000) {
++		why = "frame length not just past the active lines";
++	} else if (frames < 3 || frames > 12) {
++		why = "frame counter not at 60-240 Hz";
++	} else if (lmax >= fSpVTotal) {
++		why = "line counter past the frame length";
++	} else if (lines <= 0) {
++		why = "line counter does not move";
++	} else {
++		fSpLineAbs = ((t1 - t0) << 16) / (uint64_t) lines;
++		fSpOk = fSpLineAbs != 0;
++		why = fSpOk ? NULL : "line time 0";
++	}
++	printf("fbscan: INTF1 %#x: hsync period %u, frame %u lines, active lines %u..%u (%u; panel rows %u), config2 %#x; %u frames, "
++	    "%lld lines in %llu us (line %llu ns); line counter max %u, %u right after a frame change (%u reads); %s%s\n",
++	    ST_INTF_PA + ST_INTF(1), fSpHPeriod, fSpVTotal, fSpVStart, fSpVEnd, fSpVEnd >= fSpVStart ? fSpVEnd - fSpVStart + 1 : 0,
++	    fPhysHeight, cfg2, frames, lines, ns / 1000, lines > 0 ? ns / (uint64_t) lines : 0, lmax, lAtChange, reads,
++	    fSpOk ? "IN USE" : "REFUSED: ", why != NULL ? why : "");
++	return fSpOk;
++}
++
++/* the scan's position as frame * vtotal + line (+ vtotal: never 0); 0: not in use */
++uint64_t
++IOMobileFramebuffer::spPos(void)
++{
++	uint32_t f, l, f2;
++
++	if (!fSpOk) {
++		return 0;
++	}
++	f = spRd(fSpIntf, 0xac);
++	l = spRd(fSpIntf, 0xb0);
++	f2 = spRd(fSpIntf, 0xac);
++	if (f2 != f) {
++		l = spRd(fSpIntf, 0xb0);
++		f = f2;
++	}
++	if (l >= fSpVTotal) {
++		l = fSpVTotal - 1;
++	}
++	return ((uint64_t) f + 1) * fSpVTotal + l;
++}
++
++/* fb_scanpos=2 (presenter, before the copy): waits until 0.5-4 ms before the next scan's first active line */
++void
++IOMobileFramebuffer::spGate(void)
++{
++	uint64_t p = spPos(), vt = fSpVTotal, line, target, lines, minL, maxL, a, now;
++
++	fSpTarget = 0;
++	if (p == 0) {
++		return;
++	}
++	nanoseconds_to_absolutetime((uint64_t) SP_WIN_MIN_US * NSEC_PER_USEC, &a);
++	minL = (a << 16) / fSpLineAbs;
++	nanoseconds_to_absolutetime((uint64_t) SP_WIN_MAX_US * NSEC_PER_USEC, &a);
++	maxL = (a << 16) / fSpLineAbs;
++	line = p % vt;
++	target = p - line + fSpVStart;
++	if (line >= fSpVStart) {
++		target += vt;                   /* (in or past this frame's active lines: the next frame's) */
++	}
++	lines = target - p;
++	if (lines < minL) {
++		target += vt;                   /* (too close: the scan after) */
++		lines += vt;
++		fSpLate++;
++	}
++	now = mach_absolute_time();
++	if (lines > maxL) {
++		uint64_t waited;
++
++		clock_delay_until(now + (((lines - maxL) * fSpLineAbs) >> 16));
++		waited = mach_absolute_time() - now;
++		fSpGated++;
++		fSpWaitAbs += waited;
++		fSpWaitMax = waited > fSpWaitMax ? waited : fSpWaitMax;
++	} else {
++		fSpNow++;
++	}
++	fSpTarget = target;
++	fSpStartPos = spPos();
++}
++
++/* fb_scanpos: a copy (or blit) from scan position `start` to now */
++void
++IOMobileFramebuffer::spCopyEnd(uint64_t start)
++{
++	uint64_t end = spPos(), vt = fSpVTotal, line, act = fSpVEnd - fSpVStart + 1, crossed;
++
++	if (start == 0 || end == 0 || end < start) {
++		return;
+ 	}
+-	IOLockLock(fSwapLock);
+-	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
+-	fSwapTime = now;
+-	fStatHeld += fSwapsWaiting >= swapQueue();
+-	while (fSwapsWaiting >= swapQueue()) {
+-		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+-		    fSwapsWaiting >= swapQueue()) {
+-			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
+-			IOLockUnlock(fSwapLock);
+-			return;
+-		}
++	fSpCopies++;
++	line = start % vt;
++	if (line < fSpVStart || line > fSpVEnd) {
++		fSpStartHist[5]++;
++	} else {
++		uint64_t b = (line - fSpVStart) * 5 / act;
++
++		fSpStartHist[b < 5 ? b : 4]++;
+ 	}
+-	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
++	/* scans that began (their first active line) during the copy */
++	crossed = (end - fSpVStart) / vt - (start - fSpVStart) / vt;
++	fSpSpan[crossed < 2 ? crossed : 2]++;
++}
+ 
+-	memcpy(fSwap[slot], swap, SWAP_SIZE);
+-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
++/* (every 5 s of frames, fLock held) */
++void
++IOMobileFramebuffer::spReport(void)
++{
++	uint64_t wavg = 0, wmax;
+ 
+-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
++	if (!fSpOk) {
++		return;
+ 	}
+-	fSwapsWaiting++;
+-	IOLockWakeup(fSwapLock, fSwap, true);
+-	IOLockUnlock(fSwapLock);
++	if (fSpGated != 0) {
++		absolutetime_to_nanoseconds(fSpWaitAbs / fSpGated, &wavg);
++	}
++	absolutetime_to_nanoseconds(fSpWaitMax, &wmax);
++	printf("fbscan: 5 s: %u copies; started at active rows 0-20/20-40/40-60/60-80/80-100 %% %u/%u/%u/%u/%u, in blanking %u; "
++	    "scan starts during the copy 0/1/2+ %u/%u/%u; mode %u: timed %u (at once %u, waited %u: avg %llu max %llu us; a scan "
++	    "later %u); strips %u, overtaken %u, early %u\n", fSpCopies, fSpStartHist[0], fSpStartHist[1], fSpStartHist[2],
++	    fSpStartHist[3], fSpStartHist[4], fSpStartHist[5], fSpSpan[0], fSpSpan[1], fSpSpan[2], gScanPos, fSpNow + fSpGated,
++	    fSpNow, fSpGated, wavg / 1000, wmax / 1000, fSpLate, fSpStrips, fSpOvertaken, fSpEarly);
++	fSpCopies = fSpGated = fSpNow = fSpLate = fSpStrips = fSpOvertaken = fSpEarly = 0;
++	bzero(fSpStartHist, sizeof(fSpStartHist));
++	bzero(fSpSpan, sizeof(fSpSpan));
++	fSpWaitAbs = fSpWaitMax = 0;
+ }
+ 
++/* ---- 32vm5 fb_gpufence: the 5 s line (fLock held) ---- */
+ void
+-IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
++IOMobileFramebuffer::gfReport(void)
+ {
+-	((IOMobileFramebuffer *) self)->presenter();
++	uint64_t avg = 0, max;
++
++	if (fGfWaited != 0) {
++		absolutetime_to_nanoseconds(fGfWaitAbs / fGfWaited, &avg);
++	}
++	absolutetime_to_nanoseconds(fGfWaitMax, &max);
++	printf("fbgpufence: 5 s: %u frames, %u waited for GPU work past their surface's own (avg %llu us, max %llu us), %u NOT "
++	    "shown (the GPU not done in %u ms), %u with no GPU\n", fGfFrames, fGfWaited, avg / 1000, max / 1000, fGfDropped,
++	    gGpuFenceMs, fGfNoGpu);
++	fGfFrames = fGfWaited = fGfDropped = fGfNoGpu = 0;
++	fGfWaitAbs = fGfWaitMax = 0;
+ }
+ 
++/* 31bm1: the frame statistics of the touch script's phase that ended at `now` */
+ void
+-IOMobileFramebuffer::presenter(void)
++IOMobileFramebuffer::benchClose(uint64_t now)
+ {
+-	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
+-	MiniIOSurface * surfaces[SWAP_LAYERS];
++	static const uint32_t limits[5] = { 9, 10, 18, 26, 35 };
++	uint32_t within[6] = { 0 }, total = 0, sum = 0, half = 0, most = 0;
++	uint64_t ns = 0, gpu = 0, present = 0, fps10 = 0;
+ 
+-	for (;;) {
+-		IOLockLock(fSwapLock);
+-		while (fSwapsWaiting == 0) {
+-			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
++	if (now > fBenchSince) {
++		absolutetime_to_nanoseconds(now - fBenchSince, &ns);
++	}
++	for (uint32_t ms = 0; ms <= BENCH_MS; ms++) {
++		unsigned i = 0;
++
++		while (i < 5 && ms >= limits[i]) {
++			i++;
+ 		}
+-		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
+-		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+-		IOLockUnlock(fSwapLock);
+-		show(swap, surfaces);
+-		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-			if (surfaces[layer] != NULL) {
+-				MiniIOSurfaceDrop(surfaces[layer]);
+-			}
++		within[i] += fBenchTimes[ms];
++		total += fBenchTimes[ms];
++	}
++	for (uint32_t ms = 0; ms <= BENCH_MS && total != 0; ms++) {
++		sum += fBenchTimes[ms];
++		if (half == 0 && 2 * sum >= total) {
++			half = ms + 1;
+ 		}
+-		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
++		if (most == 0 && 100 * sum >= 95 * total) {
++			most = ms + 1;
++		}
++	}
++	if (fBenchFrames != 0) {
++		absolutetime_to_nanoseconds(fBenchGpuAbs / fBenchFrames, &gpu);
++		absolutetime_to_nanoseconds(fBenchPresentAbs / fBenchFrames, &present);
+ 	}
++	if (ns != 0) {
++		fps10 = (uint64_t) fBenchFrames * 10 * NSEC_PER_SEC / ns;
++	}
++	printf("icebench: phase %d: %u frames in %llu ms = %llu.%llu fps; frame to frame: %u under 9 ms, %u under 10, %u under 18, "
++	    "%u under 26, %u under 35, %u longer (longest %u ms); half under %u ms, 95 in 100 under %u ms; per frame GPU wait %llu us, "
++	    "present %llu us (%s)\n", fBenchPhase, fBenchFrames, ns / NSEC_PER_MSEC, fps10 / 10, fps10 % 10, within[0], within[1],
++	    within[2], within[3], within[4], within[5], fBenchLongest, half, most, gpu / 1000, present / 1000,
++	    gGpuRot && !fGrOff ? "gpurot" : "CPU copy");
++	fBenchFrames = fBenchLongest = 0;
++	fBenchGpuAbs = fBenchPresentAbs = 0;
++	bzero(fBenchTimes, sizeof(fBenchTimes));
+ }
+ 
+-/*
+- * dada: the surface shown by the display controller from a buffer of its own, if it can be: 32 bits a pixel, one
+- * plane, of the display's whole size. False: it is drawn onto the panel as before.
+- */
+-bool
+-IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
++/* 31bm1: one frame shown (at `shown`; its GPU wait and present times); the phase from kern.icebench_phase */
++void
++IOMobileFramebuffer::benchFrame(uint64_t shown, uint64_t gpuAbs, uint64_t presentAbs)
+ {
+-	uint32_t bytes = s->info.bytesPerRow * s->info.height;
+-	uint64_t began = mach_absolute_time(), nanos;
+-	uint8_t * buffer;
++	int phase = hakios_icebench_phase;
++	uint64_t at = hakios_icebench_at, ns;
+ 
+-	(void) src;
+-	(void) dst;
+-	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight ||
+-	    (buffer = hakios_dada_scanout_buffer(bytes)) == NULL) {
+-		return false;
+-	}
+-	/*
+-	 * What the GPU drew is in memory and not in this processor's cache, which may still hold lines of the surface
+-	 * from before -- the zeros it was made with, or the last frame copied out of it -- and a copy would read those:
+-	 * black or stale blocks that come and go as the lines do. Out of the cache first (clean and invalidate).
+-	 */
+-	for (uintptr_t line = (uintptr_t) s->pixels() & ~(uintptr_t) 63; line < (uintptr_t) s->pixels() + bytes; line += 64) {
+-		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
++	if (phase != fBenchPhase) {
++		if (fBenchSince != 0) {
++			benchClose(at > fBenchSince && at <= shown ? at : shown);
++		}
++		fBenchPhase = phase;
++		fBenchSince = at != 0 && at <= shown ? at : shown;
++		fBenchLast = 0;
+ 	}
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	memcpy(buffer, s->pixels(), bytes);
+-	fScanCopying += mach_absolute_time() - began;
+-	if (!hakios_dada_scanout_show(s->info.bytesPerRow, s->info.width, s->info.height)) {
+-		return false;
++	if (fBenchSince == 0) {
++		return;                         /* (no touch script: nothing) */
+ 	}
+-	if (++fScanShown % 600 == 1) {
+-		absolutetime_to_nanoseconds(fScanCopying, &nanos);
+-		IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers, %llu us a copy (surface %u, %u bytes a "
+-		    "row)\n", fScanShown, nanos / fScanShown / NSEC_PER_USEC, s->sid, s->info.bytesPerRow);
++	if (fBenchLast != 0) {
++		absolutetime_to_nanoseconds(shown - fBenchLast, &ns);
++		ns /= NSEC_PER_MSEC;
++		fBenchTimes[ns < BENCH_MS ? ns : BENCH_MS]++;
++		fBenchLongest = ns > fBenchLongest ? (uint32_t) ns : fBenchLongest;
+ 	}
+-	return true;
++	fBenchLast = shown;
++	fBenchFrames++;
++	fBenchGpuAbs += gpuAbs;
++	fBenchPresentAbs += presentAbs;
+ }
+ 
+ /* A swap's surfaces onto the panel, once the GPU is done with them. */
+@@ -1095,6 +3845,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ {
+ 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
+ 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
++	const uint64_t entered = began;         /* 25e2 fbpace */
+ 	uint32_t layers = 0;
+ 	MiniIOSurface * recorded = NULL;
+ 	bool report;
+@@ -1117,31 +3868,134 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
+ 			uint64_t waited = 0;
++			/*
++			 * 33an fb_newms / fb_newauto: the wait's limit in ms (default SWAP_NEW_MS, as before); with fb_newauto=N, a
++			 * surface whose last N stale waits all ended with no new submission is not waited for again until a
++			 * submission names it (the render server swapping a picture it did not draw: the landscape framebuffer it
++			 * could not allocate, a heap texture refused) -- one such swap cost 33 ms (~38 with IOSleep's rounding).
++			 */
++			uint32_t limit = gNewAuto != 0 && fShown[slot].misses >= gNewAuto ? 0 : gNewMs;
+ 
+-			while (s->drawn == fShown[slot].drawn && waited < SWAP_NEW_MS) {
++			if (limit == 0) {
++				fNewSkipped++;
++			}
++			while (s->drawn == fShown[slot].drawn && waited < limit) {
+ 				IOSleep(1);
+ 				waited++;
+ 			}
++			fNewWaitedMs += (uint32_t) waited;
+ 			fStatStale++;
+ 			if (s->drawn == fShown[slot].drawn) {
+ 				fStatStaleShown++;
++				if (limit != 0 && fShown[slot].misses < 0xffff) {
++					fShown[slot].misses++;
++				}
++			} else {
++				fShown[slot].misses = 0;
+ 			}
++		} else if (slot < SHOWN_SLOTS) {
++			fShown[slot].misses = 0;        /* (drawn again since shown: waits are worth it again) */
+ 		}
+ 		if (slot == SHOWN_SLOTS) {
+ 			slot = fShownNext++ % SHOWN_SLOTS;
+ 			fShown[slot].sid = s->sid;
++			fShown[slot].misses = 0;
+ 		}
+ 		fShown[slot].drawn = s->drawn;
+ 	}
++	/* 20l icegate: this frame's work is in; the render server's next waits for its flip (presenter() lets it go) */
++	if (gIceGate && gIceScan >= 3 && scn.shows != 0 && !scn.c_failed) {
++		gate_set(true);
++	}
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
++			gFbc.notDrawn++;
+ 			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
+ 			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+ 		}
+ 	}
++	fGfDrop = false;
++	if (gGpuFence) {
++		/* 32vm5: everything given to the GPU so far done before this frame goes on the panel; else it is not shown */
++		uint64_t t = mach_absolute_time(), w;
++		uint32_t last = 0;
++		bool idle = MiniIOSurfaceGpuIdle(gGpuFenceMs, &last);
++
++		w = mach_absolute_time() - t;
++		fGfFrames++;
++		fGfNoGpu += last == 0;
++		static uint64_t realWait;       /* 100 us in timebase ticks: a real wait */
++
++		if (realWait == 0) {
++			nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &realWait);
++		}
++		if (w >= realWait) {
++			fGfWaited++;
++			fGfWaitAbs += w;
++			fGfWaitMax = w > fGfWaitMax ? w : fGfWaitMax;
++		}
++		if (!idle) {
++			static uint32_t said;           /* (presenter thread only) */
++
++			fGfDrop = true;
++			fGfDropped++;
++			if (said++ < 20) {
++				printf("fbgpufence: swap %u: the GPU's work up to submission %u not done in %u ms: this frame is NOT shown\n",
++				    swapWord(swap, SWAP_ID), last, gGpuFenceMs);
++			}
++		}
++	}
+ 	fStatWaiting += mach_absolute_time() - began;
+ 	began = ready = mach_absolute_time();
+-	if (gOnTheBeat && !fScan) {        /* (scanning out, the display's own refresh paces the frames) */
++	fEarlyDone = false;
++	if (gEarly && gOnTheBeat && !fScan) {
++		/*
++		 * 30sa4 fb_early: the beat is armed at the copy's start (fBeat = when the last copy began), so the next copy begins at
++		 * max(its frame ready, the last copy's start + one period): the period is max(copy, 1 / fb_hz), not the copy plus
++		 * a wait for the next tick of a fixed grid (SnapAdreno presentation.cpp, MIT: "the frame tick is armed before the
++		 * copy"). A frame ready after its tick is late: counted, the first few logged, and fb_early=2 goes early for 2 s.
++		 */
++		uint64_t period, tick, pause, hold, ns;
++
++		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++		nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
++		nanoseconds_to_absolutetime(EARLY_HOLD_MS * NSEC_PER_MSEC, &hold);
++		if (fEarlyLastReady != 0) {
++			/* arrivals, frame ready to frame ready, in periods: < 1/2, < 1, < 3/2, < 2, < 3, longer */
++			uint64_t gap = began - fEarlyLastReady;
++			unsigned b = gap < period / 2 ? 0 : gap < period ? 1 : gap < period * 3 / 2 ? 2 : gap < 2 * period ? 3 :
++			    gap < 3 * period ? 4 : 5;
++
++			fEarlyArrive[b]++;
++		}
++		fEarlyLastReady = began;
++		fReady = began;
++		fEarlyFrames++;
++		tick = fBeat + period;
++		if (fBeat == 0 || began - fBeat >= pause) {
++			fBeat = began;                  /* (the first frame, or the first after a pause: at once) */
++		} else if (began >= tick) {
++			uint64_t late = began - tick;
++
++			fBeat = began;                  /* late: at once, the beat from here */
++			fEarlyLate++;
++			fEarlyLateSum += late;
++			fEarlyLateMax = late > fEarlyLateMax ? late : fEarlyLateMax;
++			fEarlyUntil = began + hold;
++			if (fEarlyLines++ < EARLY_LATE_LINES) {
++				absolutetime_to_nanoseconds(late, &ns);
++				printf("fblate: swap %u ready %llu us after its tick (period %u Hz, fb_early %u)\n", swapWord(swap, SWAP_ID),
++				    ns / 1000, refreshHz(), gEarly);
++			}
++		} else {
++			clock_delay_until(tick);
++			fBeat = tick;
++			fStatOnBeat++;
++			fEarlyWaitAbs += mach_absolute_time() - began;
++			fStatBeatWait += mach_absolute_time() - began;
++			began = mach_absolute_time();
++		}
++	} else if (gOnTheBeat && !fScan) {        /* (scanning out, the display's own refresh paces the frames) */
+ 		uint64_t period, aim, next;
+ 
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+@@ -1184,7 +4038,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 	}
+ 	fLastFrame = began;
++	if (gSt) {
++		/* 31st: the longest gap between two frames, pauses included */
++		if (fStLastShow != 0 && began - fStLastShow > fStGapMax) {
++			fStGapMax = began - fStLastShow;
++		}
++		fStLastShow = began;
++	}
+ 	report = fSwapsShown < 8;
++	if (gFbCheck) {
++		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
++
++		gFbc.shown++;
++		gFbc.noBottom += sid0 == 0;
++		gFbc.missing += sid0 != 0 && surfaces[0] == NULL;
++		fbcheckCount(sid0);
++	}
+ 	if (report) {
+ 		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
+ 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
+@@ -1199,6 +4068,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+ 		scanned = scanout(surfaces[0], src, dst);
+ 	}
++	/* iceland, icescan=2/3 (kits 25b / 25c): the display fetches the one full-screen surface itself */
++	if (!fScan && !scanned && gIceScan >= 2 && fRotate == 0 && swapWord(swap, SWAP_SURFACE(1)) == 0 &&
++	    swapWord(swap, SWAP_SURFACE(2)) == 0 && swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL &&
++	    MiniIOSurfaceDrawn(surfaces[0], SWAP_GPU_MS)) {
++		scanned = scn_frame(surfaces[0], fWidth, fHeight);
++	}
+ 	if (fScan && !scanned) {
+ 		if (fScanCopied++ < 4) {
+ 			IOLog("MiniIOMobileFramebuffer: swap %u is copied by the CPU (surfaces %u %u %u %u)\n", swapWord(swap, SWAP_ID),
+@@ -1207,6 +4082,24 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		hakios_dada_scanout_panel();
+ 	}
++	/* 31hk2 / 31st: a frame of one layer only (the GPU's blit, the glitch check); INTF1's frame counter before the copy */
++	const bool only0 = swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
++	    swapWord(swap, SWAP_SURFACE(3)) == 0;
++	uint32_t stBefore = 0;
++
++	if (gSt && !scanned) {
++		stRegs(false);                  /* (at most once a second; maps the blocks the first time) */
++		stBefore = stFrameCount();
++	}
++	/* 30sa3 / 30sa5: only a frame of the bottom layer alone may use the signatures / the timed copy (drawLayer) */
++	fDmgFrame = only0 && !scanned && !fGfDrop;
++	fDmgUsed = false;
++	uint64_t spStart = 0;
++
++	if (gScanPos && !scanned && !fGfDrop && spMap()) {
++		fSpStartPos = 0;
++		spStart = spPos();              /* (fb_scanpos=2: spGate sets fSpStartPos, the timed copy's real start) */
++	}
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 		int32_t src[4], dst[4];
+@@ -1220,6 +4113,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			}
+ 			continue;
+ 		}
++		if (fGfDrop) {
++			continue;               /* 32vm5: the GPU is not done: the panel keeps the frame before */
++		}
+ 		/* the frames' surfaces: is it a few, in turn? */
+ 		for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
+ 			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
+@@ -1235,13 +4131,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 				 * hypervisor, and bzero's DC ZVA and unaligned stores fault there ("Unaligned kernel data
+ 				 * abort" in IOMobileFramebuffer::show, the first time SpringBoard dropped the bottom layer).
+ 				 */
+-				for (uint32_t y = 0; y < fPanelHeight; y++) {
++				for (uint32_t y = 0; y < fPhysHeight; y++) {
+ 					volatile uint64_t *row = (volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
+ 
+-					for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
++					for (uint32_t x = 0; x < fPhysWidth / 2; x++) {
+ 						row[x] = 0;
+ 					}
+ 				}
++				fScanWbAll = fScanWc == 2;      /* (30sb fb_scanwc=2: cleaned below) */
+ 			}
+ 			continue;
+ 		}
+@@ -1265,13 +4162,78 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 				fGraphics = true;
+ 				PE_initialize_console(NULL, kPEGraphicsMode);
+ 			}
+-			drawLayer(s, src, dst);
++			/* 31hk2: the GPU turns it onto the panel, else (any doubt, a late fence) the CPU copies as before */
++			bool byGpu = layer == 0 && only0 && gGpuRot && !fGrOff && gpuRotate(s, src, dst, swapWord(swap, SWAP_ID));
++
++			if (byGpu) {
++				/* (on the panel already) */
++			} else if (layer == 0 && (gFbCheck || gFbInval)) {
++				fbcheckDraw(s, src, dst);       /* (drawLayer with the checks / the cache push around it) */
++			} else {
++				drawLayer(s, src, dst);
++			}
++			if (layer == 0 && only0 && gSt) {
++				if (fScanWc != 0 && !byGpu) {
++					scanDsb();      /* (the copy's stores out before the panel is read back) */
++				}
++				stCheck(s, byGpu, stBefore);
++			}
+ 			if (layer == 0) {
+ 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
+ 			}
+ 		}
+ 	}
++	if (fScanWc != 0 && !scanned) {
++		/*
++		 * 30sb fb_scanwc: the frame's copy is over (every drawer ended its share with its own DSB): with fb_scanwc=2 the
++		 * panel cleaned whole if anything but the tiled rotation wrote it, then one DSB SY -- before the swap is told done
++		 * (fb_early) or counted shown, and before the next frame's copy begins.
++		 */
++		if (fScanWbAll) {
++			scanwcLines(fBase, fBase + fScanWcBytes - 1);
++			fScanWbAll = false;
++		}
++		scanDsb();
++	}
++	if (fDmg != NULL && !fDmgUsed && !fGfDrop) {
++		/* 30sa3: the panel got something else this frame (or nothing new: a dropped frame keeps them): forget them all */
++		fDmgGen = fDmgGen + 1 != 0 ? fDmgGen + 1 : 1;
++		fDmgForgot++;
++	}
++	if (spStart != 0) {
++		spCopyEnd(fSpStartPos != 0 ? fSpStartPos : spStart);      /* 30sa5 */
++	}
+ 	drawn = mach_absolute_time();
++	/*
++	 * 30sa4 fb_early (SnapAdreno ADRENO_PRESENT_EARLY_DONE, MIT): the swap told done right after its copy, before the
++	 * recording and the 5 s report (presenter() then does not count it again). fb_early=2: only while frames are late.
++	 * (The queue slot SwapEnd waits on is freed before the copy, as without fb_early; frame info goes out just below.)
++	 */
++	if (gEarly == 1 || (gEarly == 2 && fEarlyUntil != 0 && drawn < fEarlyUntil)) {
++		IOLockLock(fSwapLock);
++		fSwapsDone++;
++		IOLockWakeup(fSwapLock, &fSwapsDone, false);
++		IOLockUnlock(fSwapLock);
++		fEarlyDone = true;
++		fEarlyReleased++;
++	}
++	{
++		/* 25e2 fbpace: against one refresh period (8.3 ms at 120 Hz) */
++		uint64_t period, gpu = ready - entered, present = drawn - shown;
++
++		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++		fPaceFrames++;
++		fPaceGpuAbs += gpu;
++		fPacePresentAbs += present;
++		fPaceGpuMax = gpu > fPaceGpuMax ? gpu : fPaceGpuMax;
++		fPacePresentMax = present > fPacePresentMax ? present : fPacePresentMax;
++		fPaceGpuOver += gpu > period;
++		fPacePresentOver += present > period;
++		benchFrame(shown, gpu, present);        /* 31bm1: per phase of the touch script (nothing without one) */
++	}
++	if (gFrameInfo) {
++		frameInfoShown(swapWord(swap, SWAP_ID), ready, shown, drawn);  /* 29e */
++	}
+ 	if (recorded != NULL) {
+ 		record(recorded);
+ 	}
+@@ -1309,6 +4271,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		    fStatHeld, fStatLost, fStatSwapsLate);
+ 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
+ 		    fStatStale, fStatStaleShown);
++		if (gNewMsArg != SWAP_NEW_MS || gNewAuto != 0) {
++			printf("fbnew: limit %u ms, auto %u: %u stale swaps, %u shown without new GPU work, %u not waited for, %u ms waited\n",
++			    gNewMs, gNewAuto, fStatStale, fStatStaleShown, fNewSkipped, fNewWaitedMs);
++		}
++		fNewSkipped = fNewWaitedMs = 0;
+ 		if (surfaces[0] != NULL) {
+ 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
+ 			    surfaces[0]->sid, surfaces[0]->drawn);
+@@ -1352,6 +4319,48 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			    fStatSurfaces[4], made, making, again, freed, freeing);
+ 		}
+ 		bzero(fStatSurfaces, sizeof(fStatSurfaces));
++		if (gFbCheck || gFbInval) {
++			fbcheckReport();
++		}
++		if (gThumb) {
++			reportThumb();
++		}
++		if (gEarly) {
++			/* 30sa4: frames paced, late ones (avg / max us after the tick), told done early, the tick waits, arrivals */
++			uint64_t lavg = 0, lmax, waitns;
++
++			if (fEarlyLate != 0) {
++				absolutetime_to_nanoseconds(fEarlyLateSum / fEarlyLate, &lavg);
++			}
++			absolutetime_to_nanoseconds(fEarlyLateMax, &lmax);
++			absolutetime_to_nanoseconds(fEarlyWaitAbs, &waitns);
++			printf("fbearly: mode %u %u fr, late %u (avg %llu max %llu us), early-done %u, waited %llu ms; arrive <.5/1/1.5/2/3/more "
++			    "%u/%u/%u/%u/%u/%u\n", gEarly, fEarlyFrames, fEarlyLate, lavg / 1000, lmax / 1000, fEarlyReleased,
++			    waitns / NSEC_PER_MSEC, fEarlyArrive[0], fEarlyArrive[1], fEarlyArrive[2], fEarlyArrive[3], fEarlyArrive[4],
++			    fEarlyArrive[5]);
++			fEarlyFrames = fEarlyLate = fEarlyReleased = fEarlyLines = 0;
++			fEarlyLateSum = fEarlyLateMax = fEarlyWaitAbs = 0;
++			bzero(fEarlyArrive, sizeof(fEarlyArrive));
++		}
++		scn_report();
++		if (gSt) {
++			stReport();             /* 31st (before gpuRotReport resets the fallbacks it counts) */
++		}
++		if (gGpuRot && gGpuRotChk) {
++			hk3Report();            /* 31hk3 */
++		}
++		if (gGpuRot) {
++			gpuRotReport();         /* 31hk2 */
++		}
++		if (fDmg != NULL) {
++			dmgReport();            /* 30sa3 */
++		}
++		if (gScanPos) {
++			spReport();             /* 30sa5 */
++		}
++		if (gGpuFence) {
++			gfReport();             /* 32vm5 */
++		}
+ 		fStatHeld = fStatLost = fStatOnBeat = 0;
+ 		fStatWaiting = fStatBeatWait = 0;
+ 		reportFrameTimes();
+@@ -1375,6 +4384,11 @@ MiniIOMobileFramebufferEnd(void)
+ {
+ 	IOMobileFramebuffer * fb = gFramebuffer;
+ 
++	if (fb != NULL && gIceScan != 0) {
++		IOLockLock(fb->fLock);
++		scn_end();              /* iceland, icescan: the pipes on the panel memory, bank 4 as found */
++		IOLockUnlock(fb->fLock);
++	}
+ 	if (fb != NULL && fb->fScan) {
+ 		IOLockLock(fb->fLock);
+ 		hakios_dada_scanout_end(fb->fBase, fb->fRowBytes);
+@@ -1404,8 +4418,11 @@ class IOMobileFramebufferUserClient : public IOUserClient
+ 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
+ 	void vsync(void);
+ 	void armVSync(void);
++	mach_port_t notifyPort(unsigned type);
++	uint32_t                fFrameInfoMask;         /* 29e: the frame-info items asked for (selector 73) */
+ 
+ public:
++	void sendFrameInfo(uint32_t swapId, uint64_t ready, uint64_t shown, uint64_t drawn);
+ 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
+ 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+ 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -1417,6 +4434,119 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/* 29e: the one client frame info goes to (backboardd), held while it wants it */
++static IOMobileFramebufferUserClient * gFrameInfoTo;
++
++static void
++frameInfoClient(IOMobileFramebufferUserClient * client, IOMobileFramebufferUserClient * caller)
++{
++	IOMobileFramebufferUserClient * old = NULL;
++
++	if (gFrameInfoLock == NULL) {
++		return;
++	}
++	IOLockLock(gFrameInfoLock);
++	if (client != NULL) {
++		client->retain();
++		old = gFrameInfoTo;
++		gFrameInfoTo = client;
++	} else if (gFrameInfoTo == caller) {
++		old = gFrameInfoTo;
++		gFrameInfoTo = NULL;
++	}
++	IOLockUnlock(gFrameInfoLock);
++	if (client != NULL || old != NULL) {
++		IOLog("MiniIOMobileFramebuffer: frame info %s\n", client != NULL ? "on: every frame shown is told" : "off");
++	}
++	if (old != NULL) {
++		old->release();
++	}
++}
++
++static void
++frameInfoShown(uint32_t swapId, uint64_t ready, uint64_t shown, uint64_t drawn)
++{
++	IOMobileFramebufferUserClient * to;
++
++	if (gFrameInfoLock == NULL) {
++		return;
++	}
++	IOLockLock(gFrameInfoLock);
++	to = gFrameInfoTo;
++	if (to != NULL) {
++		to->retain();
++	}
++	IOLockUnlock(gFrameInfoLock);
++	gFrameInfoCalls++;
++	if (to != NULL) {
++		to->sendFrameInfo(swapId, ready, shown, drawn);
++		to->release();
++	} else {
++		gFrameInfoNoClient++;
++	}
++}
++
++/* the port a notification of this type goes to: its own, else the one the framework registered (type 7) */
++mach_port_t
++IOMobileFramebufferUserClient::notifyPort(unsigned type)
++{
++	if (type < kFBNotifyTypes && fPorts[type] != NULL) {
++		return fPorts[type];
++	}
++	for (unsigned i = kFBNotifyTypes; i-- > 0;) {
++		if (fPorts[i] != NULL) {
++			return fPorts[i];
++		}
++	}
++	return NULL;
++}
++
++void
++IOMobileFramebufferUserClient::sendFrameInfo(uint32_t swapId, uint64_t ready, uint64_t shown, uint64_t drawn)
++{
++	OSAsyncReference64 ref;
++	io_user_reference_t args[2 + kFrameInfoItems];
++	uint32_t n = 2, mask;
++	uint64_t period;
++	mach_port_t port;
++	static uint32_t told;
++
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++	IOLockLock(fLock);
++	port = notifyPort(kFBNotifyFrameInfo);
++	mask = fFrameInfoMask;
++	if (fClosed || fCallbacks[kFBNotifyFrameInfo] == 0 || port == NULL || mask == 0) {
++		gFrameInfoWhy[fClosed ? 0 : fCallbacks[kFBNotifyFrameInfo] == 0 ? 1 : port == NULL ? 2 : 3]++;
++		IOLockUnlock(fLock);
++		gFrameInfoDropped++;
++		return;
++	}
++	setAsyncReference64(ref, port, fCallbacks[kFBNotifyFrameInfo], fRefcons[kFBNotifyFrameInfo], fTask);
++	IOLockUnlock(fLock);
++	const uint64_t values[kFrameInfoItems] = { drawn, shown, ready, ready, period, period, period };
++
++	args[0] = mask;
++	args[1] = swapId;
++	for (uint32_t k = 0; k < kFrameInfoItems; k++) {
++		if (mask & (1u << k)) {
++			args[n++] = values[k];
++		}
++	}
++	IOReturn ret = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, n, kIOUserNotifyOptionCanDrop);
++	if (ret != kIOReturnSuccess) {
++		gFrameInfoSendErr++;
++		gFrameInfoLastErr = (uint32_t) ret;
++	}
++	gFrameInfoSent++;
++	gTmFiSent++;                    /* 36 */
++	gTmFiShown = shown;
++	gTmFiAt = mach_absolute_time();
++	if (told++ < 6) {
++		printf("fbinfo sent: swap %u, mask %#x, %u values, ret %#x (presented %llu, ready %llu, period %llu)\n",
++		    swapId, mask, n - 2, (uint32_t) ret, drawn, ready, period);
++	}
++}
++
+ bool
+ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
+ {
+@@ -1455,6 +4585,7 @@ IOMobileFramebufferUserClient::clientClose(void)
+ 	if (fVSyncCall != NULL) {
+ 		thread_call_cancel_wait(fVSyncCall);
+ 	}
++	frameInfoClient(NULL, this);    /* 29e: no more frame info to a closed client (and its hold let go) */
+ 	if (!isInactive()) {
+ 		terminate();
+ 	}
+@@ -1552,7 +4683,14 @@ IOMobileFramebufferUserClient::vsync(void)
+ 	}
+ 	IOLockUnlock(fLock);
+ 	if (send) {
++		uint64_t at = mach_absolute_time();     /* 36: the vsync time sent, and how late it went out */
++
+ 		sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
++		gTmVsyncSent++;
++		gTmVsyncLast = now;
++		if (at > now && at - now > gTmVsyncLateMax) {
++			gTmVsyncLateMax = at - now;
++		}
+ 	}
+ }
+ 
+@@ -1564,6 +4702,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	uint64_t * out = args->scalarOutput;
+ 	MiniIOSurface * s;
+ 
++	if (selector < 128) {
++		gTmSel[selector]++;             /* 36: the selectors of the 5-s window */
++	}
+ 	if (selector < 128 && gFBCalls[selector] < gFBTrace) {
+ 		char procname[32] = "?";
+ 
+@@ -1623,6 +4764,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		return kIOReturnSuccess;
+ 
+ 	case kFBMethodSwapEnd:
++		gFbc.swapEnds++;
+ 		if (args->structureInput == NULL || args->structureInputSize < SWAP_SIZE) {
+ 			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
+ 			return kIOReturnBadArgument;
+@@ -1652,32 +4794,94 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kFBMethodSwapSignal:
+ 	case kFBMethodSwapCancel:
+ 	case kFBMethodSwapCancelAll:
+-	case kFBMethodRequestPowerChange:
+-	case kFBMethodChangeFrameInfo:
++	case kFBMethodRequestPowerChange: {
++		/* the Pad's backlight follows the display's power (icebl>=2; in[0] 0 = off, as the first-calls trace is to confirm) */
++		const int on = args->scalarInputCount ? in[0] != 0 : 1;
++
++		/* 25hot1, fb_panelpower=1: the panel itself too (25d2's DCS commands): on before the light, off after it */
++		if (gPanelPower) {
++			printf("fbpower: selector 12: %s (in[0] %llu)\n", on ? "on" : "off", args->scalarInputCount ? in[0] : 1ULL);
++		}
++		if (gPanelPower && on) {
++			hakios_iceland_dsi_panel(1);
++		}
++		hakios_iceland_backlight_power(on);
++		if (gPanelPower && !on) {
++			hakios_iceland_dsi_panel(0);
++		}
+ 		return kIOReturnSuccess;
++	}
+ 
+-	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
++	case kFBMethodNotifications:                   /* in: callback (0 = off), its argument, type, 0 */
+ 		if (args->scalarInputCount < 3 || in[2] >= kFBNotifyTypes) {
+ 			return kIOReturnBadArgument;
+ 		}
+ 		IOLockLock(fLock);
++		/* 20k: which notifications CoreAnimation asks for (a swap's completion among them?), the first 16 calls */
++		{
++			static uint32_t told;
++
++			if (told++ < 16) {
++				IOLog("MiniIOMobileFramebuffer: notifications: type %llu %s (argument %#llx; this driver sends type %u only)\n",
++				    in[2], in[0] ? "on" : "off", in[1], kFBNotifyVSync);
++			}
++		}
+ 		fCallbacks[in[2]] = in[0];
+ 		fRefcons[in[2]] = in[1];
++		if (in[0] != 0) {
++			gTmNotifyOn |= 1u << in[2];     /* 36 */
++		} else {
++			gTmNotifyOn &= ~(1u << in[2]);
++		}
+ 		if (in[2] == kFBNotifyVSync && in[0] != 0 && !fVSyncRunning && !fClosed) {
+ 			fVSyncRunning = true;
+ 			armVSync();
+ 		}
+ 		IOLockUnlock(fLock);
++		/* 29e: frame info (type 3) on: this client gets a notification for every frame shown */
++		if (gFrameInfo && in[2] == kFBNotifyFrameInfo) {
++			frameInfoClient(in[0] != 0 ? this : NULL, this);
++		}
++		return kIOReturnSuccess;
++
++	case kFBMethodChangeFrameInfo:                  /* 29e, in: type (3), the items' mask */
++		if (!gFrameInfo) {
++			return kIOReturnSuccess;        /* (as before 29e) */
++		}
++		if (args->scalarInputCount < 2) {
++			return kIOReturnBadArgument;
++		}
++		IOLockLock(fLock);
++		fFrameInfoMask = (uint32_t) in[1] & ((1u << kFrameInfoItems) - 1);
++		IOLockUnlock(fLock);
++		IOLog("MiniIOMobileFramebuffer: frame info: type %llu, items %#llx asked, %#x kept\n", in[0], in[1], fFrameInfoMask);
+ 		return kIOReturnSuccess;
+ 
+-	case kFBMethodSupportedFrameInfo:               /* in: type; out: how many, and their tags: none */
+-		if (args->scalarOutputCount >= 1) {
+-			out[0] = 0;
+-			args->scalarOutputCount = 1;
++	case kFBMethodSupportedFrameInfo:               /* in: index; out: how many, a flag; the item's name (64 bytes) */
++		if (!gFrameInfo) {
++			if (args->scalarOutputCount >= 1) {
++				out[0] = 0;
++				args->scalarOutputCount = 1;
++			}
++			if (args->structureOutput != NULL) {
++				bzero(args->structureOutput, args->structureOutputSize);
++			}
++			return kIOReturnSuccess;
++		}
++		/* 29e: the items as IOMobileFramebuffer's own table names them (benchmark_SupportedFrameInfo: count, flag 0) */
++		if (args->scalarOutputCount >= 2) {
++			out[0] = kFrameInfoItems;
++			out[1] = 0;
+ 		}
+ 		if (args->structureOutput != NULL) {
+ 			bzero(args->structureOutput, args->structureOutputSize);
+ 		}
++		if (args->scalarInputCount < 1 || in[0] >= kFrameInfoItems) {
++			return kIOReturnBadArgument;    /* (as the framework's own table answers past its end: 0xe00002c2) */
++		}
++		if (args->structureOutput != NULL) {
++			strlcpy((char *) args->structureOutput, kFrameInfoNames[in[0]], args->structureOutputSize);
++		}
+ 		return kIOReturnSuccess;
+ 
+ 	case kFBMethodGetBlock:                         /* in: which block; out: its bytes */
+@@ -1699,6 +4903,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		}
+ 		out[0] = mach_absolute_time();
+ 		args->scalarOutputCount = 1;
++		gTm77++;                        /* 36 */
++		gTm77Last = out[0];
++		proc_selfname(gTm77Who, sizeof(gTm77Who));
+ 		return kIOReturnSuccess;
+ 
+ 	default:
+@@ -1937,3 +5144,67 @@ MiniIOMobileFramebufferStart(IOService * provider)
+ 	}
+ 	fb->release();
+ }
++
++/*
++ * 36 (kit 20ac6, logging only): the display timing this driver has told user space, next to mach_absolute_time. Called
++ * every 5 s by osfmk/arm64/hakios_prof.c's icetmr thread (boot-arg icetmr=NAME); two lines "icefbt: ...;;" (kept by the
++ * loader's "ice" rule). Line 1: now, the timebase (numer/denom, ticks a second), fb_hz and the IOMFBDisplayRefresh values
++ * as published (tick = displayMinRefreshIntervalMachTime, iv = displayMinRefreshInterval), the notification types on
++ * (mask), the vsync notifications sent in the window, the last vsync time sent and how long before now, the latest send
++ * after its due time. Line 2: selector 77's answers (count, last value, caller), the frame-info notifications (count,
++ * how long after the presentation time it carried each went out, the last), the window's five most-called selectors.
++ */
++extern "C" void hakios_fb_timing(uint64_t now);
++
++extern "C" void
++hakios_fb_timing(uint64_t now)
++{
++	static uint64_t lastVs, last77, lastFi;
++	mach_timebase_info_data_t tb;
++	uint64_t ms, sec, tick, gap = 0, late = 0, fiLag = 0, vs = gTmVsyncSent, n77 = gTm77, fi = gTmFiSent;
++	const uint32_t hz = refreshHz();
++	uint32_t counts[128];
++	char top[64];
++	int at = 0;
++
++	clock_timebase_info(&tb);
++	absolutetime_to_nanoseconds(now, &ms);
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &sec);
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &tick);
++	if (gTmVsyncLast != 0 && now > gTmVsyncLast) {
++		absolutetime_to_nanoseconds(now - gTmVsyncLast, &gap);
++	}
++	absolutetime_to_nanoseconds(gTmVsyncLateMax, &late);
++	gTmVsyncLateMax = 0;
++	if (gTmFiAt > gTmFiShown && gTmFiShown != 0) {
++		absolutetime_to_nanoseconds(gTmFiAt - gTmFiShown, &fiLag);
++	}
++	redwood_tl("icefbt: %llu ms now %llu tb %u/%u=%llu/s hz %u tick %llu iv %llu on %#x vs %llu last %llu (-%llu us) late %llu us;;\n",
++	    ms / NSEC_PER_MSEC, now, tb.numer, tb.denom, sec, hz, tick, (1ULL << 32) / hz, gTmNotifyOn, vs - lastVs, gTmVsyncLast,
++	    gap / 1000, late / 1000);
++	for (uint32_t i = 0; i < 128; i++) {
++		counts[i] = gTmSel[i];
++		gTmSel[i] = 0;
++	}
++	top[0] = 0;
++	for (uint32_t k = 0; k < 5; k++) {
++		uint32_t best = 128;
++
++		for (uint32_t i = 0; i < 128; i++) {
++			if (counts[i] != 0 && (best == 128 || counts[i] > counts[best])) {
++				best = i;
++			}
++		}
++		if (best == 128 || at >= (int) sizeof(top) - 16) {
++			break;
++		}
++		at += snprintf(top + at, sizeof(top) - (size_t) at, " %u:%u", best, counts[best]);
++		counts[best] = 0;
++	}
++	redwood_tl("icefbt: %llu ms sel77 %llu last %llu by %s fi %llu lag %llu us shown %llu sel%s;;\n", ms / NSEC_PER_MSEC,
++	    n77 - last77, gTm77Last, gTm77Who[0] != 0 ? gTm77Who : "-", fi - lastFi, fiLag / 1000, gTmFiShown, top[0] != 0 ? top : " -");
++	lastVs = vs;
++	last77 = n77;
++	lastFi = fi;
++}
++#endif /* !defined(XNU_TARGET_OS_OSX) */
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 7784e72528e013bdff8400e1f990782f21214bec..6ce1c2153b8b6a9b689247aada0d096ba4441158 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -52,6 +52,11 @@
+ #include <arm/cpu_data_internal.h>
+ #endif
+ 
++#if defined(XNU_TARGET_OS_OSX)
++/* osfmk/arm64/loader_return.c: the log the loader takes back (see _cnputc() below) */
++extern void loader_log_putc(char c);
++#endif
++
+ #ifdef CONFIG_XNUPOST
+ #include <tests/xnupost.h>
+ kern_return_t console_serial_test(void);
+@@ -136,6 +141,10 @@ uint32_t cons_ops_index = VC_CONS_OPS;
+ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+ #endif
+ 
++/* vc-text=1 (pe_init.c): also write each console character to the other console. */
++extern bool console_mirror;
++bool console_mirror = false;
++
+ LCK_GRP_DECLARE(console_lck_grp, "console");
+ 
+ /* If the NMI string is entered into the console, the system will enter the debugger. */
+@@ -260,7 +269,23 @@ _cnputc(char c, bool poll)
+ 		_cnputc('\r', poll);
+ 	}
+ 
++#if defined(XNU_TARGET_OS_OSX)
++	/*
++	 * The console the kernel prints on is the only one there is, and the loader's return log has to
++	 * see it: pexpert's serial_putc_crlf() feeds loader_log_putc() on a build whose kernel console is
++	 * a serial port, but this build has none (no PL011 on the phone; QEMU's loader gives the kernel
++	 * the panel or nothing), so PE_kputc is the video console and the log held only what
++	 * loader_log_line() wrote -- 327 bytes at the first timed return, without the version line. The
++	 * message buffer cannot make up for it: the macOS log is 64 KB against loader_return.c's 1 MB
++	 * message buffer, so its append has no room. (osfmk/arm64/loader_return.c)
++	 */
++	loader_log_putc(c);
++#endif
++
+ 	cons_ops[idx].putc(c, poll);
++	if (console_mirror) {
++		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
++	}
+ }
+ 
+ /**

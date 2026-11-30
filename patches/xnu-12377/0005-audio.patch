@@ -1,0 +1,262 @@
+diff --git a/bsd/dev/redwood_audio.c b/bsd/dev/redwood_audio.c
+index d8b4637897a577e0641a0530aec67889b4e09f5c..a9aaf0eb173469d7b3246d2e748dacd28969caa3 100644
+--- a/bsd/dev/redwood_audio.c
++++ b/bsd/dev/redwood_audio.c
+@@ -43,6 +43,7 @@
+ #include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
+ 
+ extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
++extern void hakios_iceland_drop_init(void);     /* bsd/dev/hakios_iceland_usbcon.c */
+ 
+ #define CHUNK_FRAMES    1024            /* what one pass of write() moves */
+ #define QUIET_MS        500             /* no write for this long: the writer has stopped */
+@@ -210,6 +211,63 @@ audio_play(const int16_t *frames, uint32_t count)
+ 	lck_mtx_unlock(&audio_lock);
+ }
+ 
++/*
++ * For a kernel writer (macOS: the IOAudio2 speaker device, iokit/Native/IcelandAudio): frames as write() takes them, on
++ * the caller's thread; never waits beyond the lock.
++ */
++void redwood_audio_play(const int16_t *frames, uint32_t count);
++
++void
++redwood_audio_play(const int16_t *frames, uint32_t count)
++{
++	audio_play(frames, count);
++}
++
++/*
++ * The other direction, for a kernel reader (macOS: the IOAudio2 microphone device, iokit/Native/IcelandAudio): a source --
++ * a driver of something that hears, on the tablet the DSP's capture service (hakios_iceland_adsp.c, icemic_svc=1) -- is
++ * asked for mono frames in the format above and says how many it gave; without one, none. On the reader's thread; a
++ * source never waits. Boot-arg icemicdev_test=1 (no hardware: QEMU's check of the device's input path): with no source,
++ * a 1 kHz square of +-1024 (-30 dBFS) is given instead of nothing.
++ */
++static redwood_audio_source_t audio_source;
++static uint64_t capture_given;
++
++uint32_t
++redwood_audio_capture(int16_t *mono, uint32_t count)
++{
++	static int test = -1;
++	uint32_t given = 0;
++
++	lck_mtx_lock(&audio_lock);
++	if (audio_source != NULL) {
++		given = audio_source(mono, count);
++	} else {
++		if (test < 0) {
++			uint32_t wanted = 0;
++
++			test = PE_parse_boot_argn("icemicdev_test", &wanted, sizeof(wanted)) && wanted == 1;
++		}
++		if (test == 1) {
++			for (given = 0; given < count; given++) {
++				mono[given] = (capture_given + given) / 24 % 2 ? 1024 : -1024;
++			}
++		}
++	}
++	capture_given += given;
++	lck_mtx_unlock(&audio_lock);
++	return given;
++}
++
++void
++redwood_audio_set_source(const char *name, redwood_audio_source_t source)
++{
++	lck_mtx_lock(&audio_lock);
++	audio_source = source;
++	lck_mtx_unlock(&audio_lock);
++	printf("redwood-audio: what is heard comes from %s (%llu frames given so far)\n", name, capture_given);
++}
++
+ void
+ redwood_audio_set_sink(const char *name, redwood_audio_sink_t sink)
+ {
+@@ -346,10 +404,13 @@ redwood_audio_init(void)
+ 		return;
+ 	}
+ 	report_call = thread_call_allocate(audio_report, NULL);
++	hakios_iceland_drop_init();     /* /dev/icedrop (icedrop=1 / icerec=1): a file to the PC over the USB console */
+ 	audio_recording_init();
+ 	redwood_virtio_sound_init();
+ 	redwood_speaker_init();
+ 	redwood_haptic_init();
++#if !defined(XNU_TARGET_OS_OSX)
+ 	redwood_torch_init();
+ 	redwood_camera_init();
++#endif
+ }
+diff --git a/bsd/dev/redwood_mic.c b/bsd/dev/redwood_mic.c
+index c07e930f9b3a699c57b20d7461a0ecadff0951bc..0f08f206f41853483bb38185e125e3b12d5d10fa 100644
+--- a/bsd/dev/redwood_mic.c
++++ b/bsd/dev/redwood_mic.c
+@@ -88,7 +88,12 @@ static int say(const char *format, ...) __printflike(1, 2);
+  * the log of a run keeps its beginning and its end, and this happens in between.
+  */
+ #define KEPT_LINES              400
++#if defined(XNU_TARGET_OS_OSX)
++/* (macOS: allocated in redwood_mic_dsp_up; the collection's __DATA has no room) */
++static char (*kept)[168];
++#else
+ static char kept[KEPT_LINES][168];
++#endif
+ static unsigned kept_count;
+ 
+ static int
+@@ -105,6 +110,11 @@ say(const char *format, ...)
+ 		loader_log_putc(*c);
+ 	}
+ 	printf("%s", line);
++#if defined(XNU_TARGET_OS_OSX)
++	if (kept == NULL) {
++		return length;
++	}
++#endif
+ 	strlcpy(kept[kept_count++ % KEPT_LINES], line, sizeof(kept[0]));
+ 	return length;
+ }
+@@ -1819,6 +1829,14 @@ redwood_mic_dsp_up(void)
+ 	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	/* The collection's __DATA has no room for the 400-line cache: heap, and only when the boot arg asks for it. */
++	kept = kalloc_data(KEPT_LINES * sizeof(*kept), Z_WAITOK | Z_ZERO);
++	if (kept == NULL) {
++		printf("mic: no memory for the %u-byte line cache; the mic log is off\n",
++		    (unsigned)(KEPT_LINES * sizeof(*kept)));
++	}
++#endif
+ 	level = level > 4 ? 4 : level;
+ 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
+ 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
+diff --git a/bsd/dev/redwood_sound.c b/bsd/dev/redwood_sound.c
+index 4724cd46304f4c1ae96501a42f82e8937884c753..98d5901d4d9d5d723bab779b5f34747f56dac3e4 100644
+--- a/bsd/dev/redwood_sound.c
++++ b/bsd/dev/redwood_sound.c
+@@ -70,6 +70,7 @@
+  * q6asm.c); the SMMU: redwood_wifi.c, which does the same for the Wi-Fi's stream.
+  */
+ #include <kern/clock.h>
++#include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+@@ -1069,7 +1070,12 @@ play(uint32_t ms, bool amplifiers)
+ #define SILENCE                 8               /* samples no larger than this are silence (as redwood_audio.c's) */
+ #define QUIET_BEFORE_OFF_US     3000000ull
+ 
++#if defined(XNU_TARGET_OS_OSX)
++/* (macOS: allocated in redwood_sound_dsp_up; the collection's __DATA has no room) */
++static int16_t *ring;
++#else
+ static int16_t ring[RING_FRAMES * 2];
++#endif
+ static volatile uint32_t ring_head, ring_tail;  /* frames: written by the sink, taken by the feeder */
+ static volatile uint64_t last_sound_us;         /* when the latest write that was not silence came */
+ static volatile bool feeder_runs, watcher_runs;
+@@ -1083,6 +1089,12 @@ ios_sink(const int16_t *frames, uint32_t count)
+ 	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
+ 	bool sound = false;
+ 
++#if defined(XNU_TARGET_OS_OSX)
++	if (ring == NULL) {
++		return 0;
++	}
++#endif
++
+ 	for (uint32_t i = 0; i < taken; i++) {
+ 		int16_t left = frames[2 * i], right = frames[2 * i + 1];
+ 		uint32_t l = left < 0 ? (uint32_t)-(int32_t)left : (uint32_t)left, r = right < 0 ? (uint32_t)-(int32_t)right : (uint32_t)right;
+@@ -1142,6 +1154,12 @@ period_fill_ios(unsigned period)
+ 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
+ 	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
+ 
++#if defined(XNU_TARGET_OS_OSX)
++	if (ring == NULL) {
++		n = 0;
++		available = 0;
++	}
++#endif
+ 	OSMemoryBarrier();
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
+@@ -1480,6 +1498,15 @@ redwood_sound_dsp_up(void)
+ 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	/* The collection's __DATA has no room for the 128 KB ring: heap, and only when the boot arg asks for it. */
++	ring = kalloc_data(RING_FRAMES * 2 * sizeof(*ring), Z_WAITOK | Z_ZERO);
++	if (ring == NULL) {
++		printf("sound: no memory for the %u-byte ring; the tone stays off\n",
++		    (unsigned)(RING_FRAMES * 2 * sizeof(*ring)));
++		return;
++	}
++#endif
+ 	if (level > 4) {
+ 		level = 4;
+ 	}
+diff --git a/bsd/dev/redwood_virtio_sound.c b/bsd/dev/redwood_virtio_sound.c
+index f57b9556d6c2cf6ec1a399542de4f693a2a0f32d..97028e9cee4af8b2b6865b18b65d5fe84dff3668 100644
+--- a/bsd/dev/redwood_virtio_sound.c
++++ b/bsd/dev/redwood_virtio_sound.c
+@@ -155,7 +155,11 @@ static uint32_t stream;
+ 
+ static LCK_GRP_DECLARE(sound_lck_grp, "redwood-virtio-sound");
+ static LCK_MTX_DECLARE(sound_lock, &sound_lck_grp);
++#if defined(XNU_TARGET_OS_OSX)
++static int16_t *ring;
++#else
+ static int16_t ring[RING_FRAMES * REDWOOD_AUDIO_CHANNELS];
++#endif
+ static uint32_t ring_head, ring_tail;           /* in frames; play from head, add at tail */
+ static uint16_t tx_free[TX_BUFFERS];
+ static uint32_t tx_free_count;
+@@ -250,6 +254,11 @@ sound_pump(void)
+ 	while (tx.seen != *(volatile uint16_t *)&tx.used->idx) {
+ 		tx_free[tx_free_count++] = (uint16_t)(tx.used->ring[tx.seen++ % QUEUE_SIZE].id / 2);
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	if (ring == NULL) {
++		return;
++	}
++#endif
+ 	while (tx_free_count != 0 && ring_tail - ring_head >= PERIOD_FRAMES) {
+ 		uint16_t n = tx_free[--tx_free_count];
+ 		struct tx_buffer *buffer = (struct tx_buffer *)(shared + OFFSET_TX) + n;
+@@ -386,6 +395,14 @@ redwood_virtio_sound_init(void)
+ 	if (!PE_parse_boot_argn("virtio_sound", &enabled, sizeof(enabled)) || !enabled) {
+ 		return;
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	ring = kalloc_data(RING_FRAMES * REDWOOD_AUDIO_CHANNELS * sizeof(*ring), Z_WAITOK | Z_ZERO);
++	if (ring == NULL) {
++		printf("virtio-sound: no memory for the %u-byte ring; the device stays off\n",
++		    (unsigned)(RING_FRAMES * REDWOOD_AUDIO_CHANNELS * sizeof(*ring)));
++		return;
++	}
++#endif
+ 	bus = ml_io_map(VIRTIO_BUS, VIRTIO_SLOTS * VIRTIO_SLOT_SIZE);
+ 	for (int slot = 0; slot < VIRTIO_SLOTS; slot++) {
+ 		regs = bus + (vm_offset_t)slot * VIRTIO_SLOT_SIZE;
+diff --git a/bsd/sys/redwood_audio.h b/bsd/sys/redwood_audio.h
+index eb549c3f27629257b5ff88e3954c64a868687413..3402007337c62d2f15a79a1af4c9b4612d3dd5fd 100644
+--- a/bsd/sys/redwood_audio.h
++++ b/bsd/sys/redwood_audio.h
+@@ -47,6 +47,13 @@ struct redwood_audio_volume {
+ typedef uint32_t (*redwood_audio_sink_t)(const int16_t *frames, uint32_t count);
+ 
+ void redwood_audio_set_sink(const char *name, redwood_audio_sink_t sink);
++/*
++ * The other direction (macOS's microphone device): a source gives mono frames, 16-bit at REDWOOD_AUDIO_RATE, and says how
++ * many; it is called from the reader's thread and must not wait. redwood_audio_capture() asks it (0 frames without one).
++ */
++typedef uint32_t (*redwood_audio_source_t)(int16_t *mono, uint32_t count);
++void redwood_audio_set_source(const char *name, redwood_audio_source_t source);
++uint32_t redwood_audio_capture(int16_t *mono, uint32_t count);
+ /* The volume iOS has set last (REDWOOD_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
+ bool redwood_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
+ void redwood_audio_init(void);

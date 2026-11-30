@@ -1,0 +1,2042 @@
+diff --git a/bsd/dev/hakios_dada_wifi.c b/bsd/dev/hakios_dada_wifi.c
+index 9f289d987769f592500b69401fe92e67568eba85..002db039b9ce7a1d81a636e62a0e8c867979c335 100644
+--- a/bsd/dev/hakios_dada_wifi.c
++++ b/bsd/dev/hakios_dada_wifi.c
+@@ -1409,6 +1409,16 @@ bt_probe(void)
+ 
+ static vm_offset_t bt_se;
+ 
++/*
++ * iceland (scan40, kits 23bt3 / 23bt3s): the Pad's BT UART is QUP3 SE5, brought up and kept up by the harvest's resident
++ * BT driver (hakios_iceland_harvest.c, icegeni_bt=3/4). It binds here with hakios_bt_bind_uart(tx): the bytes iOS sends
++ * go to that tx instead of this file's SE6 engine, and its RX pump hands the chip's bytes in with hakios_bt_rx_push().
++ * Everything above the wire is shared: the ring, the kernel control com.apple.uart.sk.bluetooth, the Skywalk channel
++ * (hakios_dada_btsk.c), the vendor-command answers and the Supported Commands patch. In that mode no host byte is
++ * logged as hex (bt_say): a command's parameters can carry the device address.
++ */
++static bool (*bt_ext_tx)(const uint8_t *p, uint32_t n);
++
+ /* wrap2_s6's clock source at 7.3728 MHz (clk-rcg2.c __clk_rcg2_configure_mnd, F(7372800, GPLL0_OUT_EVEN, 1, 384, 15625)) */
+ static bool
+ bt_clock(void)
+@@ -1516,8 +1526,15 @@ bt_pull(void)
+ static bool
+ bt_send(const uint8_t *p, uint32_t n)
+ {
+-	uint32_t depth = (rd(bt_se + 0xe24) >> 16) & 0x3f;
++	uint32_t depth;
+ 
++	if (bt_ext_tx != NULL) {
++		return bt_ext_tx(p, n);         /* iceland: the harvest's SE5 engine */
++	}
++	if (bt_se == 0) {
++		return false;
++	}
++	depth = (rd(bt_se + 0xe24) >> 16) & 0x3f;
+ 	depth = depth ? depth : 16;
+ 	wr(bt_se + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+ 	wr(bt_se + SE_UART_TX_TRANS_LEN, n);
+@@ -1556,6 +1573,15 @@ bt_say(const char *what, const uint8_t *p, uint32_t n)
+ 	char line[200];
+ 	int at = 0;
+ 
++	if (bt_ext_tx != NULL) {
++		/* iceland: the packet type, an HCI command's opcode and parameter length only - never the bytes */
++		if (n >= 4 && p[0] == 0x01) {
++			say("bt: %s: command %#06x, %u parameter bytes (not shown)\n", what, p[1] | p[2] << 8, p[3]);
++		} else {
++			say("bt: %s: %u bytes, type %#x (not shown)\n", what, n, n ? p[0] : 0);
++		}
++		return;
++	}
+ 	for (uint32_t i = 0; i < n && at < (int)sizeof(line) - 4; i++) {
+ 		at += snprintf(line + at, sizeof(line) - (size_t)at, " %02x", p[i]);
+ 	}
+@@ -1944,15 +1970,50 @@ bt_ring_fill(void)
+ static kern_ctl_ref bt_kctl;
+ static uint32_t bt_kctl_unit;
+ static volatile int bt_kctl_up;
++static uint32_t bt_kctl_connects;       /* (iceland: bluetoothd's sessions, a restart shows as one more) */
+ static bool bt_answer_vendor(const uint8_t *packet, uint32_t n);
+ 
++/*
++ * iceland (scan49, kits 23bt4 / 23bt4s): the answers made here reach bluetoothd at once.
++ * bt_answer_vendor puts its Command Complete into the ring, but on iceland nothing then told bluetoothd's Skywalk channel
++ * there was something to read: the dada pump thread (bt_pump_thread, which kicks the channel every 2 ms) does not run
++ * with the harvest's SE5 driver, whose pump kicks only when the chip's own bytes arrive (hakios_bt_rx_push). An answer
++ * made here was read only when the chip said something next. bluetoothd's last init command, vendor 0xfdc3, is answered
++ * here and nothing follows it: its answer sat in the ring, bluetoothd waited ~15 s for it and restarted (runs 23bt3 /
++ * 23bt3s / 34ux4: "16 stale bytes dropped" at every reconnect = this 16-byte answer; a restart every 15.6 s).
++ * The kick is deferred to a thread call: bt_answer_vendor runs inside the channel's TX sync.
++ */
++#include <kern/thread_call.h>
++extern void hakios_btsk_kick(void);
++static thread_call_t bt_kick_call;
++static uint32_t bt_kicks;
++
++static void
++bt_kick_fn(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	hakios_btsk_kick();
++}
++
+ static errno_t
+ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unitinfo)
+ {
++	uint32_t stale = 0;
++
++	/* iceland: what a former bluetoothd left unread is not this one's (its first command is HCI_Reset anyway) */
++	if (bt_ext_tx != NULL && bt_ring_lock != NULL) {
++		lck_mtx_lock(bt_ring_lock);
++		stale = bt_ring_used();
++		bt_ring_out = bt_ring_in;
++		lck_mtx_unlock(bt_ring_lock);
++	}
+ 	bt_kctl_unit = sac->sc_unit;
+ 	*unitinfo = NULL;
+ 	bt_kctl_up = 1;
++	bt_kctl_connects++;
+ 	say("bt: iOS's bluetoothd connected to com.apple.uart.sk.bluetooth (unit %u)\n", sac->sc_unit);
++	if (bt_ext_tx != NULL) {
++		say("bt: (iceland SE5) %u stale bytes dropped from the ring\n", stale);
++	}
+ 	return 0;
+ }
+ 
+@@ -2265,6 +2326,14 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
+ 						q++;
+ 					}
+ 				}
++			} else if (bt_ext_tx != NULL) {
++				/* iceland (WCN7860, the WCN7850 family's twin): the Xiaomi port's verified list (dada-ios.sh, run
++				 * w94z3 PoweredOn) as the default; dadabt_fake= replaces it */
++				static const uint32_t dada_list[] = { 0x2074, 0x207d, 0x2031, 0x2024, 0x204a };
++
++				for (unsigned i = 0; i < sizeof(dada_list) / sizeof(dada_list[0]) && k < 9; i++) {
++					fake[k++] = dada_list[i];
++				}
+ 			}
+ 		}
+ 		for (unsigned k = 0; k < 9; k++) {
+@@ -2332,6 +2401,14 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
+ 		say("bt: iOS's command %#06x (%u bytes of parameters) answered here, not sent\n",
+ 		    packet[1] | packet[2] << 8, packet[3]);
+ 	}
++	/* iceland (scan49): and bluetoothd's channel told (see bt_kick_fn) */
++	if (bt_ext_tx != NULL && bt_kick_call != NULL && bt_kctl_up) {
++		(void)thread_call_enter(bt_kick_call);
++		if (bt_kicks++ < 40) {
++			say("bt: icebt kick: the answer to %#06x handed to bluetoothd's channel now (scan49)\n",
++			    packet[1] | packet[2] << 8);
++		}
++	}
+ 	return true;
+ }
+ 
+@@ -2475,11 +2552,76 @@ bt_serve(void)
+ 		hakios_btsk_start();
+ 	}
+ 	bt_kctl_register();
+-	if (kernel_thread_start(bt_pump_thread, NULL, &thread) == KERN_SUCCESS) {
++	/* (iceland: the harvest's own pump thread reads SE5 and calls hakios_bt_rx_push) */
++	if (bt_ext_tx == NULL && kernel_thread_start(bt_pump_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_set_thread_name(thread, "bt-uart-pump");
+ 		thread_deallocate(thread);
+ 	}
+-	say("bt: /dev/uart.bluetooth serving; iOS's bluetoothd drives the chip now\n");
++	say("bt: /dev/uart.bluetooth serving; iOS's bluetoothd drives the chip now%s\n",
++	    bt_ext_tx != NULL ? " (iceland: QUP3 SE5 through the harvest's resident driver)" : "");
++}
++
++/*
++ * iceland (scan40): the harvest's resident SE5 driver binds here once its controller is up (firmware in, HCI_Reset
++ * answered, the address published on RedwoodBT). tx takes whole or partial H4 packets from iOS and returns false
++ * when the UART did not take them.
++ */
++void hakios_bt_bind_uart(bool (*tx)(const uint8_t *p, uint32_t n));
++void hakios_bt_rx_push(const uint8_t *p, uint32_t n);
++uint32_t hakios_bt_rx_lost(void);
++
++void
++hakios_bt_bind_uart(bool (*tx)(const uint8_t *p, uint32_t n))
++{
++	if (tx == NULL || bt_ext_tx != NULL) {
++		return;
++	}
++	if (bt_kick_call == NULL) {
++		bt_kick_call = thread_call_allocate(bt_kick_fn, NULL);   /* (scan49: before bt_ext_tx, which turns the kicks on) */
++	}
++	bt_ext_tx = tx;
++	bt_serve();
++}
++
++/* the chip's bytes (whole H4 packets, the in-band sleep bytes already taken out by the caller) to iOS */
++void
++hakios_bt_rx_push(const uint8_t *p, uint32_t n)
++{
++	extern void hakios_btsk_kick(void);
++	bool kick;
++
++	if (bt_ring_lock == NULL || bt_ring == NULL || n == 0) {
++		return;
++	}
++	lck_mtx_lock(bt_ring_lock);
++	for (uint32_t i = 0; i < n; i++) {
++		if (bt_ring_used() < BT_RING) {
++			bt_ring[bt_ring_in++ % BT_RING] = p[i];
++		} else {
++			bt_rx_lost++;
++		}
++	}
++	kick = bt_kctl_up != 0;
++	wakeup(&bt_ring_in);
++	lck_mtx_unlock(bt_ring_lock);
++	if (kick) {
++		hakios_btsk_kick();    /* (bluetoothd reads through the Skywalk channel, which takes from the ring) */
++	}
++	selwakeup(&bt_sel);
++}
++
++uint32_t
++hakios_bt_rx_lost(void)
++{
++	return bt_rx_lost;
++}
++
++uint32_t hakios_bt_connects(void);
++
++uint32_t
++hakios_bt_connects(void)
++{
++	return bt_kctl_connects;
+ }
+ 
+ /*
+@@ -3259,7 +3401,11 @@ int hakios_dada_wifi_no_cbc(void);
+ int
+ hakios_dada_wifi_no_cbc(void)
+ {
++#if defined(XNU_TARGET_OS_OSX)
++	uint32_t no = 1;        /* macOS (the Pad 4): the last scan-reaching run's dadawifi_nocbc=1 (runs/p4-1) is the default */
++#else
+ 	uint32_t no = 0;
++#endif
+ 
+ 	(void)PE_parse_boot_argn("dadawifi_nocbc", &no, sizeof(no));
+ 	if (no) {
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index e6ba1ec0c2b33b1e6e9e2256c1cdc8497319cf18..6f3d39b309e24b48ff03ece2eb1fe8b5e95322b7 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -31,13 +31,16 @@
+  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
+  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
+  */
++#include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
+ #include <sys/errno.h>
+ #include <sys/kern_event.h>
+ #include <sys/kernel.h>
++#include <sys/param.h>
+ #include <sys/proc.h>
++#include <sys/kauth.h>
+ #include <sys/redwood_input.h>
+ #include <sys/redwood_net.h>
+ #include <sys/redwood_sta.h>
+@@ -55,31 +58,593 @@ struct apple80211req {
+ 	user_addr_t req_data __attribute__((aligned(8)));
+ };
+ 
+-/* (as far as they have come by: the names help reading the log) */
++/* the request names, as iPadOS 26.6.2 (23G90) IO80211.framework has them (its table at DSC 0x279f31998, entry n = request n;
++ * ${ICELAND_ROOT}/research/refs/wifi-native-2026-11-07/ioc-23G90/ioc_map_23G90.txt); 46cn4n */
++static const char *const type_names[587] = {
++	[1] = "SSID",
++	[2] = "AUTH_TYPE",
++	[3] = "CIPHER_KEY",
++	[4] = "CHANNEL",
++	[5] = "POWERSAVE",
++	[6] = "PROTMODE",
++	[7] = "TXPOWER",
++	[8] = "RATE",
++	[9] = "BSSID",
++	[10] = "SCAN_REQ",
++	[11] = "SCAN_RESULT",
++	[12] = "CARD_CAPABILITIES",
++	[13] = "STATE",
++	[14] = "PHY_MODE",
++	[15] = "OP_MODE",
++	[16] = "RSSI",
++	[17] = "NOISE",
++	[18] = "INT_MIT",
++	[19] = "POWER",
++	[20] = "ASSOCIATE",
++	[21] = "ASSOCIATE_RESULT",
++	[22] = "DISASSOCIATE",
++	[23] = "STATUS_DEV_NAME",
++	[24] = "IBSS_MODE",
++	[25] = "HOST_AP_MODE",
++	[26] = "AP_MODE",
++	[27] = "SUPPORTED_CHANNELS",
++	[28] = "LOCALE",
++	[29] = "DEAUTH",
++	[30] = "COUNTERMEASURES",
++	[31] = "FRAG_THRESHOLD",
++	[32] = "RATE_SET",
++	[33] = "SHORT_SLOT",
++	[34] = "MULTICAST_RATE",
++	[35] = "SHORT_RETRY_LIMIT",
++	[36] = "LONG_RETRY_LIMIT",
++	[37] = "TX_ANTENNA",
++	[38] = "RX_ANTENNA",
++	[39] = "ANTENNA_DIVERSITY",
++	[40] = "ROM",
++	[41] = "DTIM_INT",
++	[42] = "STATION_LIST",
++	[43] = "DRIVER_VERSION",
++	[44] = "HARDWARE_VERSION",
++	[45] = "RAND",
++	[46] = "RSN_IE",
++	[47] = "BACKGROUND_SCAN",
++	[48] = "AP_IE_LIST",
++	[49] = "STATS",
++	[50] = "ASSOCIATION_STATUS",
++	[51] = "COUNTRY_CODE",
++	[52] = "DEBUG_FLAGS",
++	[53] = "LAST_RX_PKT_DATA",
++	[54] = "RADIO_INFO",
++	[55] = "GUARD_INTERVAL",
++	[56] = "MIMO_POWERSAVE",
++	[57] = "MCS",
++	[58] = "RIFS",
++	[59] = "LDPC",
++	[60] = "MSDU",
++	[61] = "MPDU",
++	[62] = "BLOCK_ACK",
++	[63] = "PLS",
++	[64] = "PSMP",
++	[65] = "PHY_SUB_MODE",
++	[66] = "MCS_INDEX_SET",
++	[67] = "CACHE_THRESH_BCAST",
++	[68] = "CACHE_THRESH_DIRECT",
++	[69] = "WOW_PARAMETERS",
++	[70] = "WOW_ENABLED",
++	[71] = "40MHZ_INTOLERANT",
++	[72] = "PID_LOCK",
++	[73] = "STA_IE_LIST",
++	[74] = "STA_AUTHORIZE",
++	[75] = "STA_DISASSOCIATE",
++	[76] = "STA_DEAUTH",
++	[77] = "RSN_CONF",
++	[78] = "KEY_RSC",
++	[79] = "STA_STATS",
++	[80] = "ROAM_THRESH",
++	[81] = "VENDOR_DBG_FLAGS",
++	[82] = "CACHE_AGE_THRESH",
++	[83] = "PMK_CACHE",
++	[84] = "LINK_QUAL_EVENT_PARAMS",
++	[85] = "IE",
++	[86] = "SCAN_REQ_MULTIPLE",
++	[87] = "BTCOEX_MODE",
++	[88] = "WOW_TEST",
++	[89] = "CLEAR_PMKSA_CACHE",
++	[90] = "SCANCACHE_CLEAR",
++	[91] = "P2P_ENABLE",
++	[92] = "P2P_LISTEN",
++	[93] = "P2P_SCAN",
++	[94] = "VIRTUAL_IF_CREATE",
++	[95] = "VIRTUAL_IF_DELETE",
++	[96] = "VIRTUAL_IF_ROLE",
++	[97] = "VIRTUAL_IF_PARENT",
++	[98] = "P2P_GO_CONF",
++	[99] = "P2P_NOA_LIST",
++	[100] = "P2P_OPP_PS",
++	[101] = "P2P_CT_WINDOW",
++	[102] = "BT_COEX_FLAGS",
++	[103] = "CURRENT_NETWORK",
++	[104] = "BT_POWER",
++	[105] = "AVAILABILITY",
++	[106] = "RSSI_BOUNDS",
++	[107] = "ROAM",
++	[108] = "TX_CHAIN_POWER",
++	[109] = "CDD_MODE",
++	[110] = "LAST_BCAST_SCAN_TIME",
++	[111] = "THERMAL_THROTTLING",
++	[112] = "FACTORY_MODE",
++	[113] = "REASSOCIATE",
++	[115] = "POWER_DEBUG_INFO",
++	[116] = "AWDL_SYNC_PARAMS",
++	[117] = "AWDL_SYNC_ENABLED",
++	[118] = "AWDL_EXTENSION_STATE_MACHINE_PARAMETERS",
++	[119] = "AWDL_SERVICE_PARAMS",
++	[120] = "AWDL_PEER_SERVICE_REQUEST",
++	[121] = "AWDL_ELECTION_ALGORITHM_ENABLED",
++	[122] = "AWDL_ELECTION_ID",
++	[123] = "AWDL_MAX_TREE_DEPTH",
++	[124] = "AWDL_GUARD_TIME",
++	[125] = "AWDL_BSSID",
++	[126] = "AWDL_ELECTION_METRIC",
++	[127] = "AWDL_AVAILABILITY_WINDOW_AP_ALIGNMENT",
++	[128] = "AWDL_SYNC_FRAME_AP_BEACON_ALIGNMENT",
++	[129] = "AWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE",
++	[130] = "PEER_CACHE_MAXIMUM_SIZE",
++	[131] = "AWDL_OUI",
++	[132] = "AWDL_MASTER_CHANNEL",
++	[133] = "AWDL_TOP_MASTER",
++	[134] = "AWDL_SYNC_STATE",
++	[135] = "AWDL_ELECTION_RSSI_THRESHOLDS",
++	[136] = "AWDL_PRESENCE_MODE",
++	[137] = "AWDL_ELECTION_MASTER_COUNTS",
++	[138] = "AWDL_PERIODIC_SYNC_FRAME_PACKET_LIFETIME",
++	[139] = "AWDL_MASTER_MODE_SYNC_FRAME_PERIOD",
++	[140] = "AWDL_NON_ELECTION_MASTER_MODE_SYNC_FRAME_PERIOD",
++	[141] = "AWDL_EXPLICIT_AVAILABILITY_WINDOW_EXTENSION_OPT_OUT",
++	[142] = "AWDL_GET_AWDL_MASTER_DATABASE",
++	[143] = "PEER_CACHE_CONTROL",
++	[144] = "AWDL_BATTERY_LEVEL",
++	[145] = "AWDL_BT_COEX_AW_PROTECTED_PERIOD_LENGTH",
++	[146] = "AWDL_BT_COEX_AGREEMENT",
++	[147] = "AWDL_BT_COEX_AGREEMENT_ENABLED",
++	[148] = "AWDL_STRATEGY",
++	[149] = "AWDL_OOB_REQUEST",
++	[150] = "AWDL_MAX_NO_MASTER_PERIODS",
++	[151] = "AWDL_SYNC_FRAME_TEMPLATE",
++	[152] = "LOG_FLAGS",
++	[153] = "PEER_STATS",
++	[154] = "HT_CAPABILITY",
++	[155] = "AWDL_ELECTION_PARAMS",
++	[156] = "LINK_CHANGED_EVENT_DATA",
++	[157] = "GET_DEBUG_INFO",
++	[158] = "AWDL_DEVICE_CAPABILITIES",
++	[159] = "AWDL_RSSI_MEASUREMENT_REQUEST",
++	[160] = "AWDL_AES_KEY",
++	[161] = "AWDL_SCAN_RESERVED_TIME",
++	[162] = "AWDL_CTL",
++	[163] = "AWDL_SOCIAL_TIME_SLOTS",
++	[164] = "AWDL_PEER_TRAFFIC_REGISTRATION",
++	[165] = "EXTENDED_STATS",
++	[166] = "BEACON_PERIOD",
++	[167] = "AWDL_FORCED_ROAM_CONFIG",
++	[168] = "AWDL_QUIET",
++	[169] = "ACL_POLICY",
++	[170] = "ACL_ADD",
++	[171] = "ACL_REMOVE",
++	[172] = "ACL_FLUSH",
++	[173] = "ACL_LIST",
++	[174] = "CHAIN_ACK",
++	[175] = "DESENSE",
++	[176] = "OFFLOAD_SCANNING",
++	[177] = "OFFLOAD_RSN",
++	[178] = "OFFLOAD_COUNTRY_CODE",
++	[179] = "OFFLOAD_KEEPALIVE_L2",
++	[180] = "OFFLOAD_ARP_NDP",
++	[181] = "VHT_MCS_INDEX_SET",
++	[182] = "DWDS",
++	[183] = "INTERRUPT_STATS",
++	[184] = "INTERRUPT_STATS_RESET",
++	[185] = "TIMER_STATS",
++	[186] = "TIMER_STATS_RESET",
++	[187] = "OFFLOAD_STATS",
++	[188] = "OFFLOAD_STATS_RESET",
++	[189] = "OFFLOAD_BEACONS",
++	[190] = "ROAMING",
++	[191] = "OFFLOAD_ARP",
++	[192] = "OFFLOAD_NDP",
++	[193] = "OFFLOAD_SCAN",
++	[194] = "DESENSE_LEVEL",
++	[195] = "MCS_VHT",
++	[196] = "TX_NSS",
++	[197] = "GAS_REQ",
++	[198] = "GAS_START",
++	[199] = "GAS_SET_PEER",
++	[200] = "GAS_RESULTS",
++	[201] = "AWDL_BTLE_PEER_INDICATION",
++	[202] = "AWDL_BTLE_STATE_PARAMS",
++	[203] = "AWDL_PEER_DATABASE",
++	[204] = "AWDL_BTLE_ENABLE_SYNC_WITH_PARAMS",
++	[205] = "AWDL_SECONDARY_MASTER_CHANNEL",
++	[206] = "PHY_STATS",
++	[207] = "CHANNELS_INFO",
++	[208] = "AWDL_AF_TX_MODE",
++	[209] = "ERROR_STRING",
++	[210] = "ERROR_NO",
++	[211] = "AWDL_PIGGYBACK_SCAN_REQ",
++	[212] = "AWDL_PRIVATE_ELECTION_ID",
++	[213] = "AWDL_MIN_RATE",
++	[214] = "VHT_CAPABILITY",
++	[215] = "BGSCAN_CACHE_RESULTS",
++	[216] = "ROAM_PROFILE",
++	[217] = "AWDL_OPER_MODE",
++	[218] = "RESTORE_DEFAULTS",
++	[219] = "AWDL_ENCRYPTION_KEYS",
++	[220] = "AWDL_ENCRYPTION_TYPE",
++	[221] = "BTCOEX_PROFILES",
++	[222] = "BTCOEX_CONFIG",
++	[223] = "AWDL_STATISTICS",
++	[224] = "AWDL_ENABLE_ROAMING",
++	[225] = "AWDL_OOB_AUTO_REQUEST",
++	[226] = "AWDL_TXCAL_PERIOD",
++	[227] = "CHIP_COUNTER_STATS",
++	[228] = "DBG_GUARD_TIME_PARAMS",
++	[229] = "AWDL_AWDL_ADVERTISERS",
++	[230] = "LEAKY_AP_STATS_MODE",
++	[231] = "CAPTURE",
++	[232] = "LEAKY_AP_STATS",
++	[233] = "AWDL_BLOCK_SET_COMMANDS",
++	[234] = "LEAKY_AP_AWD_MODE",
++	[235] = "BTCOEX_OPTIONS",
++	[236] = "FORCE_SYNC_TO_PEER",
++	[237] = "COUNTRY_CHANNELS",
++	[238] = "PRIVATE_MAC",
++	[239] = "RESET_CHIP",
++	[240] = "CRASH",
++	[241] = "RANGING_ENABLE",
++	[242] = "RANGING_START",
++	[243] = "RANGING_AUTHENTICATE",
++	[244] = "AWDL_PREFERRED_CHANNELS",
++	[245] = "LEAKY_AP_SSID_STATS",
++	[246] = "AWDL_RSDB_CAPS",
++	[247] = "AWDL_DEV_STATS",
++	[248] = "LAST_ASSOC_HISTORY",
++	[249] = "AWDL_COMMON_CHANNEL",
++	[250] = "AWDL_PEERS_INFO",
++	[251] = "TKO_PARAMS",
++	[252] = "TKO_DUMP",
++	[253] = "AWDL_NEARBY_LOG_TRIGGER",
++	[254] = "HW_SUPPORTED_CHANNELS",
++	[255] = "BTCOEX_PROFILE",
++	[256] = "BTCOEX_PROFILE_ACTIVE",
++	[257] = "TRAP_INFO",
++	[258] = "THERMAL_INDEX",
++	[259] = "MAX_NSS_FOR_AP",
++	[260] = "BTCOEX_2G_CHAIN_DISABLE",
++	[261] = "POWER_BUDGET",
++	[262] = "AWDL_DFSP_CONFIG",
++	[263] = "AWDL_DFSP_UCSA_CONFIG",
++	[264] = "SCAN_BACKOFF_REPORT",
++	[265] = "OFFLOAD_TCPKA_ENABLE",
++	[266] = "RANGING_CAPS",
++	[267] = "SUPPRESS_SCANS",
++	[268] = "NAN_ENABLED",
++	[269] = "NAN_INIT",
++	[270] = "NAN_CLUSTER_ID",
++	[271] = "NAN_DISC_BCN_PERIOD",
++	[272] = "NAN_SYNC_BCN_PERIOD",
++	[273] = "NAN_DW_AWAKE_PERIOD",
++	[274] = "NAN_BCN_TX_CONTROL",
++	[275] = "NAN_HOST_ELECTION",
++	[276] = "NAN_RSSI_CLOSE",
++	[277] = "NAN_RSSI_MIDDLE",
++	[278] = "NAN_RSSI_5G_CLOSE",
++	[279] = "NAN_RSSI_5G_MIDDLE",
++	[280] = "NAN_DEVICE_INFO",
++	[281] = "NAN_MASTER_PREFERENCE",
++	[282] = "NAN_RANDOM_FACTOR",
++	[283] = "NAN_RANDOM_FACTOR_ROTATION",
++	[284] = "NAN_HOP_COUNT_TO_ANCHOR_MASTER",
++	[285] = "NAN_MASTER_RANK",
++	[286] = "NAN_MAX_PEERS",
++	[287] = "NAN_MASTER_CHANNEL",
++	[288] = "NAN_SECONDARY_MASTER_CHANNEL",
++	[289] = "NAN_TX_RATE",
++	[290] = "NAN_WARMUP_TIME",
++	[291] = "NAN_CURRENT_ANCHOR_MASTER_RECORD",
++	[292] = "NAN_LAST_ANCHOR_MASTER_RECORD",
++	[293] = "COMPANION_SKYWALK_IF_CREATE",
++	[294] = "NAN_CW",
++	[295] = "NAN_CW_RS",
++	[296] = "NAN_SYNC_STATS",
++	[297] = "NAN_HOP_COUNT_LIMIT",
++	[298] = "NAN_AF_TX",
++	[299] = "NAN_CHANNEL_SEQUENCE",
++	[300] = "NAN_PUBLISH",
++	[301] = "NAN_CANCEL_PUBLISH",
++	[302] = "NAN_PUBLISHED_SERVICE_LIST",
++	[303] = "NAN_SUBSCRIBE",
++	[304] = "NAN_SUBSCRIBED_SERVICE_LIST",
++	[305] = "NAN_PUBLISHERS_LIST",
++	[306] = "NAN_CANCEL_SUBSCRIBE",
++	[307] = "NAN_FOLLOW_UP_TRANSMIT",
++	[308] = "NAN_DISCOVERY_RESULT",
++	[309] = "NAN_FOLLOW_UP_RECEIVE",
++	[310] = "NAN_SERVICE_DISCOVERY_STATS",
++	[311] = "NAN_SERVICE_DESCRIPTOR_EXTENSION",
++	[312] = "NAN_RANGING_REQUEST",
++	[313] = "NAN_RANGING_RESPONSE",
++	[314] = "NAN_RANGING_CANCEL",
++	[315] = "NAN_DP_REQ",
++	[316] = "NAN_DP_RESP",
++	[317] = "NAN_SCHEDULE_UPDATE",
++	[318] = "NAN_DP_END",
++	[319] = "NAN_DP_CONF",
++	[320] = "NAN_ADVERTISERS",
++	[321] = "NAN_COMMITTED_AVAILABILITY",
++	[322] = "NAN_POTENTIAL_AVAILABILITY",
++	[323] = "NAN_DEVICE_CAPABILITY",
++	[324] = "NAN_NDC_AVAILABILITY",
++	[325] = "NAN_IMMUTABLE_AVAILABILITY",
++	[326] = "NAN_RANGING_AVAILABILITY",
++	[327] = "NAN_PEER_DATABASE",
++	[328] = "NAN_CTL",
++	[329] = "NAN_DP_INFO",
++	[330] = "NAN_VENDOR_PAYLOAD",
++	[331] = "NAN_ELECTION_ROLE",
++	[332] = "NAN_QOS_PARAMS",
++	[333] = "NAN_FAST_DISCOVERY",
++	[334] = "RADIO_CHANSEQ_CONTROL",
++	[335] = "NAN_DATA_PATH_RESTORE",
++	[336] = "HOST_AP_MODE_HIDDEN",
++	[337] = "LQM_CONFIG",
++	[338] = "AWDL_CCA",
++	[339] = "TRAP_CRASHTRACER_MINI_DUMP",
++	[340] = "TRAFFIC_REGISTRATION",
++	[341] = "AWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES",
++	[342] = "AWDL_OOB_SEC_PAYLOAD_REQUEST",
++	[343] = "AWDL_LOW_LATENCY_STATISTICS",
++	[344] = "LLW_PARAMS",
++	[345] = "DYNAMIC_RSSI_WINDOW_CONFIG",
++	[346] = "BEACON_INFO",
++	[347] = "SOFTAP_PARAMS",
++	[348] = "CHIP_POWER_RANGE",
++	[349] = "SOFTAP_TRIGGER_CSA",
++	[350] = "SOFTAP_STATS",
++	[351] = "AWDL_SIDECAR_DIAGNOSTICS",
++	[352] = "SOFTAP_WIFI_NETWORK_INFO_IE",
++	[353] = "NSS",
++	[355] = "NAN_LLW_PARAMS",
++	[356] = "HP2P_CAPS",
++	[357] = "RLLW_STATS",
++	[358] = "BT_COEX_ULOFDMA_DISABLE",
++	[359] = "HW_ADDR",
++	[360] = "SCAN_CONTROL",
++	[361] = "HE_MCS_INDEX_SET",
++	[362] = "CHIP_DIAGS",
++	[363] = "USB_HOST_NOTIFICATION",
++	[364] = "LOWLATENCY_STATISTICS",
++	[365] = "DISPLAY_STATE",
++	[366] = "NAN_OOB_AF_TX",
++	[367] = "NAN_DATA_PATH_KEEP_ALIVE_IDENTIFIER",
++	[368] = "SET_MAC_ADDRESS",
++	[369] = "ASSOCIATE_EXTENDED_RESULT",
++	[370] = "AWDL_AIRPLAY_STATISTICS",
++	[371] = "HP2P_CTRL",
++	[372] = "BSS_BLACKLIST",
++	[373] = "ASSOC_READY_STATUS",
++	[374] = "TXRX_CHAIN_INFO",
++	[375] = "MIMO_STATUS",
++	[376] = "CUR_PMK",
++	[377] = "DYNSAR_DETAIL",
++	[378] = "RANDOMISATION_STATUS",
++	[379] = "COUNTRY_CHANNELS_INFO",
++	[380] = "SET_RANGING_IDENTIFIER",
++	[381] = "SET_RANGING_FOLLOW_MODE",
++	[382] = "ABORT_SCAN",
++	[383] = "SET_PROPERTY",
++	[384] = "LQM_METRICS_CRASHTRACER_DATA",
++	[385] = "NAN_DP_LINK_STATUS",
++	[386] = "LQM_SUMMARY",
++	[387] = "COLOCATED_NETWORK_SCOPE_ID",
++	[388] = "ROAM_CACHE_UPDATE",
++	[389] = "USERSPACE_P2P_OPTIONS",
++	[390] = "BEACON_SCAN_CACHE_REQ",
++	[391] = "SLOW_WIFI_FEATURE_ENABLED",
++	[392] = "PM_MODE",
++	[393] = "CCA",
++	[394] = "SET_WIFI_ASSERTION_STATE",
++	[395] = "AWDL_UPDATE_SERVICE_COUNT",
++	[396] = "LQM_RING_BUFFER_DATA",
++	[397] = "RX_RATE",
++	[398] = "NAN_RESTRICT_POWER_SAVE",
++	[399] = "REASSOCIATE_WITH_CORECAPTURE",
++	[400] = "NAN_INFRA_STATUS",
++	[401] = "NAN_INFRA_RELAY_PACKETS_DUMP",
++	[402] = "LINKDOWN_DEBOUNCE_STATUS",
++	[403] = "SOFTAP_EXTENDED_CAPABILITIES_IE",
++	[404] = "ENABLE_PACKET_TS",
++	[405] = "DISABLE_PACKET_TS",
++	[406] = "TIMESYNC_INFO",
++	[407] = "REALTIME_QOS_MSCS",
++	[408] = "SENSING_ENABLE",
++	[409] = "SENSING_DISABLE",
++	[410] = "SENSING_DATA",
++	[411] = "TX_RATE",
++	[412] = "NANPHS_ASSOCIATION",
++	[413] = "NANPHS_TERMINATED",
++	[414] = "P2P_COEX_PROTECTION",
++	[415] = "POST_PRESENCE_DONE",
++	[416] = "AWDL_MI_BITMAP",
++	[417] = "AWDL_UMI_TX_PEER",
++	[418] = "PSF_DWELL",
++	[419] = "LTE_RESTRICTED_CHANNELS",
++	[420] = "NANPH_SOFTAP_CSA",
++	[421] = "IOR_LEGEND",
++	[422] = "6G_MODE",
++	[423] = "COUNTRY_BAND_SUPPORT",
++	[424] = "WCL_FW_HOT_CHANNELS",
++	[425] = "WCL_LEAVE_NETWORK",
++	[426] = "WCL_REASSOC",
++	[427] = "WCL_LOW_LATENCY_INFO",
++	[428] = "WCL_SET_ROAM_LOCK",
++	[429] = "WCL_LEGACY_ROAM_PROFILE_CONFIG",
++	[430] = "WCL_ROAM_PROFILE_CONFIG",
++	[431] = "WCL_ROAM_USER_CACHE",
++	[432] = "AWDL_CONFIG",
++	[433] = "WCL_BSS_INFO",
++	[434] = "WCL_TRAFFIC_COUNTERS",
++	[435] = "WCL_SCAN_ABORT",
++	[436] = "WCL_REAL_TIME_MODE",
++	[437] = "WCL_ARP_MODE",
++	[438] = "WCL_JOIN_ABORT",
++	[439] = "WCL_TRIGGER_CC",
++	[440] = "WCL_GET_TX_BLANKING_STATUS",
++	[441] = "WCL_SCAN_REQ",
++	[442] = "WCL_ASSOCIATE",
++	[443] = "WCL_QOS_PARAMS",
++	[444] = "WCL_LINK_UP_DONE",
++	[445] = "SSID_TRANSITION_SUPPORT",
++	[446] = "WCL_SET_SCAN_HOME_AWAY_TIME",
++	[447] = "HE_COUNTERS",
++	[448] = "GAME_MODE_STATE",
++	[449] = "WCL_CHANNELS_INFO",
++	[450] = "GATEWAY_ADDRESS",
++	[451] = "UNICAST_INFRA_PEER_ADDRESS",
++	[452] = "INFRA_PEERS_LOGGING_ENABLED",
++	[453] = "VOICE_IND_STATE",
++	[455] = "SLOW_WIFI_RECOVERY",
++	[456] = "P2P_STEERING_METRIC",
++	[457] = "RSN_XE",
++	[458] = "SIB_COEX_STATUS",
++	[459] = "MWS_ACCESSORY_POWER_LIMIT_WIFI_ENH",
++	[460] = "WCL_EXTENDED_BSS_INFO",
++	[461] = "WCL_ULOFDMA_STATE",
++	[462] = "WCL_ACTION_FRAME",
++	[463] = "WCL_LOW_LATENCY_INFO_STATS",
++	[464] = "WCL_ADVISORTY_INFO",
++	[465] = "WCL_TX_RX_LATENCY",
++	[466] = "ACTIVE_SOCKETS",
++	[467] = "AWDL_RTG_PEER_STATS_CONFIG",
++	[468] = "GAS_ABORT",
++	[469] = "OS_FEATURE_FLAGS",
++	[470] = "DHCP_RENEWAL_DATA",
++	[471] = "MOVING_NETWORK",
++	[472] = "BATTERY_POWERSAVE_CONFIG",
++	[473] = "MIMO_CONFIG",
++	[474] = "WCL_CONFIG_BG_MOTIONPROFILE",
++	[475] = "WCL_CONFIG_BG_NETWORK",
++	[476] = "WCL_CONFIG_BGSCAN",
++	[477] = "WCL_CONFIG_BG_PARAMS",
++	[478] = "WCL_BGSCAN_CACHE_RESULT",
++	[479] = "POWER_PROFILE",
++	[480] = "FASTLANE_PROFILE_STATE",
++	[481] = "HEARTBEAT",
++	[482] = "INTERFACE_SETTING",
++	[483] = "EXTERNAL_POWER_STATE",
++	[484] = "APP_REPORT",
++	[485] = "APP_STATE",
++	[486] = "BYPASS_TX_POWER_CAP",
++	[487] = "DPS_SYMPTOMS_INPUT",
++	[488] = "FACETIME_WIFICALLING_PARAMS",
++	[489] = "IPV4_PARAMS",
++	[490] = "PRODUCT_INFO",
++	[491] = "WCL_WNM_OPS",
++	[492] = "WCL_WNM_OFFLOAD",
++	[493] = "WCL_LIMITED_AGGREGATION",
++	[494] = "WCL_BCN_MUTE_CONFIG",
++	[495] = "AWDL_MAC_ADDRESS_IN_USE",
++	[496] = "WOW_LPAS_CONFIG",
++	[497] = "EAP_FILTER_CONFIG",
++	[498] = "WOW_LOW_POWER_MODE",
++	[499] = "DUAL_POWER_MODE",
++	[500] = "BGSCAN_PARAMS",
++	[501] = "BGSCAN_DYNAMIC_PROFILE_PARAMS",
++	[502] = "WCL_UPDATE_FAST_LANE",
++	[503] = "VIRTUAL_IF_STATE",
++	[504] = "WCL_ASSOCIATED_SLEEP",
++	[507] = "CONGESTION_CTRL_IND",
++	[508] = "MIS_MAX_STA",
++	[509] = "STAND_ALONE_MODE_STATE",
++	[510] = "IPV6_PARAMS",
++	[511] = "TRIGGER_DISCONNECT",
++	[512] = "INFRA_ENUMERATED",
++	[513] = "LMTPC_CONFIG",
++	[514] = "TRAFFIC_ENG_PARAMS",
++	[515] = "WIFI_NOISE_PER_ANT",
++	[516] = "BLOCKED_BANDS",
++	[518] = "SYSTEM_STATE",
++	[519] = "R1_COEX_ULOFDMA_DISABLE",
++	[520] = "RC2_COEX_ULOFDMA_DISABLE",
++	[521] = "LE_SCAN_PARAM",
++	[522] = "TIMESYNC_GPIO",
++	[523] = "HOST_CLOCK_INFO",
++	[524] = "FW_CLOCK_INFO",
++	[525] = "FW_CLOCK_SOURCE",
++	[526] = "TIMESYNC_TX_POLICY",
++	[527] = "TIMESYNC_RX_POLICY",
++	[528] = "TIMESTAMPING_EN",
++	[529] = "TIMESYNC_STATS",
++	[530] = "WCL_SOI_CONFIG",
++	[531] = "ROAM_PARAMS",
++	[532] = "ROAM_ADAPTIVE_PARAMS",
++	[533] = "STATUS_FOR_SCAN_UUID",
++	[534] = "PLATFORM_CONFIG",
++	[535] = "SYSTEM_SLEEP_CONFIG",
++	[536] = "SLOWWIFI_PROBE_RESULT",
++	[537] = "SLOWWIFI_USER_INPUT_RESULT",
++	[538] = "SLOWWIFI_SYMPTOMS_TRIGGER",
++	[539] = "MWS_TIME_SHARING_WIFI_ENH",
++	[540] = "MWS_WIFI_TYPE_7_BITMAP_WIFI_ENH",
++	[541] = "MWS_COEX_BITMAP_WIFI_ENH",
++	[542] = "MWS_DISABLE_OCL_BITMAP_WIFI_ENH",
++	[543] = "MWS_RFEM_CONFIG_WIFI_ENH",
++	[544] = "MWS_ASSOC_PROTECTION_BITMAP_WIFI_ENH",
++	[545] = "MWS_SCAN_FREQ_WIFI_ENH",
++	[546] = "MWS_SCAN_FREQ_MODE_WIFI_ENH",
++	[547] = "MWS_CONDITION_ID_BITMAP_WIFI_ENH",
++	[548] = "MWS_ANTENNA_SELECTION_WIFI_ENH",
++	[551] = "NDD_REQ",
++	[552] = "DEVICE_TYPE_IN_DHCP_ALLOW",
++	[553] = "NAN_CREATE_GCR_SESSION",
++	[554] = "NAN_JOIN_GCR_SESSION",
++	[555] = "NAN_GCR_RATE",
++	[556] = "NAN_GCR_LINK_CONDITION",
++	[557] = "DBRG_ENTROPY",
++	[558] = "SDB_ENABLE",
++	[559] = "NAN_PAIRING_KEYS",
++	[560] = "PROTOCOL_CLEANUP_COMPLETE",
++	[561] = "SMARTCCA_OPMODE",
++	[562] = "BTCOEX_EXT_PROFILE",
++	[563] = "CONNECTION_ID",
++	[564] = "FILTER_MONITOR_EVENTS",
++	[565] = "TD_IMMINENT",
++	[566] = "HAS_BATTERY",
++	[567] = "NAN_CHANNEL_SEQ_MISMATCH_COUNT",
++	[568] = "LQM_STATISTICS",
++	[569] = "NAN_MATCHING_SLOTS_COUNT",
++	[570] = "HE_CAPABILITY",
++	[571] = "DEVICE_ORIENTATION",
++	[572] = "ACCESSORY_STATE",
++	[573] = "P2P_DEVICE_CAPABILITY",
++	[574] = "POWERTABLE_VERSION",
++	[575] = "OS_ELIGIBILITY",
++	[577] = "NAN_COUNTRY_CODE_SYNCING",
++	[578] = "TX_MODE_CONFIG",
++	[579] = "NAN_VENDOR_PAYLOAD_COMPACT",
++	[580] = "NAN_ADDITIONAL_ATTR",
++	[581] = "NAN_CCA",
++	[582] = "REAL_TIME_3PARTY_APP",
++	[583] = "NAN_REMOVE_MULTICAST_PEER",
++	[584] = "NB_RANGING_SESSION",
++	[585] = "MITIGATE_INTERFERENCE",
++	[586] = "NAN_FORCE_CHANNEL_SEQ",
++};
++
+ static const char *
+ type_name(int32_t type)
+ {
+-	static const struct {
+-		int32_t type;
+-		const char *name;
+-	} names[] = {
+-		{ 1, "SSID" }, { 2, "AUTH_TYPE" }, { 3, "CIPHER_KEY" }, { 4, "CHANNEL" }, { 5, "POWERSAVE" }, { 6, "PROTMODE" },
+-		{ 7, "TXPOWER" }, { 8, "RATE" }, { 9, "BSSID" }, { 10, "SCAN_REQ" }, { 11, "SCAN_RESULT" }, { 12, "CARD_CAPABILITIES" },
+-		{ 13, "STATE" }, { 14, "PHY_MODE" }, { 15, "OP_MODE" }, { 16, "RSSI" }, { 17, "NOISE" }, { 18, "INT_MIT" }, { 19, "POWER" },
+-		{ 20, "ASSOCIATE" }, { 21, "ASSOCIATE_RESULT" }, { 22, "DISASSOCIATE" }, { 23, "STATUS_DEV_NAME" }, { 24, "IBSS_MODE" },
+-		{ 25, "HOST_AP_MODE" }, { 26, "AP_MODE" }, { 27, "SUPPORTED_CHANNELS" }, { 28, "LOCALE" }, { 29, "DEAUTH" },
+-		{ 30, "COUNTERMEASURES" }, { 32, "RATE_SET" }, { 42, "STATION_LIST" }, { 43, "DRIVER_VERSION" },
+-		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
+-		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
+-		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
+-		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
+-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+-	};
+-
+-	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+-		if (names[i].type == type) {
+-			return names[i].name;
+-		}
++	if (type > 0 && type < (int32_t)(sizeof(type_names) / sizeof(type_names[0])) && type_names[type] != NULL) {
++		return type_names[type];
+ 	}
+ 	return "?";
+ }
+@@ -163,9 +728,51 @@ struct apple80211_assoc {
+ 	uint8_t rest[0x250 - 0x88];
+ };
+ 
++/*
++ * The network part of a join, the same in both layouts: from the name's length to the key. The iPadOS 27 (24A446)
++ * request has 32-bit authentication fields, so this part starts 4 bytes later and the request is 656 bytes
++ * (as UniXNU-sheng package/WifiNet.cpp documents it, BSD-2-Clause-Patent: the layout facts only). Which one iPadOS
++ * 26.6.2 sends is not known: the request's length decides, and the log says which (K2).
++ */
++struct apple80211_assoc_network {
++	uint32_t ssid_length;
++	uint8_t ssid[32];
++	uint8_t bssid[6], unused_1[2];
++	uint32_t key_version, key_length, key_cipher;
++	uint16_t key_flags, key_index;
++	uint8_t key[64];
++};
++
++#define ASSOC_NETWORK_LEGACY    0x0c            /* 592 bytes: iOS 16.5 */
++#define ASSOC_NETWORK_27        0x10            /* 656 bytes: iPadOS 27 24A446 */
++#define ASSOC_SIZE_LEGACY       592
++#define ASSOC_SIZE_27           656
++#define ASSOC_SIZE_26           908     /* iPadOS 26.6.2 23G90: the network part as the 656-byte form (46cn4n) */
++
++/*
++ * The association event's data on iPadOS 27 (24A446): ten 52-byte records of the access points tried, then the
++ * result at 0x214 and a flag that it is there at 0x218 (sheng: "an empty event is unsafe" there). iOS 16.5 reads
++ * the event without data and asks ASSOCIATE_RESULT. Which one 26.6.2 wants follows the join request's layout.
++ */
++struct apple80211_assoc_event27 {
++	uint8_t attempts[10][52];
++	uint32_t reserved[2], reason, result, has_result;
++};
++
+ #define CIPHER_PMK              6
+ #define CIPHER_PASSPHRASE       10
+ 
++_Static_assert(sizeof(struct apple80211_assoc_network) == 0x7c && offsetof(struct apple80211_assoc_network, key) == 0x3c &&
++    ASSOC_NETWORK_LEGACY + offsetof(struct apple80211_assoc_network, key) == 0x48, "the join's network part");
++_Static_assert(sizeof(struct apple80211_assoc_event27) == 540 && offsetof(struct apple80211_assoc_event27, result) == 0x214 &&
++    offsetof(struct apple80211_assoc_event27, has_result) == 0x218, "the association event as iPadOS 27 reads it");
++
++/* what the driver and its hardware are called (DRIVER_VERSION, HARDWARE_VERSION): the board layer may say otherwise */
++const char *redwood_apple80211_driver_name = "redwood: ath11k for the WCN6750";
++/* the association event's form: 0 by the join's layout, 1 always the 540-byte one, 2 always without data (the board
++ * layer sets it from its boot-arg, so that a re-run of the same kernel can try the other form) */
++int redwood_apple80211_assoc_event_form;
++
+ /* the link event's data (at least 32 bytes, or the framework drops the event) */
+ struct apple80211_link_changed {
+ 	uint8_t down, unused_0[3];
+@@ -201,6 +808,9 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "redwood-apple80211");
+ static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
+ static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+ static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
++static bool join_modern;                        /* the last join came in the iPadOS 27 layout: its events are too */
++static uint32_t join_len;                       /* 46cn4h (design 3): the last join request's length */
++static uint8_t join_bssid[6];                   /* the access point the last join named (for the iPadOS 27 event) */
+ 
+ /* ---- channels ---------------------------------------------------------------------------------------- */
+ 
+@@ -283,6 +893,85 @@ give_network(const struct apple80211req *request, const struct redwood_sta_bss *
+ 	return error;
+ }
+ 
++/* 46cn4n: SCAN_RESULT (11) and CURRENT_NETWORK (103) as iPadOS 26.6.2 reads them: 2272 bytes */
++struct apple80211_scan_result26 {
++	uint32_t version;
++	struct apple80211_channel channel;
++	uint16_t noise_known;
++	int16_t noise, snr, rssi;
++	uint16_t beacon_interval, capability;
++	uint8_t bssid[6];
++	uint8_t rate_count, unused_0;
++	uint32_t rates[15];
++	uint8_t ssid_length, ssid[32], unused_1[3];
++	uint32_t age_ms;
++	uint8_t flags, unused_2;
++	uint16_t elements_length;               /* in: the room (the framework presets 0x800); out: used */
++	uint8_t elements[2048];
++	char scan_uuid[64];                     /* the framework's scan UUID: echoed */
++	uint32_t unused_3;
++	uint64_t timestamp;
++	uint8_t rsn_override_mode, unused_4[3];  /* 0: the RSN element as it is */
++	uint32_t rsn_override_arg;
++};
++_Static_assert(sizeof(struct apple80211_scan_result26) == 2272 && offsetof(struct apple80211_scan_result26, ssid_length) == 0x60 &&
++    offsetof(struct apple80211_scan_result26, elements) == 0x8c && offsetof(struct apple80211_scan_result26, scan_uuid) == 0x88c &&
++    offsetof(struct apple80211_scan_result26, timestamp) == 0x8d0, "the iPadOS 26 scan result (23G90)");
++
++static int
++give_network26(const struct apple80211req *request, const struct redwood_sta_bss *bss, bool say)
++{
++	struct apple80211_scan_result26 *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
++	char uuid[64];
++	unsigned room = sizeof(result->elements);
++	uint64_t ns;
++	int error;
++
++	if (result == NULL) {
++		return ENOMEM;
++	}
++	bzero(uuid, sizeof(uuid));
++	if (copyin(request->req_data, result, sizeof(*result)) == 0) {
++		if (result->elements_length != 0 && result->elements_length < room) {
++			room = result->elements_length;
++		}
++		memcpy(uuid, result->scan_uuid, sizeof(uuid));
++	}
++	bzero(result, sizeof(*result));
++	result->version = 1;
++	channel_fill(&result->channel, bss->frequency, 0);
++	result->rssi = bss->rssi;
++	result->beacon_interval = bss->beacon_interval;
++	result->capability = bss->capability;
++	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
++	result->ssid_length = bss->ssid_length;
++	memcpy(result->ssid, bss->ssid, bss->ssid_length);
++	result->age_ms = bss->age_ms;
++	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
++	memcpy(result->elements, bss->elements, result->elements_length);
++	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
++	    at += 2 + bss->elements[at + 1]) {
++		for (unsigned i = 0; (bss->elements[at] == 1 || bss->elements[at] == 50) && i < bss->elements[at + 1]; i++) {
++			unsigned rate = (bss->elements[at + 2 + i] & 0x7f) / 2;
++
++			if (rate != 0 && rate <= 54 && result->rate_count < 15) {
++				result->rates[result->rate_count++] = rate;
++			}
++		}
++	}
++	memcpy(result->scan_uuid, uuid, sizeof(uuid));
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	result->timestamp = ns / 1000;          /* (unit unknown: microseconds since boot) */
++	if (say) {
++		printf("apple80211: 46cn4n result (2272 B): SSID of %u bytes, channel %u (flags %#x), RSSI %d, BSSID ..:%02x:%02x, "
++		    "%u element bytes (room %u), %u rates\n", result->ssid_length, result->channel.channel, result->channel.flags,
++		    result->rssi, result->bssid[4], result->bssid[5], result->elements_length, room, result->rate_count);
++	}
++	error = give(request, result, sizeof(*result));
++	kfree_data(result, sizeof(*result));
++	return error;
++}
++
+ /* ---- get ---------------------------------------------------------------------------------------------- */
+ 
+ static int
+@@ -294,10 +983,61 @@ get(struct apple80211req *request)
+ 	switch (request->req_type) {
+ 	case 43:
+ 	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
+-		static const char name[256] = "redwood: ath11k for the WCN6750";
++		char name[256] = "";
+ 
++		strlcpy(name, redwood_apple80211_driver_name, sizeof(name));
+ 		return give(request, name, sizeof(name));
+ 	}
++	case 5:                                 /* power save: none (the station keeps its radio awake) */
++		request->req_val = 0;
++		return 0;
++	case 7:                                 /* transmit power, dBm (a fixed answer: the driver does not say) */
++		request->req_val = 15;
++		return 0;
++	case 14: {                              /* the PHY modes: all of a/b/g/n/ac (as sheng answers); in use: 11g-class */
++		struct {
++			uint32_t version, supported, active;
++		} answer = { .version = 1, .supported = 0x7f, .active = 0 };
++		struct redwood_sta_state *joined = kalloc_data(sizeof(*joined), Z_WAITOK | Z_ZERO);
++
++		if (joined != NULL) {
++			redwood_sta_state(joined);
++			answer.active = joined->phase == REDWOOD_STA_JOINED ? 0x8 : 0;
++			kfree_data(joined, sizeof(*joined));
++		}
++		return give(request, &answer, sizeof(answer));
++	}
++	case 17: {                              /* the noise floor: not measured, the usual -95 dBm, laid out as RSSI */
++		struct {
++			uint32_t version, radios, unit;
++			int32_t each[4], all, each_ext[4], all_ext;
++		} answer = { .version = 1, .radios = 1, .each = { -95 }, .all = -95, .each_ext = { -95 }, .all_ext = -95 };
++
++		return give(request, &answer, sizeof(answer));
++	}
++	case 51: {                              /* the country: of the strongest access point that announces one (802.11d), else XX */
++		struct redwood_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
++		char code[3] = "XX";
++		int best = -200;
++
++		for (unsigned i = 0; bss != NULL && i < 128 && redwood_sta_heard(i, bss); i++) {
++			for (unsigned at = 0; at + 4 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
++			    at += 2 + bss->elements[at + 1]) {
++				const uint8_t *e = bss->elements + at;
++
++				if (e[0] == 7 && e[1] >= 2 && e[2] >= 'A' && e[2] <= 'Z' && e[3] >= 'A' && e[3] <= 'Z' && bss->rssi > best) {
++					code[0] = (char)e[2];
++					code[1] = (char)e[3];
++					best = bss->rssi;
++					break;
++				}
++			}
++		}
++		if (bss != NULL) {
++			kfree_data(bss, sizeof(*bss));
++		}
++		return give(request, code, sizeof(code));
++	}
+ 	case 12: {
+ 		/*
+ 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
+@@ -364,6 +1104,13 @@ get(struct apple80211req *request)
+ 		kfree_data(answer, sizeof(*answer));
+ 		return error;
+ 	}
++	case 423:                               /* COUNTRY_BAND_SUPPORT: 46cn4n diagnostic gets, refused (EOPNOTSUPP, never */
++	case 574:                               /* POWERTABLE_VERSION     EBUSY / ECONNREFUSED: those wifid retries) */
++	case 96:                                /* VIRTUAL_IF_ROLE */
++	case 97:                                /* VIRTUAL_IF_PARENT */
++	case 115:                               /* POWER_DEBUG_INFO */
++	case 106:                               /* RSSI_BOUNDS */
++		return EOPNOTSUPP;
+ 	case 21:                                /* how the last join went (0: not over yet) */
+ 		lck_mtx_lock(&apple80211_lock);
+ 		request->req_val = (int32_t)join_result;
+@@ -381,7 +1128,13 @@ get(struct apple80211req *request)
+ 		index = result_next++;
+ 		lck_mtx_unlock(&apple80211_lock);
+ 		there = redwood_sta_heard(index, bss);
+-		error = there ? give_network(request, bss) : EIO;
++		/* 46cn4n: iPadOS 26 reads 2272 bytes; 1164 is iOS 16.5's form */
++		error = !there ? EIO : request->req_len >= sizeof(struct apple80211_scan_result26) ?
++		    give_network26(request, bss, index < 2) : give_network(request, bss);
++		if (index < 2 && there && request->req_len < sizeof(struct apple80211_scan_result26)) {
++			printf("apple80211: 46cn4n result %u (%u B form): SSID of %u bytes, RSSI %d\n", index, request->req_len,
++			    bss->ssid_length, bss->rssi);
++		}
+ 		kfree_data(bss, sizeof(*bss));
+ 		return error;
+ 	}
+@@ -434,16 +1187,21 @@ get(struct apple80211req *request)
+ 		break;
+ 	}
+ 	case 103:                               /* all of it, as a scan's result */
+-		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give_network(request, &state->bss);
++		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : request->req_len >= sizeof(struct apple80211_scan_result26) ?
++		    give_network26(request, &state->bss, false) : give_network(request, &state->bss);
+ 		break;
+ 	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
++		/* (iOS 16.5 reads WPA2-PSK as 8; sheng answers iPadOS 27 with 0x10: by the join's layout, UNVERIFIED for 26.6.2) */
+ 		struct {
+ 			uint32_t version, lower, upper, extended;
+-		} answer = { .version = 1, .lower = 1, .upper = 8 };
++		} answer = { .version = 1, .lower = 1, .upper = join_modern ? 0x10 : 8 };
+ 
+ 		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+ 		break;
+ 	}
++	case 8:                                 /* the rate, Mbit/s: the driver does not say; the legacy top while joined */
++		request->req_val = state->phase == REDWOOD_STA_JOINED ? 54 : 0;
++		break;
+ 	default:
+ 		error = EOPNOTSUPP;
+ 		break;
+@@ -462,16 +1220,34 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
+ 	unsigned unknown = 0;
+ 	int error;
+ 
+-	/* iOS 26's wifid sends 5528 bytes (72 more than the layout above, iOS 16's): the fields above are read from its start */
+-	if (request->req_len < sizeof(*asked)) {
+-		return EINVAL;
++	/*
++	 * iOS 26's wifid sends 5528 bytes (72 more than the layout above, iOS 16's): the fields above are read from its start.
++	 * SCAN_REQ_MULTIPLE (86) has a layout of its own (not known here): a scan of every channel, for every network.
++	 * A shorter SCAN_REQ than iOS 16's: the name only (its first 0x80 bytes have the same start), every channel.
++	 */
++	if (request->req_type == 86 || request->req_len < offsetof(struct apple80211_scan_request, channels)) {
++		snprintf(said, said_size, " (a scan, type %d, %u bytes: every channel, every network)", request->req_type,
++		    request->req_len);
++		if (!redwood_sta_present()) {
++			return EBUSY;
++		}
++		what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
++		if (what == NULL) {
++			return ENOMEM;
++		}
++		lck_mtx_lock(&apple80211_lock);
++		result_next = 0;
++		lck_mtx_unlock(&apple80211_lock);
++		error = redwood_sta_ask_scan(what);
++		kfree_data(what, sizeof(*what));
++		return error;
+ 	}
+ 	if (!redwood_sta_present()) {
+ 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
+ 	}
+-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
++	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+ 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
++	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, MIN(sizeof(*asked), request->req_len))) != 0) {
+ 		error = asked == NULL || what == NULL ? ENOMEM : error;
+ 		goto out;
+ 	}
+@@ -512,26 +1288,152 @@ out:
+ 	return error;
+ }
+ 
++/* a network part that makes sense: a name of 1-32 bytes, a key of a kind the station takes (or none) */
++/* 46cn4o: 64 hex digits of the passphrase kind are a raw WPA2 PSK (the 32-byte PMK), as wpa_supplicant takes them */
++static bool
++key_hex64(const struct apple80211_assoc_network *n)
++{
++	if (n->key_cipher != CIPHER_PASSPHRASE || n->key_length != 64) {
++		return false;
++	}
++	for (unsigned i = 0; i < 64; i++) {
++		uint8_t c = n->key[i];
++
++		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static unsigned
++hexval(uint8_t c)
++{
++	return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
++}
++
++static bool
++network_sane(const struct apple80211_assoc_network *n)
++{
++	return n->ssid_length >= 1 && n->ssid_length <= 32 && n->key_length <= 64 && (n->key_length < 64 || key_hex64(n)) &&
++	       (n->key_length == 0 || n->key_cipher == CIPHER_PMK || n->key_cipher == CIPHER_PASSPHRASE);
++}
++
+ static int
+ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ {
+-	struct apple80211_assoc *asked;
++	struct apple80211_assoc_network *asked;
+ 	struct redwood_sta_join *what;
++	uint8_t head[ASSOC_NETWORK_27 + sizeof(struct apple80211_assoc_network)];
++	uint32_t auth_lower = 0, auth_upper = 0, at;
++	const char *layout;
+ 	int error;
+ 
+-	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
++	if (request->req_len < ASSOC_NETWORK_LEGACY + sizeof(*asked)) {
+ 		return EINVAL;
+ 	}
++	bzero(head, sizeof(head));
+ 	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+ 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
++	if (asked == NULL || what == NULL || (error = copyin(request->req_data, head, MIN(sizeof(head), request->req_len))) != 0) {
+ 		error = asked == NULL || what == NULL ? ENOMEM : error;
+ 		goto out;
+ 	}
++	/*
++	 * Which layout: by the length first (592: iOS 16.5, 656: iPadOS 27); a length neither has is iPadOS 26.6.2 telling
++	 * us something new: the offset whose network part makes sense is taken, the iPadOS 27 one first. The log says.
++	 */
++	if (request->req_len == ASSOC_SIZE_27) {
++		at = ASSOC_NETWORK_27;
++		layout = "656 B, iPadOS 27";
++	} else if (request->req_len == ASSOC_SIZE_26) {
++		at = ASSOC_NETWORK_27;
++		layout = "908 B, iPadOS 26";
++	} else if (request->req_len == ASSOC_SIZE_LEGACY) {
++		at = ASSOC_NETWORK_LEGACY;
++		layout = "592 B, iOS 16.5";
++	} else if (request->req_len >= sizeof(head) && network_sane((const void *)(head + ASSOC_NETWORK_27))) {
++		at = ASSOC_NETWORK_27;
++		layout = "UNKNOWN LENGTH, read as iPadOS 27";
++	} else {
++		at = ASSOC_NETWORK_LEGACY;
++		layout = "UNKNOWN LENGTH, read as iOS 16.5";
++	}
++	memcpy(asked, head + at, sizeof(*asked));
++	if (at == ASSOC_NETWORK_27) {
++		memcpy(&auth_lower, head + 8, 4);
++		memcpy(&auth_upper, head + 12, 4);
++	} else {
++		uint16_t lower, upper;
++
++		memcpy(&lower, head + 6, 2);
++		memcpy(&upper, head + 8, 2);
++		auth_lower = lower;
++		auth_upper = upper;
++	}
++	lck_mtx_lock(&apple80211_lock);
++	join_modern = at == ASSOC_NETWORK_27;
++	join_len = request->req_len;
++	memcpy(join_bssid, asked->bssid, sizeof(join_bssid));
++	lck_mtx_unlock(&apple80211_lock);
+ 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
+-	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
+-	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
+-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
++	snprintf(said, said_size, " (a join, layout %s: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u "
++	    "bytes of kind %u%s)", layout, asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] |
++	    asked->bssid[4] | asked->bssid[5] ? "a given" : "any", auth_lower, auth_upper, asked->key_length, asked->key_cipher,
++	    network_sane(asked) ? "" : "; DOES NOT MAKE SENSE");
++	if (request->req_len == ASSOC_SIZE_26) {
++		/*
++		 * 46cn4n: the 908-byte join. Its non-zero byte ranges (offsets and lengths, never the bytes) for mapping the rest; the
++		 * key bytes at 0x4c are taken only when they are unambiguous.
++		 */
++		uint8_t *all = kalloc_data(ASSOC_SIZE_26, Z_WAITOK | Z_ZERO);
++		char ranges[200];
++		int o = 0, runs = 0;
++		bool clear = true, printable = true;
++
++		if (all == NULL || copyin(request->req_data, all, ASSOC_SIZE_26) != 0) {
++			if (all != NULL) {
++				kfree_data(all, ASSOC_SIZE_26);
++			}
++			error = all == NULL ? ENOMEM : EFAULT;
++			goto out;
++		}
++		ranges[0] = 0;
++		for (unsigned i = 0; i < ASSOC_SIZE_26;) {
++			unsigned j;
++
++			if (all[i] == 0) {
++				i++;
++				continue;
++			}
++			for (j = i; j < ASSOC_SIZE_26 && all[j] != 0; j++) {
++			}
++			if (o < (int)sizeof(ranges) - 16) {
++				o += snprintf(ranges + o, sizeof(ranges) - o, " %#x+%u", i, j - i);
++			}
++			runs++;
++			i = j;
++		}
++		/* unambiguous: the key words make sense, the key fills exactly key_length bytes at 0x4c, nothing after it to 0x8c */
++		for (unsigned i = 0x4c + asked->key_length; i < 0x8c && i < ASSOC_SIZE_26; i++) {
++			clear &= all[i] == 0;
++		}
++		for (unsigned i = 0; i < asked->key_length && i < 64; i++) {
++			printable &= all[0x4c + i] >= 0x20 && all[0x4c + i] < 0x7f;
++		}
++		kfree_data(all, ASSOC_SIZE_26);
++		printf("apple80211: 46cn4n 908-B join: %d non-zero ranges:%s; key words: version %u length %u kind %u\n", runs, ranges,
++		    asked->key_version, asked->key_length, asked->key_cipher);
++		if (asked->key_length != 0 && !(network_sane(asked) && clear &&
++		    ((asked->key_cipher == CIPHER_PMK && asked->key_length == 32) ||
++		    (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63 && printable) ||
++		    key_hex64(asked)))) {
++			printf("apple80211: 46cn4n 908-B join: key field not mapped (length %u kind %u, nothing-after %u, printable %u): "
++			    "not joined\n", asked->key_length, asked->key_cipher, clear, printable);
++			error = EINVAL;
++			goto out;
++		}
++	}
+ 	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
+ 		error = EINVAL;
+ 		goto out;
+@@ -545,6 +1447,13 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ 		what->security = REDWOOD_STA_WPA2_PSK;
+ 		what->passphrase_length = (uint8_t)asked->key_length;
+ 		memcpy(what->passphrase, asked->key, asked->key_length);
++	} else if (key_hex64(asked)) {
++		/* 46cn4o: a raw PSK in hex */
++		what->security = REDWOOD_STA_WPA2_PSK;
++		for (unsigned i = 0; i < sizeof(what->pmk); i++) {
++			what->pmk[i] = (uint8_t)(hexval(asked->key[2 * i]) << 4 | hexval(asked->key[2 * i + 1]));
++		}
++		printf("apple80211: 46cn4o join: the key is 64 hex digits: taken as the PMK\n");
+ 	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
+ 		what->security = REDWOOD_STA_WPA2_PSK;
+ 		memcpy(what->pmk, asked->key, sizeof(what->pmk));
+@@ -557,6 +1466,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ 	lck_mtx_unlock(&apple80211_lock);
+ 	error = redwood_sta_ask_join(what);
+ out:
++	memset_s(head, sizeof(head), 0, sizeof(head));
+ 	if (asked != NULL) {
+ 		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
+ 		kfree_data(asked, sizeof(*asked));
+@@ -575,7 +1485,18 @@ set(const struct apple80211req *request, char *said, size_t said_size)
+ 	case 20:
+ 		return set_join(request, said, said_size);
+ 	case 22:                                /* leave the network */
++	case 29:                                /* ... or be told to (deauthenticate) */
+ 		return redwood_sta_ask_leave();
++	case 86:                                /* a scan for several networks: see set_scan */
++		return set_scan(request, said, said_size);
++	case 2:                                 /* AUTH_TYPE, CIPHER_KEY, POWERSAVE, LOCALE, COUNTRY_CODE, SCANCACHE_CLEAR: */
++	case 3:                                 /* taken and dropped (the join request carries what the station needs); the */
++	case 5:                                 /* log shows the length of each */
++	case 28:
++	case 51:
++	case 90:
++		snprintf(said, said_size, " (taken, not used)");
++		return 0;
+ 	case 19: {                              /* the radio's power */
+ 		struct {
+ 			uint32_t version, radios, state[4];
+@@ -590,6 +1511,32 @@ set(const struct apple80211req *request, char *said, size_t said_size)
+ 	}
+ 	case 10:
+ 		return set_scan(request, said, said_size);
++	case 25:                                /* HOST_AP_MODE: 2 = stop (no soft AP runs here) */
++		if (request->req_val == 2) {
++			snprintf(said, said_size, " (stop: no soft AP here)");
++			return 0;
++		}
++		return EOPNOTSUPP;
++	/*
++	 * 46cn4n: the iPadOS 26 setters wifid sends during its device setup and then periodically (23G90 names): taken and
++	 * not used. FILTER_MONITOR_EVENTS (564) must not fail: WiFiDeviceScheduleWithQueue gives up on any error and the
++	 * device never scans (46cn4h). The others are hints / state (coexistence, MIMO, orientation, power source, ...).
++	 */
++	case 564:                               /* FILTER_MONITOR_EVENTS (32-byte bitmap) */
++	case 383:                               /* SET_PROPERTY (a 1-entry plist of a coex / platform key) */
++	case 562:                               /* BTCOEX_EXT_PROFILE */
++	case 473:                               /* MIMO_CONFIG */
++	case 512:                               /* INFRA_ENUMERATED */
++	case 582:                               /* REAL_TIME_3PARTY_APP */
++	case 481:                               /* HEARTBEAT */
++	case 483:                               /* EXTERNAL_POWER_STATE */
++	case 485:                               /* APP_STATE */
++	case 571:                               /* DEVICE_ORIENTATION */
++	case 572:                               /* ACCESSORY_STATE */
++	case 575:                               /* OS_ELIGIBILITY (46cn4o) */
++	case 470:                               /* DHCP_RENEWAL_DATA (46cn4p) */
++		snprintf(said, said_size, " (taken, not used)");
++		return 0;
+ 	default:
+ 		return EOPNOTSUPP;
+ 	}
+@@ -603,6 +1550,7 @@ post(uint32_t code, const void *data, uint32_t length)
+ 	struct kev_msg message = { .vendor_code = KEV_VENDOR_APPLE, .kev_class = KEV_IEEE80211_CLASS, .kev_subclass = 1,
+ 		                   .event_code = code };
+ 	char name[16];
++	int error;
+ 
+ 	memcpy(name, interface_name, sizeof(name));
+ 	message.dv[0].data_length = sizeof(name);
+@@ -611,7 +1559,12 @@ post(uint32_t code, const void *data, uint32_t length)
+ 		message.dv[1].data_length = length;
+ 		message.dv[1].data_ptr = __DECONST(void *, data);
+ 	}
+-	kev_post_msg(&message);
++	error = kev_post_msg(&message);
++	/* (EMSGSIZE: an event bigger than one small mbuf, in a kernel without the kern_event.c change for class 6) */
++	if (error != 0 || length > 32) {
++		printf("apple80211: event %u with %u bytes of data: %s %d\n", code, length, error == 0 ? "posted" : "NOT POSTED, error",
++		    error);
++	}
+ }
+ 
+ /* What the station side says has happened (bsd/dev/redwood_sta.c calls this, on its thread or the station's). */
+@@ -635,12 +1588,47 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
+ 		lck_mtx_unlock(&apple80211_lock);
+ 		post(EVENT_SCAN_DONE, NULL, 0);
+ 		break;
+-	case REDWOOD_STA_JOIN_DONE:
++	case REDWOOD_STA_JOIN_DONE: {
++		bool modern;
++
+ 		lck_mtx_lock(&apple80211_lock);
+ 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
++		/* 46cn4h (design 3): the 540-byte form unless the join was exactly the iOS 16.5 592 bytes (an empty event is
++		 * unsafe on iPadOS 27, sheng); form 1 always the 540-byte one, form 2 always empty (icewifi_ios 0x08 / 0x10) */
++		modern = redwood_apple80211_assoc_event_form == 1 || (redwood_apple80211_assoc_event_form == 0 && join_len != ASSOC_SIZE_LEGACY);
++		printf("apple80211: 46cn4h join-done event %s (join %u B, form %d)\n", modern ? "with the 540-byte data" : "without data",
++		    join_len, redwood_apple80211_assoc_event_form);
+ 		lck_mtx_unlock(&apple80211_lock);
+-		post(EVENT_ASSOC_DONE, NULL, 0);
++		if (modern) {
++			/* iPadOS 27's framework reads a result out of the event itself (sheng); the access point tried first */
++			struct apple80211_assoc_event27 *done = kalloc_data(sizeof(*done), Z_WAITOK | Z_ZERO);
++			struct redwood_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
++
++			if (done != NULL) {
++				lck_mtx_lock(&apple80211_lock);
++				done->result = join_result;
++				memcpy(done->attempts[0], join_bssid, sizeof(join_bssid));
++				lck_mtx_unlock(&apple80211_lock);
++				done->has_result = 1;
++				if (state != NULL) {
++					redwood_sta_state(state);
++					if (state->phase == REDWOOD_STA_JOINED) {
++						memcpy(done->attempts[0], state->bss.bssid, 6);
++					}
++				}
++				post(EVENT_ASSOC_DONE, done, sizeof(*done));
++				kfree_data(done, sizeof(*done));
++			} else {
++				post(EVENT_ASSOC_DONE, NULL, 0);
++			}
++			if (state != NULL) {
++				kfree_data(state, sizeof(*state));
++			}
++		} else {
++			post(EVENT_ASSOC_DONE, NULL, 0);
++		}
+ 		break;
++	}
+ 	case REDWOOD_STA_LINK: {
+ 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
+ 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
+@@ -665,18 +1653,23 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
+  * How often each kind of request came and how it fared: said when the run ends, because the
+  * lines said along the way can be lost with the middle of a long log.
+  */
++#define LENGTHS_KEPT    4
+ static struct {
+ 	int32_t type;
+ 	bool set;
+ 	unsigned times, answered;
+ 	int last_error;
++	uint32_t lengths[LENGTHS_KEPT];         /* the request lengths seen (iPadOS 26.6.2's layouts are settled by them) */
++	unsigned length_count;
+ } kinds[96];
+ static unsigned kind_count;
+ 
+-static void
+-note(const struct apple80211req *request, bool is_set, int error)
++/* true when this kind came with this length for the first time (then the line is said whatever the cap) */
++static bool
++note(const struct apple80211req *request, uint32_t length, bool is_set, int error)
+ {
+-	unsigned i;
++	bool new_length = false;
++	unsigned i, k;
+ 
+ 	lck_mtx_lock(&apple80211_lock);
+ 	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {
+@@ -688,8 +1681,15 @@ note(const struct apple80211req *request, bool is_set, int error)
+ 		kinds[i].times++;
+ 		kinds[i].answered += error == 0;
+ 		kinds[i].last_error = error != 0 ? error : kinds[i].last_error;
++		for (k = 0; k < kinds[i].length_count && kinds[i].lengths[k] != length; k++) {
++		}
++		if (k == kinds[i].length_count && k < LENGTHS_KEPT) {
++			kinds[i].lengths[kinds[i].length_count++] = length;
++			new_length = true;
++		}
+ 	}
+ 	lck_mtx_unlock(&apple80211_lock);
++	return new_length;
+ }
+ 
+ void
+@@ -702,8 +1702,9 @@ redwood_apple80211_summary(void)
+ 	}
+ 	said = true;
+ 	for (unsigned i = 0; i < kind_count; i++) {
+-		printf("apple80211: in this run: %s %d (%s) %u times, answered %u times%s", kinds[i].set ? "set" : "get", kinds[i].type,
+-		    type_name(kinds[i].type), kinds[i].times, kinds[i].answered, kinds[i].last_error == 0 ? "\n" : "");
++		printf("apple80211: in this run: %s %d (%s) %u times, answered %u times; lengths %u %u %u %u%s", kinds[i].set ? "set" :
++		    "get", kinds[i].type, type_name(kinds[i].type), kinds[i].times, kinds[i].answered, kinds[i].lengths[0],
++		    kinds[i].lengths[1], kinds[i].lengths[2], kinds[i].lengths[3], kinds[i].last_error == 0 ? "\n" : "");
+ 		if (kinds[i].last_error != 0) {
+ 			printf("; the last refusal: %d%s\n", kinds[i].last_error, kinds[i].last_error == EOPNOTSUPP ? " (not built)" : "");
+ 		}
+@@ -716,22 +1717,45 @@ redwood_apple80211_ioctl(u_long command, void *data)
+ {
+ 	static unsigned said;
+ 	struct apple80211req *request = data;
+-	char who[32] = "?", what[200] = "";
+-	bool is_set = command == SIOCSA80211;
++	char who[32] = "?", what[240] = "";
++	bool is_set = command == SIOCSA80211, first;
++	uint32_t length = request->req_len;     /* as it came: a get may change it */
+ 	int error;
+ 
+ 	if (command != SIOCSA80211 && command != SIOCGA80211) {
++		static unsigned other;
++
++		/* (an Apple80211 command of another number: a different envelope size on iPadOS 26.6.2 would show here) */
++		if ((command & 0xffff) == 0x69c8 || (command & 0xffff) == 0x69c9) {
++			if (other++ < 16) {
++				printf("apple80211: ioctl %#lx: an Apple80211 number with an envelope of %lu bytes (40 expected): REFUSED\n",
++				    command, (command >> 16) & 0x1fff);
++			}
++		}
+ 		return EOPNOTSUPP;
+ 	}
+ 	proc_selfname(who, sizeof(who));
++	{
++		/* 46cn4h (design 6): who asks - wifid should be root (uid 0); our earlier logs showed it in user/501 */
++		static int pids[8], npids;
++		int pid = proc_selfpid(), k;
++
++		for (k = 0; k < npids && pids[k] != pid; k++) {
++		}
++		if (k == npids && npids < 8) {
++			pids[npids++] = pid;
++			printf("apple80211: 46cn4h caller %s[%d] uid %u gid %u (first request from this process)\n", who, pid,
++			    kauth_getuid(), kauth_getgid());
++		}
++	}
+ 	error = is_set ? set(request, what, sizeof(what)) : get(request);
+-	note(request, is_set, error);
+-	/* (a request that is repeated for ever is said a few hundred times) */
+-	if (said < 800) {
++	first = note(request, length, is_set, error);
++	/* (a request that is repeated for ever is said a few hundred times; a kind with a new length always) */
++	if (said < 800 || first) {
+ 		said++;
+-		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
+-		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
+-		    EOPNOTSUPP ? "REFUSED\n" : "");
++		printf("apple80211: %s %s %d (%s) [ioctl %#lx], value %d, %u bytes%s%s: %s", who, is_set ? "sets" : "gets",
++		    request->req_type, type_name(request->req_type), command, request->req_val, length, first ? " (first with this length)" :
++		    "", what, error == 0 ? "answered\n" : error == EOPNOTSUPP ? "REFUSED\n" : "");
+ 		if (error != 0 && error != EOPNOTSUPP) {
+ 			printf("error %d\n", error);
+ 		}
+diff --git a/bsd/dev/redwood_net.c b/bsd/dev/redwood_net.c
+index 27a8e038a44586e4e6562eb67bdea6fb75fe8d68..2188997ea8bef99ed4b4e037917d7ed7f380ebd0 100644
+--- a/bsd/dev/redwood_net.c
++++ b/bsd/dev/redwood_net.c
+@@ -32,7 +32,9 @@
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
+ 
++#if !defined(XNU_TARGET_OS_OSX)
+ extern void RedwoodWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/RedwoodWLAN.cpp */
++#endif
+ 
+ static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
+ static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
+@@ -265,6 +267,8 @@ redwood_net_link_state(bool up)
+ 	}
+ 	net_link_up = up;
+ 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
++	/* 46cn4h (design 4, as sheng): RUNNING follows the link, so a link down takes the routes with it */
++	ifnet_set_flags(net_ifp, up && (ifnet_flags(net_ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+ 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+ }
+ 
+@@ -277,6 +281,20 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
+ 
+ 	for (unsigned tick = 1;; tick++) {
+ 		quiet = net_link->poll != NULL && net_link->poll() ? 0 : quiet + 1;
++		if (net_ifp != NULL && tick % 64 == 0) {
++			/* 46cn4h (design 2): when configd (after its IOKit-quiet / network-stack waits) brings en0 up */
++			static uint16_t was = 0xffff;
++			uint16_t now = (uint16_t)ifnet_flags(net_ifp);
++
++			if (now != was) {
++				uint64_t ns;
++
++				absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++				printf("net: 46cn4h %s flags %#x -> %#x (UP %u RUNNING %u) at %llu s\n", ifnet_name(net_ifp), was, now,
++				    (now & IFF_UP) != 0, (now & IFF_RUNNING) != 0, ns / 1000000000ull);
++				was = now;
++			}
++		}
+ 		/* about once a minute, if anything has moved since */
+ 		total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
+ 		if (tick % 8192 == 0 && total != said) {
+@@ -357,7 +375,12 @@ redwood_net_attach(const struct redwood_net_link *link)
+ 	if (link->wireless) {
+ 		/* (a radio's address is the phone's own: not for the log; and iOS's Wi-Fi side finds the interface by a service) */
+ 		printf("net: en0 attached on %s (a radio), link %s\n", link->name, net_link_up ? "up" : "down");
++#if !defined(XNU_TARGET_OS_OSX)
++		/* The registry entries of iokit/Kernel/RedwoodWLAN.cpp are the iOS stand-in's: the macOS kernel
++		 * takes IONetworkingFamily from the prelinked collection (run q19: a second registration of
++		 * IONetworkInterface made that kext fail on the duplicate class). */
+ 		RedwoodWLANStart("en0", address);
++#endif
+ 	} else {
+ 		printf("net: en0 attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", link->name, address[0],
+ 		    address[1], address[2], address[3], address[4], address[5], net_link_up ? "up" : "down");
+diff --git a/bsd/dev/redwood_wifi.c b/bsd/dev/redwood_wifi.c
+index 9a9fe1cea86b7c5336ea4961bf0b433e4a7840f2..4cf846d2ccc227f154445c2f4c91a0196791b5b1 100644
+--- a/bsd/dev/redwood_wifi.c
++++ b/bsd/dev/redwood_wifi.c
+@@ -212,7 +212,13 @@ static bool leaving;                    /* on the way back to the loader after a
+  * is said with redwood_wifi_tell().
+  */
+ static bool quiet;
++#define KEPT_SIZE (64 * 1024)
++#if defined(XNU_TARGET_OS_OSX)
++/* (macOS: allocated in redwood_wifi_up; the collection's __DATA has no room) */
++static char *kept;
++#else
+ static char kept[64 * 1024];
++#endif
+ static uint32_t kept_at;
+ static bool kept_wrapped;
+ 
+@@ -226,10 +232,18 @@ say_line(const char *line, bool aloud)
+ 		return;
+ 	}
+ 	lck_mtx_lock(&say_lock);
++#if defined(XNU_TARGET_OS_OSX)
++	if (quiet && !aloud && kept != NULL) {
++#else
+ 	if (quiet && !aloud) {
++#endif
+ 		for (const char *c = line; *c != 0; c++) {
+ 			kept[kept_at] = *c;
++#if defined(XNU_TARGET_OS_OSX)
++			if (++kept_at == KEPT_SIZE) {
++#else
+ 			if (++kept_at == sizeof(kept)) {
++#endif
+ 				kept_at = 0;
+ 				kept_wrapped = true;
+ 			}
+@@ -290,7 +304,17 @@ redwood_wifi_tell(const char *format, ...)
+ static void
+ say_kept(void)
+ {
++#if defined(XNU_TARGET_OS_OSX)
++	uint32_t length = kept_wrapped ? KEPT_SIZE : kept_at, show = length < 24 * 1024 ? length : 24 * 1024;
++#else
+ 	uint32_t length = kept_wrapped ? sizeof(kept) : kept_at, show = length < 24 * 1024 ? length : 24 * 1024;
++#endif
++
++#if defined(XNU_TARGET_OS_OSX)
++	if (kept == NULL) {
++		return;
++	}
++#endif
+ 	char piece[201];
+ 
+ 	quiet = false;
+@@ -298,7 +322,11 @@ say_kept(void)
+ 		uint32_t n = length - i < sizeof(piece) - 1 ? length - i : sizeof(piece) - 1;
+ 
+ 		for (uint32_t k = 0; k < n; k++) {
++#if defined(XNU_TARGET_OS_OSX)
++			piece[k] = kept[(kept_wrapped ? kept_at + i + k : i + k) % KEPT_SIZE];
++#else
+ 			piece[k] = kept[(kept_wrapped ? kept_at + i + k : i + k) % sizeof(kept)];
++#endif
+ 		}
+ 		piece[n] = 0;
+ 		say_line(piece, true);
+@@ -4275,6 +4303,13 @@ redwood_wifi_init(void)
+ 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
+ 		return;
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	/* The collection's __DATA has no room for the 64 KB line cache: heap, and only when a Wi-Fi boot arg asks for it. */
++	kept = kalloc_data(KEPT_SIZE, Z_WAITOK | Z_ZERO);
++	if (kept == NULL) {
++		printf("redwoodwifi: no memory for the %u-byte line cache; the log is off\n", (unsigned)KEPT_SIZE);
++	}
++#endif
+ 	if (pe_arm_get_soc_base_phys() != REDWOOD_SOC_BASE) {
+ 		if (last_step != 0 && PE_parse_boot_argn("wifi_lx", &back, sizeof(back)) && back) {
+ 			/* a check of what is under the driver: it gets as far as finding no firmware to talk to */
+diff --git a/bsd/net/if.c b/bsd/net/if.c
+index a7e643c2948d24fda337038a517a6a560dd08854..0a7a61c26792af6b6a112939a01f6a63ad6fff37 100644
+--- a/bsd/net/if.c
++++ b/bsd/net/if.c
+@@ -3314,6 +3314,12 @@ null_proto_input(ifnet_t ifp, protocol_family_t protocol, mbuf_t packet,
+  * consume too much stack space; this is the reason for the "noinline"
+  * attribute used on those routines.
+  */
++#if defined(XNU_TARGET_OS_OSX)
++/* iceland icewifi_menu: bsd/dev/hakios_iceland_wifimenu.c */
++extern int hakios_iceland_wifimenu_ifp(const void *softc);
++extern int hakios_iceland_wifimenu_ioctl(unsigned long cmd, void *data, int superuser);
++#endif
++
+ int
+ ifioctl(struct socket *so, u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) data, struct proc *p)
+ {
+@@ -3788,6 +3794,13 @@ ifioctl(struct socket *so, u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) data
+ 		break;
+ 
+ 	default:
++#if defined(XNU_TARGET_OS_OSX)
++		/* icewifi_menu: SIOCSA80211 / SIOCGA80211 on NativeNullEthernet's en0 (sheng ShengWifiInterface::performCommand) */
++		if ((cmd == 0x802869c8UL || cmd == 0xc02869c9UL) && hakios_iceland_wifimenu_ifp(ifnet_softc(ifp))) {
++			error = hakios_iceland_wifimenu_ioctl(cmd, data, proc_suser(p) == 0);
++			break;
++		}
++#endif
+ 		if (so->so_proto == NULL) {
+ 			error = EOPNOTSUPP;
+ 			break;
+diff --git a/bsd/net/kpi_interface.c b/bsd/net/kpi_interface.c
+index bc7da6f5d4771e00bd31f324f4f2cade6ed5ce56..86b268311a8003ec297a9ca7f044cdf4376e8dfa 100644
+--- a/bsd/net/kpi_interface.c
++++ b/bsd/net/kpi_interface.c
+@@ -206,6 +206,11 @@ ifnet_set_broadcast_addr(ifnet_t ifp,
+ 	}
+ }
+ 
++#if defined(XNU_TARGET_OS_OSX)
++/* iceland icewifi_menu: iokit/Native/NullEthernet/NativeNullEthernet.cpp */
++extern int native_null_ethernet_menu_ifalloc(const void *softc, const char *name, uint32_t unit);
++#endif
++
+ errno_t
+ ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
+     ifnet_t *interface)
+@@ -230,6 +235,13 @@ ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
+ 	    (einit.type & 0xFFFFFF00) != 0 || einit.type == 0) {
+ 		return EINVAL;
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	/* icewifi_menu: NativeNullEthernet's en0 is made a Wi-Fi interface (sheng's setInterfaceSubType before the attach) */
++	if (einit.family == IFNET_FAMILY_ETHERNET && einit.subfamily == 0 &&
++	    native_null_ethernet_menu_ifalloc(einit.softc, einit.name, einit.unit)) {
++		einit.subfamily = IFNET_SUBFAMILY_WIFI;
++	}
++#endif
+ 
+ #if SKYWALK
+ 	/* headroom must be a multiple of 8 bytes */
+@@ -706,6 +718,22 @@ ifnet_set_flags(ifnet_t interface, u_int16_t new_flags, u_int16_t mask)
+ 	return 0;
+ }
+ 
++/*
++ * macOS 27 lets a driver ask for synchronous input on an interface it has not
++ * attached yet. This kernel's input path has no synchronous mode: packets keep
++ * going through the input thread, so after the preconditions macOS checks the
++ * request needs no state.
++ */
++errno_t ifnet_enable_synchronous_input(ifnet_t interface);
++errno_t
++ifnet_enable_synchronous_input(ifnet_t interface)
++{
++	if (interface == NULL) {
++		return EINVAL;
++	}
++	return 0;
++}
++
+ u_int16_t
+ ifnet_flags(ifnet_t interface)
+ {
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+index 13e9296a093cd3a93a8eadf1eca4a8c08219f073..72c936a22e1e438dc909a76d678c765f2b96b011 100644
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -7940,6 +7940,25 @@ extern char *proc_name_address(void *p);
+ 	        break; \
+ 	}
+ 
++/*
++ * K2 D11 (wave 1129b), read-only, built in: OneiOS 0113 (BSD-2-Clause-Patent; from ios-on-switch-lmao 0150b664) found that
++ * iOS 27's networkd pairs local-network SIGNING_IDENTIFIER policies with DROP policies carrying flag 0x08 ("retry signing
++ * identifier"), which stock xnu-12377 ignores, so the connection is dropped. Whether macOS 27.3 does the same is unknown:
++ * this only counts and names such drops ("icenecp:" at hit 1, 2, 4, ... up to 2^15), with no change to the result.
++ */
++#define ICENECP_DROP_FLAG_RETRY_SIGNING_IDENTIFIER      0x08
++static uint32_t icenecp_drop08_hits;
++static void
++icenecp_drop08_note(necp_kernel_policy_id policy_id, u_int32_t drop_flags, const char *where)
++{
++	uint32_t n = os_atomic_inc(&icenecp_drop08_hits, relaxed);
++
++	if ((n & (n - 1)) == 0 && n <= 32768) {
++		printf("icenecp: drop policy %u with flags %#x (0x08: retry signing identifier, not acted on) at %s, %u such drops\n",
++		    policy_id, drop_flags, where, n);
++	}
++}
++
+ int
+ necp_application_find_policy_match_internal(proc_t proc,
+     u_int8_t * __sized_by(parameters_size)parameters,
+@@ -8541,6 +8560,11 @@ necp_application_find_policy_match_internal(proc_t proc,
+ 		}
+ 	}
+ 
++	if (returned_result->routing_result == NECP_KERNEL_POLICY_RESULT_DROP &&
++	    (returned_result->routing_result_parameter.drop_flags & ICENECP_DROP_FLAG_RETRY_SIGNING_IDENTIFIER)) {
++		icenecp_drop08_note(matched_policy != NULL ? matched_policy->id : 0,
++		    returned_result->routing_result_parameter.drop_flags, "a client's policy match");    /* K2 D11 */
++	}
+ 	if (returned_result->routing_result == NECP_KERNEL_POLICY_RESULT_DROP &&
+ 	    returned_result->routing_result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK) {
+ 		if (!(matched_policy->result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_SUPPRESS_ALERTS)) {
+@@ -10867,6 +10891,10 @@ necp_socket_find_policy_match(struct inpcb *inp, struct sockaddr *override_local
+ 			NECPLOG(LOG_DEBUG, "DATA-TRACE: Socket Policy: <so %llx> (BoundInterface %d Proto %d) Policy %d Skip %d Result %d Parameter %d Filter %d", (uint64_t)VM_KERNEL_ADDRPERM(so), info.bound_interface_index, info.protocol, matched_policy->id, skip_policy_id, matched_policy->result, matched_policy->result_parameter.tunnel_interface_index, inp->inp_policyresult.results.filter_control_unit);
+ 		}
+ 
++		if (matched_policy->result == NECP_KERNEL_POLICY_RESULT_DROP &&
++		    (matched_policy->result_parameter.drop_flags & ICENECP_DROP_FLAG_RETRY_SIGNING_IDENTIFIER)) {
++			icenecp_drop08_note(matched_policy->id, matched_policy->result_parameter.drop_flags, "a socket's policy match");
++		}
+ 		if (matched_policy->result == NECP_KERNEL_POLICY_RESULT_DROP &&
+ 		    matched_policy->result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK &&
+ 		    !(matched_policy->result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_SUPPRESS_ALERTS)) {
+diff --git a/bsd/net/ntstat.c b/bsd/net/ntstat.c
+index 44840aac4687343cde7568b53d61b6a39b6ac663..f89cd0bd6189ddc3821ea4624910d863baa8022d 100644
+--- a/bsd/net/ntstat.c
++++ b/bsd/net/ntstat.c
+@@ -2623,6 +2623,10 @@ nstat_tcp_extensions(nstat_provider_cookie_t cookie, u_int32_t extension_id, voi
+ 	return 0;
+ }
+ 
++/* K2 D4: the 26C5035r layouts (ntstat.h): TCP / QUIC 360 B with persona_id at 340, UDP unchanged at 280 B */
++_Static_assert(sizeof(nstat_tcp_descriptor) == 360 && offsetof(nstat_tcp_descriptor, persona_id) == 340, "26C5035r TCP");
++_Static_assert(sizeof(nstat_udp_descriptor) == 280 && offsetof(nstat_udp_descriptor, persona_id) == 264, "26C5035r UDP");
++
+ static void
+ nstat_init_tcp_provider(void)
+ {
+diff --git a/bsd/net/ntstat.h b/bsd/net/ntstat.h
+index 96fb46942e90452ae6178e07e46f5a639dddca98..bb768a6db5618ba1d4ac07c2be9e7cd211150129 100644
+--- a/bsd/net/ntstat.h
++++ b/bsd/net/ntstat.h
+@@ -501,6 +501,15 @@ typedef struct nstat_tcp_descriptor {
+ 	uuid_t          euuid;
+ 	uuid_t          vuuid;
+ 	uuid_t          fuuid;
++	/*
++	 * K2 D4 (wave 1129b): macOS 27.3 (26C5035r) has 16 more bytes here (UniXNU-caihong opd2404-ntstat-tcp-v26.patch,
++	 * BSD-2-Clause-Patent). Checked against the local 26C5035r kernel's own code: nstat_tcp_copy_descriptor refuses a
++	 * buffer under 0x168 (360) bytes and writes persona_id / uid / connstatus / ifnet_properties / fallback_mode at
++	 * 340 / 344 / 348 / 352 / 356 (ours were 324 .. 340, 344 bytes); the TCP and QUIC userland-provider fills ("Collected
++	 * stats - TCP / QUIC") read the same offsets. The UDP descriptor is unchanged there (0x118, persona_id at 264).
++	 * Nothing of ours writes these bytes: every fill zeroes the descriptor first.
++	 */
++	uuid_t          reserved_v26_uuid;
+ 	uid_t           persona_id;
+ 	uid_t           uid;
+ 	union {
+diff --git a/iokit/Kernel/MiniIONetworkStack.cpp b/iokit/Kernel/MiniIONetworkStack.cpp
+index a2b963cf9e3f2371debf3972d5480fe7887b3b04..ff00a1d38823ee128fe3e73e1f8ddab4e785b5b2 100644
+--- a/iokit/Kernel/MiniIONetworkStack.cpp
++++ b/iokit/Kernel/MiniIONetworkStack.cpp
+@@ -14,6 +14,17 @@
+  * So: the service, a user client that can be opened, and a refusal of the naming request.
+  */
+ 
++/*
++ * The iOS window server's view of this class is the stand-in's; the macOS kernel takes the same class
++ * from Apple's kext in the prelinked collection (com.apple.iokit.IOSurface,
++ * com.apple.iokit.IOMobileGraphicsFamily, com.apple.driver.AppleMobileFileIntegrity,
++ * com.apple.iokit.IONetworkingFamily, com.apple.driver.AppleARMPlatform), and a second registration of
++ * the class name would make that kext fail to load. So the body is built for the iOS target only; the
++ * file stays in the build (nothing but these two lines), because the hardware code that calls into it is
++ * the same in both and is gated where it calls (see RedwoodGPU.cpp, redwood_adreno.c,
++ * osfmk/arm64/loader_return.c).
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOService.h>
+@@ -112,3 +123,4 @@ MiniIONetworkStackStart(void)
+ 	}
+ 	stack->release();
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */
+diff --git a/iokit/Kernel/RedwoodWLAN.cpp b/iokit/Kernel/RedwoodWLAN.cpp
+index 89d88401b91333bfbaa389d058d17cd92429163d..c7fd297f088631d5446060fe7f92938b9342d2a8 100644
+--- a/iokit/Kernel/RedwoodWLAN.cpp
++++ b/iokit/Kernel/RedwoodWLAN.cpp
+@@ -23,6 +23,7 @@
+  * IO80211Family and IONetworkingFamily name theirs; neither has anything but properties.
+  */
+ 
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
+@@ -30,6 +31,18 @@
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ 
++/*
++ * These registry entries are the iOS stand-in's. The macOS kernel serves the prelinked 27.3 collection,
++ * which brings Apple's own com.apple.iokit.IONetworkingFamily: its IONetworkInterface is the class name
++ * this file also registers, and OSMetaClass refuses the second registration, so the kext fails to load --
++ * run q19's log says "class IONetworkInterface is a duplicate; kext __kernel__ already has a class by that
++ * name", and com.apple.iokit.IOTimeSyncFamily then fails on the dependency. So the body is built for the
++ * iOS target only; the file stays in iokit/conf/files (nothing but this #if) because the same hardware
++ * code calls RedwoodWLANStart on both targets and is gated where it calls (bsd/dev/redwood_net.c). On
++ * macOS the S9 null en0 sits on Apple's IONetworkingFamily instead of on a class of ours.
++ */
++#if !defined(XNU_TARGET_OS_OSX)
++
+ extern "C" void RedwoodWLANStart(const char * interface, const uint8_t * address);
+ 
+ class IO80211Controller : public IOService
+@@ -46,7 +59,19 @@ class IONetworkInterface : public IOService
+ 
+ OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
+ 
+-class RedwoodWLAN : public IONetworkInterface
++/*
++ * IO80211Family's interface class, between the two (kit K2): newer IO80211.framework / wifid tell a Wi-Fi interface
++ * by this class name too (UniXNU-sheng package/WifiNet.cpp publishes its interface as one for iPadOS 27; the idea,
++ * BSD-2-Clause-Patent). Still an IONetworkInterface for SystemConfiguration.
++ */
++class IO80211Interface : public IONetworkInterface
++{
++	OSDeclareDefaultStructors(IO80211Interface);
++};
++
++OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
++
++class RedwoodWLAN : public IO80211Interface
+ {
+ 	OSDeclareDefaultStructors(RedwoodWLAN);
+ 
+@@ -55,7 +80,57 @@ public:
+ 	    IOUserClient ** handler) APPLE_KEXT_OVERRIDE;
+ };
+ 
+-OSDefineMetaClassAndStructors(RedwoodWLAN, IONetworkInterface);
++OSDefineMetaClassAndStructors(RedwoodWLAN, IO80211Interface);
++
++/*
++ * The device tree's /arm-io/wlan with the radio's address as local-mac-address (kit K2): where MobileGestalt reads
++ * the Wi-Fi address first (lsd waits 5 s per bundle without it, HakiOS drivers/wifi/hakios.wlan.cpp), and the node
++ * the stock wifid job's _LimitLoadToDeviceTree names (userland-ipad/mkjobs.py drops that key; sheng exports the node
++ * from its DTS instead). The loader's tree has no such node: it is made here, as MiniIOMobileFramebuffer makes disp0.
++ */
++static void
++publishWLANNode(const uint8_t * address)
++{
++	IORegistryEntry * armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
++	IORegistryEntry * node = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane);
++	OSDictionary * props;
++	OSData * data;
++
++	if (armio == NULL) {
++		IOLog("RedwoodWLAN: no /arm-io in the device tree: no wlan node\n");
++		OSSafeReleaseNULL(node);
++		return;
++	}
++	if (node != NULL) {
++		/* (a loader that made one: only the address is ours) */
++		node->setProperty("local-mac-address", (void *) address, 6);
++		IOLog("RedwoodWLAN: /arm-io/wlan was there: its local-mac-address is set\n");
++		node->release();
++		armio->release();
++		return;
++	}
++	node = OSTypeAlloc(IORegistryEntry);
++	props = OSDictionary::withCapacity(4);
++	if (node != NULL && props != NULL) {
++		data = OSData::withBytes("wlan", sizeof("wlan"));
++		props->setObject("name", data);
++		OSSafeReleaseNULL(data);
++		data = OSData::withBytes("wlan", sizeof("wlan"));
++		props->setObject("device_type", data);
++		OSSafeReleaseNULL(data);
++		data = OSData::withBytes(address, 6);
++		props->setObject("local-mac-address", data);
++		OSSafeReleaseNULL(data);
++		if (node->init(props)) {
++			node->setName("wlan");
++			node->attachToParent(armio, gIODTPlane);
++			IOLog("RedwoodWLAN: /arm-io/wlan made, with local-mac-address\n");
++		}
++	}
++	OSSafeReleaseNULL(props);
++	OSSafeReleaseNULL(node);
++	armio->release();
++}
+ 
+ /* There is none (see the top); that somebody asked shows that the service was found. */
+ IOReturn
+@@ -97,6 +172,7 @@ RedwoodWLANStart(const char * interface, const uint8_t * address)
+ 	OSData * mac;
+ 	OSNumber * number;
+ 
++	publishWLANNode(address);
+ 	if (platform == NULL || controller == NULL || wlan == NULL || !controller->init() || !wlan->init()) {
+ 		OSSafeReleaseNULL(controller);
+ 		OSSafeReleaseNULL(wlan);
+@@ -135,3 +211,4 @@ RedwoodWLANStart(const char * interface, const uint8_t * address)
+ 	}
+ 	controller->release();
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */

@@ -1,0 +1,445 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c99e22e8cd014b5ff181418308efe3cb5e1d075e..daa70049ead1962c62c2e070961ebe1cbe6ab6a4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,28 @@ bsd/dev/hakios_dada_wifi.c	standard
+ bsd/dev/hakios_dada_btsk.c	optional skywalk
+ bsd/dev/hakios_dada_wlan.c	standard
+ bsd/dev/hakios_dada_cpu.c	standard
++bsd/dev/hakios_iceland_cpu.c	standard
++bsd/dev/hakios_iceland_tsens.c	standard
++bsd/dev/hakios_iceland_touch.c	standard
++bsd/dev/hakios_iceland_buttons.c	standard
++bsd/dev/hakios_iceland_backlight.c	standard
++bsd/dev/hakios_iceland_battery.c	standard
++bsd/dev/hakios_iceland_adsp.c	standard
++bsd/dev/hakios_iceland_sensors.c	standard
++bsd/dev/hakios_iceland_ufs.c	standard
++bsd/dev/hakios_iceland_gpu.c	standard
++bsd/dev/hakios_iceland_harvest.c	standard
++bsd/dev/hakios_iceland_ath12k.c	standard
++bsd/dev/hakios_iceland_pcie.c	standard
++bsd/dev/hakios_iceland_dpu.c	standard
++bsd/dev/hakios_iceland_bt.c	standard
++bsd/dev/hakios_iceland_wlan.c	standard
++bsd/dev/hakios_iceland_net.c	standard
++bsd/dev/hakios_iceland_wifimenu.c	standard
++bsd/dev/hakios_iceland_dsi.c	standard
++bsd/dev/hakios_iceland_usbcon.c	standard
++bsd/dev/hakios_iceland_camera.c	standard
++bsd/dev/hakios_iceland_video.c	standard
+ bsd/dev/hakios_cputop.c	standard
+ bsd/dev/hakios_dada_gpu.c	standard
+ bsd/dev/hakios_dada_dpu.c	standard
+diff --git a/config/BSDKernel.exports b/config/BSDKernel.exports
+index 6d16d339170ede58c973c05114bf41d859c5c9fd..ecdd33babeb5bd3d8acd82669a60a9115d58667f 100644
+--- a/config/BSDKernel.exports
++++ b/config/BSDKernel.exports
+@@ -280,6 +280,7 @@ _ifnet_set_capabilities_supported
+ _ifnet_set_capabilities_enabled
+ _ifnet_set_eflags
+ _ifnet_set_flags
++_ifnet_enable_synchronous_input
+ _ifnet_set_hdrlen
+ _ifnet_set_link_mib_data
+ _ifnet_set_lladdr
+diff --git a/config/Libkern.exports b/config/Libkern.exports
+index 366d2e4984b3afe2f2eb6a46487f8fb69b83dfb8..5c046bd21d0b35fa1eeeb23013defb42a0e984f9 100644
+--- a/config/Libkern.exports
++++ b/config/Libkern.exports
+@@ -712,6 +712,11 @@ _gOSKextUnresolved
+ _img4_interface_register
+ _image4_dlxk_link
+ _image4_dlxk_get
++_image4_v2_interface_register
++_image4_v2_load_diavlo_root_ca
++_image4_v2_load_local_policy
++_image4_v2_roll_nonce
++_image4_v2_set_nonce_digest
+ _inet_ntop
+ _inflate
+ _inflateEnd
+@@ -785,6 +790,8 @@ _ml_get_interrupts_enabled
+ _ml_set_interrupts_enabled
+ _os_log_coprocessor
+ _os_log_coprocessor_register_with_type
++_os_log_coprocessor_with_handle
++_os_metric_coprocessor
+ _os_log_create
+ _os_log_debug_enabled
+ _os_log_info_enabled
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 9c7af31fe00ef859155e9f89ead3563b01bcfb68..0f2f8df29c6322ae4f1bdd27db205098b7a2dacc 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -20,11 +20,11 @@
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+-#  BSD_BASE =       [ mach_bsd psynch config_proc_uuid_policy config_personas config_imageboot config_imageboot_img4 ]
++#  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm psynch config_proc_uuid_policy config_personas config_imageboot config_imageboot_img4 ]
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access config_coredump config_ucoredump pgo config_vnguard ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access config_coredump config_ucoredump pgo config_vnguard ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs mockfs ramfs apfs]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs mockfs ramfs apfs quota config_volfs config_mnt_suid config_ext_resolver config_searchfs config_firmlinks config_file_leases config_rosv_startup config_mount_vm config_mount_prebootrecovery config_appledouble nullfs ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE config_union_mounts fdesc ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE config_union_mounts fdesc ]
+@@ -32,7 +32,7 @@
+ #  SKYWALK_RELEASE = [ SKYWALK_BASE ]
+ #  SKYWALK_DEV =    [ SKYWALK_BASE ]
+ #  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
+-#  NETWORKING =     [ inet bpfilter if_bridge traffic_mgt dummynet ah_all_crypto if_fake if_redirect ]
++#  NETWORKING =     [ inet bpfilter if_bridge traffic_mgt dummynet sendfile ah_all_crypto if_fake if_redirect ]
+ #  NETWORKING_RELEASE = [ NETWORKING ]
+ #  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless kctl_test ]
+ #  NETWORKING_DEBUG = [ NETWORKING_DEV ]
+@@ -58,7 +58,7 @@
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+ #  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection config_iotrace config_memory_microstackshot ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection config_iotrace config_memory_microstackshot ]
+-#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter phys_write_acct config_io_compression_stats config_service_port_info ]
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter phys_write_acct config_io_compression_stats config_arm_pfz config_service_port_info ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+@@ -71,7 +71,7 @@
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal ]
+ #  VM_KASAN =       [ VM_BASE dynamic_codesigning kernel_tagging kernel_tbi config_kasan config_ubsan config_kcov config_ksancov ]
+-#  SECURITY_BASE =    [ config_macf kernel_integrity config_secure_bsd_root ]
++#  SECURITY_BASE =    [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_secure_bsd_root config_supplemental_signatures second_static_trust_cache ]
+ #  SECURITY_RELEASE = [ SECURITY_BASE ]
+ #  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
+ #  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
+diff --git a/config/Private.arm64.exports b/config/Private.arm64.exports
+index f767c86c8277a10b4e1b1ae75e07b135a3ecab74..38d9b8bfda32104bb1e8453b13d9dcfee3513ef6 100644
+--- a/config/Private.arm64.exports
++++ b/config/Private.arm64.exports
+@@ -38,6 +38,7 @@ _ml_satisfies_x86_64_requirements
+ _ml_set_reset_time
+ _ml_thread_is64bit
+ _proc_getcdhash
++_proc_getcdhash_with_length
+ _sched_disable_acc_rail
+ _sched_enable_acc_rail
+ _sched_perfcontrol_abandon_preemption_disable_measurement
+diff --git a/config/Private.exports b/config/Private.exports
+index 9c32b7960e28b9af86a55f51640b985d7eba8dc1..b67174c02242751234cecb5993b29bd5f3225794 100644
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -392,6 +392,10 @@ _csblob_register_profile_uuid
+ _csblob_get_addr
+ _csblob_get_base_offset
+ _csblob_get_cdhash
++_csblob_get_cdhash_with_length
++_match_compilation_service_cdhash_with_length
++_set_compilation_service_cdhash_with_length
++_unrestrict_local_signing_cdhash_with_length
+ _csblob_get_code_directory
+ _csblob_get_entitlements
+ _csblob_get_der_entitlements
+@@ -786,6 +790,8 @@ _load_trust_cache
+ _load_trust_cache_with_type
+ _load_legacy_trust_cache
+ _query_trust_cache
++_query_trust_cache_with_length
++_query_trust_cache_for_rem_with_length
+ _query_trust_cache_for_rem
+ _m_cat
+ _m_free:_mbuf_free
+@@ -896,10 +902,13 @@ _pktap_output_packet
+ _code_signing_configuration
+ _disable_code_signing_feature
+ _set_compilation_service_cdhash
++_set_compilation_service_cdhash_ext
+ _match_compilation_service_cdhash
++_match_compilation_service_cdhash_ext
+ _set_local_signing_public_key
+ _get_local_signing_public_key
+ _unrestrict_local_signing_cdhash
++_unrestrict_local_signing_cdhash_ext
+ _kernel_image4_monitor_trap
+ _kernel_image4_storage_data
+ _kernel_image4_set_nonce
+@@ -1046,6 +1055,7 @@ _strnstr
+ _sysdiagnose_notify_user
+ _task_find_region_details
+ _task_get_platform_binary
++_task_get_sanitizer_config
+ _task_get_suspend_stats
+ _task_set_cs_auxiliary_info
+ _task_id_token_to_energy_id
+@@ -1127,6 +1137,10 @@ _vfs_context_set_special_port
+ _vfs_context_is_dataless_manipulator
+ _vfs_context_skip_mtime_update
+ _vfs_context_allow_entitled_reserve_access
++_vfs_context_ignores_content_protection
++_vfs_context_is_strict_content_protection
++_vnodeop_desc_name
++_vfs_context_iopolicy_unassigned_0x8000
+ _vfs_setdevvp
+ _vfs_devvp
+ _vfs_get_thread_fs_private
+@@ -1255,6 +1269,8 @@ _vn_pathconf
+ _vnode_cleardirty
+ _vnode_clearfastdevicecandidate
+ _vnode_getname_printable
++_cluster_update_range
++_cluster_update_range_with_callback
+ _vnode_getfromfd
+ _vnode_parent
+ _vnode_getparent_and_name
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 1a2bbebc52805d45855085d36a7e91d59388085e..d83561513e054eba2daccd891fa834d6332936de 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -202,6 +202,60 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+ Tests.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+ IODMACommand.iig.cpo_CXXWARNFLAGS_ADD += -Wno-duplicate-decl-specifier
+ 
++# iceland S7 item 8: UniXNU SoftwareAES's NativeAES for 26C5035r's IOAESAccelerator ABI (UniXNU-sheng 1108068
++# scripts/build-gop-legacy-display-27.py:837 builds it with this define). Its metaclass is made late, by
++# SoftwareAesProbe.cpp once the IOCryptoAcceleratorFamily kext that defines the parent class has loaded, as sheng does
++# (same script :874-876) and as our source storage archive does (hakios-macos base/tools/build-source-storage.sh): a late
++# object keeps no __DATA,__mod_init_func and its __GLOBAL__sub_I_<file>.cpp is global, so the probe calls it by name.
++# The rewrite is in place, like HIB_FILES' below, and repeats harmlessly on an object already rewritten.
++NativeAES.cpo_CFLAGS_ADD += -DNATIVE_AES_DARWIN26=1
++NativeAES.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes
++SoftwareAesProbe.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
++NATIVE_LATE_FILES = NativeAES.cpo
++NATIVE_LATE_OBJCOPY ?= llvm-objcopy-22
++
++# iceland S7 item 9: the null en0 (piano's PianoNullEthernet, built in the way sheng builds ShengEthernet: sheng 1108068
++# scripts/build-gop-legacy-display-27.py:742-827). Apple's published IONetworkingFamily-188 headers are its IOKit/network,
++# after the kernel's own (they declare IONetworkController's reserved slots 2-5 that the shipped family uses, under
++# __PRIVATE_SPI__); they are a build input outside the tree (build/ionet/SOURCE.txt: the tag and commit), like the corecrypto
++# and source storage inputs. The instance size is the 26C5035r collection's (sheng's net-ether-26C5035r.json); the source
++# asserts the headers give the same. A late object, as NativeAES.
++NATIVE_IONET_INCLUDE ?= ${ICELAND_ROOT}/build/ionet/include
++NativeNullEthernet.cpo_CFLAGS_ADD += -DNATIVE_ETHERNET_CONTROLLER_SIZE=0x118
++NativeNullEthernet.cpo_INCFLAGS += -I$(NATIVE_IONET_INCLUDE)
++NativeNullEthernet.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes -Wno-deprecated-anon-enum-enum-conversion -Wno-documentation
++NATIVE_LATE_FILES += NativeNullEthernet.cpo
++
++# iceland disp-1: UniXNU GopFramebuffer b0d812d's NativeLegacyDisplay (unchanged) on the 26C5035r collection's
++# IOMobileFramebufferLegacy; OriginalLegacyFramebufferABI.h and the bindings are gen_abi.py's from UniXNU-sheng 6880068's fixture
++# (scripts/legacy-display-26C5035r.json; sheng builds it with the kernel's own C++ flags, build-gop-legacy-display-27.py:283-305).
++# A late object, as NativeAES: NativeGopDisplayProbe.cpp makes its metaclass once IOMobileGraphicsFamily is loaded.
++NativeLegacyDisplay.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes -Wno-deprecated-declarations -Wno-unused-function
++NATIVE_LATE_FILES += NativeLegacyDisplay.cpo
++
++# iceland input step 1-2: NativeIcelandHid, an IOHIDDevice of the 26C5035r collection's IOHIDFamily (piano 1c11b0d's PianoUsbHID,
++# built in as the null en0 is). Apple's published IOKit/hid headers (with the IOKit/hidsystem, IOKit/graphics and HIDDriverKit
++# ones they include) are a build input outside the tree, after the kernel's own: links into the kernel build's dependency SDK
++# (build/iohid/SOURCE.txt), so every IOHIDDevice virtual keeps its real name and discriminator. The instance size is the
++# collection's (sheng 6880068 scripts/hid-device-26C5035r.json); the source asserts the headers give the same. A late object, as
++# NativeAES: IcelandHidProbe.cpp makes its metaclass once IOHIDFamily is loaded.
++NATIVE_IOHID_INCLUDE ?= ${ICELAND_ROOT}/build/iohid/include
++NativeIcelandHid.cpo_CFLAGS_ADD += -DNATIVE_HID_DEVICE_SIZE=0xd0
++NativeIcelandHid.cpo_INCFLAGS += -I$(NATIVE_IOHID_INCLUDE)
++NativeIcelandHid.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes -Wno-deprecated-anon-enum-enum-conversion -Wno-documentation
++IcelandHidProbe.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes
++NATIVE_LATE_FILES += NativeIcelandHid.cpo
++
++# USBH-B (27 Nov 2026): IcelandXhciHost, an AppleUSBXHCI of the 26C5035r collection's own kext (UniXNU-sheng QcomDwc3Xhci, piano
++# PianoXhciHost), and its nub. OriginalUsbXhciABI.h and the bindings are iokit/Native/IcelandUsbHost/gen_abi.py's from sheng's
++# fixture scripts/usb-xhci-26C5035r.json. A late object, as NativeAES: IcelandXhciHost.cpp makes its metaclasses at the first
++# host entry (iceusbh 0x80), once the AppleUSBXHCI kext is loaded.
++IcelandXhciHost.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes -Wno-documentation
++NATIVE_LATE_FILES += IcelandXhciHost.cpo
++# its vtables (~6.2 KB) go to __DATA, not __DATA_CONST (no room under XnuPrelink 440589b's __LASTDATA_CONST): datamove.py
++NATIVE_DATA_FILES = IcelandXhciHost.cpo
++NATIVE_DATA_MOVE ?= python3 -I $(SRCROOT)/iokit/Native/IcelandUsbHost/datamove.py
++
+ # Rebuild if per-file overrides change
+ ${OBJS}: $(firstword $(MAKEFILE_LIST))
+ 
+@@ -222,6 +276,16 @@ $(COMPONENT).filelist: $(OBJS)
+                 $(SEG_HACK) -n __HIB -o $${hib_file}__ $${hib_file} || exit 1; \
+                 mv $${hib_file}__ $${hib_file} || exit 1; \
+ 	done
++	$(_v)for late_file in ${NATIVE_LATE_FILES};		\
++	do	\
++		$(NATIVE_LATE_OBJCOPY) --remove-section=__DATA,__mod_init_func \
++		    --globalize-symbol=__GLOBAL__sub_I_$${late_file%.cpo}.cpp $${late_file} $${late_file}__ || exit 1; \
++		mv $${late_file}__ $${late_file} || exit 1; \
++	done
++	$(_v)for data_file in ${NATIVE_DATA_FILES};		\
++	do	\
++		$(NATIVE_DATA_MOVE) $${data_file} || exit 1; \
++	done
+ 	@$(LOG_LDFILELIST) "$(COMPONENT)"
+ 	$(_v)for obj in ${OBJS}; do	\
+ 		 $(ECHO) $(TARGET)/$(CURRENT_KERNEL_CONFIG)/$${obj}; \
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 197834c6ea2c4959072af49010d170c79bfdefba..64cef7d0cd7ae6cd9ec942513ca4f03f9223235a 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -83,14 +83,60 @@ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
+ iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
+ iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
+ iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
++iokit/Kernel/HakiosIcelandBacklightUI.cpp		optional iokitcpp
++iokit/Kernel/HakiosIcelandThermalLevel.cpp		optional iokitcpp
++iokit/Kernel/IcelandCamera.cpp				optional iokitcpp
+ iokit/Kernel/RedwoodGPU.cpp				optional iokitcpp
++iokit/Kernel/AGXAccelerator.cpp			optional iokitcpp
+ iokit/Kernel/RedwoodWLAN.cpp			optional iokitcpp
+ iokit/Kernel/RedwoodBT.cpp			optional iokitcpp
+ iokit/Kernel/RedwoodBattery.cpp			optional iokitcpp
+ iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
++iokit/Kernel/MiniDriversMacOS.cpp			optional iokitcpp
++iokit/Kernel/HakiosIcelandAMFI.cpp			optional iokitcpp
++iokit/Kernel/HakiosIcelandWifiMenu.cpp		optional iokitcpp
+ iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
++# iceland S7 item 8: UniXNU SoftwareAES (NativeAES, an IOAESAccelerator of the 26C5035r collection's own family)
++iokit/Native/SoftwareAES/NativeAES.cpp			optional iokitcpp
++iokit/Native/SoftwareAES/SoftwareAesProbe.cpp		optional iokitcpp
++iokit/Native/SoftwareAES/native_aes_stubs_26C5035r.s	optional iokitcpp
++iokit/Native/SoftwareAES/native_aes_addresses_26C5035r.s	optional iokitcpp
++
++# iceland S7 item 9: piano's PianoNullEthernet, a built-in en0 (an IOEthernetController of the collection's own family)
++iokit/Native/NullEthernet/NativeNullEthernet.cpp	optional iokitcpp
++iokit/Native/NullEthernet/native_eth_stubs_26C5035r.s	optional iokitcpp
++iokit/Native/NullEthernet/native_eth_addresses_26C5035r.s	optional iokitcpp
++
++# iceland disp-1: UniXNU GopFramebuffer b0d812d's NativeLegacyDisplay, an IOMobileFramebufferLegacy of the collection's own
++# IOMobileGraphicsFamily, on the boot framebuffer; and piano's NativeSoftGpu, the Metal accelerator without a GPU (soft-gpu=1)
++iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp	optional iokitcpp
++iokit/Native/GopFramebuffer/NativeGopDisplayProbe.cpp	optional iokitcpp
++iokit/Native/GopFramebuffer/native_gop_stubs_26C5035r.s	optional iokitcpp
++iokit/Native/GopFramebuffer/native_gop_addresses_26C5035r.s	optional iokitcpp
++iokit/Native/SoftGpu/NativeSoftGpu.cpp			optional iokitcpp
++
++# iceland input step 1-2: a keyboard and consumer keys for macOS (an IOHIDDevice of the collection's own IOHIDFamily), fed by
++# command lines (the PC through the USB console) and by the tablet's side keys (icehid=1)
++iokit/Native/IcelandHid/NativeIcelandHid.cpp		optional iokitcpp
++iokit/Native/IcelandHid/IcelandHidProbe.cpp		optional iokitcpp
++iokit/Native/IcelandHid/native_hid_stubs_26C5035r.s	optional iokitcpp
++iokit/Native/IcelandHid/native_hid_addresses_26C5035r.s	optional iokitcpp
++
++# USBH-B: macOS's own USB host stack on our DWC3 (an AppleUSBXHCI of the collection's own kext; iceusbh 0x80, default off)
++iokit/Native/IcelandUsbHost/IcelandXhciHost.cpp		optional iokitcpp
++iokit/Native/IcelandUsbHost/native_xhci_stubs_26C5035r.s	optional iokitcpp
++iokit/Native/IcelandUsbHost/native_xhci_addresses_26C5035r.s	optional iokitcpp
++
++# iceland audio stage 1: the speakers as macOS's built-in output device (an IOAudio2Device after piano's PianoAudioDevice.cpp,
++# linked under the collection's own IOAudio2Family at run time), on a null transport (icesnddev=1)
++iokit/Native/IcelandAudio/IcelandAudioDevice.cpp	optional iokitcpp
++
++# kit1-sleep: the Pad's half of platform sleep (boot-arg platform-sleep=1; sheng's ShengSleep.cpp): the power key as the wake
++# source, the TLMM INTR_CFG pass, the watchdog tick, the backlight after two frames
++iokit/Native/IcelandSleep/IcelandSleep.cpp		optional iokitcpp
++
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp
+ iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp
+ 
+@@ -120,8 +166,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+ iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
+ iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
+ iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
+-./Tests/TestServices/TestDextRematch.iig.cpp optional iokitcpp
+-iokit/Tests/TestServices/TestDextRematchKernel.cpp optional iokitcpp
++# iceland: needs real iig output (Linux build has none)
++#./Tests/TestServices/TestDextRematch.iig.cpp optional iokitcpp
++#iokit/Tests/TestServices/TestDextRematchKernel.cpp optional iokitcpp
+ 
+ iokit/Kernel/IOStatistics.cpp				optional iokitcpp
+ iokit/Kernel/IOInterruptAccounting.cpp			optional iokitcpp
+diff --git a/libkern/conf/files b/libkern/conf/files
+index b71a49f691924c0c63ed17234e7e845d3e581753..aedc6fcb0333ecae318538b5a1ceb5948534bff2 100644
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -108,6 +108,7 @@ libkern/apple_encrypted_archive/apple_encrypted_archive.c	standard
+ 
+ libkern/img4/interface.c 		standard
+ libkern/image4/dlxk.c 		standard
++libkern/image4/image4_v2.c 		standard
+ 
+ libkern/amfi/amfi.c 		standard
+ libkern/amfi/miniamfi.c 		standard
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index ec4c59bf89b3d2a08bb29113b256c638a0c316ab..f5b456006bee1e4bc30910116a350b37f6aa0e4e 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -1032,6 +1032,15 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ # 0xfffffff004000000 (16KB range to reserve the first available page)
+ # 0xfffffff004004000 (48MB range for kexts)
+ # 0xfffffff007004000 (Start of xnu proper).
++#
++# iceland macOS port: __TEXT,__const (pointer-free read-only data: lookup and switch tables, the boot progress
++# images, unicode and CRC tables, ...) is linked into __DATA_CONST,__text_const, as __HIB's constants and __DATA,__const
++# already are. XnuPrelink places our kernel's __TEXT in the hole the replaced kernel leaves in the 26C5035r collection
++# (0x1db750 bytes) and ld64 rounds the segment to 16 KiB, so __TEXT could not pass 0x1d8000: at 2b7d64a it had well
++# under 100 bytes left, and every new string pushed it to 0x1dc000. __DATA_CONST had 485,992 bytes of room before the
++# first retained kext constant (build/runs/s7b/scripts/room.py), and this takes 275 KB of it. Both segments are read only
++# (__DATA_CONST from arm_vm_prot_finalize on), the corecrypto FIPS seals cover __TEXT_EXEC,__text only, and os_log's
++# formats (__TEXT,__os_log) and the strings (__TEXT,__cstring) stay in __TEXT.
+ LDFLAGS_KERNEL_GENARM64 = \
+ 	-Wl,-pie \
+ 	-Wl,-static \
+@@ -1055,6 +1064,7 @@ LDFLAGS_KERNEL_GENARM64 = \
+ 	-Wl,-rename_section,__DATA,__auth_ptr,__DATA_CONST,__auth_ptr \
+ 	-Wl,-rename_section,__DATA,__auth_got,__DATA_CONST,__auth_got \
+ 	-Wl,-rename_section,__DATA,__const,__DATA_CONST,__const \
++	-Wl,-rename_section,__TEXT,__const,__DATA_CONST,__text_const \
+ 	-Wl,-segprot,__DATA_CONST,r--,r-- \
+ 	-Wl,-rename_section,__KLD,__const,__KLDDATA,__const \
+ 	-Wl,-rename_section,__KLD,__cstring,__KLDDATA,__cstring \
+diff --git a/makedefs/MakeInc.kernel b/makedefs/MakeInc.kernel
+index d34009a69d0eee26115768c62f48c6b529a97cbb..718b435482c1563f3add5873cf44bc4e299d31f9 100644
+--- a/makedefs/MakeInc.kernel
++++ b/makedefs/MakeInc.kernel
+@@ -282,7 +282,20 @@ version.o: $(OBJPATH)/version.c
+ 	${C_RULE_2}
+ 	${C_RULE_4}
+ 
+-$(OBJPATH)/version.c: $(SRCROOT)/config/version.c.template $(NEWVERS) $(XNU_VERSION)
++# (P4-1, ours) version.c had three inputs - the template, newvers.pl and xnuVersion - so a build after a commit
++# kept the previous build's date and git describe: the 12 Nov build's version line still said
++# "Wed Nov 11 11:36:56 EET 2026 ... xnu-12377.121.6-71-gf97f17a-dirty" while HEAD was 7820d6a, and a log's version
++# line did not name the build it came from. This stamp is the fourth input: HEAD, and a checksum of the tree's own
++# changes (BUILD/ is tracked in our worktree and always dirty, so it is left out). It is recomputed on every make
++# and rewritten only when its text changes, so an unchanged tree keeps the stamp's mtime and nothing relinks;
++# where git is missing or this is not a repository it is a fixed line and the build goes on.
++VERSION_STAMP = $(OBJPATH)/version.stamp
++$(VERSION_STAMP): ALWAYS
++	$(_v){ git -C $(SRCROOT) rev-parse HEAD 2>/dev/null || echo no-git; \
++	    git -C $(SRCROOT) diff HEAD -- . ':(exclude)BUILD' 2>/dev/null | cksum | cut -d' ' -f1; } > $@.new
++	$(_v)if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
++
++$(OBJPATH)/version.c: $(SRCROOT)/config/version.c.template $(NEWVERS) $(XNU_VERSION) $(VERSION_STAMP)
+ 	$(_v)$(CP) $< $@
+ 	$(_v)$(NEWVERS) $@ > /dev/null;
+ 
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..44420825377b2956112acbb38c20ee3f4286a90e 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -129,8 +129,12 @@ osfmk/arm64/loader_return.c	optional nos_arm_asm
+ osfmk/arm64/user_exception_trace.c	standard
+ osfmk/arm64/gic_v3_irq.c	optional nos_arm_asm
+ osfmk/arm64/psci_smp.c	optional nos_arm_asm
++osfmk/arm64/psci_halt.c	optional nos_arm_asm
++osfmk/arm64/platform_sleep.c	optional nos_arm_asm
++osfmk/arm64/reenter_uboot.c	optional nos_arm_asm
+ osfmk/arm64/hakios_prof.c	standard
+ osfmk/arm64/hakios_cpu_idle.c	standard
++osfmk/arm64/hakios_memtel.c	standard
+ 
+ # ECC Support
+ osfmk/kern/ecc_init.c		standard
+diff --git a/pexpert/conf/files.arm64 b/pexpert/conf/files.arm64
+index 9191100c9b9a0693d2f483ad6d72c7c1ecd0ef9d..46b1e5f018293d9363986642a15d6bef5e4b9987 100644
+--- a/pexpert/conf/files.arm64
++++ b/pexpert/conf/files.arm64
+@@ -1,4 +1,5 @@
+ pexpert/arm/pe_bootargs.c              standard
++pexpert/arm/pe_builtin_args.c          standard
+ pexpert/arm/pe_consistent_debug.c      standard
+ pexpert/arm/pe_fiq.c                   standard
+ pexpert/arm/pe_identify_machine.c      standard

@@ -1,0 +1,2176 @@
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+index 1cc966a52b6db6439687a83f57e4f5e0f4b245e5..d317d91dd4bd6f5d7650e025a79f9533277ba382 100644
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -541,7 +541,8 @@ mdevinit(__unused int the_cnt)
+ 			}
+ 		}
+ 
+-		dev = mdevadd(devid, base >> 12, (unsigned)size >> 12, phys);   /* Go add the device */
++		/* PUD-S10 (pudding 43d3b245): shifted, then cut to 32 bits, so a disk of 4 GB or more keeps its size */
++		dev = mdevadd(devid, base >> 12, (unsigned)(size >> 12), phys);   /* Go add the device */
+ 	}
+ 
+ #endif /* CONFIG_MEMDEV_INSECURE */
+diff --git a/bsd/dev/redwood_apfs_check.c b/bsd/dev/redwood_apfs_check.c
+index b89d61a73e136469d8668d5e53ebfa6124408538..2066534b6313fd7e12808387c2989c889164e577 100644
+--- a/bsd/dev/redwood_apfs_check.c
++++ b/bsd/dev/redwood_apfs_check.c
+@@ -63,6 +63,11 @@
+  * reading underneath them.
+  */
+ 
++/*
++ * macOS: the kernel is prelinked into Apple's collection, whose __TEXT has no room for this
++ * iPadOS-only driver; gated here so the iOS build is byte-for-byte what it was.
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <kern/clock.h>
+@@ -1870,3 +1875,4 @@ redwood_apfs_check_init(void)
+ 	}
+ 	thread_deallocate(th);
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */
+diff --git a/bsd/dev/redwood_image.c b/bsd/dev/redwood_image.c
+index e596cd6c892c1ca4f0a2c191c9a4cc8428743488..5a52fb865e9cf023ab071ba27186907882ca453a 100644
+--- a/bsd/dev/redwood_image.c
++++ b/bsd/dev/redwood_image.c
+@@ -11,19 +11,27 @@
+  * mounted, compressed or not -- into memory of its own, and kept: firmware is asked for once
+  * or twice a session and its driver keeps it while the phone runs, so nothing gives it back.
+  */
++#include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/kauth.h>
+ #include <sys/param.h>
+ #include <sys/stat.h>
+ #include <sys/systm.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
+ #include <miscfs/apfs/apfs_lib.h>
+ 
+ extern dev_t mdevlookup(int devid);
+ extern int mdevgetkernelrange(dev_t dev, vm_offset_t *base, uint64_t *size);
++extern volatile int native_gpu_addon_files;     /* bsd/kern/kern_exec.c: -1 while no addon is processed yet */
+ 
+ const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
++const uint8_t *redwood_addon_file(const char *dir, const char *name, uint64_t *size);
+ 
+ /* ---- APFS ---- */
+ 
+@@ -185,3 +193,62 @@ redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_
+ 	}
+ 	return NULL;
+ }
++
++/*
++ * The Data addon's firmware/ members (w7-fw, sheng's route: UniXNU-sheng stages device firmware under the addon's
++ * firmware/ prefix and its kernel VFS reader waits for the Data addon). The installer (bsd/kern/kern_exec.c
++ * native_gpu_addon_install) writes them to /private/var/ngpu/firmware only with boot-arg icefw_addon=1; this reads
++ * one back, waiting for that install first (the consumers start beside it: the touch thread's first look is a few
++ * seconds in, while the addon install can still be pending). The buffer is fresh heap memory per call and the
++ * caller keeps it: the addon copy is asked for once or twice a session, so no cache, and no static data (this
++ * kernel's __DATA segment has no room left; the boot-arg is parsed per call, so a kernel without the gate answers
++ * at once). Never fatal: no file, no answer, the caller falls back to its other sources.
++ */
++const uint8_t *
++redwood_addon_file(const char *dir, const char *name, uint64_t *size)
++{
++	uint32_t gate = 0;
++	char path[128];
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	uint64_t fsize = 0, waited = 0;
++	uint8_t *data = NULL;
++
++	if (!PE_parse_boot_argn("icefw_addon", &gate, sizeof(gate)) || gate != 1) {
++		return NULL;
++	}
++	snprintf(path, sizeof(path), "/private/var/ngpu/%s/%s", dir, name);
++	/* The addon is installed once per boot, before launchd starts; wait for its result, at most 45 s. */
++	while (native_gpu_addon_files < 0 && waited < 45000) {
++		delay_for_interval(250, NSEC_PER_MSEC);
++		waited += 250;
++	}
++	for (int tries = 0; tries < 10 && data == NULL; ++tries) {
++		if (tries) {
++			delay_for_interval(500, NSEC_PER_MSEC);
++		}
++		if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++			continue;
++		}
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		if (vnode_getattr(vp, &va, ctx) == 0 && va.va_data_size > 0 && va.va_data_size <= 16u << 20) {
++			fsize = va.va_data_size;
++			data = kalloc_data((vm_size_t)fsize, Z_WAITOK);
++			if (data != NULL) {
++				int resid = 0;
++				if (vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)fsize, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx),
++				    &resid, vfs_context_proc(ctx)) || resid) {
++					kfree_data(data, (vm_size_t)fsize);
++					data = NULL;
++				}
++			}
++		}
++		vnode_put(vp);
++	}
++	if (data != NULL) {
++		*size = fsize;
++	}
++	return data;
++}
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+index 4c4b204045452095de443da7f2f9409cf1f59275..5602380a5ef9c734bc742cc7c694ab760ba8ec16 100644
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -77,6 +77,10 @@ UNUSED_SYMBOL(decmpfs_validate_compressed_file)
+ 
+ #include <ptrauth.h>
+ 
++/* bsd/kern/ubc_subr.c: boot-argument fixups of signed text, and the blocks a file system verifies */
++extern bool cs_text_fixup_in_range(struct vnode *vp, off_t offset, size_t size);
++extern uint32_t cs_text_fixup_restore(struct vnode *vp, off_t offset, uint8_t *copy, size_t size);
++
+ #pragma mark --- debugging ---
+ 
+ #define COMPRESSION_DEBUG 0
+@@ -1595,11 +1599,30 @@ decompress:
+ 
+ 	if (!err && verify_block_size) {
+ 		size_t cur_verify_block_size = verify_block_size;
++		uint8_t *verify_buf = (uint8_t *)vec.buf;
++		uint8_t *unfixed = NULL;
+ 
+-		if ((err = VNOP_VERIFY(vp, uplPos, vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
++		/*
++		 * hakios: a page of this block that was already resident may carry a boot-argument text fixup (cs_text_fixup_page);
++		 * the block's hash is the file's, so it is taken over a copy with the original bytes back. Without this, the first
++		 * later pagein of a neighbour page failed with EBADMSG every time (run login-1: WindowServer, SIGBUS in a loop).
++		 */
++		if (num_valid_pages != 0 && cs_text_fixup_in_range(vp, uplPos, (size_t)rounded_uplSize)) {
++			unfixed = kalloc_data((size_t)rounded_uplSize, Z_WAITOK);
++			if (unfixed != NULL) {
++				memcpy(unfixed, vec.buf, (size_t)rounded_uplSize);
++				if (cs_text_fixup_restore(vp, uplPos, unfixed, (size_t)rounded_uplSize) != 0) {
++					verify_buf = unfixed;
++				}
++			}
++		}
++		if ((err = VNOP_VERIFY(vp, uplPos, verify_buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
+ 			ErrorLogWithPath("Verification failed with error %d, uplPos = %lld, uplSize = %d, did_read = %d, valid_pages = %d, invalid_pages = %d, tail_page_valid = %d\n",
+ 			    err, (long long)uplPos, (int)rounded_uplSize, (int)did_read, num_valid_pages, num_invalid_pages, file_tail_page_valid);
+ 		}
++		if (unfixed != NULL) {
++			kfree_data(unfixed, (size_t)rounded_uplSize);
++		}
+ 		/* XXX : If the verify block size changes, redo the read */
+ 	}
+ 
+diff --git a/bsd/miscfs/apfs/apfs_vfsops.c b/bsd/miscfs/apfs/apfs_vfsops.c
+index 8f0ed38c080db466ae2b228a035561b849e7da3b..916748dca7a9c08e4138d2c44ea63f84856e4a35 100644
+--- a/bsd/miscfs/apfs/apfs_vfsops.c
++++ b/bsd/miscfs/apfs/apfs_vfsops.c
+@@ -164,20 +164,46 @@ apfs_device_held(dev_t rdev)
+ }
+ 
+ /*
+- * Which volume kern.apfs_stats is about: the root's, when the root is APFS (the iOS volume on
++ * Which volume kern.apfs_stats is about: the root's, when the root is a volume of THIS file system (the iOS volume on
+  * the flash, once init has switched to it); else the one mounted last.
++ *
++ * FIX-685: `sysctl -a` panicked here ("Kernel data abort" at sysctl_apfs_stats+0x94, the first load through the
++ * pointer; QEMU bar sw2a, 26 Nov) and stopped the tablet twice (0z244, 0z302). The root was taken when its mount was
++ * merely NAMED "apfs" (f_fstypename): Apple's apfs.kext (in the collection) and this port's views report that name
++ * too, and their vfs_fsprivate() is not a struct apfs_mount, so the report read some other structure 10 KB deep.
++ * Now a mount counts only when its vfstable is this file system's (apfs_vfsops), and the answer is checked against
++ * apfs_mounts under apfs_pool_lock, which the caller keeps for as long as it reads the counters: apfs_unmount() takes
++ * the same lock to unlink a volume before it frees it, so the volume cannot go away underneath the report.
+  */
+ extern vnode_t rootvnode;
++extern struct vfsops apfs_vfsops;
++
++static bool
++apfs_mount_is_ours(mount_t mp)
++{
++	return mp != NULL && mp->mnt_vtable != NULL && mp->mnt_vtable->vfc_vfsops == &apfs_vfsops &&
++	       vfs_fsprivate(mp) != NULL;
++}
+ 
++/* apfs_pool_lock held; NULL when no volume of ours is mounted. */
+ static struct apfs_mount *
+-apfs_stats_mount(void)
++apfs_stats_mount_locked(void)
+ {
++	static bool told;
+ 	mount_t mp = rootvnode != NULLVP ? vnode_mount(rootvnode) : NULL;
++	struct apfs_mount *want = apfs_mount_is_ours(mp) ? vfs_fsprivate(mp) : apfs_the_mount;
+ 
+-	if (mp != NULL && strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0 && vfs_fsprivate(mp) != NULL) {
+-		return vfs_fsprivate(mp);
++	if (!told && mp != NULL && !apfs_mount_is_ours(mp)) {
++		told = true;
++		printf("apfs: kern.apfs_stats: the root's mount (\"%s\") is not one of this file system's volumes: the one "
++		    "mounted last is reported\n", vfs_statfs(mp)->f_fstypename);
+ 	}
+-	return apfs_the_mount;
++	for (struct apfs_mount *m = apfs_mounts; m != NULL; m = m->am_next) {
++		if (m == want) {
++			return m;
++		}
++	}
++	return apfs_mounts;     /* (want was none of ours: the newest of ours, or NULL) */
+ }
+ 
+ static uint64_t
+@@ -276,14 +302,18 @@ static int
+ sysctl_apfs_stats SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(oidp, arg1, arg2)
+-	struct apfs_mount *am = apfs_stats_mount();
++	struct apfs_mount *am;
+ 	size_t cap = 16384;
+ 	char *text = kalloc_data(cap, Z_WAITOK | Z_ZERO);
++	mount_t rootmp;
+ 	int error;
+ 
+ 	if (text == NULL) {
+ 		return ENOMEM;
+ 	}
++	/* FIX-685: one of our volumes, checked and kept from being freed while the counters are read (see above) */
++	lck_mtx_lock(&apfs_pool_lock);
++	am = apfs_stats_mount_locked();
+ 	if (am == NULL) {
+ 		strlcpy(text, "apfs: nothing mounted\n", cap);
+ 	} else {
+@@ -328,12 +358,23 @@ sysctl_apfs_stats SYSCTL_HANDLER_ARGS
+ 		    (unsigned long long)nx->unlocked_fills);
+ 		apfs_lock_report(am, text, cap);
+ 	}
++	lck_mtx_unlock(&apfs_pool_lock);
+ 	error = SYSCTL_OUT(req, text, strlen(text) + 1);
+ 	kfree_data(text, cap);
+ 	if (error || req->newptr == USER_ADDR_NULL) {
+ 		return error;
+ 	}
+-	if (am != NULL) {
++	/*
++	 * FIX-685: a write resets the counters of the root's volume only, and only when it is one of ours: the root is never
++	 * unmounted, and apfs_lock() may not be taken under apfs_pool_lock (a parallel job's submitter holds the volume's
++	 * lock and waits for the pool), so another volume could be freed between the check and the reset.
++	 */
++	rootmp = rootvnode != NULLVP ? vnode_mount(rootvnode) : NULL;
++	am = apfs_mount_is_ours(rootmp) ? vfs_fsprivate(rootmp) : NULL;
++	if (am == NULL) {
++		return ENOTSUP;
++	}
++	{
+ 		apfs_lock(am);
+ 		am->am_pagein_calls = am->am_pagein_ticks = am->am_pagein_bytes = 0;
+ 		am->am_read_calls = am->am_read_ticks = am->am_read_bytes = 0;
+@@ -381,10 +422,20 @@ sysctl_apfs_stats SYSCTL_HANDLER_ARGS
+  * The same breakdown, straight to the log.  Needed where there is no user space to read
+  * the sysctl: when the volume is the root, nothing else is running.
+  */
++static void apfs_stats_print_one(struct apfs_mount *am);
++
+ void
+ apfs_stats_print(void)
+ {
+-	struct apfs_mount *am = apfs_stats_mount();
++	/* FIX-685: the volume checked and kept under apfs_pool_lock while it is printed (apfs_stats_mount_locked) */
++	lck_mtx_lock(&apfs_pool_lock);
++	apfs_stats_print_one(apfs_stats_mount_locked());
++	lck_mtx_unlock(&apfs_pool_lock);
++}
++
++static void
++apfs_stats_print_one(struct apfs_mount *am)
++{
+ 	struct apfs_nx *nx;
+ 
+ 	if (am == NULL) {
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 316f49c57614aa781d04e77cbaf53673613a2aca..10f73348e29c02b27d42c6a91a2e77c2d1d9fd25 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -78,6 +78,8 @@
+ 
+ #include "bindfs.h"
+ 
++volatile int native_bindfs_boot_mount = 0;
++
+ #define BINDFS_ENTITLEMENT "com.apple.private.bindfs-allow"
+ 
+ static int
+@@ -140,8 +142,13 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	 * check entitlement -- redwood: or process 1, the port's own init, unsigned, which binds
+ 	 * its choice of launchd jobs and the like onto the read-only iOS root volume before it
+ 	 * hands over to launchd (userland/src/init.c, root_apfs=)
++	 *
++	 * UniXNU: or the boot-time addon mount (kern_exec.c native_gpu_addon_prepare) on the macOS
++	 * target, which runs before any entitled process exists and sets native_bindfs_boot_mount
++	 * around its own mount() call only.
+ 	 */
+-	if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT) && proc_getpid(current_proc()) != 1) {
++	if (!native_bindfs_boot_mount && !IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT) &&
++	    proc_getpid(current_proc()) != 1) {
+ 		return EPERM;
+ 	}
+ 
+@@ -231,6 +238,12 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	sp->f_flags = flags;
+ 
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
++	if (native_bindfs_boot_mount) {
++		xmp->bindm_flags |= BINDM_FORCE_ROOT;
++		if (native_bindfs_boot_mount == 2) {
++			xmp->bindm_flags |= BINDM_INHERIT_DEVVP;        /* K2 D1: the gpu-bundle-system union only (kern_exec.c) */
++		}
++	}
+ 
+ 	error = bindfs_vfs_getlowerattr(vnode_mount(lowerrootvp), &vfa, ctx);
+ 	if (error == 0) {
+@@ -279,7 +292,20 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 
+ 	/* Associate the mac label information from the mirrored filesystem with the
+ 	 * mirror */
+-	MAC_PERFORM(mount_label_associate, cred, vnode_mount(lowerrootvp), vfs_mntlabel(mp));
++	/* K2 D1 (UniXNU #332 gpubundle-system-extensions-view.patch, BSD-2-Clause-Patent): Sandbox.kext's hook labels the mount
++	 * it is handed, not the label passed, so a BINDM_INHERIT_DEVVP union hands itself over (vfs_devvp() below then gives
++	 * the covered root volume's device, which the hook checks for its rootless protection). Every other bind: stock. */
++	MAC_PERFORM(mount_label_associate, cred, (xmp->bindm_flags & BINDM_INHERIT_DEVVP) ? mp : vnode_mount(lowerrootvp),
++	    vfs_mntlabel(mp));
++	if (xmp->bindm_flags & BINDM_INHERIT_DEVVP) {
++		vnode_t devvp = bindfs_boot_lower_devvp(mp);
++
++		printf("bindfs: %s over %s labelled as itself (BINDM_INHERIT_DEVVP), device %s\n", sp->f_mntfromname,
++		    sp->f_mntonname, devvp != NULLVP ? "the covered root volume's" : "none found");
++		if (devvp != NULLVP) {
++			vnode_put(devvp);
++		}
++	}
+ 
+ 	BINDFSDEBUG("lower %s, alias at %s\n", sp->f_mntfromname, sp->f_mntonname);
+ 	return 0;
+@@ -554,3 +580,45 @@ struct vfsops bindfs_vfsops = {
+ 	.vfs_sysctl             = NULL,
+ 	.vfs_setattr            = NULL,
+ };
++
++/*
++ * K2 D1 (UniXNU #332 47657585 gpubundle-system-extensions-view.patch, BSD-2-Clause-Patent; ours written to it): for a
++ * BINDM_INHERIT_DEVVP union, the device of the first root-volume mount (MNT_ROOTFS) found going down the covered vnodes,
++ * at most 4 deep, else the lower root vnode's mount's; with an iocount (vnode_get), NULLVP for any other mount.
++ */
++vnode_t
++bindfs_boot_lower_devvp(mount_t mp)
++{
++	vnode_t devvp = NULLVP;
++	struct bind_mount *xmp;
++	mount_t backing = NULL, cov;
++
++	if (mp == NULL || mp->mnt_op != &bindfs_vfsops) {
++		return NULLVP;
++	}
++	/* every other bind mount answers NULLVP as before, without the mount lock (the flag is set once, at mount) */
++	xmp = MOUNTTOBINDMOUNT(mp);
++	if (xmp == NULL || !(xmp->bindm_flags & BINDM_INHERIT_DEVVP)) {
++		return NULLVP;
++	}
++	mount_lock(mp);
++	xmp = MOUNTTOBINDMOUNT(mp);
++	if (xmp != NULL && (xmp->bindm_flags & BINDM_INHERIT_DEVVP)) {
++		cov = mp->mnt_vnodecovered != NULLVP ? mp->mnt_vnodecovered->v_mount : NULL;
++		for (int depth = 0; cov != NULL && depth < 4; depth++) {
++			if (cov != mp && (cov->mnt_flag & MNT_ROOTFS) && cov->mnt_devvp != NULLVP) {
++				backing = cov;
++				break;
++			}
++			cov = cov->mnt_vnodecovered != NULLVP ? cov->mnt_vnodecovered->v_mount : NULL;
++		}
++		if (backing == NULL && xmp->bindm_lowerrootvp != NULLVP) {
++			backing = vnode_mount(xmp->bindm_lowerrootvp);
++		}
++		if (backing != NULL && backing != mp && backing->mnt_devvp != NULLVP && vnode_get(backing->mnt_devvp) == 0) {
++			devvp = backing->mnt_devvp;
++		}
++	}
++	mount_unlock(mp);
++	return devvp;
++}
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+index 86090091ba0d008e77688041b60f4bdd43844eb9..0c659c7827ae66d7098b4ed2a3bb76e4519735ef 100644
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -105,6 +105,14 @@ bindfs_getattr(struct vnop_getattr_args * args)
+ 		vnode_put(lowervp);
+ 
+ 		if (error == 0) {
++			if (MOUNTTOBINDMOUNT(vnode_mount(args->a_vp))->bindm_flags & BINDM_FORCE_ROOT) {
++				if (VATTR_IS_ACTIVE(args->a_vap, va_uid)) {
++					VATTR_RETURN(args->a_vap, va_uid, 0);
++				}
++				if (VATTR_IS_ACTIVE(args->a_vap, va_gid)) {
++					VATTR_RETURN(args->a_vap, va_gid, 0);
++				}
++			}
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+ 				VATTR_RETURN(args->a_vap, va_fsid, vfs_statfs(vnode_mount(args->a_vp))->f_fsid.val[0]);
+diff --git a/bsd/miscfs/bindfs/bindfs.h b/bsd/miscfs/bindfs/bindfs.h
+index c3bebc8a40fc13dac5703bb95c1bc612b13b85e4..6b283d5db306fd475f9ce08a8c76f46325e4ceb1 100644
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -81,6 +81,12 @@
+ //#define BINDFS_DEBUG 0
+ 
+ #define BINDM_CACHE 0x0001
++/* Owner boot overlay (native_bindfs_boot_mount): report every file as owned by root:wheel. The backing directory is owner data made
++ * without root; launchd and the loader expect system-directory content to be root owned. Mode bits are left as they are. */
++#define BINDM_FORCE_ROOT 0x80000000ULL
++/* K2 D1 (UniXNU #332, BSD-2-Clause-Patent): the gpu-bundle-system union (native_bindfs_boot_mount == 2) only: its own MAC
++ * mount label, and vfs_devvp() answers the covered root volume's device for it (mp->mnt_devvp itself stays NULL). */
++#define BINDM_INHERIT_DEVVP 0x40000000ULL
+ #define BINDM_CASEINSENSITIVE 0x0000000000000002
+ 
+ typedef int (*vop_t)(void *);
+@@ -136,6 +142,7 @@ int bind_getnewvnode(
+ void bind_hashrem(struct bind_node * xp);
+ 
+ int bindfs_getbackingvnode(vnode_t in_vp, vnode_t* out_vpp);
++vnode_t bindfs_boot_lower_devvp(mount_t mp);   /* K2 D1: an iocount on the device vnode, or NULLVP */
+ 
+ #define BINDVPTOLOWERVP(vp) (VTOBIND(vp)->bind_lowervp)
+ #define BINDVPTOLOWERVID(vp) (VTOBIND(vp)->bind_lowervid)
+diff --git a/bsd/miscfs/ramfs/ramfs.c b/bsd/miscfs/ramfs/ramfs.c
+index ed657fdf4711d12df8df90fe2f29726171fa63ce..8274876e3d9ee02eba08ecad3e10ab678d6d5f71 100644
+--- a/bsd/miscfs/ramfs/ramfs.c
++++ b/bsd/miscfs/ramfs/ramfs.c
+@@ -195,19 +195,112 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
+  * of kernel_map each, as the contents of a RAM disk are. wait=false: never wait for memory (the
+  * page-out path, which may be the pageout daemon looking for some).
+  */
++/*
++ * iceland (20f: 18 of 19 "iceramfs: ENOSPC (no page)" at 30209 of 120816 pages, ~470 MB, the write path's waiting allocation
++ * failing): the last refusal's code, and a second try without KMA_DATA (the pointer ranges of kernel_map instead of its data
++ * range, in case that range is what ran out) -- counted, and both in the iceramfs lines.
++ */
++/*
++ * 20g proved it: kr 3 (KERN_NO_SPACE) at ~27300 pages (~430 MB) -- kernel_map's data range runs out (kalloc's large data
++ * allocations live there too: the page arrays' kalloc_type then failed as well), and the pointer ranges took every page
++ * after. 20j: the pointer ranges first, the data range second (boot-arg ramfs_data=1: the data range first, as before).
++ */
++static TUNABLE(uint32_t, ramfs_data_first, "ramfs_data", 0);
++static int ramfs_alloc_kr, ramfs_alloc_kr_wait;
++static uint32_t ramfs_alloc_failed, ramfs_alloc_second;
++
++/*
++ * iceland 35km2, boot-arg ramfs_kva=1 (off: 20j's order, the pointer range first). 34ux6g / 20aa2 / 32vm3 panicked in
++ * stack_alloc() -- kmem_alloc(65536) KERN_NO_SPACE in kmem_ptr_range_0 -- because this filesystem's pages had taken that
++ * range (626-754 MB, the only pointer range: kernel stacks and kalloc's large pointer allocations live there too) to its
++ * last 16 KB: ramfs itself goes on in the data range when refused there, a stack (KMA_NOFAIL) cannot. With ramfs_kva=1 a
++ * page comes from the private data range, then the shared data range, then the pointer range, each only up to its own cap
++ * (ramfs_datamb=384, ramfs_sharedmb=256, ramfs_ptrmb=64 MB of this filesystem's pages): every range keeps room for the
++ * others' allocations; past all three caps a write gets ENOSPC as before. Lines "iceramfs: kva ...;;" when a cap is reached.
++ */
++static TUNABLE(uint32_t, ramfs_kva, "ramfs_kva", 0);
++static TUNABLE(uint32_t, ramfs_kva_mb_data, "ramfs_datamb", 384);
++static TUNABLE(uint32_t, ramfs_kva_mb_shared, "ramfs_sharedmb", 256);
++static TUNABLE(uint32_t, ramfs_kva_mb_ptr, "ramfs_ptrmb", 64);
++static _Atomic uint64_t ramfs_kva_pages[3];                     /* in the private data, shared data, pointer range */
++static uint32_t ramfs_kva_capped[3], ramfs_kva_refused[3];
++extern int ice_kmem_range_kind(vm_offset_t addr, vm_size_t size);      /* vm_kern.c: 0 data, 1 shared, 2 elsewhere */
++
++static void *
++ramfs_page_alloc_kva(bool wait)
++{
++	static const char *const range_name[3] = { "private data", "shared data", "pointer" };
++	const kma_flags_t kind[3] = { KMA_DATA, KMA_DATA_SHARED, KMA_NONE };
++	const uint32_t mb[3] = { ramfs_kva_mb_data, ramfs_kva_mb_shared, ramfs_kva_mb_ptr };
++	kma_flags_t base = KMA_KOBJECT | KMA_ZERO | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
++
++	for (int i = 0; i < 3; i++) {
++		uint64_t cap = ((uint64_t)mb[i] << 20) / PAGE_SIZE, have = os_atomic_load(&ramfs_kva_pages[i], relaxed);
++		vm_offset_t addr = 0;
++		kern_return_t kr;
++
++		if (have >= cap) {
++			if (ramfs_kva_capped[i]++ == 0) {
++				printf("iceramfs: kva: the %s range holds its cap, %u MB (%llu pages); all ramfs %llu pages;;\n",
++				    range_name[i], mb[i], have, os_atomic_load(&ramfs_pages_in_use, relaxed));
++			}
++			continue;
++		}
++		kr = kmem_alloc(kernel_map, &addr, PAGE_SIZE, base | kind[i], VM_KERN_MEMORY_FILE);
++		if (kr == KERN_SUCCESS) {
++			os_atomic_inc(&ramfs_kva_pages[i], relaxed);
++			return (void *)addr;
++		}
++		ramfs_alloc_failed++;
++		ramfs_alloc_kr = kr;
++		ramfs_alloc_kr_wait = wait;
++		if (kr != KERN_RESOURCE_SHORTAGE && (ramfs_kva_refused[i]++ & 255) == 0) {
++			printf("iceramfs: kva: the %s range refused a page (kr %d, %u so) at %llu of its pages;;\n", range_name[i],
++			    kr, ramfs_kva_refused[i], have);
++		}
++	}
++	return NULL;
++}
++
+ static void *
+ ramfs_page_alloc(bool wait)
+ {
++	if (ramfs_kva) {
++		return ramfs_page_alloc_kva(wait);
++	}
+ 	vm_offset_t addr = 0;
+-	kma_flags_t flags = KMA_KOBJECT | KMA_DATA | KMA_ZERO | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
++	kma_flags_t base = KMA_KOBJECT | KMA_ZERO | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
++	kma_flags_t first = ramfs_data_first ? base | KMA_DATA : base, second = ramfs_data_first ? base : base | KMA_DATA;
++	kern_return_t kr = kmem_alloc(kernel_map, &addr, PAGE_SIZE, first, VM_KERN_MEMORY_FILE);
+ 
+-	return kmem_alloc(kernel_map, &addr, PAGE_SIZE, flags, VM_KERN_MEMORY_FILE) == KERN_SUCCESS ?
+-	       (void *)addr : NULL;
++	if (kr == KERN_SUCCESS) {
++		return (void *)addr;
++	}
++	ramfs_alloc_failed++;
++	ramfs_alloc_kr = kr;
++	ramfs_alloc_kr_wait = wait;
++	addr = 0;
++	if (kmem_alloc(kernel_map, &addr, PAGE_SIZE, second, VM_KERN_MEMORY_FILE) == KERN_SUCCESS) {
++		ramfs_alloc_second++;
++		if ((ramfs_alloc_second & (ramfs_alloc_second - 1)) == 0) {
++			printf("iceramfs: page allocation refused (kr %d, %s), made in the other range (%u so; %llu ramfs pages)\n",
++			    kr, wait ? "waiting" : "not waiting", ramfs_alloc_second, os_atomic_load(&ramfs_pages_in_use, relaxed));
++		}
++		return (void *)addr;
++	}
++	return NULL;
+ }
+ 
+ static void
+ ramfs_page_free(void *page)
+ {
++	if (ramfs_kva) {
++		int i = ice_kmem_range_kind((vm_offset_t)page, PAGE_SIZE);
++
++		if (os_atomic_load(&ramfs_kva_pages[i], relaxed) != 0) {
++			os_atomic_dec(&ramfs_kva_pages[i], relaxed);
++		}
++	}
+ 	kmem_free(kernel_map, (vm_offset_t)page, PAGE_SIZE);
+ }
+ 
+@@ -468,6 +561,26 @@ ramfs_vget_locked(struct ramfs_mount *rm, struct ramfs_node *node, vnode_t dvp,
+ /* ------------------------------------------------------------------------ */
+ /* File contents                                                            */
+ 
++/*
++ * iceland (20d4: SpringBoard's shader caches, CoreDuet's databases and others "No space left on device" in
++ * /private/var at 330 MB of a cap of a quarter of memory): which of the three ways a write here runs out, and
++ * where the filesystem stood then. Lines "iceramfs: ", the first 16 and every 256th after.
++ */
++static void
++ramfs_nospace(struct ramfs_mount *rm, const char *why, uint64_t index)
++{
++	static uint32_t told;
++	uint32_t n = os_atomic_inc_orig(&told, relaxed);
++
++	if (n < 16 || (n % 256) == 0) {
++		printf("iceramfs: ENOSPC #%u (%s) at page %llu: this mount %llu of %llu pages, all ramfs %llu pages (%u KB a page); "
++		    "page allocations refused %u (last kr %d, %s), %u of them made on a second try without KMA_DATA\n",
++		    n + 1, why, index, rm->rm_pages, rm->rm_max_pages, os_atomic_load(&ramfs_pages_in_use, relaxed),
++		    (unsigned)(PAGE_SIZE >> 10), ramfs_alloc_failed, ramfs_alloc_kr, ramfs_alloc_kr_wait ? "waiting" : "not waiting",
++		    ramfs_alloc_second);
++	}
++}
++
+ /* Make sure the page array has a slot for page `index`. The mount lock is held. */
+ static int
+ ramfs_grow_slots(struct ramfs_node *node, uint64_t index)
+@@ -483,6 +596,7 @@ ramfs_grow_slots(struct ramfs_node *node, uint64_t index)
+ 	}
+ 	slots = kalloc_type(void *, want, Z_NOWAIT | Z_ZERO);
+ 	if (slots == NULL) {
++		ramfs_nospace(node->rn_mount, "page array: no memory without waiting", index);
+ 		return ENOSPC;
+ 	}
+ 	if (node->rn_pages != NULL) {
+@@ -511,6 +625,7 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len,
+ 	}
+ 	if (node->rn_pages[index] == NULL) {
+ 		if (*spare == NULL || rm->rm_pages >= rm->rm_max_pages) {
++			ramfs_nospace(rm, *spare == NULL ? "no page (none given)" : "the mount's cap", index);
+ 			return ENOSPC;
+ 		}
+ 		node->rn_pages[index] = *spare;
+diff --git a/bsd/sys/mount.h b/bsd/sys/mount.h
+index 86cef2800f76418f99097586fc54ad0d33bf52b1..b83975bb136afa64ad93714d6c766e5bccf6cc30 100644
+--- a/bsd/sys/mount.h
++++ b/bsd/sys/mount.h
+@@ -1358,6 +1358,8 @@ boolean_t vfs_context_can_resolve_triggers(vfs_context_t);
+ boolean_t vfs_context_can_break_leases(vfs_context_t);
+ boolean_t vfs_context_skip_mtime_update(vfs_context_t ctx);
+ boolean_t vfs_context_allow_entitled_reserve_access(vfs_context_t ctx);
++boolean_t vfs_context_ignores_content_protection(vfs_context_t ctx);
++boolean_t vfs_context_iopolicy_unassigned_0x8000(vfs_context_t ctx);
+ void    vfs_setmntsystem(mount_t mp);
+ void    vfs_setmntsystemdata(mount_t mp);
+ void    vfs_setmntswap(mount_t mp);
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index b4a583264d25af54f0488afa5d491801f8830504..547ace5b928164b939f492145e9143bd84efc4ad 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -136,6 +136,8 @@
+ #endif
+ 
+ #include <sys/sdt.h>
++#include <kern/thread_call.h>
++#include <kern/startup.h>
+ 
+ #define ESUCCESS 0
+ #undef mount_t
+@@ -472,7 +474,20 @@ vfs_mount_id(mount_t mp)
+ uint64_t
+ vfs_flags(mount_t mp)
+ {
+-	return (uint64_t)(mp->mnt_flag & (MNT_CMDFLAGS | MNT_VISFLAGMASK));
++	uint64_t flags = mp->mnt_flag & (MNT_CMDFLAGS | MNT_VISFLAGMASK);
++	vnode_t covered = mp->mnt_vnodecovered;
++
++	/*
++	 * The SystemOS volume union-mounted over the root volume stands in for the root volume, which on macOS is never a union
++	 * (macOS-DroidVM 0038). Kexts do not see MNT_UNION on it: Sandbox evaluates (file-attribute union-mounted-filesystem) with
++	 * vfs_flags and mds.sb denies file-read* there, so mds could read nothing of the root. The kernel's own code reads mnt_flag,
++	 * and statfs keeps the flag for libc's opendir (macos-union-one-volume.patch).
++	 */
++	if ((flags & MNT_UNION) && covered != NULLVP && (covered->v_flag & VROOT) && covered->v_mount != NULL &&
++	    (covered->v_mount->mnt_flag & MNT_ROOTFS)) {
++		flags &= ~(uint64_t)MNT_UNION;
++	}
++	return flags;
+ }
+ 
+ /* set any of the command modifier flags(MNT_CMDFLAGS) in mount_t */
+@@ -887,6 +902,9 @@ vfs_setdevvp(mount_t mp, vnode_t devvp)
+  * Similarly, this routine should only be called if there is some guarantee that
+  * the mount itself is still valid.
+  */
++#if BINDFS
++extern vnode_t bindfs_boot_lower_devvp(mount_t mp);     /* K2 D1: bsd/miscfs/bindfs/bind_vfsops.c */
++#endif
+ vnode_t
+ vfs_devvp(mount_t mp)
+ {
+@@ -895,6 +913,12 @@ vfs_devvp(mount_t mp)
+ 	if ((vp != NULLVP) && (vnode_get(vp) == 0)) {
+ 		return vp;
+ 	}
++#if BINDFS
++	/* K2 D1 (UniXNU #332): the gpu-bundle-system union reports the covered root volume's device (no other mount changes) */
++	if (vp == NULLVP) {
++		return bindfs_boot_lower_devvp(mp);
++	}
++#endif
+ 
+ 	return NULLVP;
+ }
+@@ -1442,6 +1466,46 @@ vfs_context_allow_entitled_reserve_access(vfs_context_t ctx)
+ 	return false;
+ }
+ 
++/*
++ * Darwin 26 KPIs that query the I/O policy of the context's process.
++ * APFS calls them by address; the original kernel resolves the process like
++ * vfs_context_proc() and tests one p_vfs_iopolicy bit.
++ */
++boolean_t
++vfs_context_ignores_content_protection(vfs_context_t ctx)
++{
++	proc_t p = vfs_context_proc(ctx);
++
++	return p && (os_atomic_load(&p->p_vfs_iopolicy, relaxed) & P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION);
++}
++
++/*
++ * The original kernel tests policy bit 0x8000, which has no definition and
++ * no setter in this kernel, so the policy is never in effect.
++ */
++boolean_t
++vfs_context_iopolicy_unassigned_0x8000(__unused vfs_context_t ctx)
++{
++	return false;
++}
++
++/*
++ * macOS 27's name of the same policy bit (0x8000 of p_vfs_iopolicy, strict
++ * content protection), which nothing in this kernel sets.
++ */
++boolean_t
++vfs_context_is_strict_content_protection(vfs_context_t ctx)
++{
++	return vfs_context_iopolicy_unassigned_0x8000(ctx);
++}
++
++/* The readable name of a vnode operation (vnodeop_desc.vdesc_name). */
++const char *
++vnodeop_desc_name(struct vnodeop_desc *desc)
++{
++	return desc ? desc->vdesc_name : NULL;
++}
++
+ /*
+  * vfs_context_proc
+  *
+@@ -3062,6 +3126,30 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 	    vap->va_vaflags & VA_REALFSID || !(vap->va_vaflags & VA_USEFSID))) {
+ 		VATTR_RETURN(vap, va_fsid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+ 	}
++#if XNU_TARGET_OS_OSX
++	/*
++	 * One volume at "/" (macos-union-one-volume.patch): a file of the root volume under the SystemOS union carries the union's
++	 * device id and fsid wherever they leave the kernel, not only in stat and getattrlist: file system events (fseventsd), proc_info
++	 * and the bulk and extended attribute calls gave the root volume's own device id, which getfsstat does not list, so CoreServices
++	 * could not place those files (FileIDTreeGetVRefNumForDevice returned -36 a thousand times a boot, macOS run37/run38). A caller
++	 * that asks for the real fsid (VA_REALFSID) gets it.
++	 */
++	if (!(vap->va_vaflags & VA_REALFSID) && vp->v_mount != NULL) {
++		extern mount_t native_union_identity(mount_t mp);
++		mount_t top = native_union_identity(vp->v_mount);
++		if (top != vp->v_mount) {
++			if (VATTR_IS_ACTIVE(vap, va_fsid)) {
++				VATTR_RETURN(vap, va_fsid, top->mnt_vfsstat.f_fsid.val[0]);
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++				vap->va_fsid64 = top->mnt_vfsstat.f_fsid;
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_devid)) {
++				vap->va_devid = top->mnt_vfsstat.f_fsid.val[0];
++			}
++		}
++	}
++#endif /* XNU_TARGET_OS_OSX */
+ 
+ out:
+ 	vap->va_vaflags &= ~VA_USEFSID;
+@@ -4062,11 +4150,269 @@ struct vnop_write_args {
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
++/*
++ * iceland w2-wcensus (boot-arg icewl=S, default 0: off): who writes, and where. Every write VNOP_WRITE completes counts its
++ * bytes against the writing process (pid, p_comm) and its file's path prefix (the first three components, after a leading
++ * /System/Volumes/Data); a VNOP_PAGEOUT that succeeds counts against "(pageout)" and its file's prefix if the vnode is in the
++ * cache (the pageout path never looks a path up and never waits for the census lock). Every S seconds a thread_call logs the
++ * top 10 of each ("icewl: " lines, < 190 characters, ";;"). Read only. Bounded tables (24 processes, 24 prefixes, a 32-entry
++ * vnode -> prefix cache), allocated only when icewl is set; a full table gives the smallest entry's place to the new one.
++ * No path lookup or allocation happens with the census lock held. Run w2-zleak-2-datareset filled the 2 GiB Data volume
++ * (880k pages written) in about 5 minutes; this names the writer.
++ */
++static TUNABLE(uint32_t, ice_wl_seconds, "icewl", 0);
++#define ICE_WL_PROCS    24
++#define ICE_WL_PATHS    24
++#define ICE_WL_VCACHE   32
++#define ICE_WL_PREFIX   56
++struct ice_wl_state {
++	struct { int pid; uint32_t ops; uint64_t bytes, last; char name[18]; } procs[ICE_WL_PROCS];
++	struct { uint32_t ops; uint64_t bytes, last; char prefix[ICE_WL_PREFIX]; } paths[ICE_WL_PATHS];
++	struct { vnode_t vp; uint32_t vid; int32_t path; } vcache[ICE_WL_VCACHE];
++	uint32_t vnext;
++	uint64_t total, last_total, evicted, unattributed;
++};
++static struct ice_wl_state *ice_wl;
++static LCK_GRP_DECLARE(ice_wl_grp, "icewl");
++static LCK_MTX_DECLARE(ice_wl_lock, &ice_wl_grp);
++static thread_call_t ice_wl_call;
++
++/* (lock held) the cached prefix slot of a vnode, or -1 */
++static int32_t
++ice_wl_cached(struct ice_wl_state *w, vnode_t vp, uint32_t vid)
++{
++	for (int i = 0; i < ICE_WL_VCACHE; i++) {
++		if (w->vcache[i].vp == vp && w->vcache[i].vid == vid) {
++			return w->vcache[i].path;
++		}
++	}
++	return -1;
++}
++
++/* (lock held) the slot of a prefix, made if new (the smallest entry gives its place), and the vnode cached against it */
++static int32_t
++ice_wl_insert(struct ice_wl_state *w, vnode_t vp, uint32_t vid, const char *prefix)
++{
++	int32_t slot = -1;
++
++	for (int i = 0; i < ICE_WL_PATHS; i++) {
++		if (w->paths[i].bytes != 0 && strncmp(w->paths[i].prefix, prefix, ICE_WL_PREFIX - 1) == 0) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot < 0) {
++		slot = 0;
++		for (int i = 1; i < ICE_WL_PATHS; i++) {
++			if (w->paths[i].bytes < w->paths[slot].bytes) {
++				slot = i;
++			}
++		}
++		if (w->paths[slot].bytes != 0) {
++			w->evicted++;
++		}
++		w->paths[slot].bytes = w->paths[slot].last = 0;
++		w->paths[slot].ops = 0;
++		strlcpy(w->paths[slot].prefix, prefix, ICE_WL_PREFIX);
++		for (int i = 0; i < ICE_WL_VCACHE; i++) {
++			if (w->vcache[i].path == slot) {
++				w->vcache[i].vp = NULL;     /* (the slot now names another prefix) */
++			}
++		}
++	}
++	w->vcache[w->vnext].vp = vp;
++	w->vcache[w->vnext].vid = vid;
++	w->vcache[w->vnext].path = slot;
++	w->vnext = (w->vnext + 1) % ICE_WL_VCACHE;
++	return slot;
++}
++
++/* (no lock) a vnode's prefix into buf: its first three path components after /System/Volumes/Data */
++static const char *
++ice_wl_prefix(vnode_t vp, char *buf)
++{
++	int len = MAXPATHLEN, n = 0;
++	char *p = buf, *q;
++
++	if (buf == NULL) {
++		return "(no memory)";
++	}
++	if (vn_getpath(vp, buf, &len) != 0) {
++		return "(no path)";
++	}
++	if (strncmp(p, "/System/Volumes/Data/", 21) == 0) {
++		p += 20;
++	}
++	for (q = p; *q != '\0'; q++) {
++		if (*q == '/' && q != p && ++n == 3) {
++			break;
++		}
++	}
++	*q = '\0';
++	return p;
++}
++
++static void
++ice_wl_count(vnode_t vp, uint64_t bytes, bool pageout)
++{
++	struct ice_wl_state *w = ice_wl;
++	uint32_t vid = vnode_vid(vp);
++	int pid = pageout ? -1 : proc_selfpid(), slot = -1;
++	int32_t path;
++	char *buf = NULL;
++
++	if (bytes == 0) {
++		return;
++	}
++	if (pageout) {
++		if (!lck_mtx_try_lock(&ice_wl_lock)) {
++			os_atomic_add(&w->unattributed, bytes, relaxed);
++			return;
++		}
++		path = ice_wl_cached(w, vp, vid);
++		if (path < 0) {
++			path = ice_wl_insert(w, NULL, 0, "(pageout, path not cached)");
++		}
++	} else {
++		lck_mtx_lock(&ice_wl_lock);
++		path = ice_wl_cached(w, vp, vid);
++		if (path < 0) {
++			lck_mtx_unlock(&ice_wl_lock);
++			buf = kalloc_data(MAXPATHLEN, Z_NOWAIT);
++			const char *prefix = ice_wl_prefix(vp, buf);
++			lck_mtx_lock(&ice_wl_lock);
++			path = ice_wl_cached(w, vp, vid);
++			if (path < 0) {
++				path = ice_wl_insert(w, vp, vid, prefix);
++			}
++		}
++	}
++	w->total += bytes;
++	w->paths[path].bytes += bytes;
++	w->paths[path].ops++;
++	for (int i = 0; i < ICE_WL_PROCS; i++) {
++		if (w->procs[i].pid == pid && w->procs[i].bytes != 0) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot < 0) {
++		slot = 0;
++		for (int i = 1; i < ICE_WL_PROCS; i++) {
++			if (w->procs[i].bytes < w->procs[slot].bytes) {
++				slot = i;
++			}
++		}
++		if (w->procs[slot].bytes != 0) {
++			w->evicted++;
++		}
++		w->procs[slot].pid = pid;
++		w->procs[slot].bytes = w->procs[slot].last = 0;
++		w->procs[slot].ops = 0;
++		if (pageout) {
++			strlcpy(w->procs[slot].name, "(pageout)", sizeof(w->procs[slot].name));
++		} else {
++			proc_selfname(w->procs[slot].name, sizeof(w->procs[slot].name));
++		}
++	}
++	w->procs[slot].bytes += bytes;
++	w->procs[slot].ops++;
++	lck_mtx_unlock(&ice_wl_lock);
++	if (buf != NULL) {
++		kfree_data(buf, MAXPATHLEN);
++	}
++}
++
++static void
++ice_wl_arm(void)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ice_wl_seconds, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(ice_wl_call, deadline);
++}
++
++static void
++ice_wl_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	struct ice_wl_state *w = ice_wl;
++	uint64_t ns, secs;
++	bool done[ICE_WL_PATHS > ICE_WL_PROCS ? ICE_WL_PATHS : ICE_WL_PROCS];
++	char line[186];
++	int at;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	secs = ns / NSEC_PER_SEC;
++	lck_mtx_lock(&ice_wl_lock);
++	printf("icewl: %llu s written %llu MB (+%llu MB in %u s), %llu MB pageout not attributed, %llu table evictions;;\n",
++	    secs, w->total >> 20, (w->total - w->last_total) >> 20, ice_wl_seconds,
++	    os_atomic_load(&w->unattributed, relaxed) >> 20, w->evicted);
++	w->last_total = w->total;
++	for (int kind = 0; kind < 2; kind++) {
++		int n = kind == 0 ? ICE_WL_PROCS : ICE_WL_PATHS;
++
++		bzero(done, sizeof(done));
++		at = snprintf(line, sizeof(line), "icewl:   %s:", kind == 0 ? "procs" : "paths");
++		for (int k = 0; k < 10; k++) {
++			int best = -1;
++			uint64_t bytes, last;
++
++			for (int i = 0; i < n; i++) {
++				bytes = kind == 0 ? w->procs[i].bytes : w->paths[i].bytes;
++				if (!done[i] && bytes != 0 && (best < 0 || bytes > (kind == 0 ? w->procs[best].bytes : w->paths[best].bytes))) {
++					best = i;
++				}
++			}
++			if (best < 0) {
++				break;
++			}
++			done[best] = true;
++			bytes = kind == 0 ? w->procs[best].bytes : w->paths[best].bytes;
++			last = kind == 0 ? w->procs[best].last : w->paths[best].last;
++			if (at > 110) {
++				printf("%s;;\n", line);
++				at = snprintf(line, sizeof(line), "icewl:   %s:", kind == 0 ? "procs" : "paths");
++			}
++			if (kind == 0) {
++				at += snprintf(line + at, sizeof(line) - (size_t)at, " %s[%d] %lluM(+%llu)", w->procs[best].name,
++				    w->procs[best].pid, bytes >> 20, (bytes - last) >> 20);
++				w->procs[best].last = bytes;
++			} else {
++				at += snprintf(line + at, sizeof(line) - (size_t)at, " %.48s %lluM(+%llu)", w->paths[best].prefix,
++				    bytes >> 20, (bytes - last) >> 20);
++				w->paths[best].last = bytes;
++			}
++		}
++		printf("%s;;\n", line);
++	}
++	lck_mtx_unlock(&ice_wl_lock);
++	ice_wl_arm();
++}
++
++__startup_func
++static void
++ice_wl_init(void)
++{
++	struct ice_wl_state *w;
++
++	if (ice_wl_seconds == 0) {
++		return;
++	}
++	ice_wl_seconds = MIN(MAX(ice_wl_seconds, 5u), 3600u);
++	w = kalloc_type(struct ice_wl_state, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	ice_wl_call = thread_call_allocate_with_options(ice_wl_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	os_atomic_store(&ice_wl, w, release);
++	printf("icewl: write census every %u s (read only);;\n", ice_wl_seconds);
++	ice_wl_arm();
++}
++STARTUP(THREAD_CALL, STARTUP_RANK_LAST, ice_wl_init);
++
+ errno_t
+ VNOP_WRITE(vnode_t vp, struct uio * uio, int ioflag, vfs_context_t ctx)
+ {
+ 	struct vnop_write_args a;
+ 	int _err;
++	user_ssize_t ice_resid = uio_resid(uio);        /* (icewl) */
+ #if CONFIG_DTRACE
+ 	user_ssize_t resid = uio_resid(uio);
+ #endif
+@@ -4084,6 +4430,9 @@ VNOP_WRITE(vnode_t vp, struct uio * uio, int ioflag, vfs_context_t ctx)
+ 	_err = (*vp->v_op[vnop_write_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO_IO(write,
+ 	    vnode_t, vp, user_ssize_t, (resid - uio_resid(uio)));
++	if (__improbable(ice_wl != NULL) && ice_resid > uio_resid(uio)) {
++		ice_wl_count(vp, (uint64_t)(ice_resid - uio_resid(uio)), false);
++	}
+ 
+ 	post_event_if_success(vp, _err, NOTE_WRITE);
+ 
+@@ -5974,6 +6323,9 @@ VNOP_PAGEOUT(struct vnode *vp, upl_t pl, upl_offset_t pl_offset, off_t f_offset,
+ 
+ 	_err = (*vp->v_op[vnop_pageout_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(pageout, vnode_t, vp);
++	if (__improbable(ice_wl != NULL) && _err == 0) {
++		ice_wl_count(vp, size, true);
++	}
+ 
+ 	post_event_if_success(vp, _err, NOTE_WRITE);
+ 
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..9ce025a55f03573b1d9c27e72468a3d4b9253aed 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -237,6 +237,23 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+ 	attrlist_pack_variable2(ab, source, count, NULL, 0);
+ }
+ 
++#if XNU_TARGET_OS_OSX
++extern mount_t native_union_identity(mount_t mp);
++
++/*
++ * The union that stands in for the volume of the object being packed (native_union_identity), or NULL: from the mount the file
++ * system gave, the vnode, or for an entry of a bulk enumeration packed without either, the directory's mount.
++ */
++static mount_t
++native_union_pack_top(mount_t mp, vnode_t vp)
++{
++	mount_t real = mp != NULL ? mp : vp != NULL ? vp->v_mount : current_uthread()->uu_native_union_bulk;
++	mount_t top = real != NULL ? native_union_identity(real) : NULL;
++
++	return top != real ? top : NULL;
++}
++#endif
++
+ /*
+  * Attempt to pack a string. This is a special case of a variable width attribute.
+  *
+@@ -1016,6 +1033,9 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
+ 	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
+ 	mnt = vp->v_mount;
++#if XNU_TARGET_OS_OSX
++	mnt = native_union_identity(mnt);   /* the volume at "/" is the union, as statfs says */
++#endif
+ 
+ 	/* Check for invalid or dead mounts. */
+ 	if (!mnt || mnt == dead_mountp) {
+@@ -1764,7 +1784,17 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 		attrlist_pack_string(abp, cnp, cnl);
+ 		abp->actual.commonattr |= ATTR_CMN_NAME;
+ 	}
++#if XNU_TARGET_OS_OSX
++	/* A file of the root volume under the union is on the union, in every form of the device id and fsid (also the "real" ones). */
++	const mount_t union_top = native_union_pack_top(mp, vp);
++#endif
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
++#if XNU_TARGET_OS_OSX
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
++		} else
++#endif
+ 		if (mp) { /* caller needs real devid */
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+@@ -1784,6 +1814,12 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
++#if XNU_TARGET_OS_OSX
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
++		} else
++#endif
+ 		if (mp) { /* caller needs real fsid */
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+@@ -2493,7 +2529,16 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+ 		abp->actual.forkattr |= ATTR_CMNEXT_NOFIRMLINKPATH;
+ 	}
+ 
++#if XNU_TARGET_OS_OSX
++	const mount_t union_top = native_union_pack_top(mp, vp);
++#endif
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
++#if XNU_TARGET_OS_OSX
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
++		} else
++#endif
+ 		if (mp) {
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+@@ -2511,6 +2556,12 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+ 	}
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
++#if XNU_TARGET_OS_OSX
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
++		} else
++#endif
+ 		if (mp) {
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+@@ -4434,8 +4485,10 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
+ 			 * filesystem to be rapidly aged.
+ 			 */
+ 			ut->uu_flag |= UT_KERN_RAGE_VNODES;
++			ut->uu_native_union_bulk = dvp->v_mount;   /* for entries packed without a vnode (native_union_pack_top) */
+ 			error = VNOP_GETATTRLISTBULK(dvp, &al, va, auio, NULL,
+ 			    options, &eofflag, &count, ctx);
++			ut->uu_native_union_bulk = NULL;
+ 			ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 
+ 			zfree(ZV_NAMEI, va_name);
+@@ -4459,8 +4512,10 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
+ 		count = 0;
+ 
+ 		ut->uu_flag |= UT_KERN_RAGE_VNODES;
++		ut->uu_native_union_bulk = dvp->v_mount;
+ 		error = readdirattr(dvp, fvdata, auio, &al, options,
+ 		    &count, &eofflag, ctx);
++		ut->uu_native_union_bulk = NULL;
+ 		ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 	}
+ 
+diff --git a/bsd/vfs/vfs_cluster.c b/bsd/vfs/vfs_cluster.c
+index 7ae2f39bbc4bf60c3f4f26625f1156ebf9a12217..12f9d35839163b11f4893460571c2f15f61d575e 100644
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -103,6 +103,7 @@
+ #include <sys/sdt.h>
+ 
+ #include <stdbool.h>
++#include <os/overflow.h>
+ 
+ #include <vfs/vfs_disk_conditioner.h>
+ 
+@@ -3894,6 +3895,60 @@ cluster_update_state(vnode_t vp, vm_object_offset_t s_offset, vm_object_offset_t
+ 	    vp->v_un.vu_ubcinfo->ui_size, NULL, NULL, vm_initiated);
+ }
+ 
++static void
++cluster_update_state_internal(vnode_t vp, struct cl_extent *cl, int flags, boolean_t defer_writes,
++    boolean_t *first_pass, off_t write_off, int write_cnt, off_t newEOF,
++    int (*callback)(buf_t, void *), void *callback_arg, boolean_t vm_initiated);
++
++/*
++ * Darwin 26 KPI used by APFS: run a file system callback over the page range
++ * covering [offset, offset + length) in chunks of at most 64 MiB, and mark
++ * each chunk for deferred write-behind once the callback succeeds.
++ */
++#define CLUSTER_UPDATE_RANGE_CHUNK (64ULL * 1024 * 1024)
++
++int
++cluster_update_range(vnode_t vp, off_t offset, off_t length, off_t filesize,
++    int (*callback)(vnode_t, off_t, off_t, off_t, off_t, off_t, void *), void *callback_arg)
++{
++	off_t end, start, last, chunk;
++	struct cl_extent cl;
++	boolean_t first_pass;
++	int error;
++
++	if (callback == NULL || offset < 0 || length < 0 || filesize < 0 ||
++	    os_add_overflow(offset, length, &end) || (off_t)round_page_64(filesize) < end) {
++		return EINVAL;
++	}
++	if (length == 0) {
++		return 0;
++	}
++	start = trunc_page_64(offset);
++	last = round_page_64(end);
++	while (start < last) {
++		chunk = MIN(start + (off_t)CLUSTER_UPDATE_RANGE_CHUNK, last);
++		error = callback(vp, offset, length, filesize, start, chunk, callback_arg);
++		if (error) {
++			return error;
++		}
++		first_pass = TRUE;
++		cl.b_addr = (daddr64_t)(start / PAGE_SIZE_64);
++		cl.e_addr = (daddr64_t)(chunk / PAGE_SIZE_64);
++		cluster_update_state_internal(vp, &cl, 0, TRUE, &first_pass, start, (int)(chunk - start),
++		    vp->v_un.vu_ubcinfo->ui_size, NULL, NULL, FALSE);
++		start = chunk;
++	}
++	return 0;
++}
++
++/* macOS 27's name of cluster_update_range, with the same arguments and contract. */
++int
++cluster_update_range_with_callback(vnode_t vp, off_t offset, off_t length, off_t filesize,
++    int (*callback)(vnode_t, off_t, off_t, off_t, off_t, off_t, void *), void *callback_arg)
++{
++	return cluster_update_range(vp, offset, length, filesize, callback, callback_arg);
++}
++
+ 
+ static void
+ cluster_update_state_internal(vnode_t vp, struct cl_extent *cl, int flags, boolean_t defer_writes,
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..18267614afcd6f96456ce3e33ee2265d4c2cce83 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -96,6 +96,12 @@
+ #include <os/atomic_private.h>
+ 
+ #include <sys/paths.h>
++#if CONFIG_UNION_MOUNTS
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <kern/counter.h>
++#include <kern/startup.h>
++#endif /* CONFIG_UNION_MOUNTS */
+ 
+ #if NAMEDRSRCFORK
+ #include <sys/xattr.h>
+@@ -1167,6 +1173,24 @@ lookup_handle_found_vnode(struct nameidata *ndp, struct componentname *cnp, int
+ 		goto out;
+ 	}
+ 
++#if CONFIG_FIRMLINKS
++	/*
++	 * cache_lookup_path switches a firmlink source directory to its target on a name cache hit and
++	 * leaves a miss to the file system. APFS resolves firmlinks only within one volume group, so a
++	 * firmlink set with vnode_setasfirmlink across devices is followed here too.
++	 */
++	if (dp->v_type == VDIR && dp->v_fmlink != NULLVP && !(dp->v_flag & VFMLINKTARGET) &&
++	    !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) &&
++	    !((cnp->cn_flags & ISLASTCN) && (cnp->cn_nameiop == DELETE || cnp->cn_nameiop == RENAME))) {   /* not the name itself */
++		vnode_t target = dp->v_fmlink;
++		if (target->v_type == VDIR && vnode_getwithref(target) == 0) {
++			vnode_put(dp);
++			ndp->ni_vp = dp = target;
++			ndp->ni_flag |= NAMEI_FIRMLINK_FOLLOWED;
++		}
++	}
++#endif
++
+ #if CONFIG_MACF
+ 	if (vfs_flags(vnode_mount(dp)) & MNT_MULTILABEL) {
+ 		error = vnode_label(vnode_mount(dp), NULL, dp, NULL, 0, ctx);
+@@ -1423,6 +1447,41 @@ out:
+  *		VFS_ROOT:ENOENT
+  *		VFS_ROOT:???
+  */
++#if CONFIG_UNION_MOUNTS
++/*
++ * kit2 g-mem K6 (UniXNU vfs-union-below-walk.patch): what union mounts add to path lookups, summed over the CPUs
++ * (sysctl vfs.union_below_*). The owner layout mounts the SystemOS volume over the root volume at "/" as a union, and
++ * the addon's views over /usr/lib, /usr/sbin and others; a name the upper layer lacks is looked up again in the directory
++ * below (unionlookup in lookup). At the mount's root that directory is the covered vnode; below the root,
++ * lookup_traverse_union rebuilds the directory's path and looks it up from the covered vnode, a second namei, and keeps
++ * nothing: the next name the upper layer lacks in that directory walks the path again.
++ *   root    continued from the root of a union mount
++ *   path    continued from a directory below the root: one more path lookup each
++ *   absent  of those, the ones that found no directory below
++ *   ns      with the diag boot argument: nanoseconds from the start of the lookup the upper layer failed to the
++ *           directory below being in hand, summed. Counting changes no result.
++ * union-below-walk (default 1 as UniXNU ships it; union-below-walk=0: the old walk, a name reference per directory):
++ * the walk up the v_parent chain holds the name cache lock shared for its whole length, as build_path does, and copies
++ * the names in place. The old walk took and dropped a name reference per directory (vnode_getname/vnode_putname: the
++ * name cache lock plus two searches of the name string table each) and read v_parent between them with nothing held.
++ */
++SCALABLE_COUNTER_DEFINE(native_union_below_root);
++SCALABLE_COUNTER_DEFINE(native_union_below_path);
++SCALABLE_COUNTER_DEFINE(native_union_below_absent);
++SCALABLE_COUNTER_DEFINE(native_union_below_ns);
++static TUNABLE(uint32_t, native_union_below_timed, "diag", 0);
++static TUNABLE(uint32_t, native_union_below_walk, "union-below-walk", 1);
++
++SYSCTL_SCALABLE_COUNTER(_vfs, union_below_root, native_union_below_root,
++    "Lookups continued below the root of a union mount");
++SYSCTL_SCALABLE_COUNTER(_vfs, union_below_path, native_union_below_path,
++    "Lookups continued below a directory of a union mount");
++SYSCTL_SCALABLE_COUNTER(_vfs, union_below_absent, native_union_below_absent,
++    "Continuations below a directory of a union mount that found no directory");
++SYSCTL_SCALABLE_COUNTER(_vfs, union_below_ns, native_union_below_ns,
++    "Nanoseconds from a lookup the upper union layer failed to the directory below (diag boot argument)");
++#endif /* CONFIG_UNION_MOUNTS */
++
+ int
+ lookup(struct nameidata *ndp)
+ {
+@@ -1441,6 +1500,9 @@ lookup(struct nameidata *ndp)
+ 	vnode_t last_dp = NULLVP;
+ 	int keep_going;
+ 	int atroot;
++#if CONFIG_UNION_MOUNTS
++	uint64_t union_started = 0;     /* K6, diag: when the lookup in a union mount's directory began */
++#endif /* CONFIG_UNION_MOUNTS */
+ 
+ 	/*
+ 	 * Setup: break out flag bits into variables.
+@@ -1577,6 +1639,27 @@ dirloop:
+ 			}
+ 		}
+ 
++#if CONFIG_FIRMLINKS
++		/*
++		 * ".." of a firmlink target is the source's parent, as cache_lookup_path does on a name cache hit (macOS-DroidVM
++		 * 0038): /Library resolves into the Data volume, and "/Library/.." comes back to "/", not to the Data volume's root.
++		 */
++		if ((dp->v_flag & VFMLINKTARGET) && dp->v_fmlink != NULLVP && !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW)) {
++			vnode_t target = dp;
++			dp = target->v_fmlink;
++			if (vnode_getwithref(dp)) {
++				vnode_put(target);
++				dp = NULLVP;
++				error = ENOENT;
++				goto bad;
++			}
++			vnode_put(target);
++			ndp->ni_dvp = dp;
++			dp_authorized = 0;
++			ndp->ni_flag |= NAMEI_FIRMLINK_FOLLOWED;
++		}
++#endif /* CONFIG_FIRMLINKS */
++
+ 		for (;;) {
+ 			if (dp == ndp->ni_rootdir || dp == rootvnode) {
+ 				ndp->ni_dvp = dp;
+@@ -1631,6 +1714,7 @@ dirloop:
+ 	 */
+ #if CONFIG_UNION_MOUNTS
+ unionlookup:
++	union_started = 0;
+ #endif /* CONFIG_UNION_MOUNTS */
+ 	ndp->ni_vp = NULLVP;
+ 
+@@ -1693,18 +1777,49 @@ unionlookup:
+ 	 * not fix whether or not you should or should not get /tmp/a vs. /foo/b.
+ 	 */
+ 
++#if CONFIG_UNION_MOUNTS
++	if (__improbable(native_union_below_timed != 0)) {
++		mount_t union_mp = dp->v_mount;
++
++		if (union_mp != NULL && (union_mp->mnt_flag & MNT_UNION)) {
++			union_started = mach_absolute_time();
++		}
++	}
++#endif /* CONFIG_UNION_MOUNTS */
++
+ 	error = VNOP_LOOKUP(dp, &ndp->ni_vp, cnp, ctx);
+ 
+ 	if (error) {
+ lookup_error:
+ #if CONFIG_UNION_MOUNTS
+-		if ((error == ENOENT) &&
++		/*
++		 * A name missing from a read-only union layer is looked up in the covered one for a create too (EJUSTRETURN: the
++		 * layer would let the name be created but cannot; macOS-DroidVM 0024): with the SystemOS volume over the root volume
++		 * at "/", mkdir("/dev") failed with EROFS instead of EEXIST, so xpcproxy's mkpath_np of a job's StandardErrorPath
++		 * directory (kernelmanagerd's /dev/console) failed and kernelmanagerd never ran.
++		 */
++		if ((error == ENOENT || (error == EJUSTRETURN && dp->v_mount != NULL && vfs_isrdonly(dp->v_mount))) &&
+ 		    (dp->v_mount != NULL) &&
+ 		    (dp->v_mount->mnt_flag & MNT_UNION) &&
+ 		    !(ndp->ni_flag & NAMEI_NOUNION)) {
+ 			tdp = dp;
+ 			error = lookup_traverse_union(tdp, &dp, ctx);
++			if (error == 0 && dp->v_mount == tdp->v_mount) {
++				/*
++				 * The directory's path in the covered mount led back into this one (a framework of the root volume links
++				 * into /System/Cryptexes/OS, which is "/" again; macOS-DroidVM 0015): the lookup would retry the same
++				 * directory forever, and every LaunchServices client hung on coreservicesd.
++				 */
++				vnode_put(dp);
++				error = ENOENT;
++			}
+ 			vnode_put(tdp);
++			if (union_started != 0) {
++				uint64_t union_ns = 0;
++
++				absolutetime_to_nanoseconds(mach_absolute_time() - union_started, &union_ns);
++				counter_add(&native_union_below_ns, union_ns);
++			}
+ 			if (error) {
+ 				dp = NULLVP;
+ 				goto bad;
+@@ -1839,6 +1954,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+ 	*new_dvp = NULL;
+ 
+ 	if (vp && vp->v_flag & VROOT) {
++		counter_inc(&native_union_below_root);
+ 		*new_dvp = vp->v_mount->mnt_vnodecovered;
+ 		if (vnode_getwithref(*new_dvp)) {
+ 			return ENOENT;
+@@ -1846,6 +1962,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+ 		return 0;
+ 	}
+ 
++	counter_inc(&native_union_below_path);
+ 	path = namei_alloc(MAXPATHLEN);
+ 
+ 	/*
+@@ -1856,6 +1973,41 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+ 	pp = path + (MAXPATHLEN - 1);
+ 	*pp = '\0';
+ 
++	if (native_union_below_walk != 0) {
++		/*
++		 * K6: the name cache lock, held shared, keeps the v_parent chain and each v_name as they are for the whole
++		 * walk, as in build_path, so the names are copied in place. Nothing in the walk blocks.
++		 */
++		name_cache_lock_shared();
++		while (1) {
++			name = vp->v_name;
++			if (name == NULL) {
++				error = ENOENT;
++				break;
++			}
++			len = strlen(name);
++			if ((len + 1) > (size_t)(pp - path)) {          // Enough space for this name ?
++				error = ENAMETOOLONG;
++				break;
++			}
++			pp -= len;
++			memcpy(pp, name, len);
++			vp = vp->v_parent;
++			if (vp == NULLVP || vp->v_flag & VROOT) {
++				break;
++			}
++			*--pp = '/';
++		}
++		name_cache_unlock();
++		if (error) {
++			if (error == ENOENT) {
++				printf("lookup_traverse_union: null parent name: .%s\n", pp);
++			}
++			goto done;
++		}
++		goto walked;
++	}
++
+ 	while (1) {
+ 		name = vnode_getname(vp);
+ 		if (name == NULL) {
+@@ -1880,6 +2032,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+ 		*--pp = '/';
+ 	}
+ 
++walked:
+ 	/* Evaluate the path in the underlying mount */
+ 	NDINIT(&nd, LOOKUP, OP_LOOKUP, USEDVP, UIO_SYSSPACE, CAST_USER_ADDR_T(pp), ctx);
+ 	nd.ni_dvp = dvp->v_mount->mnt_vnodecovered;
+@@ -1889,6 +2042,9 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+ 	}
+ 	nameidone(&nd);
+ done:
++	if (error) {
++		counter_inc(&native_union_below_absent);
++	}
+ 	if (path) {
+ 		namei_free(path, MAXPATHLEN);
+ 	}
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca9cf7e1fa15c487e377ac74a4813f84ca6..56d16c437bc9bdfe62d77b9a23a3a8bf396ec130 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4274,6 +4274,24 @@ struct unmount_info {
+ 	int     u_only_non_system;
+ };
+ 
++#if XNU_TARGET_OS_OSX
++extern mount_t native_union_identity(mount_t mp);
++
++static bool
++native_shutdown_root_layer(mount_t mp)
++{
++	mount_t top = rootvnode != NULLVP ? vnode_mount(rootvnode) : NULL;
++	if (top == NULL || (top->mnt_flag & (MNT_RDONLY | MNT_UNION)) != (MNT_RDONLY | MNT_UNION) ||
++	    top->mnt_vnodecovered == NULLVP) {
++		return false;
++	}
++	mount_t base = vnode_mount(top->mnt_vnodecovered);
++	/* The original root and its verified SystemOS layer supply PID 1's executable pages. */
++	return base != NULL && base != top && (base->mnt_flag & MNT_RDONLY) &&
++	       native_union_identity(base) == top && (mp == top || mp == base);
++}
++#endif
++
+ static int
+ unmount_callback(mount_t mp, void *arg)
+ {
+@@ -4282,6 +4300,14 @@ unmount_callback(mount_t mp, void *arg)
+ 	struct unmount_info *uip = arg;
+ 
+ 	uip->u_count++;
++#if XNU_TARGET_OS_OSX
++	if (native_shutdown_root_layer(mp)) {
++		printf("unmount(%d) %s retained for shutdown\n", uip->u_only_non_system,
++		    mp->mnt_vfsstat.f_mntonname);
++		mount_iterdrop(mp);
++		return VFS_RETURNED;
++	}
++#endif
+ 
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);
+@@ -4790,6 +4816,10 @@ mount_getvfscnt(void)
+ 
+ 
+ 
++#if XNU_TARGET_OS_OSX
++mount_t native_union_identity(mount_t mp);   /* below */
++#endif
++
+ static int
+ mount_fillfsids(fsid_t *fsidlst, int count)
+ {
+@@ -4799,6 +4829,11 @@ mount_fillfsids(fsid_t *fsidlst, int count)
+ 	actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++#if XNU_TARGET_OS_OSX
++		if (native_union_identity(mp) != mp) {
++			continue;   /* the root volume under the union: not a volume of its own (getfsstat leaves it out too) */
++		}
++#endif
+ 		if (actual < count) {
+ 			fsidlst[actual] = mp->mnt_vfsstat.f_fsid;
+ 			actual++;
+@@ -4823,6 +4858,11 @@ sysctl_vfs_getvfslist(fsid_t *fsidlst, unsigned long count, unsigned long *actua
+ 	*actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++#if XNU_TARGET_OS_OSX
++		if (native_union_identity(mp) != mp) {
++			continue;
++		}
++#endif
+ 		(*actual)++;
+ 		if (*actual <= count) {
+ 			fsidlst[(*actual) - 1] = mp->mnt_vfsstat.f_fsid;
+@@ -4890,6 +4930,11 @@ again:
+ /*
+  * Do a sysctl by fsid.
+  */
++uint32_t native_union_visflags(mount_t mp);   /* below */
++#if XNU_TARGET_OS_OSX
++mount_t native_union_identity(mount_t mp);
++#endif
++
+ static int
+ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+     struct sysctl_req *req)
+@@ -5039,7 +5084,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			struct user64_statfs *sfs = &sfsbuf->osfs64;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = native_union_visflags(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 			sfs->f_bsize = (user64_long_t)sp->f_bsize;
+ 			sfs->f_iosize = (user64_long_t)sp->f_iosize;
+@@ -5060,7 +5105,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			long temp;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = native_union_visflags(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 
+ 			/*
+@@ -13504,3 +13549,43 @@ vnode_isappendonly(vnode_t vp)
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+ }
++
++#if XNU_TARGET_OS_OSX
++/*
++ * The volume macOS sees at "/". The owner chain union-mounts the SystemOS volume over the root volume's "/", so files
++ * there come from two APFS volumes with two device ids, and getfsstat lists two mounts on "/". macOS CoreServices
++ * (FileIDTree) identifies a volume by its device id and aborts on a second volume with the same one or on a device id
++ * no mount lists. As macOS-DroidVM's virt_union_top does, the root volume under the union is reported as the union:
++ * getfsstat leaves the root volume out and stat, statfs and getattrlist give the SystemOS volume's device id and statfs,
++ * which keeps MNT_UNION, so libc's opendir reads a directory of both layers whole and drops the duplicate names.
++ */
++mount_t
++native_union_identity(mount_t mp)
++{
++	mount_t top = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++	if (mp != NULL && top != NULL && top != mp && (top->mnt_flag & MNT_UNION) && top->mnt_vnodecovered != NULLVP &&
++	    top->mnt_vnodecovered->v_mount == mp && (mp->mnt_flag & MNT_ROOTFS)) {
++		return top;
++	}
++	return mp;
++}
++#endif /* XNU_TARGET_OS_OSX */
++
++/*
++ * The statfs flags of mp. The SystemOS volume union-mounted over the root volume's root stands in for the root volume, so it
++ * reports MNT_ROOTFS too (macOS-DroidVM 0023; its mnt_flag is unchanged): fseventsd makes its global disk logger only on the
++ * volume whose f_flags has it, and without one every FSEvents client (syspolicyd, so authd and loginwindow's first-session
++ * cleanup) waited on it for about 100 s.
++ */
++uint32_t
++native_union_visflags(mount_t mp)
++{
++	uint32_t flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	vnode_t covered = mp->mnt_vnodecovered;
++
++	if ((mp->mnt_flag & MNT_UNION) && covered != NULLVP && (covered->v_flag & VROOT) && covered->v_mount != NULL &&
++	    (covered->v_mount->mnt_flag & MNT_ROOTFS)) {
++		flags |= MNT_ROOTFS;
++	}
++	return flags;
++}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 942dc249f5249585514875d21aa2fa045c5d2961..e78320d145dc9cd27d9920cd558d1107f7acab79 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -2712,6 +2712,25 @@ checkdirs_callback(proc_t p, void * arg)
+ 	}
+ 	proc_fdunlock(p);
+ 
++	/*
++	 * STAB (C-S5): UniXNU PR #248 native-union-root-checkdirs (21e8d537 / xnu-12377 form d5eef005, BSD-2-Clause-Patent,
++	 * UniXNU contributors). kernproc's current directory is rootvnode and has no usecount of its own (set_rootvnode, bsd_init.c,
++	 * takes none for it). checkdirs() moves rootvnode with its usecount, so kernproc's directory follows without taking or
++	 * dropping one. Dropping one here released the old root twice for a mount over the root vnode (the owner SystemOS union
++	 * over /, kern_exec.c XNU_OWNER_UNION_SYSTEMOS), and its last release panicked at unmount (vnode_rele_ext: usecount -ve,
++	 * VBAD, VROOT) on a shutdown or restart.
++	 */
++	if (p == kernproc) {
++		proc_dirs_lock_exclusive(p);
++		proc_fdlock(p);
++		if (fdp->fd_cdir == olddp && rootvnode == olddp) {
++			fdp->fd_cdir = newdp;
++		}
++		proc_fdunlock(p);
++		proc_dirs_unlock_exclusive(p);
++		return PROC_RETURNED;
++	}
++
+ 	/*
+ 	 * Ok, we will have to do some work.  Always take two refs
+ 	 * because we might need that many.  We'll dispose of whatever
+@@ -3748,6 +3767,20 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+  *	vfs_update_vfsstat:???
+  *	munge_statfs:EFAULT
+  */
++/*
++ * kit1 (25 Nov): the root union's statfs flags carry MNT_ROOTFS (vfs_subr.c native_union_visflags, 42d78979; defined
++ * there for every target, as UniXNU macos-droidvm-k27-parity.patch declares it here): statfs("/") and the 64/32-bit
++ * statfs copies below reach the union mount, and fseventsd makes its global disk logger only on the volume whose
++ * f_flags has MNT_ROOTFS.
++ */
++extern uint32_t native_union_visflags(mount_t mp);
++#if XNU_TARGET_OS_OSX
++extern mount_t native_union_identity(mount_t mp);
++#define NATIVE_UNION_IDENTITY(mp) native_union_identity(mp)
++#else
++#define NATIVE_UNION_IDENTITY(mp) (mp)
++#endif
++
+ /* ARGSUSED */
+ int
+ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+@@ -3765,7 +3798,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ 		return error;
+ 	}
+ 	vp = nd.ni_vp;
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	nameidone(&nd);
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+@@ -3794,7 +3827,7 @@ fstatfs(proc_t p, struct fstatfs_args *uap, __unused int32_t *retval)
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out_vnode;
+@@ -3830,7 +3863,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_fsid = vsfs->f_fsid;
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+-	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	sfs->f_flags = native_union_visflags(mp);
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -3866,7 +3899,7 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
+ 		goto out;
+ 	}
+ 	vp = ndp->ni_vp;
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	nameidone(ndp);
+ 
+ #if CONFIG_MACF
+@@ -3924,7 +3957,7 @@ fstatfs64(__unused struct proc *p, struct fstatfs64_args *uap, __unused int32_t
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out;
+@@ -3974,6 +4007,10 @@ getfsstat_callback(mount_t mp, void * arg)
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++	/* The root volume under the SystemOS union is the union (native_union_identity). */
++	if (NATIVE_UNION_IDENTITY(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4157,6 +4194,10 @@ getfsstat64_callback(mount_t mp, void * arg)
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++	/* The root volume under the SystemOS union is the union (native_union_identity). */
++	if (NATIVE_UNION_IDENTITY(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+@@ -5363,6 +5404,52 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
+ 	return error;
+ }
+ 
++#if XNU_TARGET_OS_OSX   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
++/*
++ * An authenticated open (openat_authenticated_np, kernelmanagerd realizing a driver extension, among others) asks the file system to
++ * prove the file comes from a sealed volume (FSIOC_AUTH_FS); APFS answers EAUTH for the owner-verified root, which has no Apple seal.
++ * Every block of that read-only volume is checked against the owner-signed manifest before it is used (native_verified_block_root_authorized,
++ * bsd_init), the same guarantee the seal gives. So when the original check refuses, the file is opened again without it and kept only
++ * if the vnode that was opened is on that root mount; anything else is closed and keeps EAUTH. The check is on the opened vnode, so a
++ * path changing between two lookups cannot pass a file from elsewhere.
++ */
++volatile int native_owner_root_authenticated_opens = 0;
++static int
++native_owner_root_authenticated_open(struct openat_dprotected_np_args *uap, int32_t *retval)
++{
++	extern volatile int native_owner_root_accepted;
++	extern volatile dev_t native_owner_root_mount_device;
++	if (!native_owner_root_accepted || native_owner_root_mount_device == NODEV) {
++		return EAUTH;
++	}
++	int fd = -1;
++	int error = openat_dprotected_internal(vfs_context_current(), uap->path, uap->flags, uap->mode,
++	    uap->class, uap->dpflags & ~O_DP_AUTHENTICATE, uap->fd, uap->authfd, UIO_USERSPACE, &fd);
++	if (error) {
++		return EAUTH;
++	}
++	bool owner = false;
++	vnode_t vp = NULLVP;
++	if (file_vnode(fd, &vp) == 0) {
++		mount_t mp = vnode_mount(vp);
++		vnode_t devvp = mp ? vfs_devvp(mp) : NULLVP;
++		owner = devvp && (vfs_flags(mp) & MNT_RDONLY) && vnode_specrdev(devvp) == native_owner_root_mount_device;
++		if (devvp) {
++			vnode_put(devvp);
++		}
++		file_drop(fd);
++	}
++	if (!owner) {
++		proc_t p = current_proc();
++		close_nocancel(p, kauth_cred_get(), fd);
++		return EAUTH;
++	}
++	native_owner_root_authenticated_opens++;
++	*retval = fd;
++	return 0;
++}
++#endif
++
+ int
+ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, int32_t *retval)
+ {
+@@ -5370,8 +5457,14 @@ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, i
+ 		return EINVAL;
+ 	}
+ 
+-	return openat_dprotected_internal(vfs_context_current(), uap->path, uap->flags, uap->mode,
+-	           uap->class, uap->dpflags, uap->fd, uap->authfd, UIO_USERSPACE, retval);
++	int error = openat_dprotected_internal(vfs_context_current(), uap->path, uap->flags, uap->mode,
++	    uap->class, uap->dpflags, uap->fd, uap->authfd, UIO_USERSPACE, retval);
++#if XNU_TARGET_OS_OSX   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
++	if (error == EAUTH && (uap->dpflags & O_DP_AUTHENTICATE)) {
++		error = native_owner_root_authenticated_open(uap, retval);
++	}
++#endif
++	return error;
+ }
+ 
+ int
+@@ -5423,6 +5516,16 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+ 	    segflg, path, ctx);
+ 
+ 	error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, fd, AUTH_OPEN_NOAUTHFD);
++	if (error != 0) {
++#if !defined(XNU_TARGET_OS_OSX)
++		/* iceland: boot-arg icepathlog=NAME (bsd/dev/hakios_iceland_harvest.c; after data-a-live 0285/0323) */
++		extern int hakios_pathlog_want(void);
++		extern void hakios_pathlog_open(user_addr_t path, int kernel_path, int flags, int error);
++		if (hakios_pathlog_want()) {
++			hakios_pathlog_open(path, segflg == UIO_SYSSPACE, flags, error);
++		}
++#endif
++	}
+ 
+ out:
+ 	kfree_type(typeof(*__open_data), __open_data);
+@@ -8007,6 +8110,59 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
+ 	return error;
+ }
+ 
++/*
++ * Change flags of a file given a path name relative to a directory
++ * descriptor; flag takes the AT_* lookup flags of fchmodat(2).
++ */
++/* ARGSUSED */
++int
++fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *retval)
++{
++	vnode_t vp;
++	vfs_context_t ctx = vfs_context_current();
++	int error, follow;
++	struct nameidata nd;
++	uint32_t wantparent = 0;
++
++	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
++		return EINVAL;
++	}
++
++#if CONFIG_FILE_LEASES
++	wantparent = WANTPARENT;
++#endif
++
++	AUDIT_ARG(fd, uap->fd);
++	AUDIT_ARG(fflags, uap->flags);
++	follow = (uap->flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? NOFOLLOW : FOLLOW;
++	NDINIT(&nd, LOOKUP, OP_SETATTR, follow | AUDITVNPATH1 | wantparent,
++	    UIO_USERSPACE, uap->path, ctx);
++	if (uap->flag & AT_SYMLINK_NOFOLLOW_ANY) {
++		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
++	}
++	if (uap->flag & AT_RESOLVE_BENEATH) {
++		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
++	}
++	if (uap->flag & AT_UNIQUE) {
++		nd.ni_flag |= NAMEI_UNIQUE;
++	}
++	error = nameiat(&nd, uap->fd);
++	if (error) {
++		return error;
++	}
++	vp = nd.ni_vp;
++
++#if CONFIG_FILE_LEASES
++	vnode_breakdirlease(nd.ni_dvp, false, O_WRONLY);
++	vnode_put(nd.ni_dvp);
++#endif
++
++	nameidone(&nd);
++
++	/* we don't vnode_put() here because chflags1 does internally */
++	return chflags1(vp, uap->flags, ctx);
++}
++
+ /*
+  * Serialize chmod/chown operations to prevent race conditions.
+  * Returns 0 on success, or error from msleep if interrupted.
+@@ -8837,27 +8993,59 @@ truncate(proc_t p, struct truncate_args *uap, __unused int32_t *retval)
+  * Truncate a file given a file descriptor.
+  */
+ /* ARGSUSED */
++static int ftruncate_internal(proc_t p, int fd, off_t length, guardid_t *puguard,
++    int32_t *retval);
++
+ int
+ ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
++{
++	return ftruncate_internal(p, uap->fd, uap->length, NULL, retval);
++}
++
++/*
++ * guarded_ftruncate_np(int fd, const guardid_t *guard, off_t length):
++ * ftruncate(2) of a guarded descriptor; the guard must match.
++ */
++int
++guarded_ftruncate_np(proc_t p, struct guarded_ftruncate_np_args *uap, int32_t *retval)
++{
++	guardid_t uguard;
++	int error;
++
++	AUDIT_ARG(fd, uap->fd);
++
++	if ((error = copyin(uap->guard, &uguard, sizeof(uguard))) != 0) {
++		return error;
++	}
++	return ftruncate_internal(p, uap->fd, uap->length, &uguard, retval);
++}
++
++static int
++ftruncate_internal(proc_t p, int fd, off_t length, guardid_t *puguard, int32_t *retval)
+ {
+ 	vnode_t vp = NULLVP;
+ 	struct fileproc *fp;
+ 	bool need_vnode_put = false;
+ 	int error;
+ 
+-	AUDIT_ARG(fd, uap->fd);
++	AUDIT_ARG(fd, fd);
+ 
+-	if ((error = truncate_validate_common(p, uap->length))) {
++	if ((error = truncate_validate_common(p, length))) {
+ 		return error;
+ 	}
+ 
+-	if ((error = fp_lookup(p, uap->fd, &fp, 0))) {
++	if (puguard) {
++		error = fp_lookup_guarded(p, fd, *puguard, &fp, 0);
++	} else {
++		error = fp_lookup(p, fd, &fp, 0);
++	}
++	if (error) {
+ 		return error;
+ 	}
+ 
+ 	switch (FILEGLOB_DTYPE(fp->fp_glob)) {
+ 	case DTYPE_PSXSHM:
+-		error = pshm_truncate(p, fp, uap->fd, uap->length, retval);
++		error = pshm_truncate(p, fp, fd, length, retval);
+ 		goto out;
+ 	case DTYPE_VNODE:
+ 		break;
+@@ -8893,7 +9081,7 @@ ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
+ 
+ 	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
+ 
+-	error = truncate_internal(vp, uap->length, fp->fp_glob->fg_cred,
++	error = truncate_internal(vp, length, fp->fp_glob->fg_cred,
+ 	    vfs_context_current(), false);
+ 	if (!error) {
+ 		fp->fp_glob->fg_flag |= FWASWRITTEN;
+@@ -8904,7 +9092,7 @@ out:
+ 		vnode_put(vp);
+ 	}
+ 
+-	file_drop(uap->fd);
++	file_drop(fd);
+ 	return error;
+ }
+ 
+@@ -10026,6 +10214,12 @@ skipped_lookup:
+ 	    tdvp, &tvp, &tond->ni_cnd, tvap,
+ 	    flags, ctx);
+ 
++#if CONFIG_MACF
++	if (ISSET(flags, VFS_RENAME_SWAP)) {
++		mac_vnode_notify_end_rename_swap(ctx, fvp, tvp);
++	}
++#endif
++
+ 	if (locked_vp) {
+ 		vnode_link_unlock(fvp);
+ 		locked_vp = NULLVP;
+@@ -11248,6 +11442,18 @@ umask(proc_t p, struct umask_args *uap, int32_t *retval)
+ 	return umask1(p, uap->newmask, UMASK_NOXSECURITY, retval);
+ }
+ 
++/*
++ * getumask: Return the file mode creation mask without changing it.
++ */
++int
++getumask(proc_t p, __unused struct getumask_args *uap, int32_t *retval)
++{
++	proc_fdlock(p);
++	*retval = p->p_fd.fd_cmask;
++	proc_fdunlock(p);
++	return 0;
++}
++
+ #define REVOKE_MOUNTED_DEVICE_ENTITLEMENT                               \
+ 	"com.apple.private.vfs.revoke-mounted-device"
+ 
+@@ -13696,9 +13902,28 @@ outdrop:
+ 	return error;
+ }
+ 
++static int fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
++    user_addr_t data, u_int options);
++
+ /* ARGSUSED */
+ int
+ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
++{
++	return fsctlat_internal(p, AT_FDCWD, uap->path, uap->cmd,
++	           (user_addr_t)uap->data, uap->options);
++}
++
++/* ARGSUSED */
++int
++fsctlat(proc_t p, struct fsctlat_args *uap, __unused int32_t *retval)
++{
++	return fsctlat_internal(p, uap->fd, uap->path, uap->cmd,
++	           (user_addr_t)uap->data, uap->options);
++}
++
++static int
++fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
++    user_addr_t data, u_int options)
+ {
+ 	int error;
+ 	struct nameidata nd;
+@@ -13706,8 +13931,8 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+ 	vnode_t vp = NULL;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
+-	AUDIT_ARG(cmd, (int)uap->cmd);
+-	AUDIT_ARG(value32, uap->options);
++	AUDIT_ARG(cmd, (int)cmd);
++	AUDIT_ARG(value32, options);
+ 	/* Get the vnode for the file we are getting info on:  */
+ 	nameiflags = 0;
+ 	//
+@@ -13716,38 +13941,38 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+ 	// lest the caller mistakenly thinks the only open is their own (but in
+ 	// reality it's someone elses).
+ 	//
+-	if (uap->cmd == FSIOC_FD_ONLY_OPEN_ONCE) {
++	if (cmd == FSIOC_FD_ONLY_OPEN_ONCE) {
+ 		return EINVAL;
+ 	}
+-	if ((uap->options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0) {
++	if ((options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0) {
+ 		nameiflags |= FOLLOW;
+ 	}
+-	if (uap->cmd == FSIOC_FIRMLINK_CTL) {
++	if (cmd == FSIOC_FIRMLINK_CTL) {
+ 		nameiflags |= (CN_FIRMLINK_NOFOLLOW | NOCACHE);
+ 	}
+ 	NDINIT(&nd, LOOKUP, OP_FSCTL, nameiflags | AUDITVNPATH1,
+-	    UIO_USERSPACE, uap->path, ctx);
+-	if (uap->options & FSOPT_NOFOLLOW_ANY) {
++	    UIO_USERSPACE, path, ctx);
++	if (options & FSOPT_NOFOLLOW_ANY) {
+ 		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
+ 	}
+-	if (uap->options & FSOPT_UNIQUE) {
++	if (options & FSOPT_UNIQUE) {
+ 		nd.ni_flag |= NAMEI_UNIQUE;
+ 	}
+ 
+-	if ((error = namei(&nd))) {
++	if ((error = nameiat(&nd, fd))) {
+ 		goto done;
+ 	}
+ 	vp = nd.ni_vp;
+ 	nameidone(&nd);
+ 
+ #if CONFIG_MACF
+-	error = mac_mount_check_fsctl(ctx, vnode_mount(vp), uap->cmd);
++	error = mac_mount_check_fsctl(ctx, vnode_mount(vp), cmd);
+ 	if (error) {
+ 		goto done;
+ 	}
+ #endif
+ 
+-	error = fsctl_internal(p, &vp, uap->cmd, (user_addr_t)uap->data, uap->options, ctx);
++	error = fsctl_internal(p, &vp, cmd, data, options, ctx);
+ 
+ done:
+ 	if (vp) {
+@@ -14493,7 +14718,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		struct user64_statfs sfs;
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = native_union_visflags(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+@@ -14519,7 +14744,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+ 
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = native_union_visflags(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 8ab165e5eaca6abf6abb43d972c3baeea614de1d..00a25672017d8f058ae97b979820a5e7e5ccd7db 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -110,6 +110,9 @@
+ 
+ #include <IOKit/IOBSD.h>
+ #include <libkern/section_keywords.h>
++#if XNU_TARGET_OS_OSX
++extern mount_t native_union_identity(mount_t mp);
++#endif
+ 
+ static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
+ static int vn_ioctl(struct fileproc *fp, u_long com, caddr_t data,
+@@ -1592,6 +1595,17 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
+ 		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
++#if XNU_TARGET_OS_OSX
++	/* A file of the root volume under the union is on the union (native_union_identity). */
++	if (native_union_identity(vp->v_mount) != vp->v_mount) {
++		dev_t root_dev = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		if (isstat64 != 0) {
++			sb64->st_dev = root_dev;
++		} else {
++			sb->st_dev = root_dev;
++		}
++	}
++#endif /* XNU_TARGET_OS_OSX */
+ 	mode = va.va_mode;
+ 	switch (vp->v_type) {
+ 	case VREG:

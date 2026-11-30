@@ -1,0 +1,42 @@
+diff --git a/bsd/dev/redwood_camera.c b/bsd/dev/redwood_camera.c
+index 3bdbf796b4f1a4913401d612cadb67eae07e91f8..8d3f2f8e006cac887e1dbac6236d818c99b1b1ce 100644
+--- a/bsd/dev/redwood_camera.c
++++ b/bsd/dev/redwood_camera.c
+@@ -68,6 +68,11 @@
+  * CSID-lite 0, IFE-lite 0, one match register and context of the SMMU) are written the same way, read back
+  * where they keep what they are given, and taken back in the reverse order.
+  */
++/*
++ * macOS: the kernel is prelinked into Apple's collection, whose __TEXT has no room for this
++ * iPadOS-only driver; gated here so the iOS build is byte-for-byte what it was.
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+@@ -4263,3 +4268,4 @@ redwood_camera_quiesce(void)
+ 	titan_down();
+ 	power_down();
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */
+diff --git a/bsd/dev/redwood_torch.c b/bsd/dev/redwood_torch.c
+index e3ea9585d0cf764ee1149f3b41c2ee077a787b2a..3a9f95fc45774957690233923640815b37144143 100644
+--- a/bsd/dev/redwood_torch.c
++++ b/bsd/dev/redwood_torch.c
+@@ -48,6 +48,11 @@
+  * channel for a peripheral is 0x10000 bytes of "chnls" per channel), Xiaomi's leds-qti-flash.c,
+  * drivers/thermal/qcom/qcom-spmi-temp-alarm.c.
+  */
++/*
++ * macOS: the kernel is prelinked into Apple's collection, whose __TEXT has no room for this
++ * iPadOS-only driver; gated here so the iOS build is byte-for-byte what it was.
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+@@ -761,3 +766,4 @@ redwood_torch_quiesce(void)
+ 	say("torch: at the run's end the module reads: enable %#04x, channels %#04x, target %#04x%s\n", module, channels, target,
+ 	    module == 0 && (channels & 0x01) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */

@@ -1,0 +1,427 @@
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 186c3a980315fdb0f685e3296aea80075d8fcff3..a3c3c4f60a408e636e3b6d90b52581001777d431 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -76,6 +76,15 @@ extern "C" {
+ #include <libkern/OSKextLibPrivate.h>
+ #include <libkern/c++/OSKext.h>
+ #include <libkern/c++/OSLib.h>
++#include <ptrauth.h>
++
++#if CONFIG_MACF
++extern "C" int mac_late;
++#endif
++#if defined(XNU_SOURCE_CORECRYPTO14)
++extern "C" kmod_info_t *source_corecrypto14_original(void);
++extern "C" kern_return_t source_corecrypto14_start_once(kmod_info_t *module, void *data);
++#endif
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOCatalogue.h>
+@@ -4272,6 +4281,35 @@ finish:
+ #endif
+ /*********************************************************************
+ *********************************************************************/
++/*
++ * OSMetaClass::preModLoad and postModLoad register a module's classes with sStalledClassesLock held between them, and
++ * postModLoad looks the module's kext up under sKextLock. A kext load registers its classes the same way while it already
++ * holds sKextLock (OSKext::load, OSRuntimeInitializeCPP), so the lock order there is sKextLock, then sStalledClassesLock.
++ * A caller outside a kext load (classes a driver registers late, at runtime) took them in the opposite order: it held
++ * sStalledClassesLock and waited for sKextLock in postModLoad while a concurrent kext load held sKextLock and waited for
++ * sStalledClassesLock in preModLoad, and from then on every kext load, and so every IOKit match that loads its driver, waited.
++ * preModLoad takes sKextLock first (recursively for a kext load) and postModLoad releases it, one order for every caller.
++ */
++volatile uint32_t native_modload_kext_waits = 0;   /* preModLoad calls that found sKextLock held by another thread */
++extern "C" bool
++OSKextLockForModLoad(void)
++{
++	if (!sKextLock) {
++		return false;   /* the kernel's own classes, before OSKext::initialize */
++	}
++	if (!IORecursiveLockTryLock(sKextLock)) {
++		native_modload_kext_waits = native_modload_kext_waits + 1;
++		IORecursiveLockLock(sKextLock);
++		printf("OSKext: class registration waited for a kext load (%u)\n", native_modload_kext_waits);
++	}
++	return true;
++}
++extern "C" void
++OSKextUnlockForModLoad(void)
++{
++	IORecursiveLockUnlock(sKextLock);
++}
++
+ OSSharedPtr<OSKext>
+ OSKext::lookupKextWithIdentifier(const char * kextIdentifier)
+ {
+@@ -8475,9 +8513,67 @@ OSKext::start(bool startDependenciesFlag)
+ 	OSKextLogKextInfo(this, kmod_info->address, kmod_info->size, firehose_tracepoint_code_load);
+ 	result = OSRuntimeInitializeCPP(this);
+ 	if (result == KERN_SUCCESS) {
++#if defined(XNU_SOURCE_CORECRYPTO14)
++		if (kmod_info == source_corecrypto14_original()) {
++			/* The kernel already started the original corecrypto; share that one result. */
++			result = source_corecrypto14_start_once(kmod_info, kmodStartData);
++		} else
++#endif
+ 		result = startfunc(kmod_info, kmodStartData);
+ 	}
+ 
++	/* A boot collection component whose start leaves its security policy unregistered names its
++	 * own registration routine in _NativePrelinkEarlySecurityInit. It runs here, with dependencies
++	 * and constructors ready and before MAC policy lockdown. Original component code runs; no
++	 * policy result is supplied.
++	 */
++	if (result == KERN_SUCCESS && getPropertyForHostArch("_NativePrelinkEarlySecurityInit") != NULL) {
++#if CONFIG_MACF
++		OSNumber *earlyInit = OSDynamicCast(OSNumber, getPropertyForHostArch("_NativePrelinkEarlySecurityInit"));
++		uintptr_t target = 0;
++		bool executable = false;
++		if (!earlyInit || !isPrelinked() || mac_late ||
++		    getPropertyForHostArch(kAppleSecurityExtensionKey) != kOSBooleanTrue ||
++		    __builtin_add_overflow((uintptr_t)earlyInit->unsigned64BitValue(), vm_kernel_slide, &target) ||
++		    (target & 3)) {
++			panic("NativePrelink: invalid early security initializer or phase for %s", getIdentifierCString());
++		}
++		kernel_mach_header_t *header = (kernel_mach_header_t *)kmod_info->address;
++		for (kernel_segment_command_t *seg = firstsegfromheader(header); seg != NULL;
++		    seg = nextsegfromheader(header, seg)) {
++			if (seg->initprot == (VM_PROT_READ | VM_PROT_EXECUTE) && !(seg->maxprot & VM_PROT_WRITE) &&
++			    seg->vmsize >= 4 && target >= seg->vmaddr && target - seg->vmaddr <= seg->vmsize - 4) {
++				executable = true;
++				break;
++			}
++		}
++		if (!executable) {
++			panic("NativePrelink: early security initializer %p outside %s code", (void *)target,
++			    getIdentifierCString());
++		}
++		/*
++		 * A function pointer cast here is signed with the type discriminator but called with a zero one,
++		 * so the call fails authentication. Branch to the checked address directly; the entry is a
++		 * BTI-c function and the clobbers are the AAPCS64 caller-saved set.
++		 */
++		register uint64_t x0 __asm__("x0");
++		register uint64_t x16 __asm__("x16") = target;
++		__asm__ volatile ("blr x16"
++		    : "=r"(x0), "+r"(x16)
++		    :
++		    : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++		    "x17", "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20",
++		    "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
++		result = (int)x0;
++		if (result != KERN_SUCCESS) {
++			OSKextLog(this, kOSKextLogErrorLevel | kOSKextLogLoadFlag,
++			    "Kext %s early security initializer failed: %d", getIdentifierCString(), result);
++		}
++#else
++		panic("NativePrelink: early security initializer requires the MAC framework");
++#endif
++	}
++
+ 	flags.starting = 0;
+ 
+ 	/* On success overlap the setting of started/starting. On failure just
+@@ -15708,6 +15804,14 @@ OSKext::foreachKextInBacktrace(
+ {
+ 	uint32_t n = 0;
+ 
++	/*
++	 * hakios: no kext collection is loaded on iceland, so the summaries may never be published;
++	 * vm_sanitize telemetry walked a NULL gLoadedKextSummaries here (ipad16e panic).
++	 */
++	if (gLoadedKextSummaries == NULL) {
++		return;
++	}
++
+ 	if (kPrintKextsLock & flags) {
+ 		if (!sKextSummariesLock) {
+ 			return;
+@@ -15771,6 +15875,9 @@ OSKext::summaryForAddress(uintptr_t addr)
+ #if  __has_feature(ptrauth_calls)
+ 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
+ #endif /*  __has_feature(ptrauth_calls) */
++	if (gLoadedKextSummaries == NULL) {     /* hakios: no kext collection on iceland */
++		return NULL;
++	}
+ 	for (unsigned i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary *summary = &gLoadedKextSummaries->summaries[i];
+ 		if (!summary->address) {
+@@ -15902,6 +16009,9 @@ static OSKextLoadedKextSummary *
+ findSummary(uint32_t tagID)
+ {
+ 	OSKextLoadedKextSummary * summary;
++	if (gLoadedKextSummaries == NULL) {     /* hakios: no kext collection on iceland */
++		return NULL;
++	}
+ 	for (size_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		summary = gLoadedKextSummaries->summaries + i;
+ 		if (summary->loadTag == tagID) {
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+index b7ce8ca114423a3b1d4964868a424542e909af25..ff487912a6e56c9d2b54b064c8e56a3fc2721301 100644
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -107,6 +107,10 @@ static struct StalledData {
+ 	OSMetaClass ** classes;
+ } * sStalled;
+ IOLock * sStalledClassesLock = NULL;
++/* Whether the module now in flight holds sKextLock (OSKextLockForModLoad, OSKext.cpp); guarded by sStalledClassesLock. */
++static bool sStalledKextLocked;
++extern "C" bool OSKextLockForModLoad(void);
++extern "C" void OSKextUnlockForModLoad(void);
+ 
+ struct ExpansionData {
+ 	OSOrderedSet    * instances;
+@@ -779,7 +783,9 @@ OSMetaClass::getClassSize() const
+ void *
+ OSMetaClass::preModLoad(const char * kextIdentifier)
+ {
++	const bool kextLocked = OSKextLockForModLoad();
+ 	IOLockLock(sStalledClassesLock);
++	sStalledKextLocked = kextLocked;
+ 
+ 	assert(sStalled == NULL);
+ 	sStalled = kalloc_type(StalledData, Z_WAITOK_ZERO_NOFAIL);
+@@ -788,6 +794,12 @@ OSMetaClass::preModLoad(const char * kextIdentifier)
+ 	    kKModCapacityIncrement, Z_WAITOK_ZERO, VM_KERN_MEMORY_OSKEXT);
+ 	if (!sStalled->classes) {
+ 		kfree_type(StalledData, sStalled);
++		sStalled = NULL;
++		sStalledKextLocked = false;
++		IOLockUnlock(sStalledClassesLock);
++		if (kextLocked) {
++			OSKextUnlockForModLoad();
++		}
+ 		return NULL;
+ 	}
+ 	OSMETA_ACCUMSIZE((kKModCapacityIncrement * sizeof(OSMetaClass *)) +
+@@ -973,7 +985,12 @@ finish:
+ 	        sStalled = NULL;
+ 	}
+ 
++	const bool kextLocked = sStalledKextLocked;
++	sStalledKextLocked = false;
+ 	IOLockUnlock(sStalledClassesLock);
++	if (kextLocked) {
++		OSKextUnlockForModLoad();
++	}
+ 
+ 	return result;
+ }
+diff --git a/libkern/libclosure/runtime.cpp b/libkern/libclosure/runtime.cpp
+index 9fe6e7ef7f3a99cafdd1d4b8ce17f8476a492b78..aef54ddbb4826047e467ff27d0886e016ebf18e0 100644
+--- a/libkern/libclosure/runtime.cpp
++++ b/libkern/libclosure/runtime.cpp
+@@ -315,6 +315,22 @@ _Block_copy(const void *arg)
+ 		result->descriptor =
+ 		    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
+ 		    ptrauth_key_asda, newDesc);
++#elif defined(BLOCK_MIXED_DESCRIPTOR_SIGNING)
++		// iceland (i67hid): a descriptor signed by an Apple kext is bound to
++		// the stack block's address: re-sign it for the copy's address (as
++		// Apple's _Block_copy does). An unsigned one was bit-copied above.
++		if (_Block_descriptor_is_signed((void *)aBlock->descriptor)) {
++			uintptr_t oldDesc =
++			    ptrauth_blend_discriminator(
++				&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++			uintptr_t newDesc =
++			    ptrauth_blend_discriminator(
++				&result->descriptor, _Block_descriptor_ptrauth_discriminator);
++
++			result->descriptor =
++			    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
++			    ptrauth_key_asda, newDesc);
++		}
+ #endif
+ #endif
+ 
+@@ -702,3 +718,52 @@ _Block_object_dispose(const void *object, const int flags)
+ // Workaround for <rdar://26015603> dylib with no __DATA segment fails to rebase
+ __attribute__((used))
+ static int let_there_be_data = 42;
++
++
++#if KERNEL
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++/*
++ * iceland (i67hid): iceblk_test=1 (off by default) runs this kernel's
++ * _Block_copy / invoke / _Block_release once on a block with a plain
++ * descriptor and once on the same kind of block with its descriptor signed
++ * the way Apple clang signs it in the kexts (DA, blend(&descriptor, 0xC0BB)),
++ * then says what it saw. Called from StartIOKitMatching; nothing in __DATA.
++ */
++extern "C" void _Block_iceland_selftest(void);
++void
++_Block_iceland_selftest(void)
++{
++#if defined(BLOCK_MIXED_DESCRIPTOR_SIGNING)
++	int on = 0;
++	if (!PE_parse_boot_argn("iceblk_test", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	for (int pass = 0; pass < 2; pass++) {
++		__block int hits = 0;
++		void (^stk)(void) = ^{ hits++; };
++		struct Block_layout *lit = (struct Block_layout *)(void *)stk;
++		void *plain = (void *)lit->descriptor;
++		if (pass) {
++			lit->descriptor = (struct Block_descriptor_1 *)ptrauth_sign_unauthenticated(plain,
++			    ptrauth_key_asda, ptrauth_blend_discriminator(&lit->descriptor,
++			    _Block_descriptor_ptrauth_discriminator));
++		}
++		int sig = _Block_descriptor_is_signed((void *)lit->descriptor);
++		size_t ssz = Block_size(lit);
++		void (^h)(void) = (void (^)(void))_Block_copy((const void *)stk);
++		struct Block_layout *hl = (struct Block_layout *)(void *)h;
++		int moved = (void *)hl != (void *)lit;
++		int hsig = _Block_descriptor_is_signed((void *)hl->descriptor);
++		int same = _Block_get_descriptor(hl) == plain && Block_size(hl) == ssz;
++		h();
++		h();
++		int n = hits;
++		_Block_release((const void *)h);
++		printf("iceblk: %s descriptor: signed %d/%d, copy %d, same descriptor and size %d, invoked %d of 2, released: %s\n",
++		    pass ? "Apple-signed" : "plain", sig, hsig, moved, same, n,
++		    (sig == pass && hsig == pass && moved && same && n == 2) ? "PASS" : "FAIL");
++	}
++#endif
++}
++#endif
+diff --git a/libkern/libkern/Block_private.h b/libkern/libkern/Block_private.h
+index d1f1a3686b91fdea9b3e0153857428f4a9df940c..9678965b3821b4f0ad7ad7690543cc98af400137 100644
+--- a/libkern/libkern/Block_private.h
++++ b/libkern/libkern/Block_private.h
+@@ -433,6 +433,27 @@ _Block_set_invoke_fn(struct Block_layout *block, void (*fn)(void *, ...))
+ 	_Block_set_function_pointer(block->invoke, fn);
+ }
+ 
++/*
++ * iceland (i67hid): this kernel is built by upstream clang, which does not
++ * sign block descriptors (no ptrauth_signed_block_descriptors), while the
++ * Apple kexts of the boot collection (Apple clang, arm64e) do: DA key,
++ * discriminator blend(&block->descriptor, 0xC0BB), as Apple's own
++ * _Block_copy authenticates it. A stack block made by IOHIDFamily reached
++ * this kernel's _Block_copy through OSAction::SetAbortedHandler and its
++ * signed descriptor was dereferenced as is (l7bt2 data abort). So: a
++ * descriptor that carries PAC bits is authenticated (and a forged one still
++ * faults); an unsigned one, from this kernel's own blocks, is used as is,
++ * as before. _Block_descriptor_is_signed() tells the two apart.
++ */
++#if !__has_feature(ptrauth_signed_block_descriptors) && __has_feature(ptrauth_calls)
++#define BLOCK_MIXED_DESCRIPTOR_SIGNING 1
++static inline int
++_Block_descriptor_is_signed(void *desc)
++{
++	return desc != ptrauth_strip(desc, ptrauth_key_asda);
++}
++#endif
++
+ static inline void *
+ _Block_get_descriptor(struct Block_layout *aBlock)
+ {
+@@ -440,6 +461,14 @@ _Block_get_descriptor(struct Block_layout *aBlock)
+ 	uintptr_t disc = ptrauth_blend_discriminator(
+ 		&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+ 	return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
++#elif defined(BLOCK_MIXED_DESCRIPTOR_SIGNING)
++	void *desc = (void *)aBlock->descriptor;
++	if (_Block_descriptor_is_signed(desc)) {
++		desc = ptrauth_auth_data(desc, ptrauth_key_asda,
++		    ptrauth_blend_discriminator(&aBlock->descriptor,
++		    _Block_descriptor_ptrauth_discriminator));
++	}
++	return desc;
+ #else
+ 	return aBlock->descriptor;
+ #endif
+diff --git a/libkern/os/base.h b/libkern/os/base.h
+index 1d8160988ad284100ed4712ae551ac29ba468633..4ff8e1f1ab8ddbca89df1c350ee7353eed333519 100644
+--- a/libkern/os/base.h
++++ b/libkern/os/base.h
+@@ -353,13 +353,16 @@ typedef void (^os_block_t)(void);
+ 
+ /*
+  * Signed data pointers (the __ptrauth qualifier on a field) have to be signed when the image is
+- * loaded: the linker writes them as chained "auth" fixups, which only dyld or Apple's kernelcache
+- * generator can apply, because applying them needs the keys.  This project loads the kernel as a
+- * plain Mach-O with its own loader, which has no keys yet, so on an arm64e build of this tree those
+- * qualifiers are left out and such fields hold plain pointers.  What still is authenticated: return
++ * loaded: the linker writes them as chained "auth" fixups, which only dyld or the kernel that maps
++ * the image can apply, because applying them needs the keys.  A build that defines
++ * XNU_PTRAUTH_SIGNED_DATA_PTRS (the macOS target, base/xnu-build.sh of the fork) keeps those
++ * qualifiers, and such fields are signed and authenticated as on Apple builds: this project's
++ * loader makes five keys per boot, and the kernel signs its own MH_FILESET collection in
++ * kernel_collection_slide().  A build that does not define it (the iOS target) leaves the
++ * qualifiers out and such fields hold plain pointers.  What is authenticated either way: return
+  * addresses, indirect calls, function pointers in this file, the pacga thread-state hash, and the
+  * per-process keys the kernel switches to on the way back to EL0 (the EL0/EL1 key switch that
+- * docs/ARM64E.md is about).  A build for Apple silicon would define XNU_PTRAUTH_SIGNED_DATA_PTRS.
++ * docs/ARM64E.md is about).
+  */
+ #if defined(__arm64e__) && !defined(XNU_PTRAUTH_SIGNED_DATA_PTRS)
+ #define XNU_PTRAUTH_DATA_PTRS_PLAIN 1
+@@ -369,7 +372,23 @@ typedef void (^os_block_t)(void);
+ #if __has_feature(ptrauth_calls) && !XNU_PTRAUTH_DATA_PTRS_PLAIN
+ #include <ptrauth.h>
+ #define OS_PTRAUTH_SIGNED_PTR(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type))
++/*
++ * Apple's clang takes a fourth clause, "authenticates-null-values": a null value is signed and
++ * authenticated like any other, so a bare zero in the field does not read as null.  Upstream clang
++ * takes at most three operands (clang/lib/Parse/ParseDecl.cpp, ParsePtrauthQualifier), and this
++ * project's macOS target is built with upstream clang, so there the documented three-operand form
++ * is used: it stores null as a zero and returns null for a zero field without authenticating it.
++ * Every field that uses this qualifier is kernel-private - ucred.cr_label, task.twe_pdrequest,
++ * ipc_port.ip_destination, ipc_port.ip_twe, ipc_port.ip_pdrequest,
++ * ipc_service_port_label.ispl_sblabel - and all of their readers and writers are in this kernel
++ * (mac_cred_label(), for one, is a function and not a field access), so the kexts in the collection
++ * never apply Apple's convention to a field this kernel filled in.
++ */
++#if defined(__apple_build_version__)
+ #define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type), "authenticates-null-values")
++#else
++#define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type))
++#endif
+ #define OS_PTRAUTH_DISCRIMINATOR(str) ptrauth_string_discriminator(str)
+ #define __ptrauth_only
+ #else //  __has_feature(ptrauth_calls) && !XNU_PTRAUTH_DATA_PTRS_PLAIN
+diff --git a/libkern/os/log.c b/libkern/os/log.c
+index 419f656575e505a123ad195612202978021c6e07..2331b31dea3201d001fe97c8c91a08978fefe16b 100644
+--- a/libkern/os/log.c
++++ b/libkern/os/log.c
+@@ -932,6 +932,35 @@ os_log_coprocessor(void *buff, uint64_t buff_len, os_log_type_t type,
+ 	return true;
+ }
+ 
++/*
++ * macOS 27: a coprocessor message through the handle its registration returned
++ * (the first 16 bits are the coprocessor's id). This kernel keeps one
++ * coprocessor message path, so the message goes the way os_log_coprocessor
++ * sends it, without the per-coprocessor id.
++ */
++bool os_log_coprocessor_with_handle(const uint16_t *handle, void *buff, uint64_t buff_len, os_log_type_t type,
++    const char *uuid, uint64_t timestamp, uint32_t offset, bool stream_log);
++bool
++os_log_coprocessor_with_handle(__unused const uint16_t *handle, void *buff, uint64_t buff_len, os_log_type_t type,
++    const char *uuid, uint64_t timestamp, uint32_t offset, bool stream_log)
++{
++	return os_log_coprocessor(buff, buff_len, type, uuid, timestamp, offset, stream_log);
++}
++
++/*
++ * macOS 27: a coprocessor metric record for the Darwin 26 metrics stream,
++ * which this kernel does not have. The record is not logged; the call returns
++ * false, as os_log_coprocessor does for a message it does not log.
++ */
++bool os_metric_coprocessor(const void *handle, const void *metric, const void *values, uint64_t a, uint64_t b,
++    uint64_t c, uint64_t d, uint64_t e);
++bool
++os_metric_coprocessor(__unused const void *handle, __unused const void *metric, __unused const void *values,
++    __unused uint64_t a, __unused uint64_t b, __unused uint64_t c, __unused uint64_t d, __unused uint64_t e)
++{
++	return false;
++}
++
+ static inline firehose_tracepoint_t
+ firehose_trace_start(const log_payload_s *lp, uint8_t **ft_priv_data)
+ {

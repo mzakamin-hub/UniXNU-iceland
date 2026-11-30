@@ -1,0 +1,228 @@
+diff --git a/bsd/dev/hakios_dada_touch.c b/bsd/dev/hakios_dada_touch.c
+index 8fa4bdd777e2afecaf48539561671a1ae4c1c3b8..482f83aeae50e9cde5b3fca7d9ce62de38d18ec3 100644
+--- a/bsd/dev/hakios_dada_touch.c
++++ b/bsd/dev/hakios_dada_touch.c
+@@ -586,7 +586,14 @@ static uint32_t bitbang_half_ns = 150;
+ static inline void
+ bitbang_wait(void)
+ {
+-	uint64_t until = mach_absolute_time() + bitbang_half_ns / 52;        /* 19.2 MHz ticks, about 52 ns each */
++	static uint64_t half;           /* the half period in timebase ticks (19.2 MHz: 52 ns each; icetb24: 41.7 ns) */
++	uint64_t until;
++
++	if (half == 0) {
++		nanoseconds_to_absolutetime(bitbang_half_ns, &half);
++		half = half ? half : 1;
++	}
++	until = mach_absolute_time() + half;
+ 
+ 	while (mach_absolute_time() < until) {
+ 	}
+diff --git a/bsd/dev/redwood_goodix.c b/bsd/dev/redwood_goodix.c
+index f969cbd8bfdff25b57c9cbb349d863eb0424e3c5..f06d7ef03178c2e428ca31268b634d1b706cd45b 100644
+--- a/bsd/dev/redwood_goodix.c
++++ b/bsd/dev/redwood_goodix.c
+@@ -28,6 +28,11 @@
+  * drivers/input/touchscreen/{goodix_berlin_*,focaltech_touch/focaltech_core}.c, and the phone's
+  * own device tree.
+  */
++/*
++ * macOS: the kernel is prelinked into Apple's collection, whose __TEXT has no room for this
++ * iPadOS-only driver; gated here so the iOS build is byte-for-byte what it was.
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+@@ -1513,3 +1518,4 @@ redwood_goodix_init(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */
+diff --git a/bsd/dev/redwood_input.c b/bsd/dev/redwood_input.c
+index b3868e56a14daac91d14f2062bc70cf9c6340bde..7ef77ce447fe989b43ffb67e4e07a38878a05c90 100644
+--- a/bsd/dev/redwood_input.c
++++ b/bsd/dev/redwood_input.c
+@@ -203,6 +203,56 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	return error;
+ }
+ 
++/*
++ * iceland, boot-arg touch_swipe=S (and touch_swipe_again=R, 0: once; touch_swipe_n=N at most, default 3): S seconds after
++ * this start, a swipe up from the bottom edge's middle (display 0..65535: x 32768, y 64900 -> 22000 in 36 steps of 10 ms),
++ * finger 9, posted as a program's samples (not a driver's: the five-finger exit does not count it), so that a run with
++ * nobody at the tablet goes from the lock screen to the home screen (ipad14s: the lock screen under Metal, black but for
++ * its clock; the software-composited runs reached the home screen only after the owner's swipe). Lines "iceswipe: ".
++ */
++static thread_call_t swipe_call;
++static uint32_t swipe_again_s, swipe_left = 3, swipe_done;
++
++static void
++swipe_now(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	const uint32_t steps = 36, x = 32768, y0 = 64900, y1 = 22000;   /* (y0: inside inject_input.c's bottom edge band) */
++	uint64_t deadline;
++
++	printf("iceswipe: swipe %u up from the bottom edge (x %u, y %u -> %u)\n", ++swipe_done, x, y0, y1);
++	touch_post(REDWOOD_TOUCH_DOWN, 9, x, y0, false);
++	for (uint32_t i = 1; i <= steps; i++) {
++		delay(10 * 1000);
++		touch_post(REDWOOD_TOUCH_MOVE, 9, x, y0 - (y0 - y1) * i / steps, false);
++	}
++	delay(10 * 1000);
++	touch_post(REDWOOD_TOUCH_UP, 9, x, y1, false);
++	if (--swipe_left > 0 && swipe_again_s != 0) {
++		clock_interval_to_deadline(swipe_again_s, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(swipe_call, deadline);
++	}
++}
++
++static void
++swipe_arm(void)
++{
++	uint32_t at = 0;
++	uint64_t deadline;
++
++	if (!PE_parse_boot_argn("touch_swipe", &at, sizeof(at)) || at == 0) {
++		return;
++	}
++	PE_parse_boot_argn("touch_swipe_again", &swipe_again_s, sizeof(swipe_again_s));
++	PE_parse_boot_argn("touch_swipe_n", &swipe_left, sizeof(swipe_left));
++	swipe_call = thread_call_allocate(swipe_now, NULL);
++	if (swipe_call == NULL || swipe_left == 0) {
++		return;
++	}
++	clock_interval_to_deadline(at, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(swipe_call, deadline);
++	printf("iceswipe: armed: first swipe in %u s, again every %u s, %u at most\n", at, swipe_again_s, swipe_left);
++}
++
+ static const struct cdevsw touch_cdevsw = {
+ 	.d_open = touch_open, .d_close = touch_close, .d_read = touch_read, .d_write = touch_write,
+ 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+@@ -218,9 +268,28 @@ redwood_input_init(void)
+ 		printf("redwood-touch: cannot create the device\n");
+ 	}
+ 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+-	redwood_cpufreq_init();
++	swipe_arm();
++	{
++		/*
++		 * 36dp1: the boot-args line as the kernel got it. The loader puts ~50 bytes ("debug=0x8 lowdma=... rd=md0 ") before
++		 * the kit's args and the line holds BOOT_LINE_LENGTH (1024) - 1 bytes: a line that long has lost its tail (33an8,
++		 * 31hk3, 30sa3/5/5m, 32vm1/3/4a/5, 34ux7, 20aa2 lost their last args, and kern.bootargs no longer fitted the 1 KB
++		 * buffers of libhakios.input.dylib, so iceorient never started). Line "iceargs:".
++		 */
++		const char *line = PE_boot_args(), *last;
++		size_t n = line != NULL ? strlen(line) : 0;
++
++		last = n != 0 ? line + n : "";
++		while (last > line && last[-1] != ' ') {
++			last--;
++		}
++		printf("iceargs: boot-args %lu bytes (limit 1023), last word [%.48s]%s\n", (unsigned long)n, last,
++		    n >= 1023 ? ": CUT, the args after it are lost" : "");
++	}	redwood_cpufreq_init();
++#if !defined(XNU_TARGET_OS_OSX)
+ 	redwood_virtio_input_init();
+ 	redwood_goodix_init();
++#endif
+ 	hakios_dada_touch_init();
+ 	{
+ 		extern void hakios_dada_gauge_init(void);
+@@ -245,9 +314,74 @@ redwood_input_init(void)
+ 		extern void hakios_dada_cpu_init(void);
+ 
+ 		hakios_dada_cpu_init();        /* boot-arg dadacpu=N: the CPU clocks through SCMI (hakios_dada_cpu.c) */
++		extern void hakios_iceland_cpu_init(void);
++
++		hakios_iceland_cpu_init();     /* boot-arg icecpu=N: the Pad 4's CPU clocks over SCMI (hakios_iceland_cpu.c) */
++		extern void hakios_iceland_touch_init(void);
++
++		hakios_iceland_touch_init();   /* boot-arg icetouch=N: the Pad 4's NT36536 touch screen (hakios_iceland_touch.c) */
++		extern void hakios_iceland_buttons_init(void);
++
++		hakios_iceland_buttons_init(); /* boot-arg icebuttons=N: the Pad 4's power / volume keys (hakios_iceland_buttons.c) */
++		extern void hakios_iceland_backlight_init(void);
++
++		hakios_iceland_backlight_init(); /* boot-arg icebl=N: the Pad 4's backlight level (hakios_iceland_backlight.c) */
++		extern void hakios_iceland_camera_init(void);
++
++		hakios_iceland_camera_init(); /* boot-arg icecam=N: the Pad 4's camera sensors, found or not (hakios_iceland_camera.c) */
++		extern void hakios_iceland_video_init(void);
++
++		hakios_iceland_video_init(); /* boot-arg icevideo=N: the VPU decoder + VideoToolbox's paravirtualized host (hakios_iceland_video.c) */
++		extern void hakios_memtel_init(void);
++
++		hakios_memtel_init();          /* boot-arg icemem=<s>: the memory telemetry every s seconds (osfmk/arm64/hakios_memtel.c; gains1) */
++		extern void hakios_iceland_battery_init(void);
++
++		hakios_iceland_battery_init(); /* boot-arg icebatt=N: the Pad 4's battery over the SoCCP (hakios_iceland_battery.c) */
++		extern void hakios_iceland_adsp_init(void);
++
++		hakios_iceland_adsp_init();    /* boot-arg icedsp=N: the Pad 4's audio DSP started and stopped (hakios_iceland_adsp.c) */
++		extern void hakios_iceland_sensors_init(void);
++
++		hakios_iceland_sensors_init(); /* boot-arg icesns=N: the Pad 4's sensors over the ADSP service (hakios_iceland_sensors.c) */
++		extern void hakios_iceland_ufs_init(void);
++
++		hakios_iceland_ufs_init();     /* boot-arg iceufs=N: the Pad 4's UFS, read only, through U-Boot's slot (hakios_iceland_ufs.c) */
++		extern void hakios_iceland_gpu_init(void);
++
++		hakios_iceland_gpu_init();     /* boot-arg icegpu=N: the Pad 4's Adreno 840 survey / GMU up / chip id (hakios_iceland_gpu.c) */
++#if defined(XNU_TARGET_OS_OSX)
++		extern void agx_accelerator_boot(void);
++
++		agx_accelerator_boot();        /* boot-arg iceagx=1: AGXAccelerator(IOAccelerator) published with no GPU (AGXAccelerator.cpp, S11 g6a) */
++#endif
++#if !defined(XNU_TARGET_OS_OSX)
++		extern void hakios_iceland_harvest_init(void);
++
++		hakios_iceland_harvest_init(); /* boot-args icepathlog= icedpu= iceidle=: harvest kits 18/19 (hakios_iceland_harvest.c) */
++#else
++		extern void hakios_iceland_idle_init(void);
++
++		hakios_iceland_idle_init();    /* boot-arg iceidle=N on macOS: PSCI core retention (osfmk/arm64/hakios_cpu_idle.c, hw1) */
++#endif
++		extern void hakios_iceland_ath12k_init(void);
++
++		hakios_iceland_ath12k_init();  /* boot-arg icepcie_lx=1: the Linux ath12k driver on the WCN7860 (hakios_iceland_ath12k.c) */
++#if defined(XNU_TARGET_OS_OSX)
++		extern void hakios_iceland_bt_init(void);
++
++		hakios_iceland_bt_init();      /* boot-arg icebt=N: the WCN7860's Bluetooth half over uart18 (hakios_iceland_bt.c) */
++#endif
++#if !defined(XNU_TARGET_OS_OSX)
++		extern void hakios_iceland_dsi_init(void);
++
++		hakios_iceland_dsi_init();     /* boot-arg icedcs=N: the panel's DSI command path, kit 25d1 (hakios_iceland_dsi.c) */
++#endif
++#if !defined(XNU_TARGET_OS_OSX)
+ 		extern void hakios_prof_start(void);
+ 
+ 		hakios_prof_start();           /* boot-arg dadaprof=NAME: a sampling profiler (osfmk/arm64/hakios_prof.c) */
++#endif
+ 	}
+ 	hakios_dada_gpu_init();
+ 	redwood_buttons_init();
+diff --git a/bsd/dev/redwood_virtio_input.c b/bsd/dev/redwood_virtio_input.c
+index ebe20d4578fc168759a47e282668dd1a9331aa66..0e29bdbe78d1383c258738407f66ec2eb9895b17 100644
+--- a/bsd/dev/redwood_virtio_input.c
++++ b/bsd/dev/redwood_virtio_input.c
+@@ -14,6 +14,11 @@
+  * host side is "qemu/touch.py stacks NAME"). F11 is five fingers on the screen for as long as it
+  * is held, which is how the way out in redwood_input.c is tried ("qemu/touch.py key fivefingers 2000").
+  */
++/*
++ * macOS: the kernel is prelinked into Apple's collection, whose __TEXT has no room for this
++ * iPadOS-only driver; gated here so the iOS build is byte-for-byte what it was.
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <kern/clock.h>
+ #include <kern/thread_call.h>
+ #include <libkern/libkern.h>
+@@ -364,3 +369,4 @@ redwood_virtio_input_init(void)
+ 		printf("virtio-input: no input devices\n");
+ 	}
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */

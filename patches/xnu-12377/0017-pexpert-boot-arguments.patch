@@ -1,0 +1,523 @@
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index ce036c5a2c26c0031cb663dd15cbcff2cbf024be..3826bdb0148c8c45b1c7f474c77971b00b6f9186 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -20,22 +20,33 @@ static vm_offset_t gicd_base;
+ static vm_offset_t gicr_base;
+ static vm_offset_t gicr_size;
+ 
++/*
++ * iceland kit1 (25 Nov): one plain ldr/str per GIC register, so a hypervisor that emulates the GIC frames (Gunyah) gets
++ * a valid syndrome; a pre- or post-indexed form has none and Gunyah answers it with an external abort. ArmCpu a2c5dd3
++ * (UniXNU ArmCpu #7, ArmCpu.cpp:166-200), as osfmk/arm64/gic_v3_irq.c.
++ */
+ static uint32_t
+ _gic_read32(vm_offset_t addr)
+ {
+-	return *((volatile uint32_t *) addr);
++	uint32_t value;
++
++	__asm__ volatile ("ldr %w0, [%1]" : "=r" (value) : "r" (addr) : "memory");
++	return value;
+ }
+ 
+ static uint64_t
+ _gic_read64(vm_offset_t addr)
+ {
+-	return *((volatile uint64_t *) addr);
++	uint64_t value;
++
++	__asm__ volatile ("ldr %0, [%1]" : "=r" (value) : "r" (addr) : "memory");
++	return value;
+ }
+ 
+ static void
+ _gic_write32(vm_offset_t addr, uint32_t value)
+ {
+-	*((volatile uint32_t *) addr) = value;
++	__asm__ volatile ("str %w0, [%1]" : : "r" (value), "r" (addr) : "memory");
+ }
+ 
+ #define gicd_read32(offset) (_gic_read32(gicd_base + (offset)))
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 937ce42df60f44eccb8885281d8e8ee621b2910f..bd55aa1986efaa19f97fbbd8724745a7f12114e9 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -26,6 +26,43 @@ static vm_offset_t gPESoCBasePhys;
+ static uint32_t pe_arm_init_timer(void *args);
+ 
+ 
++/*
++ * icetb24 (w4-timebase; osfmk/arm64/machine_routines.c has the story): icetb24=1 makes the timebase 24 MHz, every
++ * Apple arm64 SoC's, over this board's counter (the device tree's timebase-frequency: 19.2 MHz on the tablet, 62.5 MHz
++ * in QEMU). icetb24=<Hz> from 1000000 up asks for another rate (lab). No argument, 0, or a rate the counter already
++ * has: nothing changes. Both terms of the reduced ratio must fit 16 bits.
++ */
++extern void ml_timebase_set_scale(uint32_t num, uint32_t den, uint64_t counter_hz);
++
++static void
++pe_icetb24(void)
++{
++	uint32_t       want = 0;
++	uint64_t       target, a, b;
++	const uint64_t counter = gPEClockFrequencyInfo.timebase_frequency_hz;
++
++	if (!PE_parse_boot_argn("icetb24", &want, sizeof(want)) || want == 0) {
++		return;
++	}
++	target = want == 1 ? 24000000 : want;
++	if (target < 1000000 || counter == 0 || target == counter) {
++		return;
++	}
++	a = target;
++	b = counter;
++	while (b != 0) {
++		const uint64_t r = a % b;
++
++		a = b;
++		b = r;
++	}
++	if (target / a > 0xffff || counter / a > 0xffff) {
++		return;
++	}
++	ml_timebase_set_scale((uint32_t)(target / a), (uint32_t)(counter / a), counter);
++	gPEClockFrequencyInfo.timebase_frequency_hz = target;
++}
++
+ /*
+  * pe_identify_machine:
+  *
+@@ -79,6 +116,7 @@ pe_identify_machine(boot_args * bootArgs)
+ 				gPEClockFrequencyInfo.timebase_frequency_hz = *(uint32_t const *)value;
+ 			}
+ 		}
++		pe_icetb24();
+ 		gPEClockFrequencyInfo.dec_clock_rate_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+ 
+ 		/* Find the bus frequency next. */
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 92a61810bdb2e45718d9b1a3200bfbc094ae34f7..1c867822b56dbb0c2a6a576f84af1fe021bb7c5d 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -243,6 +243,19 @@ PE_initialize_console(PE_Video * info, int op)
+ 	case kPEDisableScreen:
+ 		initialize_screen(info, op);
+ 		last_console = switch_to_serial_console();
++#if defined(XNU_TARGET_OS_OSX)
++		/*
++		 * hakios: gc_pause() has just set disableConsoleOutput, because the console is the video console (there is
++		 * no serial port to switch to). console_write() then drops every line before _cnputc(), which is where the
++		 * loader's return log and its tap (the live USB console) are fed: the live console went silent from the
++		 * compositor's first frame on (runs disp2-3, disp2-4, gpufix-1). The video console draws nothing while it
++		 * is paused (vcputc tests gc_enabled), so the console can stay open for the log.
++		 */
++		{
++			extern int disableConsoleOutput;
++			disableConsoleOutput = 0;
++		}
++#endif
+ 		kprintf("kPEDisableScreen %d\n", last_console);
+ 		break;
+ 
+@@ -362,22 +375,36 @@ PE_init_iokit(void)
+ 			image_size = default_progress.width;
+ 			delta = &default_progress.dx;
+ 		}
+-		assert(*delta >= 0);
+-		while (((unsigned)(*delta + image_size)) >= (display_size / 2)) {
+-			*delta -= 50 * scale;
++		/*
++		 * (P4-1, ours) The loop below can only end with *delta >= 0 when image_size < display_size / 2, and
++		 * with scale 0 its step is nothing at all: a frame with no size - U-Boot's QEMU build has no GOP, so
++		 * PE_state.video is 0x0 - panicked here (pe_init.c:368, "Assertion failed: *delta >= 0",
++		 * runs/p4-prep/qemu-uboot-test-noprogress-prev/serial.log) and that route needed -noprogress. With no
++		 * room for the bar it is simply off: vc_progress_initialized stays FALSE and vc_progress_initialize()
++		 * is not called (the kPEReleaseScreen path above then initializes it at dx = dy = 0 if it ever
++		 * releases a screen). UniXNU and the iPadOS tree have no guard here; on a real frame nothing changes.
++		 */
++		if (display_size == 0 || (unsigned long)image_size >= display_size / 2 || scale == 0) {
++			printf("PE_init: no room for the boot progress (display %lux%lu), progress off\n",
++			    PE_state.video.v_width, PE_state.video.v_height);
++		} else {
+ 			assert(*delta >= 0);
+-		}
+-		*delta *= flip;
++			while (((unsigned)(*delta + image_size)) >= (display_size / 2)) {
++				*delta -= 50 * scale;
++				assert(*delta >= 0);
++			}
++			*delta *= flip;
+ 
+-		/* Check for DT-defined progress y delta */
+-		PE_get_default("progress-dy", &default_progress.dy, sizeof(default_progress.dy));
++			/* Check for DT-defined progress y delta */
++			PE_get_default("progress-dy", &default_progress.dy, sizeof(default_progress.dy));
+ 
+-		vc_progress_initialize(&default_progress,
+-		    default_progress_data1x,
+-		    default_progress_data2x,
+-		    default_progress_data3x,
+-		    (unsigned char *) appleClut8);
+-		vc_progress_initialized = TRUE;
++			vc_progress_initialize(&default_progress,
++			    default_progress_data1x,
++			    default_progress_data2x,
++			    default_progress_data3x,
++			    (unsigned char *) appleClut8);
++			vc_progress_initialized = TRUE;
++		}
+ 	}
+ 
+ 	if (kdebug_enable && kdebug_debugid_enabled(IOKDBG_CODE(DBG_BOOTER, 0))) {
+@@ -567,10 +594,20 @@ PE_create_console(void)
+ 	 */
+ 	check_for_panic_log();
+ 
+-	if (PE_state.video.v_display) {
++	/*
++	 * vc-text=1 draws the kernel console as text on the boot framebuffer and mirrors it with the serial console
++	 * (as on the UniXNU virtual boards). v_display stays set, so a display driver can still take the framebuffer over.
++	 */
++	uint32_t vc_text = 0;
++	PE_parse_boot_argn("vc-text", &vc_text, sizeof(vc_text));
++	if (PE_state.video.v_display && !vc_text) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
++		if (vc_text) {
++			extern bool console_mirror;
++			console_mirror = true;
++		}
+ 	}
+ }
+ 
+@@ -706,7 +743,14 @@ PE_init_panicheader()
+ 		return;
+ 	}
+ 
+-	bzero(panic_info, sizeof(struct embedded_panic_header));
++	/*
++	 * STAB (C-S3): not bzero(), whose DC ZVA faults on this mapping (UniXNU #326's fact: dc zva on Device memory, ESR
++	 * 0x96000061): ml_io_map_wcomb of a PA outside the DRAM window is Device-GRE at stage 1 here (osfmk/arm/pmap/pmap.c
++	 * wimg_to_pte), as check_for_panic_log's clear above already knows. Plain byte stores, at a panic, once.
++	 */
++	for (size_t i = 0; i < sizeof(struct embedded_panic_header); i++) {
++		((volatile uint8_t *)panic_info)[i] = 0;
++	}
+ 
+ 	/*
+ 	 * The panic log begins immediately after the panic header -- debugger synchronization and other functions
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926ebb9ebaf 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ #include <pexpert/pexpert.h>
++#include <pexpert/protos.h>
+ #include <pexpert/device_tree.h>
+ 
+ #if defined(CONFIG_XNUPOST)
+@@ -188,13 +189,87 @@ gotit:
+ 	return arg_found;
+ }
+ 
++/*
++ * UniXNU: boot arguments a board builds into its kernel, the switches it always sets, so the boot
++ * loader's command line (DarwinBoot keeps at most 1023 bytes) carries only what changes between
++ * boots. An argument on the command line wins; one absent from it is looked up here (a switch the
++ * board sets is turned off with name=0 on the command line). A board that defines none gets this
++ * empty one.
++ *
++ * (iceland S7 backlog item 11: this hunk is UniXNU-sheng 1108068
++ * patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch:1921-1955, an OS-neutral pexpert/gen/bootargs.c hunk. Our
++ * board's definition is pexpert/arm/pe_builtin_args.c.)
++ */
++__attribute__((weak)) char PE_builtin_boot_args[] = "";
++
++/*
++ * iceland ALL1 (29 Nov 2026): word sets. iceset=<bits> on the command line adds the board's sets (bit 0 = set 1, bit 1 =
++ * set 2, bit 2 = set 3; pexpert/arm/pe_builtin_args.c) between the line and the built-ins: a word on the line wins, then
++ * set 3, set 2, set 1, then the built-ins. Each set has the words user space reads as well (the GPU add-on's agx- words,
++ * the camera job's icecam_test), which kern.bootargs shows after the line's own (bsd/kern/kern_sysctl.c; never past
++ * BOOT_LINE_LENGTH), and kernel-only words, which only PE_parse_boot_argn() / PE_parse_boot_arg_str() (and so every
++ * TUNABLE) see. Without iceset= on the line nothing here acts. Why: the tablet's line has 970 bytes, and the integration's
++ * words do not fit on it (build/runs/all1/REPORT.md). A board that defines no set gets these empty ones.
++ */
++__attribute__((weak)) char PE_iceset1_user[] = "";
++__attribute__((weak)) char PE_iceset1_kern[] = "";
++__attribute__((weak)) char PE_iceset2_user[] = "";
++__attribute__((weak)) char PE_iceset2_kern[] = "";
++__attribute__((weak)) char PE_iceset3_user[] = "";
++__attribute__((weak)) char PE_iceset3_kern[] = "";
++
++/* the sets' strings in lookup order: set 3's user and kernel words, then set 2's, then set 1's */
++static char *
++PE_iceset_words(unsigned int i)
++{
++	switch (i) {
++	case 0: return PE_iceset3_user;
++	case 1: return PE_iceset3_kern;
++	case 2: return PE_iceset2_user;
++	case 3: return PE_iceset2_kern;
++	case 4: return PE_iceset1_user;
++	default: return PE_iceset1_kern;
++	}
++}
++
++static unsigned int
++PE_iceset_bits(void)
++{
++	unsigned int bits = 0;
++
++	/* the line only: a set never names another set */
++	if (!PE_parse_boot_argn_internal(PE_boot_args(), "iceset", &bits, sizeof(bits), FALSE)) {
++		return 0;
++	}
++	return bits & 7;
++}
++
++static boolean_t
++PE_iceset_parse(const char *arg_string, void *arg_ptr, int max_len, boolean_t force_string)
++{
++	unsigned int bits = PE_iceset_bits();
++
++	if (bits == 0) {
++		return FALSE;
++	}
++	for (unsigned int i = 0; i < 6; i++) {
++		if ((bits & (4u >> (i / 2))) != 0 &&
++		    PE_parse_boot_argn_internal(PE_iceset_words(i), arg_string, arg_ptr, max_len, force_string)) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
++	       PE_iceset_parse(arg_string, arg_ptr, max_len, FALSE) ||
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -214,7 +289,127 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
++	       PE_iceset_parse(arg_string, arg_ptr, strlen, TRUE) ||
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
++}
++
++/*
++ * iceland (S7 backlog item 11): where each argument came from. One line at boot, after the kernel's version line
++ * (osfmk/kern/startup.c), names the built-in arguments and those of them the command line sets as well (there the
++ * line's value is the one in force). kern.bootargs, the panic log's "Boot args:" and launchd's "boot-args =" line
++ * show the command line only, as on sheng's board.
++ */
++static boolean_t
++PE_boot_arg_on_line(const char *line, const char *key, size_t len)
++{
++	while (*line) {
++		const char *t;
++
++		while (*line == ' ' || *line == '\t') {
++			line++;
++		}
++		t = line + (*line == '-');
++		if (strncmp(t, key, len) == 0 && (t[len] == '=' || isargsep(t[len]))) {
++			return TRUE;
++		}
++		while (!isargsep(*line)) {
++			line++;
++		}
++	}
++	return FALSE;
++}
++
++void
++PE_builtin_boot_args_report(void)
++{
++	char also[160];
++	const char *b = PE_builtin_boot_args;
++	size_t at = 0;
++
++	also[0] = '\0';
++	while (*b) {
++		const char *k;
++		size_t n = 0;
++
++		while (*b == ' ' || *b == '\t') {
++			b++;
++		}
++		k = b + (*b == '-');
++		while (k[n] != '=' && !isargsep(k[n])) {
++			n++;
++		}
++		if (n != 0 && PE_boot_arg_on_line(PE_boot_args(), k, n) && at + n + 2 < sizeof(also)) {
++			if (at != 0) {
++				also[at++] = ' ';
++			}
++			memcpy(also + at, k, n);
++			at += n;
++			also[at] = '\0';
++		}
++		while (!isargsep(*b)) {
++			b++;
++		}
++	}
++	printf("boot-args: built in (%lu B, the line wins): %s; also on the line: %s\n",
++	    (unsigned long)strlen(PE_builtin_boot_args), PE_builtin_boot_args, at != 0 ? also : "none");
++	/* ALL1: the sets the line asks for (iceset=), one line each, after the built-ins' */
++	if (PE_iceset_bits() != 0) {
++		for (unsigned int i = 0; i < 6; i += 2) {
++			if ((PE_iceset_bits() & (4u >> (i / 2))) != 0) {
++				printf("boot-args: iceset: set %u (the line wins): user + kernel: %s | %s\n",
++				    3 - i / 2, PE_iceset_words(i), PE_iceset_words(i + 1));
++			}
++		}
++	}
++}
++
++/*
++ * ALL1: kern.bootargs's text (bsd/kern/kern_sysctl.c): after the line, each user-space word of the sets the line asks
++ * for whose name the line does not have, while it fits in size (with its NUL). Returns how many words did not fit.
++ */
++unsigned int
++PE_iceset_bootargs_append(char *buf, unsigned int size)
++{
++	unsigned int bits = PE_iceset_bits(), left = 0;
++	size_t at = strlen(buf);
++
++	for (unsigned int i = 0; i < 6; i += 2) {
++		const char *w = PE_iceset_words(i);
++
++		if ((bits & (4u >> (i / 2))) == 0) {
++			continue;
++		}
++		while (*w) {
++			const char *k, *e;
++			size_t n = 0;
++
++			while (*w == ' ' || *w == '\t') {
++				w++;
++			}
++			if (*w == '\0') {
++				break;
++			}
++			k = w + (*w == '-');
++			while (k[n] != '=' && !isargsep(k[n])) {
++				n++;
++			}
++			for (e = w; !isargsep(*e); e++) {
++			}
++			if (n != 0 && !PE_boot_arg_on_line(PE_boot_args(), k, n)) {
++				if (at + 1 + (size_t)(e - w) < size) {
++					buf[at++] = ' ';
++					memcpy(buf + at, w, (size_t)(e - w));
++					at += (size_t)(e - w);
++					buf[at] = '\0';
++				} else {
++					left++;
++				}
++			}
++			w = e;
++		}
++	}
++	return left;
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
+@@ -504,6 +699,36 @@ PE_imgsrc_mount_supported()
+ 	return TRUE;
+ }
+ 
++/*
++ * iceland (34ux7, 1 Nov 2026): boot-arg def.NAME=N answers PE_get_default("NAME") when the device tree's /defaults has
++ * no NAME. iBoot's tree carries such defaults (UniXNU's sheng ADT: kern.maxvnodes 78848, sleep-disabled 1); our loader's
++ * /defaults has only kern.vm_compressor. Off without a def. boot-arg; a value in the tree always wins.
++ * Line "icedflt: NAME = N from boot-arg def.NAME" (first 16).
++ */
++static boolean_t
++PE_get_default_bootarg(const char *property_name, void *property_ptr, unsigned int max_property)
++{
++	static unsigned said;
++	char name[96];
++	size_t n = strlen(property_name);
++	uint64_t shown = 0;
++
++	if (n + 5 > sizeof(name) || max_property == 0 || max_property > 8) {
++		return FALSE;
++	}
++	memcpy(name, "def.", 4);
++	memcpy(name + 4, property_name, n + 1);
++	if (!PE_parse_boot_argn(name, property_ptr, (int) max_property)) {
++		return FALSE;
++	}
++	memcpy(&shown, property_ptr, max_property);
++	if (said++ < 16) {
++		printf("icedflt: %s = %llu from boot-arg %s (not in the device tree's /defaults)\n", property_name,
++		    (unsigned long long) shown, name);
++	}
++	return TRUE;
++}
++
+ boolean_t
+ PE_get_default(
+ 	const char      *property_name,
+@@ -522,7 +747,7 @@ PE_get_default(
+ 		 * We have a /defaults node, look for the named property.
+ 		 */
+ 		if (kSuccess != SecureDTGetProperty(dte, property_name, &property_data, &property_size)) {
+-			return FALSE;
++			return PE_get_default_bootarg(property_name, property_ptr, max_property);
+ 		}
+ 
+ 		/*
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index 70fd0899da878d0432fabe325c5f53f921f4157d..51d19735a5f553998336d75083f62b2755bf6db0 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -309,7 +309,12 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* QEMU virt / standard ARMv9 bring-up */
+-#define MAX_CPU_CLUSTERS               1
++/*
++ * CHX (P2): room for the Pad's two clusters (cpu0-5, the prime pair cpu6-7) as two perf levels on Clutch (icesched_2pl=1,
++ * osfmk/arm64/machine_routines.c ml_parse_cpu_topology). Without cluster types every CPU is SMP in cluster 0, as before.
++ * No __ARM_AMP__: Edge stays off (P1 is a written plan) and one pset is made (osfmk/arm64/proc_reg.h MAX_PSETS).
++ */
++#define MAX_CPU_CLUSTERS               2
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
+index 7a83427e13ba1d924e942bb889eba46f75d8871f..0aab4c7b0fb4619f2839f8409323911f5317203e 100644
+--- a/pexpert/pexpert/pexpert.h
++++ b/pexpert/pexpert/pexpert.h
+@@ -360,6 +360,15 @@ extern boolean_t PE_parse_boot_arg_str(
+ 	char *      arg_ptr,
+ 	int         size);
+ 
++#if XNU_KERNEL_PRIVATE
++/* The board's built-in boot arguments (pexpert/gen/bootargs.c; iceland: pexpert/arm/pe_builtin_args.c). */
++extern char PE_builtin_boot_args[];
++extern void PE_builtin_boot_args_report(void);
++/* ALL1: the word sets iceset=<bits> asks for (pexpert/gen/bootargs.c; iceland: pexpert/arm/pe_builtin_args.c) */
++extern char PE_iceset1_user[], PE_iceset1_kern[], PE_iceset2_user[], PE_iceset2_kern[], PE_iceset3_user[], PE_iceset3_kern[];
++extern unsigned int PE_iceset_bootargs_append(char *buf, unsigned int size);
++#endif /* XNU_KERNEL_PRIVATE */
++
+ extern boolean_t PE_get_default(
+ 	const char      *property_name,
+ 	void            *property_ptr,

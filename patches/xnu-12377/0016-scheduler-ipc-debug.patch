@@ -1,0 +1,769 @@
+diff --git a/osfmk/ipc/ipc_service_port.c b/osfmk/ipc/ipc_service_port.c
+index 7879d3e599f59bfe14db37a0557be14290cb7f65..e67bebcc13f61f29ede16d0141e3ff1d93e79125 100644
+--- a/osfmk/ipc/ipc_service_port.c
++++ b/osfmk/ipc/ipc_service_port.c
+@@ -251,6 +251,7 @@ ipc_service_port_string_name_is_empty(struct mach_service_port_info *sp_info)
+  *   KERN_INVALID_NAME: service_port_name is mach_port_null or mach_port_dead
+  *   KERN_INVALID_RIGHT: service_port_name is not a send right
+  *   KERN_INVALID_CAPABILITY: service_port_name is not a right to a service port
++ *   KERN_DENIED: a MAC policy denied the derivation (macOS)
+  */
+ kern_return_t
+ ipc_service_port_derive_sblabel(
+@@ -329,8 +330,13 @@ ipc_service_port_derive_sblabel(
+ 		}
+ 
+ #if CONFIG_MACF && XNU_TARGET_OS_OSX
+-		if (!ipc_service_port_string_name_is_empty(&sp_info) && is_forward_connection_channel) {
+-			mac_proc_notify_service_port_derive(&sp_info);
++		if (!ipc_service_port_string_name_is_empty(&sp_info) && is_forward_connection_channel &&
++		    mac_proc_check_service_port_derive(&sp_info) != 0) {
++			if (label->iol_connection) {
++				mach_msg_filter_dealloc_service_port_sblabel_callback(label->iol_connection);
++				label->iol_connection = NULL;
++			}
++			return KERN_DENIED;
+ 		}
+ #endif
+ 	}
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..08ae241a5cb3da6d513c503a963b486be3e90a19 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1273,8 +1273,12 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 		panic_spin_forever();
+ 	}
+ 
+-	/* redwood: capture every panic's reason into the always-available loader log (QEMU bring-up). */
+-	{
++	/*
++	 * redwood: capture every panic's reason into the always-available loader log (QEMU bring-up). PUD-S4 (pudding
++	 * 5aa0a237): only the first entry's -- a panic whose own arguments fault would fault here again, and be told as that
++	 * fault instead of what it was.
++	 */
++	if (CPUDEBUGGERCOUNT == 0) {
+ 		extern void loader_log_line(const char *);
+ 		char rbuf[256];
+ 		va_list ap;
+@@ -1387,6 +1391,7 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ }
+ 
+ extern void loader_return(void);
++extern void psci_panic_reset_wait(void);        /* osfmk/arm64/psci_halt.c (K2): psci-panic-reset=<s>, else nothing */
+ 
+ /* We rely on this symbol being visible in the debugger for triage automation */
+ void __attribute__((noinline, optnone))
+@@ -1405,6 +1410,17 @@ panic_spin_forever(void)
+ 			loader_log_putc('\n');
+ 		}
+ 	}
++#if defined(__arm64__)
++	/*
++	 * K2: the end of the panic for the processor that panicked (an early panic, panicDebugging, a nested panic's
++	 * bailout), not for one that lost the race to panic: that one counted itself in panic_stop_count before it came
++	 * here, and the winner holds debugger_cpu or is about to.
++	 */
++	if (atomic_load(&debugger_cpu) == cpu_number() ||
++	    (atomic_load(&debugger_cpu) == DEBUGGER_NO_CPU && os_atomic_load(&panic_stop_count, relaxed) == 0)) {
++		psci_panic_reset_wait();
++	}
++#endif /* __arm64__ */
+ 	loader_return();
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+@@ -1426,6 +1442,10 @@ panic_stackshot_release_lock(void)
+ static void
+ kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
+ {
++	/* K2: with psci-panic-reset=<s>, a panic ends here in a PSCI reset after <s>, not in the loader */
++	if (panic_active()) {
++		psci_panic_reset_wait();
++	}
+ 	loader_return();
+ 	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
+ 		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 255655c283e417d2535365564d89d96209ca412a..181e14b5622710ce2e7b5b8a8353404850c10c7c 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -758,7 +758,7 @@ exception_triage_thread(
+ 	struct exception_action *actions;
+ 	kern_return_t   kr = KERN_FAILURE;
+ 
+-#if defined(__arm64__)
++#if defined(__arm64__) && !defined(XNU_TARGET_OS_OSX)
+ 	/* bring-up aid, see osfmk/arm64/user_exception_trace.c */
+ 	user_exception_trace(exception, code, codeCnt, thread);
+ #endif
+diff --git a/osfmk/kern/ext_paniclog.c b/osfmk/kern/ext_paniclog.c
+index d641a706711db11a731a30403ba21103c62d7290..e59f5490a4d01c778942ff411daa28828fd8004f 100644
+--- a/osfmk/kern/ext_paniclog.c
++++ b/osfmk/kern/ext_paniclog.c
+@@ -318,6 +318,10 @@ ext_paniclog_get_size_required(void)
+ bool
+ is_debug_ptr_in_ext_paniclog(void)
+ {
++	/* No panic region on this board (gPanicBase 0): no header to read, and nothing of the log is in it. */
++	if (panic_info == NULL) {
++		return false;
++	}
+ 	bool ext_paniclog_exceeds = ((panic_info->eph_ext_paniclog_offset != 0) ?
+ 	    ((uint32_t)(debug_buf_ptr - gPanicBase) >= panic_info->eph_ext_paniclog_offset) :
+ 	    false);
+diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
+index fc9d9a72b4fa1c046f6fdbda7c7dff1d5bd6753e..3f28786fe3f4beb82e89da7a29e79e5c07dd773a 100644
+--- a/osfmk/kern/mk_timer.c
++++ b/osfmk/kern/mk_timer.c
+@@ -316,15 +316,33 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 	return result;
+ }
+ 
++/*
++ * hakios 36 (kit 20ac6), boot-arg icetmr=NAME (e.g. SpringBoard): osfmk/arm64/hakios_prof.c counts that process's
++ * mk_timer arms / cancels (how often, and how far ahead of now each deadline is) and logs them every 5 s ("icetmr: ").
++ * Off (hakios_tmr_on 0): one load and branch per call.
++ */
++extern volatile uint32_t hakios_tmr_on;
++extern void hakios_tmr_note(unsigned kind, uint64_t expire_time, uint64_t leeway, uint64_t flags);
++
+ kern_return_t
+ mk_timer_arm_trap(struct mk_timer_arm_trap_args *args)
+ {
++#if !defined(XNU_TARGET_OS_OSX)
++	if (__improbable(hakios_tmr_on)) {
++		hakios_tmr_note(0, args->expire_time, 0, MK_TIMER_NORMAL);
++	}
++#endif
+ 	return mk_timer_arm_trap_internal(args->name, args->expire_time, 0, MK_TIMER_NORMAL);
+ }
+ 
+ kern_return_t
+ mk_timer_arm_leeway_trap(struct mk_timer_arm_leeway_trap_args *args)
+ {
++#if !defined(XNU_TARGET_OS_OSX)
++	if (__improbable(hakios_tmr_on)) {
++		hakios_tmr_note(1, args->expire_time, args->mk_leeway, args->mk_timer_flags);
++	}
++#endif
+ 	return mk_timer_arm_trap_internal(args->name, args->expire_time, args->mk_leeway, args->mk_timer_flags);
+ }
+ 
+@@ -354,6 +372,11 @@ mk_timer_cancel_trap(
+ 	kern_return_t           result;
+ 	ipc_object_label_t      label;
+ 
++#if !defined(XNU_TARGET_OS_OSX)
++	if (__improbable(hakios_tmr_on)) {
++		hakios_tmr_note(2, 0, 0, 0);    /* (36: a cancel, counted only) */
++	}
++#endif
+ 	result = ipc_port_translate_receive(myspace, name, &port);
+ 	if (result != KERN_SUCCESS) {
+ 		return result;
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7f27332a3e95e42d13cecdcdd3771ec27c..9c79ec910fc77fb7d0e6935b2fdb6bdcd50e7227 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -3218,7 +3218,14 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.initial_thread_sched_mode                      = sched_clutch_initial_thread_sched_mode,
+ 	.processor_runq_count                           = sched_clutch_runq_count,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+-	.multiple_psets_enabled                         = TRUE,
++	/*
++	 * iceland S7 item 5: UniXNU-sm8750-common patches/xnu/sm8750-smp.patch (37ccfbe, "one SM8750 Clutch pset; enable
++	 * per-cluster scheduling only with Edge support"), the policy UniXNU's 13T record settled on for two clusters
++	 * (oneplus13t.toml:125). This board is not __ARM_AMP__, so its cores already share the boot pset
++	 * (ml_bootstrap_processors) and on xnu-12377 the field is read only by x86's pset_create_smp(): the hunk keeps
++	 * the policy if the board ever gets per-cluster psets.
++	 */
++	.multiple_psets_enabled                         = FALSE,
+ 	.avoid_processor_enabled                        = FALSE,
+ 	.thread_avoid_processor                         = NULL,
+ 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f82a9a944f 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5135,6 +5135,48 @@ choose_processor_smt(
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++/*
++ * iceland render1 (R2, 21 Nov), icesched=3 (osfmk/arm64/hakios_memtel.c; default off): the preferred / avoided idle
++ * cores by the thread's QoS bucket instead of one global pair of masks. Carried in bit 63 of the set's
++ * perfcontrol_cpu_migration_bitmask (no core has that bit, so every other reader of the mask is unaffected; no new
++ * storage): with the bit set, the set's perfcontrol_cpu_preferred_bitmask is the fast cores (cpu6-7) and
++ *   FIXPRI / FG / IN  prefer the fast cores and avoid the rest while a fast core is idle,
++ *   UT / BG           prefer the rest and avoid the fast cores while one of the rest is idle,
++ *   DF                no preference (the stock lowest-idle-core order).
++ * Only which idle core is woken changes; priorities and the shared runqueue stay as they are. Realtime threads keep
++ * rt_choose_processor. Without the bit: the set's masks as they are.
++ */
++static inline void
++iceland_qos_masks(processor_set_t pset, thread_t thread, uint64_t *preferred, uint64_t *avoided)
++{
++	const uint64_t mig = pset->perfcontrol_cpu_migration_bitmask;
++
++	if (!(mig & (1ULL << 63))) {
++		*preferred = pset->perfcontrol_cpu_preferred_bitmask;
++		*avoided = mig;
++		return;
++	}
++	const uint64_t fast = pset->perfcontrol_cpu_preferred_bitmask, rest = pset->cpu_bitmask & ~fast;
++
++	switch (thread->th_sched_bucket) {
++	case TH_BUCKET_FIXPRI:
++	case TH_BUCKET_SHARE_FG:
++	case TH_BUCKET_SHARE_IN:
++		*preferred = fast;
++		*avoided = rest;
++		break;
++	case TH_BUCKET_SHARE_UT:
++	case TH_BUCKET_SHARE_BG:
++		*preferred = rest;
++		*avoided = fast;
++		break;
++	default:
++		*preferred = 0;
++		*avoided = 0;
++		break;
++	}
++}
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5144,8 +5186,10 @@ choose_processor(
+ {
+ 	processor_set_t pset = starting_pset;
+ 	processor_set_t nset;
++	uint64_t ice_preferred, ice_avoided;    /* iceland R2: the masks for this thread (iceland_qos_masks) */
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
++	iceland_qos_masks(pset, thread, &ice_preferred, &ice_avoided);
+ 
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+@@ -5176,12 +5220,13 @@ choose_processor(
+ 				 */
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
+-					uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++					uint64_t non_avoided_idle_map = idle_map & ~ice_avoided;
+ 					/*
+ 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
+ 					 * that needn't be avoided, don't continue running on the same core.
++					 * (iceland R2: the masks of this thread, iceland_qos_masks; the set's own without icesched=3)
+ 					 */
+-					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++					if (!(bit_test(ice_avoided, processor->cpu_id) && non_avoided_idle_map != 0)) {
+ 						return processor;
+ 					}
+ 				}
+@@ -5249,7 +5294,7 @@ choose_processor(
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+ 		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
+-		uint64_t preferred_idle_map = idle_map & pset->perfcontrol_cpu_preferred_bitmask;
++		uint64_t preferred_idle_map = idle_map & ice_preferred;         /* iceland R2 (the set's mask without it) */
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+@@ -5270,8 +5315,8 @@ choose_processor(
+ 		/*
+ 		 * Look at the cores that don't need to be avoided next.
+ 		 */
+-		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+-			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++		if (ice_avoided != 0) {
++			uint64_t non_avoided_idle_map = idle_map & ~ice_avoided;
+ 			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_first(non_avoided_idle_map);
+diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
+index 1111ccf74ca20ac159de1c6958414aa12765892e..069db94afcc4ad5b3a6e9b8629eebbdc91e29f54 100644
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -154,6 +154,13 @@ roundup_pow2(vm_offset_t size)
+ static vm_offset_t stack_alloc_internal(void);
+ static void stack_free_stack(vm_offset_t);
+ 
++/*
++ * log2 of the stack allocation alignment (stack_addr_mask + 1). Original components measure the stack room left as
++ * sp & ((1 << shift) - 1) and read PAGE_SHIFT_CONST for the shift, which is right only where the lower guard pages
++ * keep the stack base aligned (16 KiB pages). XnuPrelink binds those reads here (reviewed sites in its fixtures).
++ */
++__attribute__((used)) SECURITY_READ_ONLY_LATE(uint32_t) unixnu_kernel_stack_shift;
++
+ static void
+ stack_init(void)
+ {
+@@ -173,8 +180,14 @@ stack_init(void)
+ 		    (void *) kernel_stack_size, PAGE_SIZE);
+ 	}
+ 
+-	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++	/*
++	 * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:
++	 * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask
++	 * never comes near zero inside a stack (see unixnu_kernel_stack_shift).
++	 */
++	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
+ 	kernel_stack_mask = ~stack_addr_mask;
++	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);
+ 
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index b31ff706a5f50c207610606ed8bbd68cdd1eb7f9..506d97f9f4d719e02869013eac5733d030e1c1ce 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -528,6 +528,7 @@ kernel_bootstrap(void)
+ 	code_signing_config_t cs_config;
+ 
+ 	printf("%s\n", version); /* log kernel version */
++	PE_builtin_boot_args_report(); /* iceland S7 item 11: the built-in boot args, and those the line sets too */
+ 
+ #if HAS_UPSI_FAILURE_INJECTION
+ 	check_for_failure_injection(XNU_STAGE_BOOTSTRAP_START);
+@@ -835,10 +836,12 @@ kernel_bootstrap_thread(void)
+ 	kernel_bootstrap_log("vnguard_policy_init");
+ 	vnguard_policy_init();
+ #endif
++#if !defined(XNU_TARGET_OS_OSX)
+ 	/* stand-ins for the AMFI and Sandbox policies (bsd/kern/kern_minimac.c) */
+ 	kernel_bootstrap_log("minimac_policy_init");
+ 	minimac_policy_init();
+ #endif
++#endif
+ 
+ #if CONFIG_DTRACE
+ 	kernel_bootstrap_log("dtrace_early_init");
+@@ -865,13 +868,18 @@ kernel_bootstrap_thread(void)
+ 	csm_initialize_provisioning_profiles();
+ #endif
+ 
+-#ifndef BCM2837
++#if !defined(BCM2837) || defined(XNU_TARGET_OS_OSX)
+ 	/*
+ 	 * hakios: the non-Apple bring-up board registers no Image4 (img4if) or AMFI (amfi)
+ 	 * interface -- those come from closed AppleImage4 / AMFI kexts -- so trust_cache_runtime_init()
+ 	 * would panic ("image4 interface not available", kern_trustcache.c), and there is no static
+ 	 * trust cache to load.  Skip the whole trust-cache bring-up for this board, exactly as the
+ 	 * xnu-8796 hakios tree does.  hello is self-signed and code-signing enforcement is off here.
++	 *
++	 * The macOS target is not that board: it takes Apple's own AppleImage4 and AMFI from the
++	 * prelinked collection, and both register their interfaces in early_security_init well before
++	 * this point (run q19: AppleImage4 7.0.0 and AMFI's policies loaded at 8.9 s).  There the
++	 * bring-up runs as it does on an Apple build.
+ 	 */
+ 	kernel_bootstrap_log("trust_cache_init");
+ 
+@@ -880,7 +888,7 @@ kernel_bootstrap_thread(void)
+ 
+ 	/* Load the static and engineering trust caches */
+ 	load_static_trust_cache();
+-#endif /* !BCM2837 */
++#endif /* !defined(BCM2837) || defined(XNU_TARGET_OS_OSX) */
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
+ 
+diff --git a/osfmk/kern/static_if_common.c b/osfmk/kern/static_if_common.c
+index 1e553d6ed3720ba33195dd6a80ec029fa65ee43c..0b378167290eabf5a5e8fcc34818c5b670b38e13 100644
+--- a/osfmk/kern/static_if_common.c
++++ b/osfmk/kern/static_if_common.c
+@@ -177,8 +177,9 @@ get_val(const char *s, uint64_t *val)
+ 	}
+ }
+ 
+-MARK_AS_FIXUP_TEXT uint64_t
+-static_if_boot_arg_uint64(const char *args, const char *key, uint64_t defval)
++__attribute__((always_inline))
++static inline uint64_t
++static_if_boot_arg_lookup(const char *args, const char *key, uint64_t defval)
+ {
+ 	uint64_t ret = defval;
+ 
+@@ -200,6 +201,27 @@ static_if_boot_arg_uint64(const char *args, const char *key, uint64_t defval)
+ 	return ret;
+ }
+ 
++#ifndef STATIC_IF_TEST
++/* The arguments a board builds into its kernel: its own object defines them, a kernel without one gets this empty string. */
++__attribute__((weak)) char PE_builtin_boot_args[] = "";
++#endif /* STATIC_IF_TEST */
++
++/*
++ * The static keys are set from the command line before PE_parse_boot_argn() can be used. The board's built-in
++ * arguments apply here as they do there (pexpert/gen/bootargs.c): an argument on the command line wins, one absent
++ * from it is looked up in the built-in ones.
++ * (iceland S7 backlog item 11: UniXNU dff2765
++ * profiles/os/macos-27.3-26C5035r/patches/xnu-12377/kperf-static-if-builtin-args.patch, as is.)
++ */
++MARK_AS_FIXUP_TEXT uint64_t
++static_if_boot_arg_uint64(const char *args, const char *key, uint64_t defval)
++{
++#ifndef STATIC_IF_TEST
++	defval = static_if_boot_arg_lookup(PE_builtin_boot_args, key, defval);
++#endif /* STATIC_IF_TEST */
++	return static_if_boot_arg_lookup(args, key, defval);
++}
++
+ 
+ #pragma mark patching
+ #ifndef STATIC_IF_TEST
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index bac41b9376b7c1cadac5ed0ca09edd6807d0c458..4754f13329c6d836d3d83c29f5a4aff0f3a14ed4 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -762,6 +762,13 @@ task_get_platform_binary(task_t task)
+ 	return (task_ro_flags_get(task) & TFRO_PLATFORM) != 0;
+ }
+ 
++uint8_t task_get_sanitizer_config(task_t task);
++uint8_t
++task_get_sanitizer_config(__unused task_t task)
++{
++	return 0;
++}
++
+ boolean_t
+ task_is_a_corpse(task_t task)
+ {
+diff --git a/osfmk/kern/thread_act.c b/osfmk/kern/thread_act.c
+index 8e4e7460a1aebbfcc69b9d96776f19445ab0c23b..eea0188eea7f0a15e22bc0e15a37ba2b1152e589 100644
+--- a/osfmk/kern/thread_act.c
++++ b/osfmk/kern/thread_act.c
+@@ -1486,6 +1486,18 @@ thread_debug_return_to_user_ast(
+ #if MACH_ASSERT
+ 	if ((thread->sched_flags & TH_SFLAG_RW_PROMOTED) ||
+ 	    thread->rwlock_count > 0) {
++#if XNU_TARGET_OS_OSX
++		/* Name the held locks and the code that took them (the rw lock debug record), before the panic. */
++		for (unsigned i = 0; i < LCK_RW_EXPECTED_MAX_NUMBER; ++i) {
++			const struct rw_lock_debug_entry *e = &thread->rw_lock_held.rwld_locks[i];
++			if (e->rwlde_lock != NULL) {
++				printf("rw lock held on return to user: lock %p caller %#lx mode %d\n", e->rwlde_lock,
++				    (unsigned long)(vm_kernel_stext + e->rwlde_caller_packed), e->rwlde_mode_count);
++			}
++		}
++		printf("rw lock held on return to user: saved %u overflow %u acquired %u\n", thread->rw_lock_held.rwld_locks_saved,
++		    thread->rw_lock_held.rwld_overflow, thread->rw_lock_held.rwld_locks_acquired);
++#endif /* XNU_TARGET_OS_OSX */
+ 		panic("Returning to userspace with rw lock held, thread %p sched_flag %u rwlock_count %d", thread, thread->sched_flags, thread->rwlock_count);
+ 	}
+ 
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 9edf8c5c0c01702423f99ce25e64de1804079520..fe567602314ebbb96c1a4802c21842ba06f061c5 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,8 +172,14 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY) && XNU_TARGET_OS_OSX
++/* The small address layout also holds the compressor and shared I/O heaps.
++ * Keep their VA available without changing the zone wired-memory limit. */
++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++#else
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+ #endif
++#endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
+ 	ZM_CHUNK_FREE           = 0x0,
+@@ -3228,6 +3234,13 @@ zone_leaks_sample_rate(zone_t z)
+ 	return zlfreq / zone_elem_inner_size(z);
+ }
+ 
++/*
++ * iceland w2-zleak: the leak log's top backtrace of a zone (zlog<n>= or the zone leak detector's), written to the console:
++ * before a "zone map exhausted" panic, whose paniclog (panic_display_zleaks) this port does not print, and with boot-arg
++ * icezl=S every S seconds (ice_zone_leak_tick). Lines "icezl: ", under 190 characters, ";;". Read only.
++ */
++static void ice_zone_leak_say(zone_t z, const char * why, uint64_t secs);
++
+ #if ZALLOC_ENABLE_LOGGING
+ /* Log allocations and frees to help debug a zone element corruption */
+ static TUNABLE(bool, corruption_debug_flag, "-zc", false);
+@@ -4527,6 +4540,10 @@ zone_allocate_va_locked(zone_t z, zalloc_flags_t flags)
+ 	if (kr != KERN_SUCCESS) {
+ 		uint64_t zone_size = 0;
+ 		zone_t zone_largest = zone_find_largest(&zone_size);
++		ice_zone_leak_say(zone_largest, "exhausted", 0);
++		if (z != zone_largest) {
++			ice_zone_leak_say(z, "exhausted (allocating)", 0);
++		}
+ 		panic("zalloc[%d]: zone map exhausted while allocating from zone [%s%s], "
+ 		    "likely due to memory leak in zone [%s%s] "
+ 		    "(%u%c, %d elements allocated)",
+@@ -8749,6 +8766,123 @@ zone_find_largest(uint64_t *zone_size)
+ 	return largest_zone;
+ }
+ 
++/*
++ * iceland 35km1 (boot-arg icekm=S, the thread in RedwoodGPU.cpp): the zones' wired memory and the six biggest, read only.
++ * A line "icekmz: ", under 190 characters, ";;".
++ */
++void ice_zone_census(uint64_t secs);
++
++void
++ice_zone_census(uint64_t secs)
++{
++	zone_t top[6] = { };
++	uint64_t size[6] = { }, all = 0;
++	char line[186];
++	int at;
++
++	zone_index_foreach(zid) {
++		zone_t z = zone_by_id(zid);
++		uint64_t bytes = ptoa_64(zone_scale_for_percpu(z, z->z_wired_cur));
++
++		all += bytes;
++		for (int i = 0; i < 6; i++) {
++			if (bytes > size[i]) {
++				for (int j = 5; j > i; j--) {
++					top[j] = top[j - 1];
++					size[j] = size[j - 1];
++				}
++				top[i] = z;
++				size[i] = bytes;
++				break;
++			}
++		}
++	}
++	at = snprintf(line, sizeof(line), "icekmz: %llu s zones %lluM wired; top:", secs, all >> 20);
++	for (int i = 0; i < 6 && top[i] != NULL && at < 140; i++) {
++		at += snprintf(line + at, sizeof(line) - (size_t)at, " %s%s %lluM", zone_heap_name(top[i]), zone_name(top[i]),
++		    size[i] >> 20);
++	}
++	printf("%s;;\n", line);
++}
++
++static void
++ice_zone_leak_say(zone_t z, const char * why, uint64_t secs)
++{
++#if ZALLOC_ENABLE_LOGGING || CONFIG_ZLEAKS
++	vm_address_t bt[BTLOG_MAX_DEPTH];
++	uint32_t len = 0, count;
++	btlog_t log = z != NULL ? z->z_btlog : NULL;
++	char line[186];
++	int at;
++
++	if (log == NULL || btlog_get_type(log) != BTLOG_HASH) {
++		if (z != NULL && secs == 0) {
++			printf("icezl: %s: zone %s%s has no leak log;;\n", why, zone_heap_name(z), zone_name(z));
++		}
++		return;
++	}
++	count = btlog_guess_top(log, bt, &len);
++	printf("icezl: %llu s %s: zone %s%s, %u allocated, %lluM wired; top backtrace %u outstanding, %u frames;;\n", secs,
++	    why, zone_heap_name(z), zone_name(z), (unsigned)zone_count_allocated(z), ptoa_64(z->z_wired_cur) >> 20, count, len);
++	for (uint32_t i = 0; i < len; i += 6) {
++		at = snprintf(line, sizeof(line), "icezl:   bt %u:", i);
++		for (uint32_t j = i; j < len && j < i + 6 && at < 160; j++) {
++			at += snprintf(line + at, sizeof(line) - (size_t)at, " %lx", (unsigned long)VM_KERNEL_UNSLIDE(bt[j]));
++		}
++		printf("%s;;\n", line);
++	}
++#else
++	(void)z;
++	(void)why;
++	(void)secs;
++#endif
++}
++
++static TUNABLE(uint32_t, ice_zl_seconds, "icezl", 0);
++static thread_call_t ice_zl_call;
++
++static void
++ice_zone_leak_arm(void)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ice_zl_seconds, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(ice_zl_call, deadline);
++}
++
++static void
++ice_zone_leak_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	uint64_t ns, secs;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	secs = ns / NSEC_PER_SEC;
++	ice_zone_census(secs);
++#if ZALLOC_ENABLE_LOGGING || CONFIG_ZLEAKS
++	zone_foreach(z) {
++		if (z->z_btlog != NULL) {
++			ice_zone_leak_say(z, "log", secs);
++		}
++	}
++#endif
++	ice_zone_leak_arm();
++}
++
++__startup_func
++static void
++ice_zone_leak_init(void)
++{
++	if (ice_zl_seconds == 0) {
++		return;
++	}
++	ice_zl_seconds = MIN(ice_zl_seconds, 3600u);
++	ice_zl_call = thread_call_allocate_with_options(ice_zone_leak_tick, NULL, THREAD_CALL_PRIORITY_KERNEL,
++	    THREAD_CALL_OPTIONS_ONCE);
++	printf("icezl: zone census and leak logs every %u s (read only);;\n", ice_zl_seconds);
++	ice_zone_leak_arm();
++}
++STARTUP(THREAD_CALL, STARTUP_RANK_LAST, ice_zone_leak_init);
++
+ void
+ zone_get_stats(
+ 	zone_t                  zone,
+diff --git a/osfmk/minicrypto/mc_provider.c b/osfmk/minicrypto/mc_provider.c
+index 8a272c086471b88b346d0a7cc8284fd143c2f688..abc11d8ff21dc3589453fde4f52048d9c9556f44 100644
+--- a/osfmk/minicrypto/mc_provider.c
++++ b/osfmk/minicrypto/mc_provider.c
+@@ -461,7 +461,13 @@ minicrypto_init(void)
+ 
+ 	mc_funcs.ccsha256_di = ccsha256_di();
+ 	if (register_crypto_functions(&mc_funcs) != 0) {
+-		return; /* a real provider got there first */
++		/*
++		 * a real provider got there first. PUD-S8 check (29 Nov): on macOS that is Apple's corecrypto, a kernel
++		 * component loaded during PE_init_iokit (osfmk/kern/startup.c), before this EARLY_BOOT step; so minicrypto's
++		 * AES / PRNG paths are never reached there and pudding c79f533e's hardening of them is not needed. Said once.
++		 */
++		printf("minicrypto: not registered: another crypto provider (corecrypto) is in already\n");
++		return;
+ 	}
+ 	/* The PRNG context is ours; the kernel only hands the pointer back to us. */
+ 	register_and_init_prng((struct cckprng_ctx *)(void *)&mc_prng, &mc_prng_funcs);
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 504b3fa7c742e2a06ed3b0588fe27db225c10f20..310719ae79daeef56e49aea8a0acd5965b841514 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -502,3 +502,122 @@ random_bool_gen_bits(struct bool_gen * bg, unsigned int * buffer, unsigned int c
+ 	}
+ 	return rbits;
+ }
++
++/* Internal source-provider verification; no replacement callbacks or skipped POST. */
++#if defined(XNU_SOURCE_CORECRYPTO14)
++#include <kern/startup.h>
++#include <mach/kmod.h>
++#include <mach-o/loader.h>
++
++extern struct mach_header_64 _mh_execute_header;
++extern kern_return_t corecrypto_kext_start(kmod_info_t *, void *);
++SECURITY_READ_ONLY_LATE(kern_return_t) source_corecrypto14_status = KERN_FAILURE;
++
++/*
++ * A boot kernel collection that carries the original corecrypto makes it the only provider: it is
++ * started here, before anything needs crypto, and OSKext's later start of the same module returns
++ * this result. Registering two providers would leave the second one's PRNG context uninitialized.
++ */
++static SECURITY_READ_ONLY_LATE(kmod_info_t *) source_corecrypto14_original_kmod;
++static unsigned source_corecrypto14_original_state;
++
++kmod_info_t *source_corecrypto14_original(void);
++kern_return_t source_corecrypto14_start_once(kmod_info_t *module, void *data);
++
++kmod_info_t *
++source_corecrypto14_original(void)
++{
++	static const char identifier[] = "com.apple.kec.corecrypto";
++	static bool searched;
++	struct mach_header_64 *kc = (struct mach_header_64 *)PE_get_kc_header(KCKindPrimary);
++
++	if (searched || kc == NULL || kc->filetype != MH_FILESET) {
++		return source_corecrypto14_original_kmod;
++	}
++	searched = true;
++	struct load_command *lc = (struct load_command *)(kc + 1);
++	for (uint32_t i = 0; i < kc->ncmds; i++, lc = (struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
++		struct fileset_entry_command *entry = (struct fileset_entry_command *)lc;
++		if (lc->cmd != LC_FILESET_ENTRY ||
++		    strcmp((const char *)entry + entry->entry_id.offset, identifier) != 0) {
++			continue;
++		}
++		/* The module has no symbols; its kmod_info is the one data record that names it. */
++		struct mach_header_64 *mh = (struct mach_header_64 *)entry->vmaddr;
++		struct load_command *sc = (struct load_command *)(mh + 1);
++		kmod_info_t *found = NULL;
++		for (uint32_t j = 0; j < mh->ncmds; j++, sc = (struct load_command *)((uintptr_t)sc + sc->cmdsize)) {
++			struct segment_command_64 *seg = (struct segment_command_64 *)sc;
++			if (sc->cmd != LC_SEGMENT_64 || !(seg->initprot & VM_PROT_WRITE) || seg->filesize < sizeof(kmod_info_t)) {
++				continue;
++			}
++			for (uintptr_t at = seg->vmaddr; at + sizeof(kmod_info_t) <= seg->vmaddr + seg->filesize; at += 4) {
++				kmod_info_t *candidate = (kmod_info_t *)at;
++				if (candidate->info_version == KMOD_INFO_VERSION &&
++				    strncmp(candidate->name, identifier, sizeof(candidate->name)) == 0) {
++					if (found != NULL) {
++						panic("original corecrypto: more than one kmod_info");
++					}
++					found = candidate;
++				}
++			}
++		}
++		if (found == NULL || found->start == NULL) {
++			panic("original corecrypto: no kmod_info in its boot collection entry");
++		}
++		source_corecrypto14_original_kmod = found;
++	}
++	return source_corecrypto14_original_kmod;
++}
++
++kern_return_t
++source_corecrypto14_start_once(kmod_info_t *module, void *data)
++{
++	unsigned expected = 0;
++
++	if (module == NULL || module != source_corecrypto14_original()) {
++		panic("original corecrypto: unexpected module %p", module);
++	}
++	if (!__atomic_compare_exchange_n(&source_corecrypto14_original_state, &expected, 1, false,
++	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		if (expected == 1) {
++			panic("original corecrypto: recursive initialization");
++		}
++		return source_corecrypto14_status;
++	}
++	source_corecrypto14_status = module->start(module, data);
++	__atomic_store_n(&source_corecrypto14_original_state, source_corecrypto14_status == KERN_SUCCESS ? 2 : 3,
++	    __ATOMIC_RELEASE);
++	return source_corecrypto14_status;
++}
++
++static void
++source_corecrypto14_bootstrap(void)
++{
++	static kmod_info_t info = {
++		.info_version = KMOD_INFO_VERSION,
++		.name = "source-corecrypto14-evaluation",
++		.version = "14.0",
++	};
++	uint32_t mode = 0;
++
++	if (PE_parse_boot_argn("fips_mode", &mode, sizeof(mode)) && mode != 0) {
++		panic("source corecrypto verification requires complete default POST");
++	}
++	kmod_info_t *original = source_corecrypto14_original();
++	if (original != NULL) {
++		source_corecrypto14_status = source_corecrypto14_start_once(original, NULL);
++		if (source_corecrypto14_status != KERN_SUCCESS) {
++			panic("original corecrypto initialization failed: %d", source_corecrypto14_status);
++		}
++		return;
++	}
++	info.address = (vm_address_t)&_mh_execute_header;
++	source_corecrypto14_status = corecrypto_kext_start(&info, NULL);
++	if (source_corecrypto14_status != KERN_SUCCESS) {
++		panic("source corecrypto initialization failed: %d", source_corecrypto14_status);
++	}
++}
++/* PE_init_iokit hashes the platform UUID through the crypto KPIs before EARLY_BOOT runs. */
++STARTUP(SYSCTL, STARTUP_RANK_LAST, source_corecrypto14_bootstrap);
++#endif

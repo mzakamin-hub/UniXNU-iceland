@@ -1,0 +1,249 @@
+diff --git a/iokit/Kernel/RedwoodBT.cpp b/iokit/Kernel/RedwoodBT.cpp
+index b11ab26e7e4b7c48087bb94db88751a07b856eb9..d033ef797c9bfda4ad603d11a9f77304df51efe3 100644
+--- a/iokit/Kernel/RedwoodBT.cpp
++++ b/iokit/Kernel/RedwoodBT.cpp
+@@ -11,6 +11,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSString.h>
+ #include <libkern/c++/OSNumber.h>
+@@ -106,6 +107,109 @@ RedwoodBTSetAddress(const uint8_t * address)
+ 		return;
+ 	}
+ 	bt_set_address(gRedwoodBT, address);
+-	IOLog("RedwoodBT: local-mac-address %02x:%02x:%02x:%02x:%02x:%02x\n", address[0], address[1], address[2],
+-	    address[3], address[4], address[5]);
++	/* (iceland scan40: the address is unit data - only its last two bytes are ever logged) */
++	IOLog("RedwoodBT: local-mac-address **:**:**:**:%02x:%02x (masked) published on 'bluetooth'\n", address[4],
++	    address[5]);
+ }
++
++#if defined(XNU_TARGET_OS_OSX)
++/*
++ * macOS (icebt=4, bsd/dev/hakios_iceland_bt.c): the controller as macOS's bluetoothd looks for it. The 26C5035r daemon
++ * and BlueTool name "transport-encoding", "transport-speed" and "local-mac-address", and open /dev/cu.BLTH; UniXNU's
++ * porting page (docs/porting/bluetooth.md) gives the node: /arm-io/bluetooth with device_type "bluetooth",
++ * transport-encoding 1 (H4) and transport-speed as four little-endian bytes each, the address in display order, the
++ * same address at /chosen/mac-address-bluetooth0, and a service named "bluetooth". The loader's tree has no such node,
++ * so one entry is made here that is both: in the device tree plane under /arm-io (the tree's root where there is no
++ * /arm-io, as under QEMU) and in the service plane under the platform, as a device tree nub is.
++ *
++ * w6-conn, icebt_tenc=N (default 1: H4, as before): the transport-encoding published. The daemon's FindTransportType
++ * (26C5035r 0x10016e674) stores it, and its transport switch (0x100200218) picks the ops table by it: 1 H4, 2 H4DS,
++ * 3 H4BC, 4 H5. Every halt of the stack calls the transport's pre-stop (0x10016d644), which skips only types 0 and 0xb
++ * and otherwise jumps through ops+0x60; H4's +0x60 is empty, so turning Bluetooth off faulted (w5-bt). H4BC, the
++ * table the daemon itself picks for a Mac's "BLTH" UART, has one (it marks the transport as stopping) and frames
++ * plain H4 over the same node. Only 1..4 are taken: the UART transports.
++ */
++#include <pexpert/pexpert.h>
++extern "C" void RedwoodBTStartMac(const uint8_t * address, uint32_t speed);
++
++static void
++bt_put(OSDictionary * props, const char * key, const void * bytes, unsigned int length)
++{
++	OSData * data = OSData::withBytes(bytes, length);
++
++	if (data != NULL) {
++		props->setObject(key, data);
++		data->release();
++	}
++}
++
++void
++RedwoodBTStartMac(const uint8_t * address, uint32_t speed)
++{
++	IORegistryEntry * parent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
++	IORegistryEntry * was = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
++	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	IOService * platform = IOService::getPlatform();
++	OSDictionary * props = OSDictionary::withCapacity(8);
++	RedwoodBT * bt = OSTypeAlloc(RedwoodBT);
++	const char * where = "/arm-io";
++	uint32_t encoding = 1, tenc = 0;
++
++	if (PE_parse_boot_argn("icebt_tenc", &tenc, sizeof(tenc)) && tenc >= 1 && tenc <= 4) {
++		encoding = tenc;
++	}
++	if (parent == NULL) {
++		parent = IORegistryEntry::fromPath("/", gIODTPlane);
++		where = "the tree's root";
++	}
++	if (gRedwoodBT != NULL || platform == NULL || props == NULL || bt == NULL || address == NULL) {
++		IOLog("RedwoodBT: macOS: cannot make the service\n");
++		goto out;
++	}
++	bt_put(props, "name", "bluetooth", sizeof("bluetooth"));
++	bt_put(props, "device_type", "bluetooth", sizeof("bluetooth"));
++	bt_put(props, "compatible", "qcom,wcn7860-bt", sizeof("qcom,wcn7860-bt"));
++	bt_put(props, "transport-encoding", &encoding, sizeof(encoding));
++	bt_put(props, "transport-speed", &speed, sizeof(speed));
++	bt_put(props, "local-mac-address", address, 6);
++	if (!bt->init(props)) {
++		IOLog("RedwoodBT: macOS: the service did not init\n");
++		goto out;
++	}
++	bt->setName("bluetooth");
++	if (was != NULL) {
++		/* (a loader that made the node: it gets the properties, the service stays out of the tree plane) */
++		was->setProperty("transport-encoding", &encoding, sizeof(encoding));
++		was->setProperty("transport-speed", &speed, sizeof(speed));
++		was->setProperty("local-mac-address", (void *) address, 6);
++		where = "/arm-io/bluetooth was there";
++	} else if (parent != NULL) {
++		bt->attachToParent(parent, gIODTPlane);
++	}
++	if (chosen != NULL) {
++		chosen->setProperty("mac-address-bluetooth0", (void *) address, 6);
++	}
++	if (!bt->attach(platform)) {
++		IOLog("RedwoodBT: macOS: the service did not attach\n");
++		goto out;
++	}
++	if (!bt->start(platform)) {
++		bt->detach(platform);
++		IOLog("RedwoodBT: macOS: the service did not start\n");
++		goto out;
++	}
++	bt->registerService();
++	gRedwoodBT = bt;
++	bt = NULL;                      /* keeps the reference */
++	IOLog("RedwoodBT: macOS: service 'bluetooth' published (%s; transport-encoding %u%s, transport-speed %u, "
++	    "local-mac-address **:**:**:**:%02x:%02x, /chosen/mac-address-bluetooth0 %s)\n", where, encoding,
++	    encoding == 3 ? " H4BC (icebt_tenc)" : encoding == 1 ? " H4" : " (icebt_tenc)", speed, address[4], address[5],
++	    chosen != NULL ? "set" : "NOT set: no /chosen");
++out:
++	OSSafeReleaseNULL(bt);
++	OSSafeReleaseNULL(props);
++	OSSafeReleaseNULL(parent);
++	OSSafeReleaseNULL(was);
++	OSSafeReleaseNULL(chosen);
++}
++#endif /* XNU_TARGET_OS_OSX */
+diff --git a/iokit/Kernel/RedwoodBattery.cpp b/iokit/Kernel/RedwoodBattery.cpp
+index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..97c4a5e6f2550178f5e66c12ce3c83d9d1d96374 100644
+--- a/iokit/Kernel/RedwoodBattery.cpp
++++ b/iokit/Kernel/RedwoodBattery.cpp
+@@ -27,6 +27,7 @@
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSSymbol.h>
++extern "C" int hakios_chk_word(const char *name, unsigned int bit);     /* CHK: pexpert/arm/pe_builtin_args.c */
+ 
+ /* The same as struct redwood_battery_state in bsd/sys/redwood_input.h, which is not seen from here. */
+ struct redwood_battery_state {
+@@ -144,6 +145,84 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
+ 	if (b->cycles > 0) {
+ 		setCycleCount((unsigned) b->cycles);
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	{
++		/*
++		 * CHK B1, boot-arg icebatt_health=1 (default 0: as before): the health keys macOS's battery settings read, as
++		 * UniXNU-caihong 9977d5de package/PadBattery.cpp:19-56,119-149 publishes them (BSD-2-Clause-Patent):
++		 * MaximumCapacityPercent = the learnt full charge over the design charge (rounded), DesignCapacity = the full charge
++		 * when the gauge gives no design value, CycleCount 0 when it gives none. Nothing is made up beyond those two
++		 * fall-backs. One line, at the first report that has them.
++		 */
++		static int health = -1;
++		static bool healthSaid;
++		if (health < 0) {
++			health = hakios_chk_word("icebatt_health", 0x400);
++		}
++		if (health == 1 && b->full_uah > 0) {
++			const long long design = b->design_uah > 0 ? b->design_uah : b->full_uah;
++			const long long pct = (b->full_uah * 100 + design / 2) / design;
++
++			number("MaximumCapacityPercent", pct > 100 ? 100 : pct);
++			if (b->design_uah <= 0) {
++				number("DesignCapacity", b->full_uah / 1000);
++			}
++			if (b->cycles <= 0) {
++				setCycleCount(0);
++			}
++			if (!healthSaid) {
++				healthSaid = true;
++				IOLog("icebatt: icebatt_health=1: MaximumCapacityPercent %lld (full %lld mAh, design %lld mAh%s), cycles %lld\n",
++				    pct > 100 ? 100 : pct, (long long) b->full_uah / 1000, design / 1000, b->design_uah > 0 ? "" : " = full",
++				    (long long) (b->cycles > 0 ? b->cycles : 0));
++			}
++		}
++	}
++	{
++		/*
++		 * hw1: the time estimate as a Mac's battery gives it, in minutes, from the gauge's charge and current:
++		 * AvgTimeToEmpty, AvgTimeToFull (65535 = none) and TimeRemaining (to full while charging, to empty on the
++		 * battery, 0 on a charger that does not charge). The keys are the ones lenzhang's PianoBattery sets for
++		 * macOS 27 (github.com/lenzhang/UniXNU-xiaomipad8pro dcfbe72 package/PianoPower/PianoBattery.cpp:68,75,76,
++		 * BSD-2-Clause-Patent); written here. The iOS target's power source is unchanged.
++		 */
++		long long ma = b->current_ua / 1000, left = b->charge_uah / 1000, full = b->full_uah / 1000;
++		long long empty = 65535, filled = 65535;
++		static bool said;
++
++		if (ma < -10 && left > 0 && left * 60 / -ma < 65535) {
++			empty = left * 60 / -ma;
++		}
++		if (ma > 10 && full > left && (full - left) * 60 / ma < 65535) {
++			filled = (full - left) * 60 / ma;
++		}
++		number("AvgTimeToEmpty", empty);
++		number("AvgTimeToFull", filled);
++		setTimeRemaining((int) (charging ? filled : b->external ? 0 : empty));
++		if (!said) {
++			const OSSymbol * maker = OSSymbol::withCString("OnePlus");
++			const OSSymbol * model = OSSymbol::withCString("OnePlus Pad 4 (iceland)");
++
++			said = true;
++			/* (IOPMPowerSource's setters take a non-const symbol and only retain it) */
++			if (maker != NULL) {
++				setManufacturer(const_cast<OSSymbol *>(maker));
++			}
++			if (model != NULL) {
++				setModel(const_cast<OSSymbol *>(model));
++			}
++			OSSafeReleaseNULL(maker);
++			OSSafeReleaseNULL(model);
++			IOLog("RedwoodBattery: macOS time keys: to empty %lld min, to full %lld min\n", empty, filled);
++		}
++		/*
++		 * w4-battery: the two levels IOPMPowerSource has setters for (AtWarnLevel, AtCriticalLevel), on the battery
++		 * alone: 10 % and 3 % are this file's own choice, not a gauge's or Apple's value.
++		 */
++		setAtWarnLevel(!b->external && percent <= 10);
++		setAtCriticalLevel(!b->external && percent <= 3);
++	}
++#endif
+ 
+ 	if (b->external) {
+ 		OSDictionary * adapter = OSDictionary::withCapacity(6);
+@@ -227,4 +306,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
+ 		return;
+ 	}
+ 	battery->report(b);
++#if defined(XNU_TARGET_OS_OSX)
++	{
++		/*
++		 * w4-battery: has anybody asked to be told of the battery's changes? IOServiceAddInterestNotification
++		 * (general interest) leaves its list under the service's property gIOGeneralInterest
++		 * (IOService::registerInterestForNotifier). Nothing in the kernel registers on this service, so the first
++		 * listener is a program: powerd is the one that listens to every IOPMPowerSource. One line when it appears.
++		 */
++		static bool heard;
++		static unsigned reports;
++		OSObject * list;
++
++		reports++;
++		if (!heard && (list = battery->copyProperty(gIOGeneralInterest)) != NULL) {
++			heard = true;
++			list->release();
++			IOLog("RedwoodBattery: a program listens for the battery's changes (general interest, at report %u): "
++			    "the power source was found\n", reports);
++		} else if (!heard && reports == 6) {
++			IOLog("RedwoodBattery: NOBODY listens for the battery's changes after %u reports\n", reports);
++		}
++	}
++#endif
+ }

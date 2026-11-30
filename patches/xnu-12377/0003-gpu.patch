@@ -1,0 +1,1348 @@
+diff --git a/bsd/dev/hakios_dada_gpu.c b/bsd/dev/hakios_dada_gpu.c
+index 07af7eb181df2b899e2326d41ef35e0af6d64708..137c9d31124b9dab0fb7348009fa4cea5eff5e59 100644
+--- a/bsd/dev/hakios_dada_gpu.c
++++ b/bsd/dev/hakios_dada_gpu.c
+@@ -1708,6 +1708,10 @@ phase_core_start(void)
+ 	}
+ 	wr(smmu + SMMU_S2CR(CORE_LPAC_MATCH), core_space.context);
+ 	wr(smmu + SMMU_SMR(CORE_LPAC_MATCH), SMMU_SMR_VALID | CORE_LPAC_STREAM);
++	if (rd(smmu + SMMU_SMR(CORE_LPAC_MATCH)) != (SMMU_SMR_VALID | CORE_LPAC_STREAM)) {      /* SMR-READBACK */
++		say("5: the LPAC stream's SMR read back %08x: not taken (the hypervisor vets SMRs)\n",
++		    rd(smmu + SMMU_SMR(CORE_LPAC_MATCH)));
++	}
+ 
+ 	say("5: the core's registers (a8xx hw_init)\n");
+ 	hold();
+diff --git a/bsd/dev/redwood_adreno.c b/bsd/dev/redwood_adreno.c
+index 4b97f8240233f5caa9f6326541765ed1522beba9..ae2058d00051072c7bab9aa2968f0093fe312f60 100644
+--- a/bsd/dev/redwood_adreno.c
++++ b/bsd/dev/redwood_adreno.c
+@@ -2941,8 +2941,13 @@ step_frame(void)
+ 		printf("adreno: %u: the picture is not what the 3D core was told to draw\n", step);
+ 		return false;
+ 	}
++#if !defined(XNU_TARGET_OS_OSX)
+ 	MiniIOMobileFramebufferShow((const uint8_t *)core_target.memory, TARGET_WIDTH, TARGET_HEIGHT, TARGET_ROW);
+ 	printf("adreno: %u: A PICTURE DRAWN BY THE GPU IS ON THE PANEL: orange, white, blue from the top\n", step);
++#else
++	/* macOS: no iPadOS panel stand-in; the GPU's picture stays in its own memory. */
++	printf("adreno: %u: a picture drawn by the GPU is in its own memory (no panel path in this kernel)\n", step);
++#endif
+ 	return true;
+ }
+ 
+@@ -3130,6 +3135,9 @@ gpu_block_stop(void)
+ void
+ redwood_adreno_quiesce(void)
+ {
++	extern void hakios_iceland_gpu_quiesce(void);
++
++	hakios_iceland_gpu_quiesce();  /* (the Pad 4's Adreno 840, if its core still runs: bus halted, SQE off) */
+ 	if (cx_off) {
+ 		return;
+ 	}
+@@ -3175,6 +3183,33 @@ extern void dada_gpu_report(const char *why);
+ extern bool dada_gpu_recover(void);
+ extern void dada_gpu_stop(void);
+ #define DADA                    hakios_dada_gpu_ready()
++/*
++ * the OnePlus Pad 4's Adreno 840 (bsd/dev/hakios_iceland_gpu.c, icegpu=6 with icegpu_serve=S icegpu_redwood=1 or
++ * icegpu_persist=1) the same way. ICE is "RedwoodGPU was started on it" (sticky), not "ready": once the Adreno 840's,
++ * RedwoodGPU's calls stay there after the service stops (its ice_gpu_* answer "stopped" safely) instead of falling
++ * through to this file's back end, whose blocks are never mapped on that tablet.
++ */
++extern bool hakios_iceland_gpu_redwood_ready(void);
++extern bool hakios_iceland_gpu_redwood_owned(void);
++extern void hakios_iceland_gpu_end(void);
++extern void hakios_iceland_gpu_quiesce(void);
++extern bool ice_gpu_parameter(uint32_t which, uint64_t *value);
++extern uint64_t ice_gpu_address(uint64_t size);
++extern void ice_gpu_address_free(uint64_t address, uint64_t size);
++extern void ice_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
++    uint32_t *refused);
++extern bool ice_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++extern void ice_gpu_mapped(void);
++extern void ice_gpu_unmap(uint64_t address, uint64_t size);
++extern void ice_gpu_to_memory(void *start, uint64_t size);
++extern bool ice_gpu_done(uint32_t fence);
++extern uint32_t ice_gpu_last(void);
++extern void ice_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
++extern uint32_t ice_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++extern void ice_gpu_report(const char *why);
++extern bool ice_gpu_recover(void);
++extern void ice_gpu_stop(void);
++#define ICE                     hakios_iceland_gpu_redwood_owned()
+ 
+ /* ---- the GPU kept on, for the system to draw with --------------------------------------------------- */
+ 
+@@ -3317,6 +3352,10 @@ static void gpu_block_stop(void);
+ void
+ redwood_gpu_stop(void)
+ {
++	if (ICE) {
++		ice_gpu_stop();
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_stop();
+ 		return;
+@@ -3349,15 +3388,24 @@ redwood_adreno_stop(void)
+ {
+ 	uint32_t dirty = 0;
+ 
++#if !defined(XNU_TARGET_OS_OSX)
+ 	MiniIOMobileFramebufferEnd();   /* (dada: the frame on screen back in the panel's memory, before anything stops) */
+-	if ((gpu_kept || DADA) && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
++#endif
++	if (PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty) {
++		return;
++	}
++	if (gpu_kept || DADA || ICE) {
+ 		RedwoodGPUStop();
+ 	}
++	hakios_iceland_gpu_end();       /* (icegpu_persist=1: the Adreno 840's whole way down, waited for; else nothing) */
+ }
+ 
+ bool
+ redwood_gpu_ready(void)
+ {
++	if (ICE) {
++		return hakios_iceland_gpu_redwood_ready();
++	}
+ 	if (DADA) {
+ 		return true;
+ 	}
+@@ -3368,6 +3416,9 @@ redwood_gpu_ready(void)
+ bool
+ redwood_gpu_parameter(uint32_t which, uint64_t *value)
+ {
++	if (ICE) {
++		return ice_gpu_parameter(which, value);
++	}
+ 	if (DADA) {
+ 		return dada_gpu_parameter(which, value);
+ 	}
+@@ -3429,6 +3480,9 @@ redwood_gpu_parameter(uint32_t which, uint64_t *value)
+ uint64_t
+ redwood_gpu_address(uint64_t size)
+ {
++	if (ICE) {
++		return ice_gpu_address(size);
++	}
+ 	if (DADA) {
+ 		return dada_gpu_address(size);
+ 	}
+@@ -3456,6 +3510,10 @@ redwood_gpu_address_free(uint64_t address, uint64_t size)
+ {
+ 	unsigned at;
+ 
++	if (ICE) {
++		ice_gpu_address_free(address, size);
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_address_free(address, size);
+ 		return;
+@@ -3503,6 +3561,10 @@ void
+ redwood_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
+     uint32_t *refused)
+ {
++	if (ICE) {
++		ice_gpu_space(used, live, largest, holes, most, lost, refused);
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_space(used, live, largest, holes, most, lost, refused);
+ 		return;
+@@ -3525,6 +3587,9 @@ redwood_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *h
+ bool
+ redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ {
++	if (ICE) {
++		return ice_gpu_map(address, phys, read_only);
++	}
+ 	if (DADA) {
+ 		return dada_gpu_map(address, phys, read_only);
+ 	}
+@@ -3534,6 +3599,10 @@ redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ void
+ redwood_gpu_mapped(void)
+ {
++	if (ICE) {
++		ice_gpu_mapped();
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_mapped();
+ 		return;
+@@ -3546,6 +3615,10 @@ redwood_gpu_unmap(uint64_t address, uint64_t size)
+ {
+ 	uint32_t context = smmu_context(&core_space);
+ 
++	if (ICE) {
++		ice_gpu_unmap(address, size);
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_unmap(address, size);
+ 		return;
+@@ -3564,6 +3637,10 @@ redwood_gpu_unmap(uint64_t address, uint64_t size)
+ void
+ redwood_gpu_to_memory(void *start, uint64_t size)
+ {
++	if (ICE) {
++		ice_gpu_to_memory(start, size);
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_to_memory(start, size);
+ 		return;
+@@ -3577,6 +3654,9 @@ redwood_gpu_done(uint32_t fence)
+ {
+ 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+ 
++	if (ICE) {
++		return ice_gpu_done(fence);
++	}
+ 	if (DADA) {
+ 		return dada_gpu_done(fence);
+ 	}
+@@ -3587,6 +3667,9 @@ redwood_gpu_done(uint32_t fence)
+ uint32_t
+ redwood_gpu_last(void)
+ {
++	if (ICE) {
++		return ice_gpu_last();
++	}
+ 	if (DADA) {
+ 		return dada_gpu_last();
+ 	}
+@@ -3645,6 +3728,10 @@ gpu_times(void)
+ void
+ redwood_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ {
++	if (ICE) {
++		ice_gpu_worked(microseconds, submissions, by);
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_worked(microseconds, submissions, by);
+ 		return;
+@@ -3668,6 +3755,9 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ {
+ 	uint32_t wanted = 26 + 4 * count, room = 0;
+ 
++	if (ICE) {
++		return ice_gpu_submit(addresses, words, count);
++	}
+ 	if (DADA) {
+ 		return dada_gpu_submit(addresses, words, count);
+ 	}
+@@ -3716,6 +3806,10 @@ redwood_gpu_report(const char *why)
+ {
+ 	uint32_t context = smmu_context(&core_space);
+ 
++	if (ICE) {
++		ice_gpu_report(why);
++		return;
++	}
+ 	if (DADA) {
+ 		dada_gpu_report(why);
+ 		return;
+@@ -3792,6 +3886,9 @@ redwood_gpu_recover(void)
+ {
+ 	uint32_t fence_status;
+ 
++	if (ICE) {
++		return ice_gpu_recover();
++	}
+ 	if (DADA) {
+ 		return dada_gpu_recover();
+ 	}
+diff --git a/iokit/Kernel/MiniIOSurface.cpp b/iokit/Kernel/MiniIOSurface.cpp
+index a27d64ca4214164a7afe97f8769b9d69173f7f26..af052014b19d759b094962f58278f6d5a56575f8 100644
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -9,6 +9,17 @@
+  * notifications. Calls that are not implemented are logged once and refused.
+  */
+ 
++/*
++ * The iOS window server's view of this class is the stand-in's; the macOS kernel takes the same class
++ * from Apple's kext in the prelinked collection (com.apple.iokit.IOSurface,
++ * com.apple.iokit.IOMobileGraphicsFamily, com.apple.driver.AppleMobileFileIntegrity,
++ * com.apple.iokit.IONetworkingFamily, com.apple.driver.AppleARMPlatform), and a second registration of
++ * the class name would make that kext fail to load. So the body is built for the iOS target only; the
++ * file stays in the build (nothing but these two lines), because the hardware code that calls into it is
++ * the same in both and is gated where it calls (see RedwoodGPU.cpp, redwood_adreno.c,
++ * osfmk/arm64/loader_return.c).
++ */
++#if !defined(XNU_TARGET_OS_OSX)
+ #include <IOKit/IOLib.h>
+ #include <pexpert/pexpert.h>
+ #include <IOKit/IOLocks.h>
+@@ -163,6 +174,19 @@ static thread_call_t    gSurfaceClearing;
+ static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
+ /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
+ static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
++static TUNABLE(uint32_t, gKeep10, "ice_keep10", 0);     /* iceland 20g: 10-bit client surfaces keep their format (see below) */
++/*
++ * 33an1, boot-arg surf_rowfix=1: a one-plane surface of our own memory whose IOSurfaceBytesPerRow is shorter than one
++ * row of its width (width * bytes an element) is given the row it needs (aligned as ours), the allocation grown to fit.
++ * Seen in 28h2 / 28k / 31bm1 / 31hk1 as soon as the interface turns landscape: backboardd asks for its landscape
++ * framebuffer as 3392x2400 'BGRA' with 9600 or 9728 bytes a row (the portrait row), RedwoodMetal refuses a texture over
++ * it ("RowPitch bytes_per_row 9600, row_bytes 13568"), QuartzCore says "Failed to allocate [3392 x 2400] BGRA
++ * framebuffer" ~19 times a second and swaps its old portrait surface without drawing: the screen stops moving (the
++ * framebuffer then waits 33 ms on every swap for GPU work that never comes, ~22 swaps a second). A real IOSurface never
++ * keeps a row shorter than its width. The first 8 fixes are said ("surfrow: ...").
++ */
++static TUNABLE(uint32_t, gRowFix, "surf_rowfix", 0);
++static uint32_t gRowFixed;
+ 
+ /*
+  * dada: zeroes the processor wrote are in its cache, dirty, until they are written back: the GPU then draws into the memory
+@@ -412,7 +436,17 @@ defaultBytesPerElement(uint32_t format)
+ 	case FOURCC('y', 'u', 'v', 'f'):
+ 	case FOURCC('L', '0', '1', '6'):
+ 	case FOURCC('L', '0', '0', 'h'):
++	/*
++	 * iceland (28d: backboardd "Failed to allocate MTLTexture from IOSurface ... Texture block bytes (2) not equal to (4)",
++	 * 184 times, SpringBoard's 'LA08' surfaces -- the glyphs: SF Symbols, the Settings rows' icons): luminance + alpha,
++	 * two 8-bit components, and the other two-byte two-component formats
++	 */
++	case FOURCC('L', 'A', '0', '8'):
++	case FOURCC('2', 'C', '0', '8'):
+ 		return 2;
++	case FOURCC('2', 'C', '1', '6'):
++	case FOURCC('2', 'C', '0', 'h'):
++		return 4;
+ 	case FOURCC('R', 'G', 'h', 'A'):
+ 		return 8;
+ 	case FOURCC('R', 'G', 'f', 'A'):
+@@ -500,7 +534,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 	 * there is no wide gamut on this panel anyway. The surface is made as ordinary BGRA of
+ 	 * the same geometry, and says so: whoever uses it reads the format back from the surface.
+ 	 */
+-	if (format == 'w30r' || format == 'l10r' || format == 'w30R') {
++	/*
++	 * iceland (20f, the owner: icons in "golden rainbow" stripes): with the window server on Metal its framebuffer is
++	 * '&BGA'; these 10-bit surfaces are the clients' layers (SpringBoard's RenderBox drew RGB10A8_2P_XR10 into 'b3a8'
++	 * and BGR10A2Unorm into 'l10r'), and called 'BGRA' here backboardd composed them as BGRA8. Boot-arg ice_keep10=1:
++	 * they keep their own pixel format (same one-plane layout, 4 bytes an element), so whoever samples one picks the
++	 * format it was drawn in.
++	 */
++	if (!gKeep10 && (format == 'w30r' || format == 'l10r' || format == 'w30R')) {
+ 		format = 'BGRA';
+ 	}
+ 	/*
+@@ -509,7 +550,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 	 * of its software one. One plane of BGRA here too; the framebuffer shows nothing else.
+ 	 */
+ 	if (format == 'b3a8') {
+-		format = 'BGRA';
++		format = gKeep10 ? 'b3a8' : 'BGRA';
+ 		onePlane = true;
+ 	}
+ 	/*
+@@ -631,6 +672,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 		bpr = planeCount ? s->planes[0].bytesPerRow
+ 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
+ 	}
++	/* 33an1 surf_rowfix=1 (see gRowFix): a row shorter than the width, in a one-plane surface of our memory */
++	if (gRowFix && planeCount == 0 && wrapped == NULL && bpe != 0 && ew != 0 &&
++	    (uint64_t) bpr < (uint64_t) ((width + ew - 1) / ew) * bpe) {
++		uint32_t asked = bpr;
++
++		bpr = alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
++		if (gRowFixed++ < 8) {
++			IOLog("surfrow: %ux%u '%.4s' asked %u bytes a row, %u needed: given %u (alloc asked %u, needs %llu) [%u fixed]\n",
++			    width, height, (const char *) &format, asked, width * bpe, bpr, dictNumber(props, "IOSurfaceAllocSize", 0),
++			    (uint64_t) bpr * ((height + eh - 1) / eh) + offset, gRowFixed);
++		}
++	}
+ 	if (planeCount == 0) {
+ 		needed = (uint64_t) bpr * ((height + eh - 1) / eh);
+ 		/* the one implicit plane, for the per-plane getters */
+@@ -816,6 +869,59 @@ MiniIOSurfaceUsage(uint32_t * count, uint64_t * bytes)
+ 	*bytes = gSurfaceBytes;
+ }
+ 
++/*
++ * iceland 35km1 (boot-arg icekm=S, the thread in RedwoodGPU.cpp): the surfaces and the memory descriptors, read only.
++ * Our own surfaces are an IOBufferMemoryDescriptor each (kernel_map's shared data range); one made around a program's
++ * memory has a kernel view of it (clientMap) and a snapshot. Lines "icekms: ", under 190 characters, ";;".
++ */
++extern "C" void MiniIOSurfaceIceKm(uint64_t secs);
++
++void
++MiniIOSurfaceIceKm(uint64_t secs)
++{
++	uint32_t all = 0, wrapped = 0, kept = 0;
++	uint64_t own = 0, views = 0, snaps = 0, keptBytes = 0;
++
++	if (gSurfaceLock == NULL) {
++		return;
++	}
++	IOLockLock(gSurfaceLock);
++	for (uint32_t sid = 1; sid < MINISURF_TABLE_SIZE; sid++) {
++		MiniIOSurface * s = gSurfaceTable[sid];
++
++		if (s == NULL) {
++			continue;
++		}
++		all++;
++		if (s->memory != NULL) {
++			own += s->memory->getCapacity();
++		}
++		if (s->clientMap != NULL) {
++			wrapped++;
++			views += s->clientMap->getLength();
++		}
++		if (s->snapshot != NULL) {
++			snaps += s->snapshot->getCapacity();
++		}
++	}
++	IOLockUnlock(gSurfaceLock);
++	if (gSurfaceKeptLock != NULL) {
++		IOLockLock(gSurfaceKeptLock);
++		for (unsigned i = 0; i < SURFACE_KEPT; i++) {
++			if (gSurfaceKept[i].memory != NULL) {
++				kept++;
++				keptBytes += gSurfaceKept[i].memory->getCapacity();
++			}
++		}
++		IOLockUnlock(gSurfaceKeptLock);
++	}
++	IOLog("icekms: %llu s surfaces %u (%lluM own memory), client-memory %u (kernel views %lluM, snapshots %lluM), kept %u "
++	    "(%lluM);;\n", secs, all, own >> 20, wrapped, views >> 20, snaps >> 20, kept, keptBytes >> 20);
++	IOLog("icekms: %llu s instances: IOGeneralMemoryDescriptor %u, IOBufferMemoryDescriptor %u, IOMemoryMap %u;;\n", secs,
++	    IOGeneralMemoryDescriptor::metaClass->getInstanceCount(), IOBufferMemoryDescriptor::metaClass->getInstanceCount(),
++	    IOMemoryMap::metaClass->getInstanceCount());
++}
++
+ void
+ MiniIOSurfaceDrop(MiniIOSurface * s)
+ {
+@@ -827,6 +933,135 @@ MiniIOSurfaceDrop(MiniIOSurface * s)
+ 	IOLockUnlock(gSurfaceLock);
+ }
+ 
++/*
++ * iceland (20g, iceinuse=1): the display's own use of a surface -- from SwapEnd until it is replaced on the display -- in its
++ * use count, as Apple's display driver keeps it: IOSurfaceIsInUse() then answers yes, and CoreAnimation draws the next frame
++ * into another surface (a third one, made when needed) instead of the one the display still reads. In category 0, apart from
++ * what the clients' own references count (their dropRef takes away only their own).
++ */
++void
++MiniIOSurfaceDisplayUse(MiniIOSurface * s, int delta)
++{
++	if (s == NULL || gSurfaceLock == NULL) {
++		return;
++	}
++	IOLockLock(gSurfaceLock);
++	if (delta > 0 || s->displayUse >= (uint32_t)-delta) {
++		s->displayUse += delta;
++		s->useCount[0] += delta;
++		s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
++	}
++	IOLockUnlock(gSurfaceLock);
++}
++
++void
++MiniIOSurfaceLook(MiniIOSurface * s, uint32_t * nonzero, uint32_t * alpha, uint32_t * middle)
++{
++	uint32_t w = s->info.width, h = s->info.height, row = s->info.bytesPerRow, bpe = s->info.bytesPerElement;
++	const uint8_t * px = s->kpixels != NULL ? s->pixels() : NULL;
++	uint64_t room = s->info.allocSize > s->info.offset ? s->info.allocSize - s->info.offset : 0;
++
++	*nonzero = *alpha = *middle = 0;
++	if (px == NULL || w == 0 || h == 0) {
++		return;
++	}
++	if (row == 0 || bpe == 0) {             /* (planar: the first plane, as words) */
++		row = s->planes[0].bytesPerRow;
++		bpe = s->planes[0].bytesPerElement;
++		px = s->kpixels + s->planes[0].offset;
++		room = s->info.allocSize > s->planes[0].offset ? s->info.allocSize - s->planes[0].offset : 0;
++	}
++	if (row == 0 || bpe == 0) {
++		return;
++	}
++	for (uint32_t j = 0; j < 8; j++) {
++		for (uint32_t i = 0; i < 8; i++) {
++			uint64_t at = (uint64_t) ((2 * j + 1) * h / 16) * row + (uint64_t) ((2 * i + 1) * w / 16) * bpe;
++			uint32_t v;
++
++			if ((at & ~3ull) + 4 > room) {
++				continue;
++			}
++			v = *(const volatile uint32_t *) (px + (at & ~3ull));
++			*nonzero += v != 0;
++			*alpha += (v >> 24) != 0;
++		}
++	}
++	{
++		uint64_t at = (uint64_t) (h / 2) * row + (uint64_t) (w / 2) * bpe;
++
++		if ((at & ~3ull) + 4 <= room) {
++			*middle = *(const volatile uint32_t *) (px + (at & ~3ull));
++		}
++	}
++}
++
++/* (lines "gpusurf: census ...": the loader keeps them; at most 13 a call) */
++void
++MiniIOSurfaceCensus(void)
++{
++	struct {
++		char name[20];
++		uint32_t count;
++		uint64_t bytes;
++	} makers[10];
++	uint32_t n_makers = 0, all = 0, said = 0;
++	uint64_t ms;
++
++	if (gSurfaceLock == NULL) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++	ms /= NSEC_PER_MSEC;
++	bzero(makers, sizeof(makers));
++	IOLockLock(gSurfaceLock);
++	for (uint32_t sid = 1; sid < MINISURF_TABLE_SIZE; sid++) {
++		MiniIOSurface * s = gSurfaceTable[sid];
++		const char * name;
++		uint32_t k;
++
++		if (s == NULL) {
++			continue;
++		}
++		all++;
++		name = s->makerName[0] != 0 ? s->makerName : "kernel";
++		for (k = 0; k < n_makers && strncmp(makers[k].name, name, sizeof(makers[k].name)) != 0; k++) {
++		}
++		if (k == n_makers && n_makers < 10) {
++			strlcpy(makers[k].name, name, sizeof(makers[k].name));
++			n_makers++;
++		}
++		if (k < n_makers) {
++			makers[k].count++;
++			makers[k].bytes += s->info.allocSize;
++		}
++		if (s->info.width >= 512 && s->info.height >= 512 && said < 12) {
++			uint32_t nonzero, alpha, middle;
++
++			MiniIOSurfaceLook(s, &nonzero, &alpha, &middle);
++			said++;
++			IOLog("gpusurf: census at %llu ms: surface %u %ux%u '%c%c%c%c' %u planes, made by %s[%d]%s, seed %u, last GPU "
++			    "submission %u: %u of 64 points not 0, %u with alpha, middle %08x\n", ms, sid, s->info.width, s->info.height,
++			    (int) (s->info.pixelFormat >> 24 & 0xff), (int) (s->info.pixelFormat >> 16 & 0xff),
++			    (int) (s->info.pixelFormat >> 8 & 0xff), (int) (s->info.pixelFormat & 0xff), s->info.planeCount, name,
++			    s->makerPid, s->client != NULL ? " (its own memory)" : "", s->shared() != NULL ? s->shared()->seed : 0,
++			    s->drawn, nonzero, alpha, middle);
++		}
++	}
++	IOLockUnlock(gSurfaceLock);
++	{
++		char line[300];
++		size_t used = 0;
++
++		line[0] = 0;
++		for (uint32_t k = 0; k < n_makers && used < sizeof(line); k++) {
++			used += (size_t) snprintf(line + used, sizeof(line) - used, " %s %u (%llu MB)", makers[k].name, makers[k].count,
++			    makers[k].bytes >> 20);
++		}
++		IOLog("gpusurf: census at %llu ms: %u surfaces; by maker:%s\n", ms, all, line);
++	}
++}
++
+ MiniIOSurface *
+ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
+ {
+@@ -1378,6 +1613,8 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
+ 		props->release();
+ 		return ret;
+ 	}
++	s->makerPid = proc_selfpid();
++	proc_selfname(s->makerName, sizeof(s->makerName));
+ 	{
+ 		char procname[32] = "?";
+ 		static unsigned keysSaid;
+@@ -2400,3 +2637,4 @@ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4,
+ 	IOLockUnlock(gSurfaceLock);
+ 	return ref ? kIOReturnSuccess : kIOReturnNotFound;
+ }
++#endif /* !defined(XNU_TARGET_OS_OSX) */
+diff --git a/iokit/Kernel/MiniIOSurface.h b/iokit/Kernel/MiniIOSurface.h
+index ad411375565843b4cda00b3210234181bce3ca27..e76d4321d395081fa045e696f5bb3a5d518930e0 100644
+--- a/iokit/Kernel/MiniIOSurface.h
++++ b/iokit/Kernel/MiniIOSurface.h
+@@ -131,8 +131,12 @@ public:
+ 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
+ 	OSDictionary *                  values;
+ 	uint32_t                        useCount[2];
++	uint32_t                        displayUse;     /* iceland iceinuse: of useCount[0], the display's (MiniIOSurfaceDisplayUse) */
+ 	uint32_t                        purgeable;
+ 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
++	/* iceland (gpu_surfstat / fb_check): who made it -- the window server's own targets vs other programs' layers */
++	int32_t                         makerPid;       /* 0: the kernel */
++	char                            makerName[20];
+ 
+ 	virtual bool
+ 	init(void) APPLE_KEXT_OVERRIDE
+@@ -176,8 +180,17 @@ void            MiniIOSurfaceClearKept(void);
+ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+ MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
++void            MiniIOSurfaceDisplayUse(MiniIOSurface * surface, int delta);
+ /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
+ mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
++/*
++ * iceland (gpu_surfstat): 64 points of a surface on an 8 x 8 grid, read as this processor sees them (a 32-bit word at
++ * each, rows and columns at (2k+1)/16 of the size): how many are not 0, how many have alpha (the top byte of BGRA) not
++ * 0, and the middle word. Planar / compressed surfaces: the first plane's bytes as words.
++ */
++void            MiniIOSurfaceLook(MiniIOSurface * s, uint32_t * nonzero, uint32_t * alpha, uint32_t * middle);
++/* iceland (gpu_surfstat): the surfaces there are, by maker, and the big ones (512 x 512 or more) with a look at each */
++void            MiniIOSurfaceCensus(void);
+ 
+ 
+ #endif /* _IOKIT_MINIIOSURFACE_H */
+diff --git a/iokit/Kernel/RedwoodGPU.cpp b/iokit/Kernel/RedwoodGPU.cpp
+index 527da3901dbf8d842d424e389749976b46328205..c46c65d39d55a0c5a01d093c59d04c5068d7d065 100644
+--- a/iokit/Kernel/RedwoodGPU.cpp
++++ b/iokit/Kernel/RedwoodGPU.cpp
+@@ -39,6 +39,7 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOSubMemoryDescriptor.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>                        /* iceland 35km1: kernel_thread_start (icekm=S) */
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+ #include <sys/systm.h>
+@@ -46,6 +47,7 @@
+ #include "MiniIOSurface.h"
+ #include <vm/vm_kern_xnu.h>             /* dada: kmem_alloc for the allocation diagnostic (gemNew) */
+ extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
++void MiniIOMobileFramebufferGate(void);          /* 20l icegate (MiniIOMobileFramebuffer.cpp) */
+ 
+ extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+ 
+@@ -245,6 +247,143 @@ static uint32_t gGPUFairMs;
+ extern "C" void hakios_cputop_start(void);
+ static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
+ static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
++/*
++ * iceland (ipad14r: the window server composed through Metal at 60 a second, yet every frame black after the boot logo's fade;
++ * "0 KB out of the cache" in every 5-s line, and only its own three 3392x2400 targets ever taken in as IOSurfaces):
++ * boot-arg gpu_surfstat=1: which surfaces each program's submissions name -- its own (targets) or other programs' (layer
++ * contents: SpringBoard's, PosterBoard's wallpaper) -- with a look at each (64 points as this processor sees them), new
++ * ones at once ("gpusurf: new ..."), all of them every 5 s, and a census of every big surface every 30 s.
++ * boot-arg gpu_surfclean=1 (candidate fix): a surface made by another program is pushed out of the cache when it has
++ * changed (or every GPU_PUSH_AGAIN_MS) even when the submission marks it GPU_SUBMIT_BO_TRACK (the plug-in's own flush is
++ * by its mapping, at its commit; a writer that does not lock leaves its lines in this processor's cache, the GPU then reads
++ * the zeroes under them). The kernel's own pushes show again as "KB out of the cache".
++ */
++static TUNABLE(uint32_t, gGPUSurfStat, "gpu_surfstat", 0);
++static TUNABLE(uint32_t, gGPUSurfClean, "gpu_surfclean", 0);
++#define SURFSTAT_SLOTS          48
++static struct {
++	uint32_t sid, pid;              /* the surface, the submitting program */
++	uint32_t named, tracked, seeds, pushed;
++	uint32_t lastSeed;
++} gSurfStat[SURFSTAT_SLOTS];
++static uint32_t gSurfStatUsed, gSurfStatNew, gSurfStatFull, gSurfStatRounds;
++static uint64_t gSurfCleanBytes;
++static bool gSurfCensusDue;
++static uint32_t gSurfSeen[256];                 /* (sids already said "new" of: a small hash, a repeat now and then is fine) */
++
++static void
++surfStatSay(const char * what, MiniIOSurface * s, uint32_t pid, uint32_t named, uint32_t tracked, uint32_t seeds, uint32_t pushed)
++{
++	uint32_t nonzero, alpha, middle;
++	uint64_t ms;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++#if !defined(XNU_TARGET_OS_OSX)
++	MiniIOSurfaceLook(s, &nonzero, &alpha, &middle);
++#else
++	/* (macOS: the surface state belongs to Apple's IOSurface kext; nothing to sample here) */
++	nonzero = alpha = middle = 0;
++#endif
++	IOLog("gpusurf: %s at %llu ms: pid %u names surface %u %ux%u '%c%c%c%c' (made by %s[%d], %s%s): %u submissions, %u marked "
++	    "tracked, %u seed changes, %u pushed here; %u of 64 points not 0, %u with alpha, middle %08x\n", what, ms / NSEC_PER_MSEC,
++	    pid, s->sid, s->info.width, s->info.height, (int) (s->info.pixelFormat >> 24 & 0xff),
++	    (int) (s->info.pixelFormat >> 16 & 0xff), (int) (s->info.pixelFormat >> 8 & 0xff), (int) (s->info.pixelFormat & 0xff),
++	    s->makerName[0] ? s->makerName : "kernel", s->makerPid, (int32_t) pid == s->makerPid ? "its own" : "ANOTHER's",
++	    s->client != NULL ? ", maker's memory" : "", named, tracked, seeds, pushed, nonzero, alpha, middle);
++}
++
++/* (gGPULock held) a surface named by the calling program's submission */
++static void
++surfStatNote(MiniIOSurface * s, bool tracked, bool foreign)
++{
++	uint32_t pid = (uint32_t) proc_selfpid(), k, seed = s->shared() != NULL ? s->shared()->seed : 0;
++
++	(void) foreign;
++	for (k = 0; k < gSurfStatUsed && (gSurfStat[k].sid != s->sid || gSurfStat[k].pid != pid); k++) {
++	}
++	if (k == gSurfStatUsed) {
++		if (k == SURFSTAT_SLOTS) {
++			gSurfStatFull++;
++			return;
++		}
++		gSurfStatUsed++;
++		bzero(&gSurfStat[k], sizeof(gSurfStat[k]));
++		gSurfStat[k].sid = s->sid;
++		gSurfStat[k].pid = pid;
++		gSurfStat[k].lastSeed = seed;
++		if (gSurfSeen[s->sid & 255] != s->sid && gSurfStatNew < 96) {
++			gSurfSeen[s->sid & 255] = s->sid;
++			gSurfStatNew++;
++			surfStatSay("new", s, pid, 0, 0, 0, 0);
++		}
++	}
++	gSurfStat[k].named++;
++	gSurfStat[k].tracked += tracked;
++	gSurfStat[k].seeds += seed != gSurfStat[k].lastSeed;
++	gSurfStat[k].lastSeed = seed;
++}
++
++static void
++surfStatPushed(MiniIOSurface * s)
++{
++	uint32_t pid = (uint32_t) proc_selfpid();
++
++	for (uint32_t k = 0; k < gSurfStatUsed; k++) {
++		if (gSurfStat[k].sid == s->sid && gSurfStat[k].pid == pid) {
++			gSurfStat[k].pushed++;
++			return;
++		}
++	}
++}
++
++/* (gGPULock held; every 5 s with submissions) */
++static void
++surfStatReport(void)
++{
++	uint32_t foreign = 0, said = 0;
++	/* (each surface's line: the first minute, then every 30 s -- the loader keeps 384 KB of lines for everybody) */
++	bool detail = gSurfStatRounds < 12 || gSurfStatRounds % 6 == 0;
++
++	for (uint32_t k = 0; k < gSurfStatUsed; k++) {
++#if !defined(XNU_TARGET_OS_OSX)
++		MiniIOSurface * s = MiniIOSurfaceCopy(gSurfStat[k].sid);
++#else
++		/* (macOS: no stand-in surfaces, so no slot is ever filled: the loop's body does not run) */
++		MiniIOSurface * s = NULL;
++#endif
++
++		if (s == NULL) {
++			continue;
++		}
++		foreign += s->makerPid != (int32_t) gSurfStat[k].pid;
++		if (detail && said++ < 16) {
++			surfStatSay("5 s", s, gSurfStat[k].pid, gSurfStat[k].named, gSurfStat[k].tracked, gSurfStat[k].seeds,
++			    gSurfStat[k].pushed);
++		}
++#if !defined(XNU_TARGET_OS_OSX)
++		MiniIOSurfaceDrop(s);
++#endif
++	}
++	IOLog("gpusurf: 5 s: %u surfaces named (%u of another program's), %u not counted (table full); %llu KB of others' "
++	    "surfaces pushed out of the cache here (gpu_surfclean=%u)\n", gSurfStatUsed, foreign, gSurfStatFull,
++	    gSurfCleanBytes >> 10, gGPUSurfClean);
++	{
++		/*
++		 * ipad14u (posters on the client list): the GPU's address space, as gpu_va=1 says it on the redwood (that boot-arg
++		 * is read only on that path); dada's wallpaper went black when its 3.5 GB ran out with every poster up (b2247d7)
++		 */
++		uint64_t used, largest, lost;
++		uint32_t live, refused;
++		unsigned holes, most;
++
++		redwood_gpu_space(&used, &live, &largest, &holes, &most, &lost, &refused);
++		IOLog("gpusurf: 5 s: GPU addresses: %llu MB in %u buffers, longest run free %llu MB, %u holes (%u at most), %llu KB "
++		    "lost, %u refused\n", used >> 20, live, largest >> 20, holes, most, lost >> 10, refused);
++	}
++	gSurfStatUsed = gSurfStatFull = 0;
++	gSurfCleanBytes = 0;
++	gSurfCensusDue = gSurfStatRounds++ % 6 == 0;
++}
+ static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
+ 
+ /* What the last seconds' submissions were and cost here, for the log. */
+@@ -254,6 +393,12 @@ static struct {
+ 	uint32_t submissions, commands, buffers, surfaces, waits, over;
+ 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
+ 	uint64_t making;                        /* ... and the time it took to make the others */
++	/*
++	 * iceland (ipad14p: 13 full-screen buffers made a second at 15 ms each, none given again): what became of the own
++	 * buffers given back -- kept, or why not (the program's pages, under 256 KB, over the kept limit's quarter, memory of
++	 * another kind), or waited for / left behind busy
++	 */
++	uint32_t kept, notKeptHost, notKeptSmall, notKeptBig, notKeptKind, leftBusy;
+ } gGPUStat;
+ 
+ /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
+@@ -346,6 +491,34 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ 	return done;
+ }
+ 
++/*
++ * 32vm5 (MiniIOMobileFramebuffer fb_gpufence=1): everything the GPU has been given so far done (its last submission, or with
++ * two rings each ring's last), waited for up to `milliseconds`; `last`: that submission (0: none / no GPU). Reads and waits
++ * only (the same waits as gpuWaitAll).
++ */
++bool MiniIOSurfaceGpuIdle(uint64_t milliseconds, uint32_t * last);
++
++bool
++MiniIOSurfaceGpuIdle(uint64_t milliseconds, uint32_t * last)
++{
++	bool done = true;
++
++	if (last != NULL) {
++		*last = 0;
++	}
++	if (gGPULock != NULL) {
++		IOLockLock(gGPULock);
++		if (redwood_gpu_ready()) {
++			if (last != NULL) {
++				*last = redwood_gpu_last();
++			}
++			done = gpuWaitAll(milliseconds);
++		}
++		IOLockUnlock(gGPULock);
++	}
++	return done;
++}
++
+ /*
+  * Boot-arg touch_lat=1: a line for every wait of a program's for the GPU that took a millisecond or
+  * more ("tl: f KIND US at US"), for telling apart what holds a frame up (tools/frames.py).
+@@ -449,6 +622,80 @@ static struct {
+ #define kTunnelProbe            0xffffffffu
+ #define kTunnelExport           0x7100u
+ 
++/*
++ * 20pc, boot-arg gpu_export_z=1 (with gpu_export_mb=N): the whole export ("SHEXR001", u32 stream bytes, u32 0, stream) is
++ * packed as m2vpack.py reads a pack ("SHEXP001", u32 stream bytes, u32 packed bytes, zlib(stream)) into a second buffer
++ * of the same size, and that one is handed to the loader: on iceland the loader puts it into xnulog.bin's second half
++ * (the log takes at most its first 4 MB), so it must be small (20p's export: 18 MB raw). Each later export replaces it.
++ * Line "RedwoodGPU: pipeline-cache export N packed: R -> P bytes in T ms".
++ */
++#include <libkern/zlib.h>
++static struct {
++	IOBufferMemoryDescriptor *      memory;
++	uint8_t *                       base;
++	uint64_t                        size, physical;
++} gExportZ;
++
++static void *
++exportZAlloc(void * opaque __unused, u_int items, u_int size)
++{
++	uint64_t * p = (uint64_t *) IOMallocData((vm_size_t) items * size + 16);
++
++	if (p == NULL) {
++		return NULL;
++	}
++	p[0] = (uint64_t) items * size + 16;
++	return p + 2;
++}
++
++static void
++exportZFree(void * opaque __unused, void * ptr)
++{
++	uint64_t * p = (uint64_t *) ptr - 2;
++
++	IOFreeData(p, (vm_size_t) p[0]);
++}
++
++static void
++exportPack(uint32_t generation, uint32_t total)
++{
++	const uint8_t * in = gExport.base;
++	uint32_t streamLen;
++	z_stream zs = {};
++	uint64_t t0 = mach_absolute_time(), ns;
++	int zr;
++
++	if (total < 16 || memcmp(in, "SHEXR001", 8) != 0 || (streamLen = *(const uint32_t *) (in + 8)) > total - 16) {
++		IOLog("RedwoodGPU: pipeline-cache export %u: not an SHEXR001 export (%u bytes): not packed\n", generation, total);
++		return;
++	}
++	zs.zalloc = exportZAlloc;
++	zs.zfree = exportZFree;
++	if (deflateInit(&zs, Z_BEST_COMPRESSION) != Z_OK) {
++		IOLog("RedwoodGPU: pipeline-cache export %u: deflateInit failed\n", generation);
++		return;
++	}
++	zs.next_in = (Bytef *) (in + 16);
++	zs.avail_in = streamLen;
++	zs.next_out = gExportZ.base + 16;
++	zs.avail_out = (uInt) (gExportZ.size - 16);
++	zr = deflate(&zs, Z_FINISH);
++	deflateEnd(&zs);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (zr != Z_STREAM_END) {
++		IOLog("RedwoodGPU: pipeline-cache export %u: packing failed (%d) after %llu ms\n", generation, zr, ns / 1000000);
++		return;
++	}
++	memcpy(gExportZ.base, "SHEXP001", 8);
++	*(uint32_t *) (gExportZ.base + 8) = streamLen;
++	*(uint32_t *) (gExportZ.base + 12) = (uint32_t) zs.total_out;
++	loader_recording[0] = gExportZ.physical;
++	loader_recording[1] = 16 + zs.total_out;
++	loader_recording[2] = (uint64_t) (uintptr_t) gExportZ.base;
++	IOLog("RedwoodGPU: pipeline-cache export %u packed: %u -> %lu bytes in %llu ms, for the loader\n", generation, streamLen,
++	    (unsigned long) (16 + zs.total_out), ns / 1000000);
++}
++
+ static IOReturn
+ tunnel(const uint32_t * words, size_t size)
+ {
+@@ -494,6 +741,11 @@ tunnel(const uint32_t * words, size_t size)
+ 		uint32_t recording = 0;
+ 
+ 		gExport.whole = true;
++		if (gExportZ.base != NULL) {
++			IOLockUnlock(gGPULock);
++			exportPack(generation, total);  /* 20pc: zlib-packed for the loader (gpu_export_z) */
++			return kIOReturnSuccess;
++		}
+ 		if (!PE_parse_boot_argn("rec_secs", &recording, sizeof(recording)) || recording == 0) {
+ 			loader_recording[0] = gExport.physical;
+ 			loader_recording[1] = total;
+@@ -505,6 +757,9 @@ tunnel(const uint32_t * words, size_t size)
+ 	return kIOReturnSuccess;
+ }
+ 
++static uint32_t gIceKmSeconds;                  /* iceland 35km1, boot-arg icekm=S: the census thread (below) */
++static void iceKmThread(void * arg, wait_result_t result);
++
+ void
+ RedwoodGPUStart(void)
+ {
+@@ -517,6 +772,15 @@ RedwoodGPUStart(void)
+ 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/hakios_cputop.c) */
+ 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
+ 	gGPULock = IOLockAlloc();
++	if (PE_parse_boot_argn("icekm", &gIceKmSeconds, sizeof(gIceKmSeconds)) && gIceKmSeconds != 0) {
++		thread_t thread;
++
++		gIceKmSeconds = MIN(gIceKmSeconds, 3600u);
++		if (kernel_thread_start(iceKmThread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++			IOLog("icekm: kmem / zone / surface / GPU census every %u s (read only);;\n", gIceKmSeconds);
++		}
++	}
+ 	{
+ 		uint32_t megabytes = 0;
+ 
+@@ -530,6 +794,19 @@ RedwoodGPUStart(void)
+ 			}
+ 			IOLog("RedwoodGPU: pipeline-cache export memory: %u MB at %#llx%s\n", megabytes, gExport.physical,
+ 			    gExport.memory != NULL ? "" : " (refused)");
++			uint32_t packed = 0;
++
++			if (gExport.memory != NULL && PE_parse_boot_argn("gpu_export_z", &packed, sizeof(packed)) && packed != 0) {
++				gExportZ.memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionInOut | kIOMemoryPhysicallyContiguous, (mach_vm_size_t) megabytes << 20, ~0ULL);
++				if (gExportZ.memory != NULL) {
++					gExportZ.base = (uint8_t *) gExportZ.memory->getBytesNoCopy();
++					gExportZ.size = (uint64_t) megabytes << 20;
++					gExportZ.physical = gExportZ.memory->getPhysicalSegment(0, NULL);
++				}
++				IOLog("RedwoodGPU: pipeline-cache export packed (gpu_export_z): %u MB at %#llx%s\n", megabytes,
++				    gExportZ.physical, gExportZ.memory != NULL ? "" : " (refused)");
++			}
+ 		}
+ 	}
+ 	gpu = OSTypeAlloc(RedwoodGPU);
+@@ -545,6 +822,90 @@ RedwoodGPUStart(void)
+ 	gpu->release();
+ }
+ 
++/*
++ * iceland (bsd/dev/hakios_iceland_gpu.c, icegpu_persist=1): what of the GPU's registry iOS's Metal will see. Bit 0: the
++ * accelerator service (MiniIOMobileFramebuffer's IOAcceleratorES) is registered; bit 1: it names a Metal plug-in
++ * (MetalPluginName); bit 2: RedwoodGPU is registered. Read only.
++ */
++extern "C" int RedwoodGPUAcceleratorState(void);
++
++int
++RedwoodGPUAcceleratorState(void)
++{
++	static const char * const classes[2] = { "IOAcceleratorES", "RedwoodGPU" };
++	int state = 0;
++
++	for (int i = 0; i < 2; i++) {
++		OSDictionary * matching = IOService::serviceMatching(classes[i]);
++		IOService * found = matching != NULL ? IOService::copyMatchingService(matching) : NULL;
++
++		OSSafeReleaseNULL(matching);
++		if (found == NULL) {
++			continue;
++		}
++		state |= i == 0 ? 1 : 4;
++		if (i == 0 && found->getProperty("MetalPluginName") != NULL) {
++			state |= 2;
++		}
++		found->release();
++	}
++	return state;
++}
++
++/*
++ * iceland (icegpu_persist=1 icegpu_metal=1): the Metal plug-in named on the accelerator service by the kernel itself, as soon
++ * as the GPU serves and before the render server looks (Metal reads MetalPluginName, then MetalPluginClassName, once per
++ * process: MiniIOMobileFramebuffer.cpp's IOAcceleratorES). Empty strings take both away again (the GPU's way down), so
++ * that a process started after it stays on the software renderer. Returns whether the service was found and changed.
++ */
++extern "C" bool RedwoodGPUNameMetalPlugin(const char * name, const char * className);
++#if defined(XNU_TARGET_OS_OSX)
++extern "C" bool agx_accelerator_publish(const char * why);
++extern "C" void agx_accelerator_withdraw(const char * why);
++#endif
++
++bool
++RedwoodGPUNameMetalPlugin(const char * name, const char * className)
++{
++#if defined(XNU_TARGET_OS_OSX)
++	/*
++	 * macOS (S11 g6a): there is no IOAcceleratorES. The GPU serving publishes AGXAccelerator(IOAccelerator) with UniXNU's
++	 * names (NativeAdrenoMetal / NativeAdrenoMetalDevice, AGXAccelerator.cpp), whatever the iPadOS names given here; the way
++	 * down withdraws it.
++	 */
++	(void)className;
++	if (name[0] == 0) {
++		agx_accelerator_withdraw("the GPU's way down");
++		return true;
++	}
++	return agx_accelerator_publish("icegpu_metal=1");
++#else
++	OSDictionary * matching = IOService::serviceMatching("IOAcceleratorES");
++	IOService * accelerator = matching != NULL ? IOService::copyMatchingService(matching) : NULL;
++	bool done = false;
++
++	OSSafeReleaseNULL(matching);
++	if (accelerator == NULL) {
++		return false;
++	}
++	if (name[0] == 0) {
++		accelerator->removeProperty("MetalPluginName");
++		accelerator->removeProperty("MetalPluginClassName");
++		done = true;
++	} else {
++		OSString * n = OSString::withCString(name);
++		OSString * c = OSString::withCString(className);
++
++		done = n != NULL && c != NULL && accelerator->setProperty("MetalPluginName", n) &&
++		    accelerator->setProperty("MetalPluginClassName", c);
++		OSSafeReleaseNULL(n);
++		OSSafeReleaseNULL(c);
++	}
++	accelerator->release();
++	return done;
++#endif /* XNU_TARGET_OS_OSX */
++}
++
+ /* The run is ending (redwood_adreno.c): nobody is in the middle of anything when the GPU goes. */
+ void
+ RedwoodGPUStop(void)
+@@ -646,6 +1007,7 @@ class RedwoodGPUUserClient : public IOUserClient
+ 	IOReturn show(const struct redwood_show * request);
+ 
+ public:
++	void iceKmSum(uint64_t sum[7]);
+ 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
+ 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+ 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -699,6 +1061,7 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ 	if (busy && fLeftCount < GPU_LEFT) {
+ 		struct gpu_left * left = &fLeft[fLeftCount++];
+ 
++		gGPUStat.leftBusy++;
+ 		left->memory = b->memory;
+ 		left->map = b->map;
+ 		left->surface = b->surface;
+@@ -731,7 +1094,9 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ 			b->memory->release();
+ 		}
+ 		if (b->surface != NULL) {
++#if !defined(XNU_TARGET_OS_OSX)
+ 			MiniIOSurfaceDrop(b->surface);
++#endif
+ 		}
+ 	}
+ 	b->memory = NULL;
+@@ -765,7 +1130,9 @@ RedwoodGPUUserClient::reap(void)
+ 			left->memory->release();
+ 		}
+ 		if (left->surface != NULL) {
++#if !defined(XNU_TARGET_OS_OSX)
+ 			MiniIOSurfaceDrop(left->surface);
++#endif
+ 		}
+ 		*left = fLeft[--fLeftCount];
+ 	}
+@@ -810,6 +1177,101 @@ RedwoodGPUUserClient::free(void)
+ 	IOUserClient::free();
+ }
+ 
++/*
++ * iceland 35km1 (boot-arg icekm=S): this client's buffers, added to `sum` (clients, buffers, their bytes, kernel maps of
++ * a program's own pages and their bytes, bytes kept for reuse, buffers left to the GPU). With gGPULock held; read only.
++ */
++void
++RedwoodGPUUserClient::iceKmSum(uint64_t sum[7])
++{
++	sum[0]++;
++	sum[1] += fBufferCount;
++	sum[2] += fBufferBytes;
++	sum[5] += fKeptBytes;
++	sum[6] += fLeftCount;
++	if (fBuffers == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
++		if (fBuffers[i].memory != NULL && fBuffers[i].map != NULL) {
++			sum[3]++;
++			sum[4] += fBuffers[i].map->getLength();
++		}
++	}
++}
++
++/*
++ * iceland 35km1, boot-arg icekm=S (seconds; 0, the default: off): every S seconds, read only, kernel_map's kmem ranges
++ * ("icekm: ", vm_kern.c), the zones ("icekmz: ", zalloc.c), the surfaces and memory descriptors ("icekms: ",
++ * MiniIOSurface.cpp) and this driver's buffers ("icekmg: "), to see what fills kmem_ptr_range_0 (the kmem_alloc(65536)
++ * panics of 34ux6g / 20aa2 / 32vm3). Nothing is written but the log.
++ */
++extern "C" void ice_kmem_census(uint64_t secs);
++extern "C" void ice_zone_census(uint64_t secs);
++#if !defined(XNU_TARGET_OS_OSX)
++extern "C" void MiniIOSurfaceIceKm(uint64_t secs);
++#endif
++extern "C" void RedwoodGPUIceKm(uint64_t secs);
++
++void
++RedwoodGPUIceKm(uint64_t secs)
++{
++	OSDictionary * matching = IOService::serviceMatching("RedwoodGPU");
++	IOService * gpu = matching != NULL ? IOService::copyMatchingService(matching) : NULL;
++	RedwoodGPUUserClient * clients[64];
++	uint32_t n = 0;
++	uint64_t sum[7] = { };
++
++	OSSafeReleaseNULL(matching);
++	if (gpu == NULL || gGPULock == NULL) {
++		OSSafeReleaseNULL(gpu);
++		return;
++	}
++	OSIterator * it = gpu->getClientIterator();
++	if (it != NULL) {
++		OSObject * o;
++
++		while (n < 64 && (o = it->getNextObject()) != NULL) {
++			RedwoodGPUUserClient * c = OSDynamicCast(RedwoodGPUUserClient, o);
++
++			if (c != NULL) {
++				c->retain();
++				clients[n++] = c;
++			}
++		}
++		it->release();
++	}
++	gpu->release();
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < n; i++) {
++		clients[i]->iceKmSum(sum);
++	}
++	IOLockUnlock(gGPULock);
++	for (uint32_t i = 0; i < n; i++) {
++		clients[i]->release();
++	}
++	IOLog("icekmg: %llu s clients %llu, buffers %llu (%lluM), kernel maps %llu (%lluM), kept %lluM, left to the GPU %llu;;\n",
++	    secs, sum[0], sum[1], sum[2] >> 20, sum[3], sum[4] >> 20, sum[5] >> 20, sum[6]);
++}
++
++static void
++iceKmThread(void * arg __unused, wait_result_t result __unused)
++{
++	for (;;) {
++		uint64_t ns, secs;
++
++		IOSleep(gIceKmSeconds * 1000);
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		secs = ns / NSEC_PER_SEC;
++		ice_kmem_census(secs);
++		ice_zone_census(secs);
++#if !defined(XNU_TARGET_OS_OSX)
++		MiniIOSurfaceIceKm(secs);
++#endif
++		RedwoodGPUIceKm(secs);
++	}
++}
++
+ struct gpu_buffer *
+ RedwoodGPUUserClient::buffer(uint32_t handle)
+ {
+@@ -913,14 +1375,23 @@ bool
+ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
+ {
+ 	if (flags & GPU_BUFFER_HOST) {
++		gGPUStat.notKeptHost++;
+ 		return false;                   /* the program's own pages: never another's */
+ 	}
+ 	struct gpu_kept * place = NULL;
+ 
+ 	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
+ 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
++		if (size < GPU_KEEP_FROM) {
++			gGPUStat.notKeptSmall++;
++		} else if (size > GPU_KEPT_BYTES / 4) {
++			gGPUStat.notKeptBig++;
++		} else {
++			gGPUStat.notKeptKind++;
++		}
+ 		return false;
+ 	}
++	gGPUStat.kept++;
+ 	for (;;) {
+ 		struct gpu_kept * oldest = NULL;
+ 
+@@ -1117,6 +1588,15 @@ RedwoodGPUUserClient::hostBuffer(struct redwood_host * request)
+ IOReturn
+ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ {
++#if defined(XNU_TARGET_OS_OSX)
++	/*
++	 * macOS: there are no stand-in surfaces to wrap -- Apple's IOSurface kext owns IOSurface. A request
++	 * that names a surface is refused as a surface that is not there, which is what the caller already
++	 * handles for a stale id; the GPU's own buffers (gemNew) are unaffected.
++	 */
++	(void) request;
++	return kIOReturnNotFound;
++#else
+ 	MiniIOSurface * s = MiniIOSurfaceCopy(request->surface);
+ 	struct gpu_buffer * b = NULL;
+ 	IOMemoryDescriptor * memory;
+@@ -1182,6 +1662,7 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 		return kIOReturnNoMemory;
+ 	}
+ 	return kIOReturnSuccess;
++#endif /* XNU_TARGET_OS_OSX */
+ }
+ 
+ /*
+@@ -1196,6 +1677,13 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ IOReturn
+ RedwoodGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct redwood_surface * request, uint64_t began)
+ {
++#if defined(XNU_TARGET_OS_OSX)
++	/* (macOS: only reached for a surface this kernel kept, which it never does: surfaceBuffer refuses) */
++	(void) s;
++	(void) request;
++	(void) began;
++	return kIOReturnNotFound;
++#else
+ 	struct gpu_buffer * b = NULL;
+ 	uint64_t length = s->info.allocSize, shift = s->clientAddress & 4095, size;
+ 
+@@ -1306,6 +1794,7 @@ RedwoodGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct redwood_surf
+ 		return kIOReturnNoMemory;
+ 	}
+ 	return kIOReturnSuccess;
++#endif /* XNU_TARGET_OS_OSX */
+ }
+ 
+ IOReturn
+@@ -1378,6 +1867,10 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		ret = kIOReturnVMError;
+ 		goto out;
+ 	}
++	/* 20l, boot-arg icegate=N: the render server's next frame waits here for the flip (MiniIOMobileFramebuffer.cpp) */
++#if !defined(XNU_TARGET_OS_OSX)
++	MiniIOMobileFramebufferGate();
++#endif
+ 	IOLockLock(gGPULock);
+ 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !redwood_gpu_done(fLastFence)) {
+ 		uint64_t waited = mach_absolute_time();
+@@ -1401,8 +1894,16 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
+ 	for (uint32_t i = 0; i < request->nr_bos; i++) {
+ 		struct gpu_buffer * b = buffer(bos[i].handle);
++		bool foreign;
+ 
+-		if (b == NULL || (bos[i].flags & GPU_SUBMIT_BO_TRACK)) {
++		if (b == NULL) {
++			continue;
++		}
++		foreign = b->surface != NULL && b->surface->makerPid != proc_selfpid();
++		if (gGPUSurfStat && b->surface != NULL) {
++			surfStatNote(b->surface, (bos[i].flags & GPU_SUBMIT_BO_TRACK) != 0, foreign);
++		}
++		if ((bos[i].flags & GPU_SUBMIT_BO_TRACK) && !(gGPUSurfClean && foreign)) {
+ 			continue;
+ 		}
+ 		if (b->surface != NULL) {
+@@ -1434,6 +1935,13 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		}
+ 		redwood_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
+ 		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
++		if ((bos[i].flags & GPU_SUBMIT_BO_TRACK) && b->surface != NULL) {
++			/* (only gpu_surfclean=1 comes here with a tracked surface) */
++			gSurfCleanBytes += b->flushSize ? b->flushSize : b->size;
++			if (gGPUSurfStat) {
++				surfStatPushed(b->surface);
++			}
++		}
+ 	}
+ 	redwood_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
+ 	gGPUStat.flushing += mach_absolute_time() - began;
+@@ -1541,8 +2049,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		uint64_t making;
+ 
+ 		absolutetime_to_nanoseconds(gGPUStat.making, &making);
+-		IOLog("RedwoodGPU: buffers: %u made in %llu us each, %u kept ones given again (%llu MB kept)\n", gGPUStat.made,
+-		    gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.given_again, fKeptBytes >> 20);
++		IOLog("RedwoodGPU: buffers: %u made in %llu us each, %u kept ones given again (%llu MB kept); given back: %u kept, "
++		    "%u left busy, not kept: %u the program's pages, %u small, %u over the limit, %u other memory\n", gGPUStat.made,
++		    gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.given_again, fKeptBytes >> 20,
++		    gGPUStat.kept, gGPUStat.leftBusy, gGPUStat.notKeptHost, gGPUStat.notKeptSmall, gGPUStat.notKeptBig,
++		    gGPUStat.notKeptKind);
+ 		IOLog("RedwoodGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "
+ 		    "in %llu us a submission; the GPU worked %llu us on each of %u (%u under 0.1 ms, %u under 0.25, %u under 0.5, "
+ 		    "%u under 1, %u under 2, %u under 4, %u longer; %llu ms in all); %u waits of %llu us, %u over before they "
+@@ -1584,8 +2095,17 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			    largest >> 20, holes, most, lost >> 10, refused);
+ 		}
+ 		bzero(&gGPUStat, sizeof(gGPUStat));
++		if (gGPUSurfStat) {
++			surfStatReport();
++		}
+ 	}
+ 	IOLockUnlock(gGPULock);
++	if (gSurfCensusDue) {
++		gSurfCensusDue = false;
++#if !defined(XNU_TARGET_OS_OSX)
++		MiniIOSurfaceCensus();          /* (out of gGPULock: it takes the surfaces' lock for the whole table) */
++#endif
++	}
+ 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
+ out:
+ 	if (bos != NULL) {
+@@ -1616,7 +2136,12 @@ RedwoodGPUUserClient::show(const struct redwood_show * request)
+ 	if (copyin((user_addr_t) request->pixels, pixels, size) != 0) {
+ 		ret = kIOReturnVMError;
+ 	} else {
++#if !defined(XNU_TARGET_OS_OSX)
+ 		MiniIOMobileFramebufferShow(pixels, request->width, request->height, request->rowBytes);
++#else
++		/* macOS: no iPadOS panel stand-in to copy to; the pixels stay in the caller's buffer. */
++		ret = kIOReturnUnsupported;
++#endif
+ 	}
+ 	IOFreeData(pixels, size);
+ 	return ret;
