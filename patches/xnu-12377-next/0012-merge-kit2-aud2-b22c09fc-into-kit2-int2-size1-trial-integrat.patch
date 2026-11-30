@@ -1,0 +1,675 @@
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Subject: [PATCH] Merge kit2-aud2 b22c09fc into kit2-int2 (SIZE1 trial integration, not for push)
+
+Next-kernel lane step 12 of kit2-int3 (source commit 33d3de4144b4). UNTESTED ON HARDWARE unless docs/test-results.md says otherwise.
+---
+ iokit/Native/IcelandAudio/IcelandAudioDevice.cpp | 320 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----------
+ iokit/Native/IcelandAudio/IcelandAudioVolume.h   | 155 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 451 insertions(+), 24 deletions(-)
+
+diff --git a/iokit/Native/IcelandAudio/IcelandAudioDevice.cpp b/iokit/Native/IcelandAudio/IcelandAudioDevice.cpp
+index 43d7a682284aac517020b492d3024c23dfdc2a89..97c1ec680b6c9237a6668ad8768f1fadb24c3feb 100644
+--- a/iokit/Native/IcelandAudio/IcelandAudioDevice.cpp
++++ b/iokit/Native/IcelandAudio/IcelandAudioDevice.cpp
+@@ -67,6 +67,23 @@
+ // icesnddev_beep=T: at T s of uptime, if the audio server holds the speaker, six presses 3 s apart, the letter q and
+ // Command-J in turn, through the HID keyboard (iceland_hid_line): with the Finder in front and nothing to select the
+ // letter is the alert sound -- a sound from macOS with nobody at the tablet. Off by default.
++//
++// AUD2 (30 Nov 2026, survey final-2026-11-30 A-1; UniXNU/UniXNU-sheng PR #162 head 39e883d2, BSD-2-Clause-Patent; the pure
++// parts in IcelandAudioVolume.h, which names their sources):
++// A-1a, a pure fix: per-connection stream ownership. Each connection that StartIO'd holds one reference (its startedIO);
++// the first reference starts the engine and only the last one's StopIO or close stops it, so a second connection that opens
++// and closes (a probe, a restarted client) no longer stops what another plays. Before, one device-wide `running` meant any
++// connection's StopIO, and the close of any connection that had ever started, stopped everyone (sheng #162
++// ShengAudioClient.h; Apple's IOAudioEngine counts its active user clients the same way). The self-test is an owner too.
++// A-1b, icesnd_volctl=1 (off by default; without it nothing here changes): the speaker publishes a volume control
++// (levl/vlme, raw 0..64, four raw steps per macOS key step) and a mute control (togl/mute) the system slider and keys drive
++// through SetControlValue (selector 2), in piano's IOAudio2 form (lenzhang/UniXNU-xiaomipad8pro e76e8079,
++// package/PianoAudio/PianoAudioDevice.cpp makeControl, AudioLevelDictionary.h, AudioControlNotification.h; BSD-2-Clause-Patent,
++// Copyright (c) 2026 Leo Zhang; there the volume keys and osascript follow on the tablet, docs/results-2026-11-17.md): the
++// control dictionaries, the 32.32 range map and the counted 'cval' notification on the connection's type-0 port. The range
++// map is sheng #162's curve (16 ranges); the engine applies its gain to each period before the transport, with sheng's
++// 480-frame slew and TPDF dither (exact zero at raw 0 and mute; untouched at 0 dB). The sound service's cap (-8 dBFS with
++// icesnd_loud=1, else -20 dBFS) stays on top, in the sink. icesnddev_own=1 / 2: a test of A-1a (see ownCheck); off.
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -81,9 +98,12 @@
+ #include <libkern/OSKextLib.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/ipc_mig.h>
++#include <mach/message.h>
+ #include <pexpert/pexpert.h>
+ 
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++#include "IcelandAudioVolume.h"
+ 
+ extern "C" {
+ void native_iceland_audio_probe(void);
+@@ -134,6 +154,8 @@ fixed64(uint32_t hz)
+ // Wired kernel memory a client maps: the engine status and the ring.
+ const IOOptionBits kShared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
+ uint32_t gUnknownLogged;
++uint32_t gOwnLogged, gVolLogged;        // AUD2: the ownership and volume lines, bounded
++bool gVolCtl;                           // AUD2: icesnd_volctl=1
+ }  // namespace
+ 
+ class IcelandAudioDevice : public IOService {
+@@ -150,6 +172,12 @@ public:
+ 	uint64_t micStartPadded, micStartSkipped, micStartLate; // the same for the source's counters and the late periods
+ 	uint32_t seed;
+ 	int32_t hogOwner;
++	IOLock *ownLock;                // AUD2 A-1a: serializes the owners' count with the engine's start and stop
++	iceaud::Owners owners;
++	iceaud::Slew slew;              // AUD2 A-1b: the engine's gain (the engine thread's)
++	volatile uint32_t volWant;      // the controls' gain, Q24
++	uint32_t volRaw;                // the volume control, 0..64
++	bool volMute;
+ 
+ 	uint32_t
+ 	channels() const
+@@ -167,6 +195,9 @@ public:
+ 	IOMemoryDescriptor *memory(uint32_t type);
+ 	IOReturn startIO();
+ 	IOReturn stopIO();
++	IOReturn own(bool &mine, bool start);
++	OSArray *controls();
++	IOReturn setControl(uint32_t id, uint64_t raw);
+ 	void publish(IORegistryEntry *entry);
+ 	IOReturn setProperties(OSObject *properties) override;
+ 	IOReturn apply(OSObject *properties, IORegistryEntry *client);
+@@ -178,11 +209,14 @@ class IcelandAudioUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IcelandAudioUserClient)
+ 	typedef IOUserClient super;
+ 	IcelandAudioDevice *device;
+-	bool startedIO;
++	bool startedIO;                 // AUD2 A-1a: this connection's reference on the device's stream
++	mach_port_t port;               // AUD2 A-1b: the type-0 notification port (icesnd_volctl=1 only)
+ public:
+ 	bool start(IOService *provider) override;
++	void free() override;
+ 	IOReturn clientClose() override;
+ 	void stop(IOService *provider) override;
++	mach_msg_return_t notify(uint32_t id, uint32_t value);
+ 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
+ 	    OSObject *target, void *reference) override;
+ 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+@@ -257,6 +291,60 @@ absolute(uint64_t frames)
+ 	nanoseconds_to_absolutetime(frames * 1000000000ULL / kRate, &t);
+ 	return t;
+ }
++// AUD2 A-1b: one IOAudio2 control's description, the keys of piano's makeControl (PianoAudioDevice.cpp e76e8079): the volume
++// (ID 1, levl/vlme, 0..64, a range map) or the mute (ID 2, togl/mute, 0..1), output scope, the main element, both channels.
++OSDictionary *
++makeControl(bool mute, uint32_t value)
++{
++	static const char *const keys[] = {
++		"control ID", "UsageCase", "base class", "class", "scope", "element", "value", "minimum value", "maximum value",
++		"left value", "center value", "right value", "left channel", "right channel", "IOAudioEngineDescription", "selectors",
++		"mapping options", "descriptor", "integer steps",
++	};
++	const uint32_t values[] = {
++		mute ? 2u : 1u, mute ? 2u : 1u, mute ? 0x746f676cu : 0x6c65766cu, mute ? 0x6d757465u : 0x766c6d65u, 0x6f757470u, 0,
++		value, 0, mute ? 1u : uint32_t(iceaud::kVolRawMax), value, value, value, 1, 2, 0, 0, 0, 0, 1,
++	};
++	static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]), "one value a key");
++	OSDictionary *d = OSDictionary::withCapacity(24);
++	OSArray *selectors = OSArray::withCapacity(2), *map = mute ? nullptr : OSArray::withCapacity(16);
++	if (!d || !selectors || (!mute && !map)) {
++		OSSafeReleaseNULL(d);
++		OSSafeReleaseNULL(selectors);
++		OSSafeReleaseNULL(map);
++		return nullptr;
++	}
++	for (uint32_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
++		setNumber(d, i == 18 && !mute ? "transfer function" : keys[i], i == 18 && !mute ? 0 : values[i]);
++	}
++	setNumber(d, "SampleRate", uint64_t(fixed64(kRate)), 64);
++	d->setObject("read only", kOSBooleanFalse);
++	static const uint32_t propertySelectors[2] = { 0x6376616cu, 0x63726e67u };      // 'cval', 'crng'
++	for (uint32_t s : propertySelectors) {
++		if (OSNumber *n = OSNumber::withNumber(s, 32)) {
++			selectors->setObject(n);
++			n->release();
++		}
++	}
++	d->setObject("property selectors", selectors);
++	selectors->release();
++	// sheng #162's curve: 16 ranges of four raw steps; dB as signed 32.32 (eighths x 2^29; a quarter step = span x 2^27)
++	for (uint32_t s = 0; map && s < 16; s++) {
++		if (OSDictionary *r = OSDictionary::withCapacity(4)) {
++			setNumber(r, "start int value", 4 * s);
++			setNumber(r, "start db value", uint64_t(int64_t(iceaud::kStepDb8[s]) * (int64_t(1) << 29)), 64);
++			setNumber(r, "integer steps", 4);
++			setNumber(r, "db per step", uint64_t(int64_t(iceaud::kStepDb8[s + 1] - iceaud::kStepDb8[s]) * (int64_t(1) << 27)), 64);
++			map->setObject(r);
++			r->release();
++		}
++	}
++	if (map) {
++		d->setObject("range map", map);
++		map->release();
++	}
++	return d;
++}
+ }  // namespace
+ 
+ bool
+@@ -267,10 +355,14 @@ IcelandAudioDevice::initDevice(bool input)
+ 	}
+ 	isInput = input;
+ 	hogOwner = -1;
++	volRaw = iceaud::kVolRawMax;    // 0 dB: the level of a line without the word
++	volWant = iceaud::kUnityQ24;
++	iceaud::slewReset(slew, iceaud::kUnityQ24);
+ 	lock = IOLockAlloc();
++	ownLock = IOLockAlloc();
+ 	statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, page_size, page_size);
+ 	ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, kRingFrames * 2 * channels(), page_size);
+-	if (!lock || !statusMemory || !ring) {
++	if (!lock || !ownLock || !statusMemory || !ring) {
+ 		return false;
+ 	}
+ 	bzero(statusMemory->getBytesNoCopy(), page_size);
+@@ -287,6 +379,10 @@ IcelandAudioDevice::free()
+ 		IOLockFree(lock);
+ 	}
+ 	lock = nullptr;
++	if (ownLock) {
++		IOLockFree(ownLock);
++	}
++	ownLock = nullptr;
+ 	super::free();
+ }
+ 
+@@ -321,13 +417,63 @@ IcelandAudioDevice::publish(IORegistryEntry *e)
+ 		e->setProperty(isInput ? "input streams" : "output streams", a);
+ 		a->release();
+ 	}
+-	if (OSArray *a = OSArray::withCapacity(1)) {
++	if (OSArray *a = controls()) {          // empty (as before) unless icesnd_volctl=1 on the speaker
+ 		e->setProperty("controls", a);
+ 		a->release();
+ 	}
+ 	e->setProperty("iceland-audio-transport", "redwood-audio");
+ }
+ 
++// AUD2 A-1b: the speaker's volume and mute with icesnd_volctl=1; else none
++OSArray *
++IcelandAudioDevice::controls()
++{
++	OSArray *a = OSArray::withCapacity(2);
++	for (uint32_t id = 1; a && gVolCtl && !isInput && id <= 2; id++) {
++		if (OSDictionary *d = makeControl(id == 2, id == 2 ? uint32_t(volMute) : volRaw)) {
++			a->setObject(d);
++			d->release();
++		}
++	}
++	return a;
++}
++
++// AUD2 A-1b: SetControlValue's control ID and raw value (the HAL converts its scalar / dB to raw): the gain the engine moves to
++IOReturn
++IcelandAudioDevice::setControl(uint32_t id, uint64_t raw)
++{
++	if (!gVolCtl || isInput || (id != 1 && id != 2) || raw > (id == 1 ? uint64_t(iceaud::kVolRawMax) : 1)) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(lock);
++	if (id == 1) {
++		volRaw = uint32_t(raw);
++	} else {
++		volMute = raw != 0;
++	}
++	volWant = iceaud::gainQ24(volRaw, volMute);
++	IOLockUnlock(lock);
++	publish(this);                  // the new value in the description the HAL reads back
++	return kIOReturnSuccess;
++}
++
++// AUD2 A-1a: this owner's reference (mine) taken or given back; the first starts the engine, only the last stops it
++IOReturn
++IcelandAudioDevice::own(bool &mine, bool start)
++{
++	IOLockLock(ownLock);
++	const int r = iceaud::own(owners, mine, start, [this] { return startIO() == kIOReturnSuccess ? 0 : 1; },
++	    [this] { stopIO(); });
++	const uint32_t users = owners.users;
++	IOLockUnlock(ownLock);
++	if (r > 0 && users != 0 && gOwnLogged < 16) {
++		gOwnLogged++;
++		IOLog("icesnddev: %s: a StopIO / close %s: the engine keeps running for %u owner(s)\n", isInput ? "Mic" : "Speaker",
++		    r == 1 ? "by one of its owners" : "by a connection that owns no stream", users);
++	}
++	return r < 0 ? kIOReturnNoResources : kIOReturnSuccess;
++}
++
+ bool
+ IcelandAudioDevice::start(IOService *provider)
+ {
+@@ -396,6 +542,7 @@ IcelandAudioDevice::startIO()
+ 		s->hostTime = startTime;
+ 		s->seed = ++seed;
+ 		s->writeEnd = 0;
++		iceaud::slewReset(slew, volWant);       // AUD2: a new stream starts at the controls' gain, no ramp
+ 		__asm__ volatile ("dmb ish" ::: "memory");
+ 		running = true;
+ 		setProperty("is running", kOSBooleanTrue);
+@@ -506,6 +653,9 @@ IcelandAudioDevice::run()
+ 			iceland_audio_dev_in_periods = iceland_audio_dev_in_periods + 1;
+ 		} else {
+ 			bool sound = false;
++			if (gVolCtl) {
++				iceaud::apply(at, kPeriodFrames, slew, volWant, done);  // AUD2 A-1b: the control's gain (ramped, dithered)
++			}
+ 			for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; i++) {
+ 				sound = at[i] > int16_t(kSilence) || at[i] < -int16_t(kSilence);
+ 			}
+@@ -548,11 +698,22 @@ IcelandAudioUserClient::start(IOService *provider)
+ 	return true;
+ }
+ 
++void
++IcelandAudioUserClient::free()
++{
++	if (port != MACH_PORT_NULL) {
++		releaseNotificationPort(port);
++		port = MACH_PORT_NULL;
++	}
++	super::free();
++}
++
++// AUD2 A-1a: a closing connection gives back only its own reference (the engine stops only if it was the last owner)
+ IOReturn
+ IcelandAudioUserClient::clientClose()
+ {
+-	if (startedIO && device) {
+-		device->stopIO();
++	if (device) {
++		device->own(startedIO, false);
+ 	}
+ 	startedIO = false;
+ 	if (!isInactive()) {
+@@ -574,26 +735,41 @@ IcelandAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
+ {
+ 	iceland_audio_dev_selectors = iceland_audio_dev_selectors + 1;
+ 	switch (selector) {
+-	case 0: case 10: {                                      // StartIO, StartIOWithFlags
+-		IOReturn r = device->startIO();
+-		if (r == kIOReturnSuccess) {
+-			startedIO = true;
+-		}
++	case 0: case 10: {                                      // StartIO, StartIOWithFlags: this connection's reference
++		IOReturn r = device->own(startedIO, true);
+ 		if (selector == 10 && a->scalarOutputCount >= 1) {
+ 			a->scalarOutput[0] = 0;
+ 			a->scalarOutputCount = 1;
+ 		}
+ 		return r;
+ 	}
+-	case 1: case 11:                                        // StopIO, StopIOWithFlags
+-		startedIO = false;
+-		return device->stopIO();
+-	case 2:                                                 // SetControlValue: no controls are published
++	case 1: case 11:                                        // StopIO, StopIOWithFlags: given back (the last stops)
++		return device->own(startedIO, false);
++	case 2:                                                 // SetControlValue: control ID, raw (icesnd_volctl=1)
++		if (a->scalarInputCount >= 2 && a->scalarInput[0] <= 2 &&
++		    device->setControl(uint32_t(a->scalarInput[0]), a->scalarInput[1]) == kIOReturnSuccess) {
++			const uint32_t id = uint32_t(a->scalarInput[0]), raw = uint32_t(a->scalarInput[1]);
++			const int32_t e = -iceaud::rawDb8(device->volRaw);
++			device->publish(this);
++			const mach_msg_return_t sent = notify(id, raw);
++			if (a->scalarOutputCount >= 1) {
++				a->scalarOutput[0] = raw;
++				a->scalarOutputCount = 1;
++			}
++			if (gVolLogged < 64) {
++				gVolLogged++;
++				IOLog("icesnddev: volctl: %s %u: volume %u/64 = -%d.%03d dB%s, gain %u/16777216 (sheng #162 curve); cval %#x\n",
++				    id == 1 ? "volume" : "mute", raw, device->volRaw, e / 8, e % 8 * 125, device->volMute ? ", MUTED" : "",
++				    device->volWant, sent);
++			}
++			return kIOReturnSuccess;
++		}
+ 		if (gUnknownLogged < 16) {
+ 			gUnknownLogged++;
+-			IOLog("icesnddev: SetControlValue on %s (%u scalars: %#llx %#llx, %u bytes): no control is published\n",
++			IOLog("icesnddev: SetControlValue on %s (%u scalars: %#llx %#llx, %u bytes): %s\n",
+ 			    device->isInput ? "Mic" : "Speaker", a->scalarInputCount, a->scalarInputCount > 0 ? a->scalarInput[0] : 0,
+-			    a->scalarInputCount > 1 ? a->scalarInput[1] : 0, a->structureInputSize);
++			    a->scalarInputCount > 1 ? a->scalarInput[1] : 0, a->structureInputSize, gVolCtl ? "refused" :
++			    "no control is published");
+ 		}
+ 		return kIOReturnBadArgument;
+ 	case 3:                                                 // PerformConfigChange: none is ever requested
+@@ -650,13 +826,49 @@ IcelandAudioUserClient::setProperties(OSObject *properties)
+ 	return device ? device->apply(properties, this) : kIOReturnNotReady;
+ }
+ 
+-// The audio server registers for config-change requests; this device never asks for one.
++// The audio server registers for config-change requests; this device never asks for one. AUD2: with icesnd_volctl=1 the
++// type-0 port is kept for the control-value notifications (released when replaced and in free()); without, as before.
+ IOReturn
+-IcelandAudioUserClient::registerNotificationPort(mach_port_t, UInt32, io_user_reference_t)
++IcelandAudioUserClient::registerNotificationPort(mach_port_t p, UInt32 type, io_user_reference_t)
+ {
++	if (gVolCtl && type == 0) {
++		const mach_port_t old = port;
++		port = p;
++		if (old != MACH_PORT_NULL) {
++			releaseNotificationPort(old);
++		}
++	}
+ 	return kIOReturnSuccess;
+ }
+ 
++// AUD2 A-1b: the applied value to the HAL, piano's AudioControlNotification.h form (e76e8079): one counted 32-byte record
++// ('cval', the control ID, the raw value) after the header and two words; the kernel's 32-byte header is the user's 24 on
++// copyout, so the HAL gets piano's 64-byte message. Never waits (a full queue loses the notice; the registry has the value).
++mach_msg_return_t
++IcelandAudioUserClient::notify(uint32_t id, uint32_t value)
++{
++	struct {
++		mach_msg_header_t header;
++		uint32_t reserved, count;
++		uint32_t controlID, event;
++		int32_t value;
++		uint32_t pad[5];
++	} m;
++	static_assert(sizeof(m) == sizeof(mach_msg_header_t) + 40, "the IOAudio2 record message");
++	if (port == MACH_PORT_NULL) {
++		return MACH_SEND_INVALID_DEST;
++	}
++	bzero(&m, sizeof(m));
++	m.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
++	m.header.msgh_size = sizeof(m);
++	m.header.msgh_remote_port = port;
++	m.count = 1;
++	m.controlID = id;
++	m.event = 0x6376616c;           // 'cval'
++	m.value = int32_t(value);
++	return mach_msg_send_from_kernel_with_options(&m.header, sizeof(m), MACH64_SEND_TIMEOUT, MACH_MSG_TIMEOUT_NONE);
++}
++
+ namespace {
+ // OSMetaClass keeps its superclass after the vtable pointer and the reserved expansion pointer (libkern/c++/OSMetaClass.h:
+ // reserved, superClassLink, className). Checked against the superclass the class was defined with before it is changed,
+@@ -693,9 +905,10 @@ selfTest()
+ 	const uint64_t periods = iceland_audio_dev_periods, sound = iceland_audio_dev_sound, late = iceland_audio_dev_late;
+ 	const uint64_t inPeriods = iceland_audio_dev_in_periods, captured = iceland_audio_dev_captured;
+ 	IOReturn out = kIOReturnNotAttached, in = kIOReturnNotAttached;
++	bool outOwned = false, inOwned = false;         // AUD2: the self-test is an owner like any connection
+ 
+ 	if (gDevices[0]) {
+-		out = gDevices[0]->startIO();
++		out = gDevices[0]->own(outOwned, true);
+ 		if (out == kIOReturnSuccess) {
+ 			int16_t *ring = static_cast<int16_t *>(gDevices[0]->ring->getBytesNoCopy());
+ 			for (uint32_t f = 2 * kPeriodFrames; f < kRingFrames; f++) {    // 96 frames a cycle: 500 Hz, whole cycles
+@@ -704,20 +917,67 @@ selfTest()
+ 		}
+ 	}
+ 	if (gDevices[1]) {
+-		in = gDevices[1]->startIO();
++		in = gDevices[1]->own(inOwned, true);
+ 	}
+ 	IOSleep(2000);
+-	if (gDevices[0] && out == kIOReturnSuccess) {
+-		gDevices[0]->stopIO();
++	if (gDevices[0]) {
++		gDevices[0]->own(outOwned, false);
+ 	}
+-	if (gDevices[1] && in == kIOReturnSuccess) {
+-		gDevices[1]->stopIO();
++	if (gDevices[1]) {
++		gDevices[1]->own(inOwned, false);
+ 	}
+ 	IOLog("icesnddev: self-test: speaker engine %#x, 2 s: %llu periods (%llu with sound, %llu late); mic engine %#x: %llu "
+ 	    "periods, %llu frames from the source\n", out, iceland_audio_dev_periods - periods, iceland_audio_dev_sound - sound,
+ 	    iceland_audio_dev_late - late, in, iceland_audio_dev_in_periods - inPeriods, iceland_audio_dev_captured - captured);
+ }
+ 
++// AUD2 A-1a's test, icesnddev_own=1 (off by default): two kernel owners on the speaker, as two connections hold it: the
++// first one's stop must leave the engine running, the last one's stops it (one line, PASS / FAIL). =2 also: once the audio
++// server's own IO runs (a sound plays; icesnddev_beep makes some), a probe owner opens and closes beside it: the server's
++// stream must go on with no restart (up to 3 tries if that IO ends inside the 300 ms; 30 min at most). No hardware beyond
++// what any StartIO does (with icesnd=1 the amplifiers follow the speaker's IO).
++void
++ownCheck(void *parameter, wait_result_t)
++{
++	IcelandAudioDevice *d = gDevices[0];
++	bool a = false, b = false;
++	uint64_t s0 = iceland_audio_dev_starts, p0;
++
++	d->own(a, true);
++	d->own(b, true);
++	IOSleep(100);
++	p0 = iceland_audio_dev_periods;
++	d->own(a, false);
++	IOSleep(100);
++	const bool kept = d->running && iceland_audio_dev_periods > p0;
++	d->own(b, false);
++	IOLog("icesnddev: own check: of 2 owners the first stopped: engine %s (%llu periods on), %llu start(s); then the last: "
++	    "engine %s: %s\n", kept ? "kept running" : "STOPPED", iceland_audio_dev_periods - p0, iceland_audio_dev_starts - s0,
++	    d->running ? "running (another owner)" : "stopped", kept && iceland_audio_dev_starts - s0 <= 1 ? "PASS" : "FAIL");
++	for (uint32_t tries = 0, ms = 0; uintptr_t(parameter) == 2 && tries < 3 && ms < 1800000; ms += 20) {
++		IOSleep(20);
++		if (!d->running || d->owners.users == 0) {
++			continue;
++		}
++		s0 = iceland_audio_dev_starts;
++		p0 = iceland_audio_dev_periods;
++		d->own(a, true);
++		IOSleep(200);
++		d->own(a, false);
++		IOSleep(100);
++		const uint32_t users = d->owners.users;
++		const bool ok = d->running && iceland_audio_dev_starts == s0 && iceland_audio_dev_periods > p0 + 40;
++		tries++;
++		IOLog("icesnddev: own check %u, during the audio server's IO: a probe owner opened and closed: engine %s, %llu "
++		    "periods, %llu restart(s), owners %u: %s\n", tries, d->running ? "running" : "stopped", iceland_audio_dev_periods - p0,
++		    iceland_audio_dev_starts - s0, users, ok ? "PASS" : users == 0 ? "the server stopped too (again)" : "FAIL");
++		if (ok || users != 0) {
++			return;
++		}
++		ms += 300;
++	}
++}
++
+ // One device on a built-in nub of IOResources: the speaker ("iceland-audio-out") or the microphone ("iceland-audio-in").
+ int
+ publishDevice(IOService *resources, bool input)
+@@ -800,10 +1060,20 @@ worker(void *parameter, wait_result_t)
+ 		IOLog("icesnddev: \"Mic\" %s, 48 kHz, 1 x 16 bit, from redwood-audio's capture source (the DSP's capture service "
+ 		    "with icemic_svc=1; none: silence)\n", micPublished ? "published as an IOAudio2Device" : "NOT published");
+ 	}
++	if (gVolCtl) {
++		IOLog("icesnddev: icesnd_volctl=1: \"Speaker\" publishes a volume (0-64 on sheng #162's curve: 0 mute, -51.0..0 dB in 16 "
++		    "steps, 480-frame ramp, TPDF dither) and a mute control; the cap above stays\n");
++	}
+ 	uint32_t test = 0;
+ 	if (PE_parse_boot_argn("icesnddev_selftest", &test, sizeof(test)) && test == 1) {
+ 		selfTest();
+ 	}
++	uint32_t ownTest = 0;
++	thread_t checker;
++	if (PE_parse_boot_argn("icesnddev_own", &ownTest, sizeof(ownTest)) && (ownTest == 1 || ownTest == 2) &&
++	    kernel_thread_start(ownCheck, reinterpret_cast<void *>(uintptr_t(ownTest)), &checker) == KERN_SUCCESS) {
++		thread_deallocate(checker);
++	}
+ 	uint32_t clients = 0, running = 0, quiet = 0;
+ 	uint64_t selectors = 0, maps = 0;
+ 	for (;;) {
+@@ -860,6 +1130,8 @@ native_iceland_audio_probe(void)
+ 	if (!PE_parse_boot_argn("icesnddev", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2)) {
+ 		return;
+ 	}
++	uint32_t volctl = 0;
++	gVolCtl = PE_parse_boot_argn("icesnd_volctl", &volctl, sizeof(volctl)) && volctl == 1;
+ 	if (kernel_thread_start(worker, reinterpret_cast<void *>(uintptr_t(enabled)), &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	} else {
+diff --git a/iokit/Native/IcelandAudio/IcelandAudioVolume.h b/iokit/Native/IcelandAudio/IcelandAudioVolume.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f427615dba2b536adef921259953bafe7dd4afe6
+--- /dev/null
++++ b/iokit/Native/IcelandAudio/IcelandAudioVolume.h
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// iceland audio (AUD2, 30 Nov 2026): the pure parts of IcelandAudio's stream ownership (A-1a) and of its volume control
++// (A-1b, icesnd_volctl=1), kept apart from the IOKit code so the host test (build/runs/aud2/hosttest/t-audvol.cpp)
++// builds this very file. The including file provides uint8_t .. uint64_t / int16_t .. int64_t.
++//
++// Provenance: UniXNU/UniXNU-sheng PR #162 (DinnerABC, head 39e883d294facf473695b498564985f9404bc62c, BSD-2-Clause-Patent,
++// hardware-verified on 26C5035r there):
++//   package/ShengAudioClient.h        each connection owns at most one reference per direction; the first reference's
++//                                     start reaches the engine, only the last one's stop (or close) stops it; a stop from
++//                                     a connection that owns none changes nothing
++//   hal/ShengAudioVolume.h            the 16 macOS coarse steps -51.0 .. 0 dB (+2.5 / +3.0 / +3.5 / +4.0 dB groups), the
++//                                     fine range -72 .. -51 dB below step 1, exact mute at zero; sheng_audio_hash and the
++//                                     TPDF 16-bit quantizer
++//   hal/ShengAudioPlugIn.c            DoIOOperation: the gain ramps linearly to a new value over 480 frames; the dither
++//                                     seed is a per-frame hash (no shared PRNG state), left = hash(t), right = that ^ 0x9e3779b9;
++//                                     silence stays exact zero
++// Written here in integer form (sheng's runs in a user-space HAL plug-in in float; this runs in the kernel engine): the
++// steps in eighths of a dB (every quarter step is a whole number of eighths), the gain in Q24 (sheng's volume_gain_q24),
++// the dither as +-1 LSB TPDF in Q24 units, rounding half away from zero as sheng_audio_quantize. Our ring is already 16
++// bit (the HAL converts), so at unity gain with no ramp the samples pass untouched (sheng dithers there: its source is
++// float). The same engine-counting rule as Apple's IOAudioFamily (IOAudioEngine.cpp :1331-1361, APSL: the fact only: the
++// engine stops when its last active user client stops).
++#ifndef ICELAND_AUDIO_VOLUME_H
++#define ICELAND_AUDIO_VOLUME_H
++
++namespace iceaud {
++
++// ---- A-1a: stream ownership ------------------------------------------------------------------------------------------------
++struct Owners {
++	uint32_t users;         // owners holding a reference (each StartIO'd connection once, kernel tests too)
++};
++// start: take `mine` (a no-op if held); the first owner's start runs doStart() (0 = started). stop: give `mine` back; only the
++// last owner's runs doStop(). Returns 0 done, -1 refused (the start failed, or the count is full), 1 a stop that left the
++// engine to the other owners, 2 a stop from an owner that held nothing (nothing changes).
++template <class Start, class Stop>
++inline int
++own(Owners &o, bool &mine, bool start, Start doStart, Stop doStop)
++{
++	if (start) {
++		if (mine) {
++			return 0;
++		}
++		if (o.users == 0xffffffffu || (o.users == 0 && doStart() != 0)) {
++			return -1;
++		}
++		o.users++;
++		mine = true;
++		return 0;
++	}
++	if (!mine) {
++		return 2;
++	}
++	mine = false;
++	if (o.users > 1) {
++		o.users--;
++		return 1;
++	}
++	o.users = 0;
++	doStop();
++	return 0;
++}
++
++// ---- A-1b: the volume curve -----------------------------------------------------------------------------------------------
++enum : uint32_t {
++	kVolRawMax = 64,                // the control's raw range 0..64: four raw steps per macOS key step (1/16 of the slider)
++	kUnityQ24 = 1u << 24,
++	kSlewFrames = 480,              // 10 ms at 48 kHz
++};
++// sheng #162's 17 step values, in eighths of a dB: -72 (step 0, the fine range's floor), -51, -48.5, -46, -43.5, -40.5,
++// -37.5, -34.5, -31, -27.5, -24, -20, -16, -12, -8, -4, 0.
++static const int16_t kStepDb8[17] = {
++	-576, -408, -388, -368, -348, -324, -300, -276, -248, -220, -192, -160, -128, -96, -64, -32, 0,
++};
++// raw 0..64 to dB in eighths, linear between the steps (exact: every step's span is a multiple of four eighths)
++inline int32_t
++rawDb8(uint32_t raw)
++{
++	if (raw >= kVolRawMax) {
++		return 0;
++	}
++	const uint32_t s = raw >> 2, q = raw & 3;
++	return kStepDb8[s] + (kStepDb8[s + 1] - kStepDb8[s]) * int32_t(q) / 4;
++}
++// the gain of raw (Q24): 0 when muted or at raw 0 (exact mute), else 2^24 x 10^(dB / 20), by eighth-dB steps of
++// 10^(-1/160) in Q31 on a Q32 accumulator (576 steps at most; the sound service's 21v way, hakios_iceland_adsp.c)
++inline uint32_t
++gainQ24(uint32_t raw, bool mute)
++{
++	if (mute || raw == 0) {
++		return 0;
++	}
++	uint64_t g = 1ull << 32;
++	for (int32_t k = rawDb8(raw); k < 0; k++) {
++		g = (g * 2116800189ull + (1ull << 30)) >> 31;   // round(2^31 x 10^(-1/160))
++	}
++	return uint32_t((g + 128) >> 8);
++}
++inline uint32_t
++hash(uint32_t x)        // sheng_audio_hash
++{
++	x ^= x >> 16;
++	x *= 0x7feb352du;
++	x ^= x >> 15;
++	x *= 0x846ca68bu;
++	return x ^ (x >> 16);
++}
++// one sample at gain g (Q24) with TPDF dither from seed (sheng_audio_quantize's form; silence and mute stay exact zero)
++inline int16_t
++scale(int32_t in, uint32_t g, uint32_t seed)
++{
++	if (in == 0 || g == 0) {
++		return 0;
++	}
++	int64_t v = int64_t(in) * int64_t(g) + (int64_t(hash(seed) & 0xffff) - int64_t(hash(seed ^ 0xa3c59ac3u) & 0xffff)) * 256;
++	v = v >= 0 ? (v + (1 << 23)) >> 24 : -((-v + (1 << 23)) >> 24);
++	return int16_t(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
++}
++struct Slew {
++	uint32_t cur, target;   // Q24: the gain now, the one it moves to
++	int32_t step;           // per frame while moving
++	uint32_t left;          // frames still to move (0: steady)
++};
++inline void
++slewReset(Slew &s, uint32_t g)
++{
++	s.cur = s.target = g;
++	s.step = 0;
++	s.left = 0;
++}
++// one stereo period in place at the gain `want`, reached over kSlewFrames frames from wherever the gain was; t = the
++// engine's frame count at frame 0 (the dither seed). Unity and steady: nothing is touched.
++inline void
++apply(int16_t *f, uint32_t frames, Slew &s, uint32_t want, uint64_t t)
++{
++	if (want != s.target) {
++		s.target = want;
++		s.left = kSlewFrames;
++		s.step = int32_t((int64_t(want) - int64_t(s.cur)) / int64_t(kSlewFrames));
++	}
++	if (s.left == 0 && s.cur == kUnityQ24) {
++		return;
++	}
++	for (uint32_t i = 0; i < frames; i++, t++) {
++		if (s.left != 0) {
++			s.cur = --s.left == 0 ? s.target : uint32_t(int64_t(s.cur) + s.step);
++		}
++		const uint32_t seed = hash(uint32_t(t) ^ uint32_t(t >> 32));
++		f[2 * i] = scale(f[2 * i], s.cur, seed);
++		f[2 * i + 1] = scale(f[2 * i + 1], s.cur, seed ^ 0x9e3779b9u);
++	}
++}
++}  // namespace iceaud
++
++#endif /* ICELAND_AUDIO_VOLUME_H */

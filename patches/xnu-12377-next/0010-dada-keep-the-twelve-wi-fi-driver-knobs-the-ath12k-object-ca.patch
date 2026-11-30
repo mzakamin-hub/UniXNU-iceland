@@ -1,0 +1,241 @@
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Subject: [PATCH] dada: keep the twelve Wi-Fi driver knobs the ath12k object calls (SIZE1 D2 fix)
+
+Next-kernel lane step 10 of kit2-int3 (source commit c560405535b7). UNTESTED ON HARDWARE unless docs/test-results.md says otherwise.
+---
+ bsd/conf/files             |   1 +
+ bsd/dev/hakios_dada_wifi.c | 214 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 215 insertions(+)
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 03656d3bd3ee7c12954aa383711e19a3a70345a4..7046c6265d884d63c3a4c8ff0a799812ede44f0c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/unix_startup.c			standard
+ 
+ bsd/dev/monotonic.c         optional config_cpu_counters
+ bsd/dev/redwood_input.c	standard
++bsd/dev/hakios_dada_wifi.c	standard
+ bsd/dev/redwood_virtio_input.c	standard
+ bsd/dev/redwood_goodix.c	standard
+ bsd/dev/hakios_iceland_cpu.c	standard
+diff --git a/bsd/dev/hakios_dada_wifi.c b/bsd/dev/hakios_dada_wifi.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d25f86258c644e1547fe166ee26481e2cd76f505
+--- /dev/null
++++ b/bsd/dev/hakios_dada_wifi.c
+@@ -0,0 +1,214 @@
++/*
++ * The twelve Wi-Fi driver knobs of what was the Xiaomi 15's (dada) Wi-Fi bring-up. SIZE1 (30 Nov 2026) removed that
++ * bring-up (the SM8750 PCIe / MHI path, dadawifi=N); these stay because the Pad 4's Wi-Fi driver object (the private
++ * ath12k.o of tools/mk-ath12k.sh, linked in the strong build only) calls them: each reads its dadawifi_* word (all off
++ * by default; dadawifi_nocbc=1 by default on macOS) and says what it does. Byte for byte as in 642f4b87's
++ * hakios_dada_wifi.c (its lines 3265-3456, the say() prefix "dwifi: " and the ms() helper included).
++ */
++#include <kern/clock.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++
++#define say(...) redwood_tl("dwifi: " __VA_ARGS__)
++extern void redwood_tl(const char *format, ...) __printflike(1, 2);
++
++static void
++ms(uint32_t n)
++{
++	delay_for_interval(n, NSEC_PER_MSEC);
++}
++
++/*
++ * A settle after the driver creates the scan vdev, before its first WMI set_param (tools/mk-ath12k.sh 15): boot-arg
++ * dadawifi_settle=MS, off (0) by default. The firmware stops answering WMI right there in most boots; this is the
++ * "it is not done with vdev_create yet" experiment.
++ */
++/* skip the NSS set_param after vdev create (tools/mk-ath12k.sh 16): boot-arg dadawifi_nonss=1, cld3 does not send it */
++int hakios_dada_wifi_skip_nss(void);
++
++int
++hakios_dada_wifi_skip_nss(void)
++{
++	static uint32_t skip = 0xffffffffu;
++
++	if (skip == 0xffffffffu) {
++		skip = 0;
++		(void)PE_parse_boot_argn("dadawifi_nonss", &skip, sizeof(skip));
++		say("ath12k: the post-create NSS set_param is %s (dadawifi_nonss)\n", skip ? "SKIPPED" : "sent");
++	}
++	return skip != 0;
++}
++
++/* idle power save before the first vdev (tools/mk-ath12k.sh 17): boot-arg dadawifi_noidleps=1 leaves it off */
++int hakios_dada_wifi_idle_ps(void);
++
++int
++hakios_dada_wifi_idle_ps(void)
++{
++	uint32_t no = 0;
++
++	(void)PE_parse_boot_argn("dadawifi_noidleps", &no, sizeof(no));
++	say("ath12k: idle power save is %s (dadawifi_noidleps)\n", no ? "NOT enabled" : "enabled");
++	return no == 0;
++}
++
++/* the hw mode sent at start (tools/mk-ath12k.sh 18): boot-arg dadawifi_hwmode=N, 255 = none (as cld3), default 1 = DBS */
++int hakios_dada_wifi_hw_mode(void);
++
++int
++hakios_dada_wifi_hw_mode(void)
++{
++	uint32_t m = 1;
++
++	(void)PE_parse_boot_argn("dadawifi_hwmode", &m, sizeof(m));
++	say("ath12k: hw mode %u sent (dadawifi_hwmode; 255 = none)\n", m);
++	return m == 255 ? -1 : (int)m;
++}
++
++/* qcacld's SAR TX power limit at start (tools/mk-ath12k.sh 19): boot-arg dadawifi_sar=N, 0 = not sent */
++int hakios_dada_wifi_sar(void);
++
++int
++hakios_dada_wifi_sar(void)
++{
++	uint32_t v = 0;
++
++	(void)PE_parse_boot_argn("dadawifi_sar", &v, sizeof(v));
++	say("ath12k: SAR TX power limit %u sent (dadawifi_sar; 0 = none)\n", v);
++	return (int)v;
++}
++
++/* passive scans only (tools/mk-ath12k.sh 20): boot-arg dadawifi_passive=1 */
++int hakios_dada_wifi_passive(void);
++
++int
++hakios_dada_wifi_passive(void)
++{
++	static uint32_t v = 0xffffffffu;
++
++	if (v == 0xffffffffu) {
++		v = 0;
++		(void)PE_parse_boot_argn("dadawifi_passive", &v, sizeof(v));
++		say("ath12k: scans are %s (dadawifi_passive)\n", v ? "PASSIVE only" : "active when asked");
++	}
++	return v != 0;
++}
++
++/* the nm_modem host capability (tools/mk-ath12k.sh 21): boot-arg dadawifi_nmmodem=1, "not a Qualcomm platform" + internal sleep clock */
++int hakios_dada_wifi_nm_modem(void);
++
++int
++hakios_dada_wifi_nm_modem(void)
++{
++	uint32_t v = 0;
++
++	(void)PE_parse_boot_argn("dadawifi_nmmodem", &v, sizeof(v));
++	say("ath12k: host capability nm_modem (HOST_CSTATE + internal sleep clock) %s (dadawifi_nmmodem)\n", v ? "SENT" : "not sent");
++	return v != 0;
++}
++
++/* the host capability's feature list (tools/mk-ath12k.sh 23): boot-arg dadawifi_features=MASK, else the driver's own */
++/* HTC's transmit credits as the firmware offers them, or at most dadawifi_credits=N (Android: gWmiCreditCount=1) */
++uint32_t hakios_dada_wifi_credits(uint32_t offered);
++
++uint32_t
++hakios_dada_wifi_credits(uint32_t offered)
++{
++	uint32_t most = 0;
++
++	if (PE_parse_boot_argn("dadawifi_credits", &most, sizeof(most)) && most != 0 && most < offered) {
++		say("HTC credits: the firmware offers %u, %u taken (one WMI command at a time, as Android)\n", offered, most);
++		return most;
++	}
++	say("HTC credits: the firmware offers %u\n", offered);
++	return offered;
++}
++
++/* the firmware's voltage-corner mode (pdev param 0x9a), boot-arg dadawifi_vcmode=N; 0: none sent */
++uint32_t hakios_dada_wifi_vcmode(void);
++
++uint32_t
++hakios_dada_wifi_vcmode(void)
++{
++	uint32_t vc = 0;
++
++	(void)PE_parse_boot_argn("dadawifi_vcmode", &vc, sizeof(vc));
++	if (vc != 0) {
++		say("voltage-corner mode %#x sent (pdev param 0x9a, as cld3's gConfigVCmode)\n", vc);
++	}
++	return vc;
++}
++
++uint64_t hakios_dada_wifi_features(uint64_t own);
++
++uint64_t
++hakios_dada_wifi_features(uint64_t own)
++{
++	uint64_t want = own;
++
++	(void)PE_parse_boot_argn("dadawifi_features", &want, sizeof(want));
++	say("ath12k: host capability features %#llx (dadawifi_features; the driver's %#llx)\n", want, own);
++	return want;
++}
++
++/* no cold-boot calibration (tools/mk-ath12k.sh 24): boot-arg dadawifi_nocbc=1 */
++int hakios_dada_wifi_no_cbc(void);
++
++int
++hakios_dada_wifi_no_cbc(void)
++{
++#if defined(XNU_TARGET_OS_OSX)
++	uint32_t no = 1;        /* macOS (the Pad 4): the last scan-reaching run's dadawifi_nocbc=1 (runs/p4-1) is the default */
++#else
++	uint32_t no = 0;
++#endif
++
++	(void)PE_parse_boot_argn("dadawifi_nocbc", &no, sizeof(no));
++	if (no) {
++		say("ath12k: no cold-boot calibration (dadawifi_nocbc)\n");
++	}
++	return no != 0;
++}
++
++void hakios_dada_wifi_settle(void);
++
++void
++hakios_dada_wifi_settle(void)
++{
++	static uint32_t settle = 0xffffffffu;
++
++	if (settle == 0xffffffffu) {
++		settle = 0;
++		(void)PE_parse_boot_argn("dadawifi_settle", &settle, sizeof(settle));
++		if (settle != 0) {
++			say("ath12k: a %u ms settle after each vdev create (dadawifi_settle)\n", settle);
++		}
++	}
++	if (settle != 0) {
++		ms(settle);
++	}
++}
++
++/* a cold power cycle just happened: the driver's next MHI reset of the chip is skipped (tools/mk-ath12k.sh 22) */
++static volatile int wifi_just_cycled;
++int hakios_dada_wifi_just_cycled(void);
++
++int
++hakios_dada_wifi_just_cycled(void)
++{
++	int was = wifi_just_cycled;
++	uint32_t want = 0;
++
++	/* opt-in (boot-arg dadawifi_skipreset=1): with it, run w95a1 stalled the whole phone right after the hang */
++	(void)PE_parse_boot_argn("dadawifi_skipreset", &want, sizeof(want));
++	if (!want) {
++		was = 0;
++	}
++	wifi_just_cycled = 0;
++	if (was) {
++		say("ath12k: MHI reset skipped: the chip was just power-cycled\n");
++	}
++	return was;
++}

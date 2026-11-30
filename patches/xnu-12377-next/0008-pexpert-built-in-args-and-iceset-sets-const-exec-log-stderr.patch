@@ -1,0 +1,170 @@
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Subject: [PATCH] pexpert: built-in args and iceset sets const; exec-log / stderr-log built in off (SIZE1 R13 C3)
+
+Next-kernel lane step 8 of kit2-int3 (source commit 720ce173d9ec). UNTESTED ON HARDWARE unless docs/test-results.md says otherwise.
+---
+ osfmk/kern/static_if_common.c |  2 +-
+ pexpert/arm/pe_builtin_args.c | 29 ++++++++++++++++++-----------
+ pexpert/gen/bootargs.c        | 35 ++++++++++++++++++-----------------
+ pexpert/pexpert/pexpert.h     |  4 ++--
+ 4 files changed, 39 insertions(+), 31 deletions(-)
+
+diff --git a/osfmk/kern/static_if_common.c b/osfmk/kern/static_if_common.c
+index 0b378167290eabf5a5e8fcc34818c5b670b38e13..b143e56b4cbab6fffb210d8ddac2220bb7c26b20 100644
+--- a/osfmk/kern/static_if_common.c
++++ b/osfmk/kern/static_if_common.c
+@@ -203,7 +203,7 @@ static_if_boot_arg_lookup(const char *args, const char *key, uint64_t defval)
+ 
+ #ifndef STATIC_IF_TEST
+ /* The arguments a board builds into its kernel: its own object defines them, a kernel without one gets this empty string. */
+-__attribute__((weak)) char PE_builtin_boot_args[] = "";
++__attribute__((weak)) const char PE_builtin_boot_args[] = "";
+ #endif /* STATIC_IF_TEST */
+ 
+ /*
+diff --git a/pexpert/arm/pe_builtin_args.c b/pexpert/arm/pe_builtin_args.c
+index 933b34cd2989c53974f1b07ea232e42b2af584e2..52935017c8aab53587e10a52fd71a50aebc61e28 100644
+--- a/pexpert/arm/pe_builtin_args.c
++++ b/pexpert/arm/pe_builtin_args.c
+@@ -29,10 +29,14 @@
+  */
+ #include <pexpert/pexpert.h>
+ 
+-char PE_builtin_boot_args[] =
++const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
+ #if XNU_TARGET_OS_OSX
+-    /* bsd/kern/kern_exec.c:2796, kern_exit.c:2406: an exec and an exit line per program (UniXNU exec-log; 1eab56b) */
+-    "exec-log=1"
++    /*
++     * bsd/kern/kern_exec.c:2796, kern_exit.c:2406: an exec and an exit line per program (UniXNU exec-log; 1eab56b).
++     * SIZE1 C3 (30 Nov, owner "A"): off by default, as every tablet line since install-6.2 had it (exec-log=0 there);
++     * exec-log=1 on a line (the QEMU bars' q60-i685.sh line has it) turns the lines on.
++     */
++    "exec-log=0"
+     /* bsd/kern/bsd_init.c:833: the owner root binding check before bsd_autoconf (offline-owner-root-binding-audit; a428336) */
+     " offline-owner-root-check=1"
+     /* bsd/kern/ubc_subr.c:6348 (TUNABLE): code signatures hashed per block at first use (q31e; sheng builds it in too) */
+@@ -43,8 +47,11 @@ char PE_builtin_boot_args[] =
+     " apfs-boot-shim=1"
+     /* pexpert/arm/pe_init.c:589: the kernel console as text (verbose-text-console; 5158fb8) */
+     " vc-text=1"
+-    /* bsd/kern/sys_generic.c:677 (TUNABLE): writes to fd 1/2 and pid 1's writes copied to the log (D25, q35b) */
+-    " stderr-log=2"
++    /*
++     * bsd/kern/sys_generic.c:677 (TUNABLE): writes to fd 1/2 and pid 1's writes copied to the log (D25, q35b). SIZE1 C3:
++     * off by default (the tablet lines' stderr-log=0); stderr-log=2 on a line (the QEMU bars') turns it on.
++     */
++    " stderr-log=0"
+     /* security/mac_process.c:926: launch constraints skipped (zzyc-owner-skip-launch-constraints; bec518b, q42b) */
+     " no-lc=1"
+     /* bsd/kern/kern_exec.c:7023 (TUNABLE_STR): PerfPowerServices is not started (q40; every kit since) */
+@@ -318,15 +325,15 @@ char PE_builtin_boot_args[] =
+  *          device console, which all1o gives to the host role, and with KDP a panic waits for lldb); STAB's icegpu_restart=2
+  *          icegpu_hangtest=60 (OUT: the tablet's stabhr run failed "restart 1 FAILED at step 5 (secure mode)").
+  */
+-char PE_iceset1_user[] = "agx-usecount=cb agx-present-sync=1 agx-bindcache=1 agx-cbsched=1 log-gpu=1";
+-char PE_iceset1_kern[] = "icepcie_force=1 icegpu_eco25=1 icecam_cam3=63 icedpu_ssip=1 icewifi_scanprio=1"
++const char PE_iceset1_user[] = "agx-usecount=cb agx-present-sync=1 agx-bindcache=1 agx-cbsched=1 log-gpu=1";
++const char PE_iceset1_kern[] = "icepcie_force=1 icegpu_eco25=1 icecam_cam3=63 icedpu_ssip=1 icewifi_scanprio=1"
+     " icebcopy_bounce=1 icefb_finfo=1 icecpu_keyboost=1 icepmap_batch=1"
+     " icecpufeat=1 icertc_pub=1 icecpu_shed=1 icegpu_tlbkeep=1 icegpu_subchk=1"
+     " icechk=0x7ff iceagx_ccprobe=1";
+-char PE_iceset2_user[] = "icecam_test=1";
+-char PE_iceset2_kern[] = "";
+-char PE_iceset3_user[] = "agx-surface64=1";
+-char PE_iceset3_kern[] = "iceiris_seek=1 iceiris_buf=1 iceusbh_ma=2000 keep_words=iceusbh"
++const char PE_iceset2_user[] = "icecam_test=1";
++const char PE_iceset2_kern[] = "";
++const char PE_iceset3_user[] = "agx-surface64=1";
++const char PE_iceset3_kern[] = "iceiris_seek=1 iceiris_buf=1 iceusbh_ma=2000 keep_words=iceusbh"
+     " gpu-bundle-system=1 agx-glbundle=1";
+ #endif /* XNU_TARGET_OS_OSX */
+ 
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 581dabc729485ea5bc1e8d0696af2926ebb9ebaf..5934f2faba73ed7f2aaeaeb8a94df1ffe77b36e4 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -200,7 +200,7 @@ gotit:
+  * patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch:1921-1955, an OS-neutral pexpert/gen/bootargs.c hunk. Our
+  * board's definition is pexpert/arm/pe_builtin_args.c.)
+  */
+-__attribute__((weak)) char PE_builtin_boot_args[] = "";
++__attribute__((weak)) const char PE_builtin_boot_args[] = "";
+ 
+ /*
+  * iceland ALL1 (29 Nov 2026): word sets. iceset=<bits> on the command line adds the board's sets (bit 0 = set 1, bit 1 =
+@@ -211,24 +211,25 @@ __attribute__((weak)) char PE_builtin_boot_args[] = "";
+  * TUNABLE) see. Without iceset= on the line nothing here acts. Why: the tablet's line has 970 bytes, and the integration's
+  * words do not fit on it (build/runs/all1/REPORT.md). A board that defines no set gets these empty ones.
+  */
+-__attribute__((weak)) char PE_iceset1_user[] = "";
+-__attribute__((weak)) char PE_iceset1_kern[] = "";
+-__attribute__((weak)) char PE_iceset2_user[] = "";
+-__attribute__((weak)) char PE_iceset2_kern[] = "";
+-__attribute__((weak)) char PE_iceset3_user[] = "";
+-__attribute__((weak)) char PE_iceset3_kern[] = "";
+-
+-/* the sets' strings in lookup order: set 3's user and kernel words, then set 2's, then set 1's */
++__attribute__((weak)) const char PE_iceset1_user[] = "";
++__attribute__((weak)) const char PE_iceset1_kern[] = "";
++__attribute__((weak)) const char PE_iceset2_user[] = "";
++__attribute__((weak)) const char PE_iceset2_kern[] = "";
++__attribute__((weak)) const char PE_iceset3_user[] = "";
++__attribute__((weak)) const char PE_iceset3_kern[] = "";
++
++/* the sets' strings in lookup order: set 3's user and kernel words, then set 2's, then set 1's (SIZE1 R13: const, the
++ * parser only reads them) */
+ static char *
+ PE_iceset_words(unsigned int i)
+ {
+ 	switch (i) {
+-	case 0: return PE_iceset3_user;
+-	case 1: return PE_iceset3_kern;
+-	case 2: return PE_iceset2_user;
+-	case 3: return PE_iceset2_kern;
+-	case 4: return PE_iceset1_user;
+-	default: return PE_iceset1_kern;
++	case 0: return (char *)(uintptr_t)PE_iceset3_user;
++	case 1: return (char *)(uintptr_t)PE_iceset3_kern;
++	case 2: return (char *)(uintptr_t)PE_iceset2_user;
++	case 3: return (char *)(uintptr_t)PE_iceset2_kern;
++	case 4: return (char *)(uintptr_t)PE_iceset1_user;
++	default: return (char *)(uintptr_t)PE_iceset1_kern;
+ 	}
+ }
+ 
+@@ -269,7 +270,7 @@ PE_parse_boot_argn(
+ {
+ 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
+ 	       PE_iceset_parse(arg_string, arg_ptr, max_len, FALSE) ||
+-	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
++	       PE_parse_boot_argn_internal((char *)(uintptr_t)PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -291,7 +292,7 @@ PE_parse_boot_arg_str(
+ {
+ 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
+ 	       PE_iceset_parse(arg_string, arg_ptr, strlen, TRUE) ||
+-	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
++	       PE_parse_boot_argn_internal((char *)(uintptr_t)PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ /*
+diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
+index 0aab4c7b0fb4619f2839f8409323911f5317203e..2e225a746803761c13eaad69c89bdb6de2c86896 100644
+--- a/pexpert/pexpert/pexpert.h
++++ b/pexpert/pexpert/pexpert.h
+@@ -362,10 +362,10 @@ extern boolean_t PE_parse_boot_arg_str(
+ 
+ #if XNU_KERNEL_PRIVATE
+ /* The board's built-in boot arguments (pexpert/gen/bootargs.c; iceland: pexpert/arm/pe_builtin_args.c). */
+-extern char PE_builtin_boot_args[];
++extern const char PE_builtin_boot_args[];
+ extern void PE_builtin_boot_args_report(void);
+ /* ALL1: the word sets iceset=<bits> asks for (pexpert/gen/bootargs.c; iceland: pexpert/arm/pe_builtin_args.c) */
+-extern char PE_iceset1_user[], PE_iceset1_kern[], PE_iceset2_user[], PE_iceset2_kern[], PE_iceset3_user[], PE_iceset3_kern[];
++extern const char PE_iceset1_user[], PE_iceset1_kern[], PE_iceset2_user[], PE_iceset2_kern[], PE_iceset3_user[], PE_iceset3_kern[];
+ extern unsigned int PE_iceset_bootargs_append(char *buf, unsigned int size);
+ #endif /* XNU_KERNEL_PRIVATE */
+ 

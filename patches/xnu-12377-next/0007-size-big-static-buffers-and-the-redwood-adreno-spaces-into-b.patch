@@ -1,0 +1,123 @@
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Subject: [PATCH] size: big static buffers and the redwood Adreno spaces into __BOOTDATA,__icekeep (SIZE1 R6 R4)
+
+Next-kernel lane step 7 of kit2-int3 (source commit af879eed35b7). UNTESTED ON HARDWARE unless docs/test-results.md says otherwise.
+---
+ bsd/dev/hakios_iceland_adsp.c | 8 ++++----
+ bsd/dev/hakios_iceland_cpu.c  | 2 +-
+ bsd/dev/redwood_adreno.c      | 8 ++++----
+ bsd/dev/redwood_input.c       | 2 +-
+ bsd/dev/redwood_ufshc.c       | 2 +-
+ 5 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/bsd/dev/hakios_iceland_adsp.c b/bsd/dev/hakios_iceland_adsp.c
+index 07c36eba358bc8faf30e0ef7affe314c36bd9fe6..e81c94fd77931327549048b5093c4e149c87040e 100644
+--- a/bsd/dev/hakios_iceland_adsp.c
++++ b/bsd/dev/hakios_iceland_adsp.c
+@@ -1989,13 +1989,13 @@ static struct {
+ static uint32_t g_desc, g_tx, g_tx_size, g_rx, g_rx_size, g_features = G_FEATURE_INTENT_REUSE, g_heard, g_said;
+ static uint32_t g_level, g_next_lcid = 1;
+ static bool g_agreed, g_broken, g_closing;
+-static struct gchan g_chan[G_CHANNELS];
++static struct gchan g_chan[G_CHANNELS] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
+ static unsigned g_nchan;
+ static struct {
+ 	struct gchan *ch;
+ 	uint32_t fill;
+ 	uint8_t buf[G_INTENT_SIZE];
+-} g_rxi[G_INTENTS];                     /* intent id = index + 1 */
++} g_rxi[G_INTENTS] __attribute__((section("__BOOTDATA,__icekeep")));   /* intent id = index + 1 (SIZE1 R6) */
+ 
+ static void qrtr_rx(struct gchan *ch, const uint8_t *p, uint32_t len);
+ static void gpr_rx(const uint8_t *p, uint32_t len);
+@@ -4935,7 +4935,7 @@ static uint32_t
+ frpc_apps_std(uint32_t method, const uint8_t *const *p, const uint32_t *s, unsigned got, unsigned nout, uint32_t *res,
+     uint8_t *enc, uint32_t room)
+ {
+-	static uint8_t data[FRPC_READ_MAX];
++	static uint8_t data[FRPC_READ_MAX] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
+ 	uint32_t po[24];
+ 	const void *pp[4] = { po, data, NULL, NULL };
+ 	uint32_t sz[4] = { 0, 0, 0, 0 };
+@@ -5072,7 +5072,7 @@ frpc_listener_probe(struct gchan *ch)
+ 	uint32_t reqs = 16, rctx = 0, res = 0xffffffffu, served = 0, hdl = 0, ret_len = 0, serve = 0, secs = 20, idle_ms = 8000;
+ 	uint64_t t0 = now_us();
+ 	int32_t r;
+-	static uint8_t ret_enc[FRPC_READ_MAX + 256];
++	static uint8_t ret_enc[FRPC_READ_MAX + 256] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
+ 
+ 	PE_parse_boot_argn("icefrpc_reqs", &reqs, sizeof(reqs));
+ 	PE_parse_boot_argn("icefrpc_serve", &serve, sizeof(serve));
+diff --git a/bsd/dev/hakios_iceland_cpu.c b/bsd/dev/hakios_iceland_cpu.c
+index 2d920380c30c0050d3f9de8407cd057c4ab83433..0d6eceb847ccf52968e875997907fea12e09104a 100644
+--- a/bsd/dev/hakios_iceland_cpu.c
++++ b/bsd/dev/hakios_iceland_cpu.c
+@@ -74,7 +74,7 @@ static struct top_seen {
+ 	uint64_t total;
+ 	uint8_t over;                   /* 26ap1: windows in a row above icecpu_tame_pct */
+ 	uint8_t held;                   /* 26ap1: held to icecpu_tame_hold % */
+-} top_prev[TOP_MAX], top_now[TOP_MAX];
++} top_prev[TOP_MAX] __attribute__((section("__BOOTDATA,__icekeep"))), top_now[TOP_MAX] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
+ 
+ /*
+  * 26ap1, boot-arg icecpu_tame=1 (needs icecpu_top=N): a process above icecpu_tame_pct % of one CPU (default 35) for
+diff --git a/bsd/dev/redwood_adreno.c b/bsd/dev/redwood_adreno.c
+index bc75b578b97ea7c4be12e4505fdb3e11367d254f..3335a3f91afcbe55094bc7ec8a44b08392d4a907 100644
+--- a/bsd/dev/redwood_adreno.c
++++ b/bsd/dev/redwood_adreno.c
+@@ -1724,7 +1724,7 @@ struct gmu_firmware_block {
+ #define GMU_FIRMWARE_NEEDS      1               /* types of blocks without data: memory wanted, value = bytes */
+ #define GMU_FIRMWARE_NEEDS_KEPT 7
+ 
+-static struct gpu_space gmu_space = { .name = "the GMU", .context = 1 };
++static struct gpu_space gmu_space __attribute__((section("__BOOTDATA,__icekeep"))) = { .name = "the GMU", .context = 1 };   /* SIZE1 R4 */
+ static struct gpu_block gmu_blocks[12], gmu_log, gmu_hfi;
+ static unsigned gmu_block_count;
+ static const uint8_t *gmu_firmware;
+@@ -2464,9 +2464,9 @@ step_core_power(void)
+  * (adreno_blind=1) does not get that far.
+  */
+ #define SMMU_SCTLR_SERVE_AFTER_FAULT (1u << 8)
+-static struct gpu_space core_space = { .name = "the 3D core", .context = 0, .control = SMMU_SCTLR_SERVE_AFTER_FAULT };
++static struct gpu_space core_space __attribute__((section("__BOOTDATA,__icekeep"))) = { .name = "the 3D core", .context = 0, .control = SMMU_SCTLR_SERVE_AFTER_FAULT };   /* SIZE1 R4 */
+ /* adreno_stream1=2: the second stream gets a context of its own with nothing in it, to see what it asks for */
+-static struct gpu_space second_space = {
++static struct gpu_space second_space __attribute__((section("__BOOTDATA,__icekeep"))) = {   /* SIZE1 R4 */
+ 	.name = "the 3D core's second stream", .context = 2, .control = SMMU_SCTLR_SERVE_AFTER_FAULT,
+ };
+ #define SECOND_MATCH            2
+@@ -3244,7 +3244,7 @@ uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every
+ extern void redwood_tl(const char *format, ...) __printflike(1, 2);
+ static struct {
+ 	uint64_t start, size;
+-} gpu_free[1024];                       /* the addresses not in use, in order */
++} gpu_free[1024] __attribute__((section("__BOOTDATA,__icekeep")));   /* the addresses not in use, in order (SIZE1 R6) */
+ static unsigned gpu_free_count;
+ 
+ /*
+diff --git a/bsd/dev/redwood_input.c b/bsd/dev/redwood_input.c
+index f0a043404db216f87370ff0f64835c9ea597b67e..b74688b17f39b8fbae3d0acbf197e9ffe39afd7a 100644
+--- a/bsd/dev/redwood_input.c
++++ b/bsd/dev/redwood_input.c
+@@ -58,7 +58,7 @@ latency_lines(void)
+ 
+ static LCK_GRP_DECLARE(touch_lck_grp, "redwood-touch");
+ static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
+-static struct redwood_touch touch_queue[TOUCH_QUEUE];
++static struct redwood_touch touch_queue[TOUCH_QUEUE] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
+ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
+ 
+ /*
+diff --git a/bsd/dev/redwood_ufshc.c b/bsd/dev/redwood_ufshc.c
+index 54c3b4e0f9044e0d3542ac617260106e4dc1825c..9aedd9b9e199d7ace32dcd7a41dc7c6428109c08 100644
+--- a/bsd/dev/redwood_ufshc.c
++++ b/bsd/dev/redwood_ufshc.c
+@@ -190,7 +190,7 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_most_in_flight, CTLFLAG_RD | CTL
+  */
+ extern void loader_log_putc(char c);
+ #define KEPT_LINES          64
+-static char hc_kept[KEPT_LINES][208];
++static char hc_kept[KEPT_LINES][208] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
+ static uint32_t hc_kept_count;
+ 
+ static void

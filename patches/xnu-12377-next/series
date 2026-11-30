@@ -1,0 +1,16 @@
+# UNTESTED ON HARDWARE: next-kernel lanes (kit2-int3 d54d5da9), applied after patches/xnu-12377/series.
+0001-touch-the-linked-firmware-moves-to-bootdata-icekeep-size1-r1.patch
+0002-gpu-the-linked-gmu-sqe-and-zap-images-move-to-bootdata-iceke.patch
+0003-dada-the-xiaomi-15-gpu-clock-governor-and-scanout-out-size1.patch
+0004-dada-the-xiaomi-15-wi-fi-wlan-bluetooth-nexus-and-mhi-boot-o.patch
+0005-dada-the-xiaomi-15-touch-gauge-amplifiers-audio-and-cameras.patch
+0006-redwood-the-phone-s-audio-dsp-sound-microphone-amplifier-and.patch
+0007-size-big-static-buffers-and-the-redwood-adreno-spaces-into-b.patch
+0008-pexpert-built-in-args-and-iceset-sets-const-exec-log-stderr.patch
+0009-pexpert-iceset-8-the-install-set-size1-c1-od-sz4.patch
+0010-dada-keep-the-twelve-wi-fi-driver-knobs-the-ath12k-object-ca.patch
+0011-merge-kit2-stab3-dbbdb064-into-kit2-int2-size1-trial-integra.patch
+0012-merge-kit2-aud2-b22c09fc-into-kit2-int2-size1-trial-integrat.patch
+0013-merge-kit2-pwr-6396f3e0-into-kit2-int2-size1-trial-integrati.patch
+0014-merge-kit2-sgn-1bd60722-into-kit2-int2-size1-trial-integrati.patch
+0015-merge-kit2-eld1-d507ba08-into-kit2-int3-size1-trial-integrat.patch
