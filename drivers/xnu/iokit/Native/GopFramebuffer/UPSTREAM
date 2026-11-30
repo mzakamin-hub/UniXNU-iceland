@@ -1,0 +1,34 @@
+UniXNU GopFramebuffer (github.com/UniXNU/GopFramebuffer) b0d812d578efa2acb005b66f73168891719af09a, BSD-2-Clause-Patent (LICENSE):
+NativeLegacyDisplay.cpp, NativeLegacyRequest.h, NativeGpuTrace.h, NativeHalfCodes.h, NativeGOPWire.h and LICENSE, unchanged
+(git hash-object equals the b0d812d tree's blobs). b0d812d holds 54bd1cf (the macOS display attributes, hot plug state and IOMFBUUID)
+and 6c807f1 (the text console released at the first accepted swap on macOS).
+
+Generated here: OriginalLegacyFramebufferABI.h and native_gop_{stubs,addresses}_26C5035r.s, by gen_abi.py (UniXNU-sheng 6880068
+scripts/build-gop-legacy-display-27.py:1-280 on its own) from UniXNU-sheng 6880068 scripts/legacy-display-26C5035r.json (sha256
+1f032c50..., kernelcache d1003b51..., read outside the tree, not copied in).
+
+Ours: NativeGopDisplayProbe.cpp (UniXNU-sheng 6880068 package/LegacyDisplayProbe.cpp's display part and
+build-gop-legacy-display-27.py:330-382's support code, shortened; no GPU hand-off presenter).
+
+Changed here (S11 disp2, fable-1): NativeLegacyDisplay.cpp announcePoweredByFirmware names the requested word too on macOS
+(the family's swap_submit drops swaps while it is clear); the other lines equal b0d812d.
+Changed here (wave 2, w2-vsync): native_legacy_notify_types() added at the end (the report's notification types).
+Changed here (wave 2, w2-vsync): on macOS the refresh tick runs without a vsync client and its time is the swap info's (kVsyncFree, vsyncStamp).
+Changed here (wave 2, w2-vsync): vsync-refresh=0 leaves the refresh properties the family's while the timing follows vsync= (refreshFollowsVsync).
+Changed here (wave 2, w2-vsync): probeDpu() (dpu-scanout-probe=1, reads only) and its surface line in noteSurface.
+Changed here (wave 2, w2-vsync): native_legacy_phase, the CPU copy's phase counters in kickOnce.
+Changed here (wave 2, w2-vsync): fb-view=1, a kept view of each swapped surface, cleaned after the retirement (SourceView, sourceView, cleanView).
+Changed here (wave 2, w2-vsync): fb-view=1 cleans each kept view right before its copy (cleanView gone), drops views idle for kViewIdle swaps or whose surface was freed, and counts them (native_legacy_views, the report's views line).
+Changed here (wave 2, w2-vsync): native_adreno_fences answers icegpu's fences; fb-view=1's CPU copy waits for them (gpuFinished, copyFenceTimer).
+Changed here (wave 2, w2-vsync): getDotPitch answers boot-arg dot-pitch=<ppi> when the provider has no dot-pitch.
+Changed here (wave 2, w2-vsync): fb-view=2, each band cleaned right before its copy (kBandRows, banded).
+Changed here (wave 2, w2-vsync): fb-early=1, the CPU-copied swap retired once its GPU fence is back (cpuRetired, earlyOn, endCopy).
+Changed here (wave 2, w2-vsync): validateSwap writes hakios_ui_swap_at on macOS (the governors' drawing hint).
+Changed here (wave 2, w2-direct): dpu-direct=1, SM8850's direct path (startDirect/flip/directLatched/directFailed under NATIVE_LEGACY_MACOS; the registers in bsd/dev/hakios_iceland_dpu.c); native_ufs_dpu_map/state moved there; native_adreno_fences_detail answers icegpu's fences.
+
+Changed here (w3-power): NativeLegacyDisplay.cpp gains display sleep on macOS behind boot-arg disp-sleep=1 (the family's
+hardware-started byte, slot 419 = do_power_state_change_gated overridden, the power state notification, the backlight off and
+on through icebl; disp-sleep-test=S). gen_abi.py names slot 419 and binds slot 322's original entry (powerstate_notify), each
+identified by its diversity. Without the boot-arg the display behaves as before.
+Changed here (wave 4, w4-scale): NativeGopDisplayProbe.cpp gives the nub this panel's dot-pitch (315, icedisp_dpi=) under icedisp_scale=2 and says so in one "disp: scale:" line.
+Changed here (wave 4, w4-scale): icedisp_scale=2 built in (pexpert/arm/pe_builtin_args.c; the line wins), so the 2x mode is WindowServer's default with no boot-arg.

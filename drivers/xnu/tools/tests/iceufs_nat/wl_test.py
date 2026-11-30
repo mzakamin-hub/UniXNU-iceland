@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""The whitelist the native path relies on, tested on the host from the driver's OWN text.
+
+The functions that judge a command (ufs_permitted and what it calls) and the ones that build the native path's commands
+(win_cmd, make, nat_read16) are cut out of bsd/dev/hakios_iceland_ufs.c by name, unchanged, and compiled with a test
+that compares ufs_permitted against an independent statement of the S8-5 rule over boundary and random cases, with the
+descriptor dword 0 the native path writes (interrupt bit on and off, every task tag), and over the native path's write
+plan (512 KB WRITE(10) FUA commands). Also checked in the text: every native command goes through nat_prepare, and
+nat_prepare calls ufs_permitted before anything is rung.
+
+  wl_test.py DRIVER.c NAT.h OUTDIR   (exit 0 = PASS)
+"""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+drv_path, nat_h, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+src = drv_path.read_text()
+lines = src.split('\n')
+
+
+def func(name):
+    """The definition of `name`: its return-type line(s) to the closing brace at column 0."""
+    for i, line in enumerate(lines):
+        if re.match(r'^%s\(' % re.escape(name), line):
+            start = i - 1
+            while start > 0 and lines[start - 1].startswith('static'):
+                start -= 1
+            end = i
+            while lines[end] != '}':
+                end += 1
+            return '\n'.join(lines[start:end + 1])
+    sys.exit('wl_test: no function %s' % name)
+
+
+def block(first, last):
+    i = lines.index(first)
+    j = i
+    while lines[j] != last:
+        j += 1
+    return '\n'.join(lines[i:j + 1])
+
+
+def define(name):
+    for line in lines:
+        if re.match(r'^#define\s+%s\s' % name, line):
+            return line
+    sys.exit('wl_test: no #define %s' % name)
+
+
+def decl(text):
+    if text not in lines:
+        sys.exit('wl_test: no line %r' % text)
+    return text
+
+
+# the text checks: the native path's only command-building / ringing paths
+checks = []
+prep = func('nat_prepare')
+p_ok = re.search(r'\n\tif \(!ufs_permitted\(check, d\[0\]\)\) \{\n[\s\S]*?\n\t\treturn nat_refused;\n\t\}\n\treturn NULL;\n\}$',
+                 prep)
+checks.append(('nat_prepare judges the command with ufs_permitted: refused -> nat_refused, its only NULL after it',
+               p_ok is not None and prep.count('return NULL;') == 1))
+checks.append(('nat_prepare does not ring', 'REG_UTRLDBR' not in prep))
+rw = func('nat_rw_fua')         # kit1: nat_rw's body (nat_rw is its FUA wrapper)
+checks.append(('nat_rw_fua rings only after nat_prepare said NULL',
+               rw.find('nat_prepare(') > 0 and rw.find('nat_prepare(') < rw.find('nat_ring_wait(')))
+checks.append(('nat_rw is only nat_rw_fua with FUA',
+               re.fullmatch(r'[\s\S]*\{\n\treturn nat_rw_fua\(lba, blocks, p, write, cap, true\);\n\}', func('nat_rw')) is not None))
+run0 = func('nat_run0')
+checks.append(('nat_run0 rings only after nat_prepare said NULL',
+               run0.find('nat_prepare(') > 0 and run0.find('nat_prepare(') < run0.find('nat_ring_wait(')))
+rings = [m.start() for m in re.finditer(r'wr\(hc \+ REG_UTRLDBR', src)]
+ring_funcs = []
+for pos in rings:
+    head = src.rfind('\n}\n', 0, pos)
+    name = re.search(r'\n([a-z_0-9]+)\(', src[head:pos]).group(1)
+    ring_funcs.append(name)
+checks.append(('the doorbell is written only by run() (slot 0) and nat_ring_wait: %s' % ring_funcs,
+               sorted(set(ring_funcs)) == ['nat_ring_wait', 'run']))
+checks.append(('win_write checks win_armed and win_inside before the native path',
+               re.search(r'if \(!win_armed \|\| in == NULL \|\| !win_inside\(lba, blocks\)\)[\s\S]*?if \(nat_on\)',
+                         func('win_write_fua')) is not None))
+# kit1: both public window writes are win_write_fua (FUA; the cached one without FUA unless data-fua=1)
+checks.append(('hakios_iceland_ufs_win_write is win_write_fua with FUA',
+               'return win_write_fua(lba, blocks, src, true);' in func('hakios_iceland_ufs_win_write')))
+checks.append(('hakios_iceland_ufs_win_write_cached is win_write_fua, FUA only with data-fua',
+               re.search(r'PE_parse_boot_argn\("data-fua"[\s\S]*return win_write_fua\(lba, blocks, src, fua != 0\);',
+                         func('hakios_iceland_ufs_win_write_cached')) is not None))
+checks.append(('nat_start returns at once without iceufs_native=1|2',
+               re.search(r'\{\n\tuint32_t want = 0,[^\n]*\n(\t[^\n]*\n)*?\n\tif \(!PE_parse_boot_argn\("iceufs_native", &want, '
+                         r'sizeof\(want\)\) \|\| want == 0 \|\| want > 2\) \{\n\t\treturn;', func('nat_start')) is not None))
+
+parts = [
+    '#include <stdbool.h>', '#include <stdint.h>', '#include <stdio.h>', '#include <stdlib.h>', '#include <string.h>',
+    '#define bzero(p, n) memset((p), 0, (n))',
+    '#define __unused __attribute__((unused))',
+]
+for d in ('BLOCK', 'BUF_SIZE', 'BUF_BLOCKS', 'W_DATA', 'W_LOG', 'W_END', 'WLUN_UFS_DEVICE', 'VAR_EXT_AT', 'VAR_MAX_EXT',
+          'U_FIRST', 'W_TEST'):
+    parts.append(define(d))
+parts.append(block('struct cmd {', '};'))
+parts.append(block('struct var_ext {', '} var;'))
+parts.append(decl('static volatile bool win_armed;         /* iceufs_write=1 and every check passed: WRITE may pass, '
+                  'inside one window */'))
+parts.append('static volatile bool closing, dead;')
+parts.append('static bool waking;')
+for f in ('put_be32', 'be32', 'be64', 'var_inside', 'var_write_permitted', 'win_inside', 'win_permitted', 'make',
+          'ufs_permitted', 'win_cmd', 'nat_read16'):
+    parts.append(func(f))
+parts.append('#include "%s"' % nat_h.resolve())
+parts.append(r'''
+static unsigned fails, checks;
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (fails < 20) { printf("FAIL: " __VA_ARGS__); printf("\n"); } } } while (0)
+static uint64_t rng = 0x5eed154ULL;
+static uint64_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+
+/* the S8-5 rule, said independently: a write may pass only armed, not closing, LUN 0, WRITE(10)/(16), 1..128 blocks,
+ * wholly inside the data window or wholly inside the log window */
+static bool
+oracle_write(uint8_t op, uint8_t lun, uint64_t lba, uint32_t n)
+{
+	bool in = (lba >= W_DATA && lba + n <= W_LOG) || (lba >= W_LOG && lba + n <= W_END);
+	return win_armed && !closing && lun == 0 && (op == 0x2a || op == 0x8a) && n >= 1 && n <= 128 && in;
+}
+
+/* the command as nat_prepare leaves it: task tag t, dword 0 with or without the interrupt bit */
+static bool
+judged(const struct cmd *c, uint32_t t, bool irq)
+{
+	uint8_t u[32];
+	uint32_t dw0 = 1u << 28 | (c->read ? 2u << 25 : c->write ? 1u << 25 : 0) | (irq ? 1u << 24 : 0);
+
+	memcpy(u, c->upiu, 32);
+	u[3] = (uint8_t)t;
+	return ufs_permitted(u, dw0);
+}
+
+int
+main(void)
+{
+	static const uint8_t ops[] = { 0x2a, 0x8a, 0x42, 0x93, 0x04, 0x28, 0x88, 0x2e, 0x8e, 0x41 };
+	static const uint32_t ns[] = { 0, 1, 2, 3, 127, 128, 129, 255, 256 };
+	uint64_t edges[] = { 0, 1, U_FIRST, U_FIRST + 1, W_DATA, W_LOG, W_END, W_TEST, 0xffffffffULL };
+	struct cmd c;
+	unsigned passed_writes = 0;
+
+	for (int armed = 0; armed < 2; armed++) {
+		for (int cl = 0; cl < 2; cl++) {
+			win_armed = armed;
+			closing = cl;
+			for (unsigned o = 0; o < sizeof(ops); o++) {
+				for (unsigned e = 0; e < sizeof(edges) / sizeof(edges[0]); e++) {
+					for (int64_t d = -260; d <= 260; d++) {
+						uint64_t lba = edges[e] + (uint64_t)d;
+
+						if ((int64_t)edges[e] + d < 0 || lba > 0xffffffffULL) {
+							continue;
+						}
+						for (unsigned k = 0; k < sizeof(ns) / sizeof(ns[0]); k++) {
+							for (uint8_t lun = 0; lun < 2; lun++) {
+								bool want = oracle_write(ops[o], lun, lba, ns[k]), got;
+
+								win_cmd(&c, ops[o], lba, ns[k], lun);
+								got = judged(&c, (uint32_t)(lba % 32), (lba & 1) != 0);
+								CHECK(got == want, "op %#x lun %u lba %llu n %u armed %d closing %d: got %d want %d",
+								    ops[o], lun, (unsigned long long)lba, ns[k], armed, cl, got, want);
+								passed_writes += got;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	/* reads (READ(16) as nat_read16 builds them): always, any tag, any interrupt bit; never with the W flag */
+	win_armed = false;
+	closing = false;
+	for (int k = 0; k < 200000; k++) {
+		uint64_t lba = rnd() % 61853696ULL;
+		uint32_t n = 1 + (uint32_t)(rnd() % 256);
+
+		nat_read16(&c, lba, n);
+		CHECK(judged(&c, (uint32_t)(k % 32), k & 1), "read %llu+%u refused", (unsigned long long)lba, n);
+		c.upiu[1] |= 0x20;
+		CHECK(!judged(&c, 1, false), "read with the W flag passed");
+	}
+	/* the native write plan: an in-window range in 128-block WRITE(10)s passes (armed), every chunk; a range across a
+	 * window's edge is refused by the pre-check AND has a chunk the whitelist refuses */
+	for (int k = 0; k < 20000; k++) {
+		bool log = k & 1;
+		uint64_t lo = log ? W_LOG : W_DATA, hi = log ? W_END : W_LOG;
+		uint64_t n = 1 + rnd() % 20000, lba = lo + rnd() % (hi - lo - n), left = n, at = lba;
+		bool all = true;
+
+		win_armed = true;
+		closing = false;
+		CHECK(win_inside(lba, n), "range not inside");
+		while (left > 0) {
+			uint32_t b = nat_chunk(left, BUF_BLOCKS);
+
+			win_cmd(&c, 0x2a, at, b, 0);
+			all &= judged(&c, 1 + (uint32_t)(k % 31), true);
+			at += b;
+			left -= b;
+		}
+		CHECK(all, "in-window range %llu+%llu: a chunk refused", (unsigned long long)lba, (unsigned long long)n);
+		/* the same range moved across an edge */
+		{
+			uint64_t edge = (k & 2) ? lo : hi, x = edge - 1 - rnd() % (n < 2 ? 1 : n - 1);
+			bool refused_one = false;
+
+			if (x + n <= edge) {
+				x = edge - 1;
+			}
+			CHECK(!win_inside(x, n) || x + n <= edge || x >= edge, "crossing range inside?");
+			left = n;
+			at = x;
+			while (left > 0) {
+				uint32_t b = nat_chunk(left, BUF_BLOCKS);
+
+				win_cmd(&c, 0x2a, at, b, 0);
+				refused_one |= !judged(&c, 1, true);
+				at += b;
+				left -= b;
+			}
+			/* (across W_LOG, from the data window into the log window, each chunk may lie in one window: the
+			 * pre-check win_inside refuses the range, as it does on U-Boot's slot) */
+			if (!win_inside(x, n) && (x < W_DATA || x + n > W_END)) {
+				CHECK(refused_one, "range %llu+%llu leaves the windows: no chunk refused", (unsigned long long)x,
+				    (unsigned long long)n);
+			}
+		}
+		/* unarmed or closing: every chunk refused */
+		win_armed = false;
+		win_cmd(&c, 0x2a, lba, nat_chunk(n, BUF_BLOCKS), 0);
+		CHECK(!judged(&c, 1, false), "unarmed write passed");
+		win_armed = true;
+		closing = true;
+		CHECK(!judged(&c, 1, false), "write while closing passed");
+		closing = false;
+	}
+	/* SYNCHRONIZE CACHE(10): only armed, no data */
+	{
+		static const uint8_t sync10[10] = { 0x35 };
+
+		make(&c, sync10, 10, 0);
+		win_armed = false;
+		CHECK(!judged(&c, 0, false), "sync unarmed passed");
+		win_armed = true;
+		CHECK(judged(&c, 0, false), "sync armed refused");
+	}
+	printf("wl_test: %u checks (%u permitted writes), %u failed: %s\n", checks, passed_writes, fails,
+	    fails ? "FAIL" : "PASS");
+	return fails != 0;
+}
+''')
+out.mkdir(parents=True, exist_ok=True)
+(out / 'wl_test_gen.c').write_text('\n'.join(parts) + '\n')
+bad = [what for what, ok in checks if not ok]
+for what, ok in checks:
+    print('%s text: %s' % ('ok  ' if ok else 'FAIL', what))
+r = subprocess.run(['cc', '-O1', '-Wall', '-Wno-unused-function', '-Werror', '-o', str(out / 'wl_test'),
+                    str(out / 'wl_test_gen.c')], capture_output=True, text=True)
+if r.returncode != 0:
+    print(r.stdout + r.stderr)
+    sys.exit('wl_test: compile failed')
+r = subprocess.run([str(out / 'wl_test')], capture_output=True, text=True)
+print(r.stdout, end='')
+sys.exit(1 if bad or r.returncode != 0 else 0)

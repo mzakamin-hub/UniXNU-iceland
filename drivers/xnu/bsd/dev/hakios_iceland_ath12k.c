@@ -1,0 +1,2899 @@
+/* SPDX-License-Identifier: BSD-3-Clause-Clear */
+/*
+ * hakios_iceland_ath12k.c - run the Linux ath12k driver (ath12k.o, UniXNU Ath12kWifi) on the WCN7860.
+ *
+ * This is the (B) route for Wi-Fi: instead of the hand-written datapath in hakios_iceland_harvest.c, the real Linux
+ * driver (with its own MHI / QMI / WMI / datapath, compiled by tools/mk-ath12k.sh) runs. Its tx completions, TKIP group
+ * cipher and broadcast handling are correct by construction.
+ *
+ * The boundary is nw_abi.h (struct lx_platform + struct nw_board + the nw_wifi_* calls); the structs are re-declared
+ * here, exactly as hakios_dada_wifi.c does, so this file does not need the ath12k build tree's header.
+ *
+ * Gated on boot-arg icepcie_lx=1. It reuses the harvest driver's PCIe bring-up through the getters iceland_ath12k_*
+ * (exported at the end of hakios_iceland_harvest.c): the endpoint BAR, the config space, the MSI sink, a DMA arena
+ * below 4 GB, and the firmware files in md1 fw/ (ath12k_*.bin). The ath12k driver's own MHI/QMI then does
+ * BHI/BHIe -> FW_READY -> WLAN_CFG/MISSION -> CE/WMI -> the 802.11 station.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <string.h>
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <mach/mach_types.h>
+#include <kern/thread.h>
+#include <kern/kalloc.h>
+#include <kern/clock.h>
+#include <machine/machine_routines.h>
+#include <mach/vm_param.h>
+#include <vm/vm_kern.h>
+#include <vm/memory_types.h>
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+
+/*
+ * ---- 46cn4e (kernel scan239): the Wi-Fi log buffer. 46cn4a's 8 MB kernel ring kept only 160-300 s (userland os_log and a
+ * DMA-out flood overwrote the bring-up). Every line this file prints and harvest.c's icepcie / icewifi lines
+ * (hakios_iceland_wifilog_add) are also kept here, with a ms time: the first 2 MB as they come, then the last 1 MB in a
+ * ring. Dumped as "icewifi-log:" lines at the first SYS_ERR / RDDM and at 285 s (then only what came after the first
+ * dump), so the record is the newest thing in the kernel ring when the run ends.
+ */
+#define WL_HEAD (2u << 20)
+#define WL_TAIL (1u << 20)
+#if defined(XNU_TARGET_OS_OSX)
+/*
+ * (macOS: never allocated. The prelinked collection's __DATA has no room for 3 MB of log, and the driver cannot
+ * start here at all (hakios_iceland_ath12k_init() returns), so these stay NULL and the record writes nothing.)
+ */
+static char *wl_head, *wl_tail;
+#else
+static char wl_head[WL_HEAD], wl_tail[WL_TAIL];
+#endif
+static uint64_t wl_total, wl_dumped;
+static uint32_t wl_head_len;
+static volatile uint32_t wl_lock;
+void hakios_iceland_wifilog_add(const char *line);
+
+static void
+wl_add_raw(const char *p, size_t n)
+{
+#if defined(XNU_TARGET_OS_OSX)
+	if (wl_head == NULL) {
+		return;
+	}
+#endif
+	while (!__sync_bool_compare_and_swap(&wl_lock, 0, 1)) {
+	}
+	if (wl_total == wl_head_len && wl_head_len + n <= WL_HEAD) {
+		memcpy(wl_head + wl_head_len, p, n);
+		wl_head_len += (uint32_t)n;
+	} else {
+		for (size_t i = 0; i < n; i++) {
+			wl_tail[(wl_total + i - wl_head_len) % WL_TAIL] = p[i];
+		}
+	}
+	wl_total += n;
+	__sync_lock_release(&wl_lock);
+}
+
+void
+hakios_iceland_wifilog_add(const char *line)
+{
+	char b[1100];
+	uint64_t ns;
+	int n;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	n = snprintf(b, sizeof(b), "[%llu.%03llu] %s", ns / 1000000000ull, (ns / 1000000ull) % 1000ull, line);
+	if (n <= 0) {
+		return;
+	}
+	if (n > (int)sizeof(b) - 2) {
+		n = (int)sizeof(b) - 2;
+	}
+	if (b[n - 1] != '\n') {
+		b[n++] = '\n';
+	}
+	wl_add_raw(b, (size_t)n);
+}
+
+static int om_printf(const char *fmt, ...) __printflike(1, 2);
+static int
+om_printf(const char *fmt, ...)
+{
+	char b[1024];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	printf("%s", b);
+	hakios_iceland_wifilog_add(b);
+	return 0;
+}
+#define printf(...) om_printf(__VA_ARGS__)
+static uint64_t lx_now_ms(void);
+
+/* the record as "icewifi-log:" lines, from global byte index lo (the real printf: not kept again) */
+static void
+wl_dump(const char *why)
+{
+	char line[1200];
+	uint64_t lo = wl_dumped, total, tail0;
+	uint32_t ln = 0;
+
+#if defined(XNU_TARGET_OS_OSX)
+	if (wl_head == NULL) {
+		return;
+	}
+#endif
+	while (!__sync_bool_compare_and_swap(&wl_lock, 0, 1)) {
+	}
+	total = wl_total;
+	__sync_lock_release(&wl_lock);
+	tail0 = total > wl_head_len + WL_TAIL ? total - WL_TAIL : wl_head_len;
+	(printf)("icewifi-log: ==== Wi-Fi record (%s): bytes %llu..%llu of %llu (first %u B kept whole, last %u B in a ring; %llu B "
+	    "dropped between) ====\n", why, lo, total, total, wl_head_len, WL_TAIL, tail0 > wl_head_len ? tail0 - wl_head_len : 0ull);
+	for (uint64_t i = lo; i < total; i++) {
+		char c;
+
+		if (i >= wl_head_len && i < tail0) {
+			if (ln) {
+				line[ln] = 0;
+				(printf)("icewifi-log: %s\n", line);
+				ln = 0;
+			}
+			(printf)("icewifi-log: ==== %llu B not kept ====\n", tail0 - i);
+			i = tail0;
+			/* the first line in the ring may be cut: skip to its end */
+			while (i < total && wl_tail[(i - wl_head_len) % WL_TAIL] != '\n') {
+				i++;
+			}
+			continue;
+		}
+		c = i < wl_head_len ? wl_head[i] : wl_tail[(i - wl_head_len) % WL_TAIL];
+		if (c == '\n' || ln >= sizeof(line) - 2) {
+			line[ln] = 0;
+			(printf)("icewifi-log: %s\n", line);
+			ln = 0;
+			continue;
+		}
+		line[ln++] = c;
+	}
+	if (ln) {
+		line[ln] = 0;
+		(printf)("icewifi-log: %s\n", line);
+	}
+	(printf)("icewifi-log: ==== end of the Wi-Fi record (%s) ====\n", why);
+	wl_dumped = total;
+}
+
+/* these two are not visible under the kernel's current feature set: declare them as the harvest driver does */
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void IOSleep(unsigned int milliseconds);
+
+/* ---- the harvest driver's primitives (exported from hakios_iceland_harvest.c) ---- */
+extern vm_offset_t iceland_ath12k_bar;      /* the endpoint's MHI BAR, mapped */
+extern vm_offset_t iceland_ath12k_conf;     /* the endpoint's config space, mapped */
+extern uint64_t iceland_ath12k_dma_pa;      /* the DMA arena's bus base (below 4 GB) */
+extern vm_offset_t iceland_ath12k_dma_va;   /* the DMA arena's mapping */
+extern uint32_t iceland_ath12k_dma_size;    /* the DMA arena's length */
+extern uint64_t iceland_ath12k_msi;         /* the MSI sink the chip writes to raise vector 0 */
+extern const uint8_t *iceland_ath12k_fw(const char *name, uint32_t *len);  /* a firmware file from md1 fw/, or NULL */
+
+/* ---- the nw_abi.h boundary, re-declared (as hakios_dada_wifi.c does) ---- */
+/*
+ * The pointers this file hands to the driver object. ath12k.o is compiled without
+ * -fptrauth-function-pointer-type-discrimination (tools/mk-ath12k.sh:741-743) and calls them with blraaz: IA key,
+ * discriminator 0. The macOS kernel is compiled with that flag (base/xnu-clang-ld956:25-29), so a plain function
+ * pointer field here would be signed with its type's discriminator and the driver's first call through one fails
+ * authentication (run wifi-1/20261115-043859: "PAC failure from kernel with IA key while branching to x8" in
+ * pci_register_driver + 0x90, the call of nw_board.cfg_read). The qualifier makes every store and every static
+ * initialiser of these fields sign as the driver expects. iOS: no qualifier, as before.
+ */
+#if defined(XNU_TARGET_OS_OSX) && __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#define NW_FP __ptrauth(ptrauth_key_function_pointer, 0, 0)
+#else
+#define NW_FP
+#endif
+struct lx_platform {
+	uint64_t (*NW_FP now_ms)(void);
+	void (*NW_FP sleep_ms)(unsigned int ms);
+	void (*NW_FP poll)(void);
+	void (*NW_FP log)(int level, const char *line);
+	void (*NW_FP halt)(void);
+	void *(*NW_FP alloc)(size_t n);
+	void (*NW_FP free)(void *p);
+	void *(*NW_FP dma_alloc)(size_t n, uint64_t *bus);
+	void (*NW_FP dma_free)(size_t n, void *p, uint64_t bus);
+	uint64_t (*NW_FP dma_map)(void *p, size_t n, int dir);
+	void (*NW_FP dma_sync)(uint64_t bus, size_t n, int dir);
+	int (*NW_FP fw_get)(const char *name, const uint8_t **data, size_t *size);
+};
+struct nw_board {
+	void *bar;
+	size_t bar_len;
+	uint16_t device_id, msi_cap;
+	int irq_base;
+	int (*NW_FP cfg_read)(int off, int size, uint32_t *v);
+	int (*NW_FP cfg_write)(int off, int size, uint32_t v);
+	int (*NW_FP msi_target)(uint32_t *lo, uint32_t *hi, uint32_t *data);
+	void *(*NW_FP map_phys)(uint64_t pa, size_t n);
+};
+struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
+
+/* weak: a kernel built without ath12k.o still links; driver() finds nw_wifi_start NULL and says so */
+extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
+extern volatile uint64_t nw_wifi_where[4] __attribute__((weak));
+extern int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) __attribute__((weak));
+extern int nw_wifi_step(void) __attribute__((weak));
+extern void nw_wifi_stop(void) __attribute__((weak));
+
+/* ---- kit K2 (boot-arg icewifi_ios=1): en0 / Apple80211 / the station for iPadOS (hakios_iceland_wlan.c) ---- */
+extern bool hakios_iceland_wlan_owns(void);
+extern bool hakios_iceland_wlan_fw_mac(const uint8_t **data, size_t *size);
+extern void hakios_iceland_wlan_early(void);
+extern void hakios_iceland_wlan_events(void);
+extern void hakios_iceland_wlan_poll(void);
+extern void hakios_iceland_wlan_stop(void);
+
+/* ---- w3-net (boot-arg icewifi_net=1, macOS): the joined station's frames on macOS's own en0 (hakios_iceland_net.c) ---- */
+extern uint32_t hakios_iceland_net_mode(void);
+extern void hakios_iceland_net_init(void);
+extern void hakios_iceland_net_rx(const uint8_t *eth, size_t len);
+extern void hakios_iceland_net_joined(const uint8_t *mac);
+extern void hakios_iceland_net_lost(void);
+extern void hakios_iceland_net_poll(void);
+extern void hakios_iceland_net_stop(void);
+
+/*
+ * ---- kit 46cn4a "omnibus" (kernel scan237, 7 Nov 2026): dadawifi_omni=MASK (default 0x1ef), dadawifi_poll=N ms ----
+ *   0x001 A1  the driver's per-millisecond "ext irq" line counted, not printed; a counter summary every 10 s (here)
+ *   0x002 A2  a rate limiter on the driver's lines (lx_log): more than 30 lines of one shape in 10 s are counted, not
+ *             printed; the 46cn / W2 / QMIDUMP / stuck / rddm lines are never limited (they are bounded at the source)
+ *   0x004 B   WMI command / event trace, the dump at the first WMI timeout (driver, tools/ath12k-omni.py)
+ *   0x008 C   the DP ext groups polled every dadawifi_poll ms (default 5), CE / MHI every round; counters (driver)
+ *   0x010 E   (OFF) the driver's recovery queued once after the first WMI timeout dump ("46cn4a retry 1")
+ *   0x020 G1  the RDDM upload awaited 2 s at a firmware crash, its strings (the Q6-SFR reason) printed (driver)
+ *   0x040 G2  the code store check at the WMI timeout and at 120 s (driver); the arena allocation map + overlap check
+ *             once after WMI READY (here)
+ *   0x080 G4  a config write whose read-modify-write read all-ones is not written (a dead config window)
+ *   0x100 G5  with dadawifi_pcie bit 4, the runtime's MRRS 128 write (nw_pci.c) keeps MRRS 512
+ *   0x200 G6  (OFF; 46cn4b, owner's yes) lmx.lvl ARC at Peach's 384 (harvest.c); SN7 / CESTA not applicable / unverified
+ *   0x400 G7  (OFF; 46cn4b, owner's yes) the link forced to x1 as Peach: DBI 0x714 bit 5, 0x80c lanes 1, before training
+ *   0x800 G8  (OFF, NOT BUILT) the arena cacheable
+ *   0x1000 G9 (OFF; 46cn4b, owner's yes) L3K_E1 1200 mV mode 7 (harvest.c, before WLAN_EN)
+ *   0x2000 G10 (OFF, NOT BUILT) popsicle's MHI channel / event ring set
+ * G3 = dadawifi_cfgprobe (default 0: no sampler); with 1: change lines only, at most 300, stops 5 s after WMI READY
+ * unless a SYS_ERR came first (then 2 s after it).
+ */
+/*
+ * ---- 46cn4g (kernel scan241): dadawifi_grp=MASK (default 0x10; 0x34 since scan243) - the group-addressed RX tests ----
+ *   0x01 the TKIP GTK without the Michael swap (driver, nw_sta.c gtk_take)
+ *   0x02 the M3 key RSC given as the GTK's key_rsc_counter, as Peach (driver, mac.c)
+ *   0x04 native-wifi RX decap instead of Ethernet (driver, nw_sta.c; Ethernet TX encap kept)
+ *   0x08 the WPA vendor IE left out of the IEs given to the driver: no NEED_GTK_2_WAY peer flag (driver, nw_sta.c)
+ *   0x10 DHCP without the broadcast flag (the OFFER / ACK come unicast), a gratuitous ARP after the gateway's ARP answer
+ *   0x20 (46cn4m) native-wifi TX encap too (driver, nw_sta.c tx_eth_nwifi): vdev params 48 = 91 = 1, as Fedora
+ *   0x40 (w5-wifi) on 5 GHz a legacy 20 MHz association, no HT or VHT (driver, nw_sta.c: hakios-macos w5-wifi's
+ *        tools/ath12k-w5wifi.py; an older object ignores it)
+ *   0x80 (w5-wifi) on 5 GHz HT at 20 MHz, no VHT (the same)
+ *   0x100 (w5-wifi) the access point's ADDBA requests answered: receive block-ack agreements (the same; without it they
+ *        are counted and the first three logged)
+ *   0x200 (w6-conn) on 5 GHz HT at 40 MHz, no VHT (driver, nw_sta.c: hakios-macos w6-conn's tools/ath12k-w6conn.py;
+ *        0x40 / 0x80 win when set): the width half of the VHT80 A/B
+ *   0x400 (w6-conn) on 5 GHz VHT at 20 MHz (the same): the VHT half of the A/B
+ *   0x800 (w6-conn) diagnostics only: action frames counted by category, each way, and transmit completions by TQM
+ *        reason, logged with the per-second statistics while they change
+ */
+static uint32_t ice_grp = 0xffffffffu;
+int hakios_iceland_grp(int bit);
+
+int
+hakios_iceland_grp(int bit)
+{
+	if (ice_grp == 0xffffffffu) {
+		uint32_t m = 0x34;      /* 46cn4n: the proven set (46cn4k / 46cn4m): DHCP unicast + native wifi both ways */
+
+		(void)PE_parse_boot_argn("dadawifi_grp", &m, sizeof(m));
+		ice_grp = m & 0x7fffu;  /* w7-wifi: the mask is open to 0x4000 (the object's new bits are logged below) */
+		printf("icepcie: ath12k: 46cn4g dadawifi_grp %#x: 0x01 no Michael swap %u, 0x02 M3 RSC %u, 0x04 native-wifi decap %u, "
+		    "0x08 WPA IE stripped %u, 0x10 DHCP unicast + gratuitous ARP %u, 0x20 native-wifi tx encap %u, 0x40 5 GHz legacy20 %u, "
+		    "0x80 5 GHz HT20 %u, 0x100 rx BA %u, 0x200 5 GHz HT40 %u, 0x400 5 GHz VHT20 %u, 0x800 action/TQM counts %u, "
+		    "0x1000 reserved %u, 0x2000 driver tx backpressure %u, 0x4000 reserved %u\n",
+		    ice_grp, ice_grp & 1, (ice_grp >> 1) & 1, (ice_grp >> 2) & 1, (ice_grp >> 3) & 1, (ice_grp >> 4) & 1,
+		    (ice_grp >> 5) & 1, (ice_grp >> 6) & 1, (ice_grp >> 7) & 1, (ice_grp >> 8) & 1, (ice_grp >> 9) & 1,
+		    (ice_grp >> 10) & 1, (ice_grp >> 11) & 1, (ice_grp >> 12) & 1, (ice_grp >> 13) & 1, (ice_grp >> 14) & 1);
+	}
+	return (ice_grp & (uint32_t)bit) != 0;
+}
+
+/*
+ * GAINS-LD W1, boot-arg icewifi_scanprio (default 0: the driver sends what it always sent). The driver object (hakios
+ * gainsld-wifi tools/ath12k-scanprio.py) asks here at each WMI scan start whether to put the priority it computed on the
+ * wire: LOW, or MEDIUM while the firmware's 11d scan is about to run. Linux v7.0.14 (the pinned tree) computes it into
+ * arg->scan_priority only, so every scan reaches the firmware as 0, WMI_SCAN_PRIORITY_VERY_LOW, and loses to the 11d scan
+ * (START_FAILED / INTERNAL_FAILURE storms at bring-up). Fact and fix: linux adae6549 drivers/net/wireless/ath/ath12k/
+ * wmi.c:2762 (BSD-3-Clause-Clear). One line at the first scan it acts on, then every 64th.
+ */
+static uint32_t ice_scanprio = 0xffffffffu, ice_scanprio_n;
+int hakios_iceland_wifi_scanprio(uint32_t prio);
+
+int
+hakios_iceland_wifi_scanprio(uint32_t prio)
+{
+	if (ice_scanprio == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_scanprio", &v, sizeof(v));
+		ice_scanprio = v == 1;
+	}
+	if (!ice_scanprio) {
+		return 0;
+	}
+	if ((ice_scanprio_n++ & 63) == 0) {
+		printf("icepcie: ath12k: icewifi_scanprio=1: scan start %u sent at priority %u (adae6549; was 0)\n", ice_scanprio_n, prio);
+	}
+	return 1;
+}
+
+#if defined(XNU_TARGET_OS_OSX)
+/* macOS (bsd/dev/hakios_iceland_pcie.c): the bring-up before the driver, and the run's end, which stops the loop */
+extern bool hakios_iceland_pcie_up(void);
+extern int hakios_iceland_pcie_stopping(void);
+extern void hakios_iceland_pcie_driver_done(void);
+#else
+/* 46cn4g: the driver stops 15 s before the loader's return (loader_return_after, default 300): K2 runs get a longer window */
+static uint64_t
+om_stop_ms(void)
+{
+	static uint64_t ms;
+
+	if (ms == 0) {
+		uint32_t lra = 300;
+
+		(void)PE_parse_boot_argn("loader_return_after", &lra, sizeof(lra));
+		ms = (lra > 60 ? lra - 15 : 285) * 1000ull;
+		printf("icepcie: ath12k: 46cn4g the driver stops at %llu s (loader_return_after %u)\n", ms / 1000, lra);
+	}
+	return ms;
+}
+#endif
+
+#if defined(XNU_TARGET_OS_OSX)
+#define ICE_OMNI_DEFAULT 0x1ebu /* macOS: no WMI trace (B): its lines and hex dumps would fill the one kernel log */
+#else
+#define ICE_OMNI_DEFAULT 0x1efu
+#endif
+static uint32_t ice_omni = 0xffffffffu, ice_poll = 0xffffffffu;
+int hakios_iceland_omni(int bit);
+unsigned int hakios_iceland_poll_ms(void);
+extern unsigned long long nw_wifi_om_ready_us __attribute__((weak));
+extern unsigned int nw_wifi_om_ext[16] __attribute__((weak));
+extern unsigned int nw_wifi_om_ext_poll[16] __attribute__((weak));
+extern unsigned int nw_wifi_om_ext_work[16] __attribute__((weak));
+extern unsigned int nw_wifi_om_ce_svc[16] __attribute__((weak));
+extern unsigned int nw_wifi_om_ce_rx[16] __attribute__((weak));
+extern unsigned int nw_wifi_om_ce_tx[16] __attribute__((weak));
+extern unsigned int nw_wifi_om_irq_num[64] __attribute__((weak));
+extern unsigned int nw_wifi_om_irq_calls[64] __attribute__((weak));
+extern unsigned char nw_wifi_om_irq_dp[64] __attribute__((weak));
+extern unsigned int nw_wifi_om_step_hist[6] __attribute__((weak));
+extern unsigned long long nw_wifi_om_step_max __attribute__((weak));
+extern unsigned int nw_wifi_om_cmds __attribute__((weak));
+extern unsigned int nw_wifi_om_evts __attribute__((weak));
+extern unsigned int nw_wifi_om_quiet __attribute__((weak));
+
+int
+hakios_iceland_omni(int bit)
+{
+	if (ice_omni == 0xffffffffu) {
+		uint32_t m = ICE_OMNI_DEFAULT;
+
+		(void)PE_parse_boot_argn("dadawifi_omni", &m, sizeof(m));
+		ice_omni = m & 0x17ffu; /* 46cn4b: G6 0x200, G7 0x400, G9 0x1000 built; G8 0x800 / G10 0x2000 not (ignored) */
+		printf("icepcie: ath12k: 46cn4a dadawifi_omni %#x (asked %#x): A1 ext-irq counted %u, A2 log limiter %u, B wmi trace %u, "
+		    "C dp poll split %u, E retry %u, G1 rddm %u, G2 code store + arena map %u, G4 no all-ones write-back %u, G5 mrrs "
+		    "512 %u; 46cn4b G6 lmx %u, G7 x1 %u, G9 L3K_E1 %u; G8 / G10 not built\n", ice_omni, m, ice_omni & 1,
+		    (ice_omni >> 1) & 1, (ice_omni >> 2) & 1, (ice_omni >> 3) & 1, (ice_omni >> 4) & 1, (ice_omni >> 5) & 1,
+		    (ice_omni >> 6) & 1, (ice_omni >> 7) & 1, (ice_omni >> 8) & 1, (ice_omni >> 9) & 1, (ice_omni >> 10) & 1,
+		    (ice_omni >> 12) & 1);
+	}
+	return (ice_omni & (uint32_t)bit) != 0;
+}
+
+unsigned int
+hakios_iceland_poll_ms(void)
+{
+	if (ice_poll == 0xffffffffu) {
+		uint32_t p = 5;
+
+		(void)PE_parse_boot_argn("dadawifi_poll", &p, sizeof(p));
+		ice_poll = hakios_iceland_omni(8) ? (p > 100 ? 100 : p) : 0;
+		printf("icepcie: ath12k: 46cn4a DP ext groups polled every %u ms (0 = every round); CE / MHI every round\n", ice_poll);
+	}
+	return ice_poll;
+}
+
+/* ---- the station interface of nw_abi.h, re-declared (kit 46cn3a, W2) ---- */
+struct nw_bss_info {
+	uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32];
+	uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
+	uint16_t ie_len; uint8_t ie[384];
+};
+struct nw_wifi_status {
+	uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm;
+	uint8_t mac[6]; uint32_t channels;
+};
+struct nw_wifi_events {
+	void (*NW_FP scan_done)(void);
+	void (*NW_FP connect_done)(int result);
+	void (*NW_FP link_lost)(int reason);
+	void (*NW_FP rx)(const uint8_t *eth, size_t len);
+};
+extern void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak));
+extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
+extern int nw_wifi_bss_count(void) __attribute__((weak));
+extern int nw_wifi_bss_get(int i, struct nw_bss_info *out) __attribute__((weak));
+extern int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak));
+extern int nw_wifi_tx(const uint8_t *eth, size_t len) __attribute__((weak));
+extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
+extern void nw_wifi_tx_reasons(char *text, int size) __attribute__((weak));
+extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+#if defined(XNU_TARGET_OS_OSX)
+extern const uint8_t *hakios_iceland_wifi_blob(const char *name, uint64_t *size);
+#endif
+/* K2 (hakios_iceland_wlan.c: hakios_iceland_wlan_owns(), boot-arg icewifi_ios bit 0): when the iOS userland owns the
+ * station, K1's test join and DHCP stay off (the runtime has one station event slot). Read here from the boot arg until
+ * K2 lands (a weak reference does not link in the kernel); K2 can replace this with its own function. */
+static int
+w2_ios_owns(void)
+{
+	static int owns = -1;
+
+	if (owns < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_ios", &v, sizeof(v));
+		owns = (v & 1) != 0 && hakios_iceland_wlan_owns();     /* K2 compiled in: its own answer */
+	}
+	return owns;
+}
+
+/*
+ * ---- kit K1 (46cn3a, 6 Nov 2026): the Peach-parity switches, one boot arg ----
+ * dadawifi_peach=MASK, default 0x3f (all on). The driver object (tools/mk-ath12k.sh 42-52, tools/ath12k-peach.py) asks
+ * for one bit at a time:
+ *   0x01 W1.1 HOST_CAP as Peach (DDR range TLV 0x1F = this arena; no MLO / on-demand / cstate / mem_cfg_mode)
+ *   0x02 W1.2 WMI connected before HTT
+ *   0x04 W1.3 shadow registers off + Peach's target CE table and service map (CE2/CE3 3520 B)
+ *   0x08 W1.4 CE0/CE3 bounce buffers in the arena + the out-of-arena guard
+ *   0x10 W1.5 cold-boot calibration (despite dadawifi_nocbc=1) + the MAC over QMI before WLAN_CFG
+ *   0x20 W2   join the private test network, DHCP, ARP, ping (this file)
+ */
+#if defined(XNU_TARGET_OS_OSX)
+#define ICE_PEACH_DEFAULT 0x08u /* macOS: the set of the last run that reached the scan (runs/p4-1: 40) without W2 */
+#else
+#define ICE_PEACH_DEFAULT 0x3fu
+#endif
+static uint32_t ice_peach = 0xffffffffu;
+
+int hakios_iceland_peach(int bit);
+unsigned long long hakios_iceland_us(void);
+void hakios_iceland_ddr(unsigned long long *start, unsigned long long *size);
+
+int
+hakios_iceland_peach(int bit)
+{
+	if (ice_peach == 0xffffffffu) {
+		uint32_t m = ICE_PEACH_DEFAULT;
+
+		(void)PE_parse_boot_argn("dadawifi_peach", &m, sizeof(m));
+#if defined(XNU_TARGET_OS_OSX)
+		{
+			uint32_t join = 0;      /* macOS: W2 (bit 0x20: join, DHCP, ARP, ping) is its own boot-arg, default off */
+
+			if (PE_parse_boot_argn("icewifi_join", &join, sizeof(join)) && join == 1) {
+				m |= 0x20u;
+			}
+			if (hakios_iceland_net_mode() == 1) {
+				m |= 0x20u;     /* w3-net: icewifi_net=1 needs the join; the frames then go to en0 (w2_net) */
+			}
+		}
+#endif
+		ice_peach = m & 0xffu;
+		printf("icepcie: ath12k: 46cn3a dadawifi_peach mask %#x: W1.1 hostcap %u, W1.2 wmi-first %u, W1.3 shadow-off+ce-table %u, "
+		    "W1.4 bounce+guard %u, W1.5 cbc+mac %u, W2 station %u\n", ice_peach, ice_peach & 1, (ice_peach >> 1) & 1,
+		    (ice_peach >> 2) & 1, (ice_peach >> 3) & 1, (ice_peach >> 4) & 1, (ice_peach >> 5) & 1);
+	}
+	return (ice_peach & (uint32_t)bit) != 0;
+}
+
+unsigned long long
+hakios_iceland_us(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000ull;
+}
+
+/*
+ * The HOST_CAP DDR range (W1.1) and the W1.4 guard: the loader's whole low-DMA window (lowdma= / lowdma_mb=, the same
+ * boot args harvest.c's arenas are carved from; else 0xf4800000 + 128 MB, ending at the framebuffer 0xfc800000), as
+ * Peach declares one window covering all its DMA. 46cn3h declared only the 52 MB arena: the firmware accepted HOST_CAP
+ * and faulted 152 ms after RESPOND_MEM; the arena alone leaves out the MSI sink (0xf4cf0000), the BHIe arena
+ * (0xf5000000) and the RDDM arena (0xf9400000+), all of which the chip is told about. (46cn3i)
+ */
+void
+hakios_iceland_ddr(unsigned long long *start, unsigned long long *size)
+{
+	static uint64_t lo, n;
+
+	if (n == 0) {
+		uint64_t low = 0, mb = 0;
+		const char *from = "lowdma= / lowdma_mb=";
+
+		if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || !PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) ||
+		    low == 0 || mb < 64 || low + (mb << 20) > 0x100000000ULL) {
+			low = 0xf4800000ull;
+			mb = 128;
+			from = "fallback constants";
+		}
+		lo = low;
+		n = mb << 20;
+		printf("icepcie: ath12k: 46cn3i DDR range (HOST_CAP 0x1F, W1.4 guard): %#llx + %#llx (%llu MB, %s); arena %#llx + %#x\n",
+		    lo, n, n >> 20, from, iceland_ath12k_dma_pa, iceland_ath12k_dma_size);
+	}
+	*start = lo;
+	*size = n;
+}
+
+/*
+ * 46cn3j..m (scan231): what W1.1's HOST_CAP carries, so one kernel separates the causes. 46cn3h / 46cn3i (W1.1 on,
+ * range = arena / low-DMA window) faulted 152 ms after RESPOND_MEM, where the first-boot calibration starts; with W1.1
+ * off (46cn3g) the calibration passed.
+ *   dadawifi_ddr=N (default 2): the DDR range TLV 0x1F: 0 none, 1 the 52 MB arena, 2 the low-DMA window (as scan230),
+ *                               3 0 + 4 GB, 4 0xf0000000 + 256 MB
+ *   dadawifi_hc=MASK (default 0): W1.1 fields back to Linux's: 1 MLO fields, 2 on-demand, 4 nm_modem/cstate,
+ *                                 8 mem_cfg_mode, 16 M3 cache
+ * Returns the hc mask; *size 0 = no 0x1F TLV. The W1.4 guard keeps the low-DMA window (hakios_iceland_ddr).
+ */
+unsigned int hakios_iceland_hostcap(unsigned long long *start, unsigned long long *size);
+
+unsigned int
+hakios_iceland_hostcap(unsigned long long *start, unsigned long long *size)
+{
+	static uint32_t ddr = 0xffffffffu, hc;
+	static unsigned long long s, n;
+
+	if (ddr == 0xffffffffu) {
+		uint32_t d = 2;
+
+		(void)PE_parse_boot_argn("dadawifi_ddr", &d, sizeof(d));
+		(void)PE_parse_boot_argn("dadawifi_hc", &hc, sizeof(hc));
+		hc &= 0x1f;
+		ddr = d;
+		switch (d) {
+		case 0:
+			s = 0; n = 0;
+			break;
+		case 1:
+			s = iceland_ath12k_dma_pa; n = iceland_ath12k_dma_size;
+			break;
+		case 3:
+			s = 0; n = 0x100000000ull;
+			break;
+		case 4:
+			s = 0xf0000000ull; n = 0x10000000ull;
+			break;
+		default:
+			ddr = 2;
+			hakios_iceland_ddr(&s, &n);
+			break;
+		}
+		printf("icepcie: ath12k: 46cn3j HOST_CAP: dadawifi_ddr %u (0x1F %s %#llx + %#llx), dadawifi_hc %#x (as Linux: mlo %u, "
+		    "on-demand %u, nm_modem %u, mem_cfg_mode %u, m3 cache %u)\n", ddr, n ? "range" : "NOT SENT", s, n, hc, hc & 1,
+		    (hc >> 1) & 1, (hc >> 2) & 1, (hc >> 3) & 1, (hc >> 4) & 1);
+	}
+	*start = s;
+	*size = n;
+	return hc;
+}
+
+/* ---- the DMA heap: a first-fit free-list over the exported arena. dma_free returns blocks, so the ath12k
+ * calibration power-down/up (which frees the image + QMI segments and re-allocates them) does not run the 32 MB
+ * arena out the way the bump-only first version did ("MHI did not load image over BHI, ret: -12"). ---- */
+#define LX_DMA_FREE_MAX 2048       /* 46cn4e: 128-byte blocks fragment more than 4 KB pages */
+static uint32_t lx_dma_used;
+static uint64_t om_dma_out_first;      /* 46cn4e: the first DMA out (ms) */
+
+/* 46cn4f: the alignment (and length step) of blocks under 64 KB; default 4096 as Linux's coherent allocations */
+static uint32_t
+om_small_align(void)
+{
+	static uint32_t a;
+
+	if (a == 0) {
+		uint32_t v = 4096;
+
+		(void)PE_parse_boot_argn("dadawifi_small_align", &v, sizeof(v));
+		if (v < 128 || v > 4096 || (v & (v - 1))) {
+			v = 4096;
+		}
+		a = v;
+		printf("icepcie: ath12k: 46cn4f DMA blocks under 64 KB aligned to %u B (dadawifi_small_align; 4096 = Linux "
+		    "coherent pages)\n", a);
+	}
+	return a;
+}
+static uint32_t om_dma_lost;
+static struct {
+	uint32_t off, len;
+} lx_freelist[LX_DMA_FREE_MAX];
+static int lx_dma_free_n;
+
+static void *
+lx_dma_alloc0(size_t n, uint64_t *bus)
+{
+	uint32_t a = 0x1000, off, len;
+	int i;
+	static uint32_t align_mode = 0xffffffffu;
+
+	/*
+	 * 46cn3n: dadawifi_align=1 (default) aligns every block to its size rounded up to a power of two, with no cap, as
+	 * Linux's dma_alloc_coherent does (Fedora's capture: the 7405568 B segment at 0xfa000000, the 4145152 B one at
+	 * 0xf9c00000) and as Peach does (the Q6 maps host memory with large pages). dadawifi_align=0: the old 2 MB cap.
+	 */
+	if (align_mode == 0xffffffffu) {
+		align_mode = 1;
+		(void)PE_parse_boot_argn("dadawifi_align", &align_mode, sizeof(align_mode));
+		printf("icepcie: ath12k: 46cn3n DMA alignment: %s (dadawifi_align=%u)\n",
+		    align_mode ? "size rounded up to a power of two, no cap (as Linux)" : "capped at 2 MB", align_mode);
+	}
+	if (n < 0x10000) {
+		/* 46cn4f: small blocks page aligned by default (46cn4e's 128 B broke the DP SPT pages) */
+		a = om_small_align();
+		len = (uint32_t)((n + a - 1) & ~(size_t)(a - 1));
+	} else {
+		while (a < n && (align_mode || a < (2u << 20)) && a < (1u << 30)) {
+			a <<= 1;
+		}
+		len = (uint32_t)((n + 0xfffu) & ~0xfffu);
+	}
+	if (iceland_ath12k_dma_va == 0 || n == 0) {
+		return NULL;
+	}
+	for (i = 0; i < lx_dma_free_n; i++) {
+		uint32_t foff = (lx_freelist[i].off + a - 1) & ~(a - 1);
+		uint32_t fend = lx_freelist[i].off + lx_freelist[i].len;
+
+		if (foff + len > fend) {
+			continue;
+		}
+		off = foff;
+		if (foff + len == fend) {
+			lx_freelist[i] = lx_freelist[--lx_dma_free_n];
+		} else if (foff == lx_freelist[i].off) {
+			lx_freelist[i].off += len;
+			lx_freelist[i].len -= len;
+		} else {
+			lx_freelist[i].len = foff - lx_freelist[i].off;
+			if (lx_dma_free_n < LX_DMA_FREE_MAX) {
+				lx_freelist[lx_dma_free_n].off = foff + len;
+				lx_freelist[lx_dma_free_n].len = fend - (foff + len);
+				lx_dma_free_n++;
+			}
+		}
+		bzero((void *)(iceland_ath12k_dma_va + off), n);
+		if (bus != NULL) {
+			*bus = iceland_ath12k_dma_pa + off;
+		}
+		if (n >= (1u << 20)) {
+			printf("icepcie: ath12k: 46cn3n DMA %zu B (align %#x) at %#llx from the free list\n", n, a,
+			    iceland_ath12k_dma_pa + off);
+		}
+		return (void *)(iceland_ath12k_dma_va + off);
+	}
+	off = (lx_dma_used + a - 1) & ~(a - 1);
+	if (off > iceland_ath12k_dma_size || len > iceland_ath12k_dma_size - off) {
+		uint32_t freeb = 0;
+		for (i = 0; i < lx_dma_free_n; i++) {
+			freeb += lx_freelist[i].len;
+		}
+		{
+			/* 46cn4e: at most one line a second, with the count; the first one asks for the live map */
+			static uint64_t last_ms;
+			static uint32_t since;
+			uint64_t t = lx_now_ms();
+
+			since++;
+			if (om_dma_out_first == 0) {
+				om_dma_out_first = t ? t : 1;
+			}
+			if (t - last_ms >= 1000) {
+				printf("icepcie: ath12k: DMA out: want %zu (align %#x), used %u of %u, free-list %d blocks / %u B (%u refusals "
+				    "since the last line)\n", n, a, lx_dma_used, iceland_ath12k_dma_size, lx_dma_free_n, freeb, since);
+				last_ms = t;
+				since = 0;
+			}
+		}
+		return NULL;
+	}
+	if (off > lx_dma_used && off <= iceland_ath12k_dma_size && lx_dma_free_n < LX_DMA_FREE_MAX) {
+		/* 46cn3n: the alignment gap is not lost: smaller blocks take it from the free list */
+		lx_freelist[lx_dma_free_n].off = lx_dma_used;
+		lx_freelist[lx_dma_free_n].len = off - lx_dma_used;
+		lx_dma_free_n++;
+	}
+	lx_dma_used = off + len;
+	if (n >= (1u << 20)) {
+		printf("icepcie: ath12k: 46cn3n DMA %zu B (align %#x) at %#llx; arena used %u of %u\n", n, a,
+		    iceland_ath12k_dma_pa + off, lx_dma_used, iceland_ath12k_dma_size);
+	}
+	bzero((void *)(iceland_ath12k_dma_va + off), n);
+	if (bus != NULL) {
+		*bus = iceland_ath12k_dma_pa + off;
+	}
+	return (void *)(iceland_ath12k_dma_va + off);
+}
+
+static void
+lx_dma_free0(size_t n, void *p, uint64_t bus)
+{
+	uint32_t off, len;
+	int i, j;
+
+	(void)bus;
+	if (p == NULL || iceland_ath12k_dma_va == 0 || n == 0) {
+		return;
+	}
+	off = (uint32_t)((vm_offset_t)p - iceland_ath12k_dma_va);
+	len = (uint32_t)n;      /* 46cn4e: the exact block length, from the live table (lx_dma_free) */
+	if (off >= iceland_ath12k_dma_size || off + len > iceland_ath12k_dma_size) {
+		return;
+	}
+	for (i = 0; i < lx_dma_free_n; i++) {
+		if (lx_freelist[i].off + lx_freelist[i].len == off) {  /* merge with the block before */
+			lx_freelist[i].len += len;
+			for (j = 0; j < lx_dma_free_n; j++) {
+				if (j != i && lx_freelist[j].off == lx_freelist[i].off + lx_freelist[i].len) {
+					lx_freelist[i].len += lx_freelist[j].len;  /* and the block after */
+					lx_freelist[j] = lx_freelist[--lx_dma_free_n];
+					break;
+				}
+			}
+			return;
+		}
+		if (off + len == lx_freelist[i].off) {  /* merge with the block after */
+			lx_freelist[i].off = off;
+			lx_freelist[i].len += len;
+			return;
+		}
+	}
+	if (lx_dma_free_n < LX_DMA_FREE_MAX) {
+		lx_freelist[lx_dma_free_n].off = off;
+		lx_freelist[lx_dma_free_n].len = len;
+		lx_dma_free_n++;
+	} else {
+		om_dma_lost += len;     /* 46cn4e: a full free list loses the block (counted) */
+	}
+}
+
+/*
+ * 46cn4a G2 / 46cn4e: the live blocks in an open-addressed table (offset -> exact length, caller tag). THE LEAK (46cn4a:
+ * "DMA out" from 162 s): the runtime frees skb data and QRTR buffers with a size of 0 (nw_net.c kfree_skb, lx_dma_kfree,
+ * nw_qrtr_mhi.c) and lx_dma_free0 returned early on n == 0, so every received frame's buffer stayed allocated. The size
+ * now comes from this table.
+ */
+#define OM_H 32768u
+#if defined(XNU_TARGET_OS_OSX)
+/* (macOS: the collection's __DATA has no room; allocated when the driver starts, iceland_ath12k_driver()) */
+static struct om_ent { uint32_t key, len; uint16_t tag; } *om_h;
+#else
+static struct { uint32_t key, len; uint16_t tag; } om_h[OM_H];        /* key = offset + 1; 0 = empty */
+#endif
+static uint32_t om_live_n, om_untracked, om_free_unknown, om_allocs, om_frees;
+static uintptr_t om_tag_pc[16];
+static uint32_t om_tag_allocs[16];
+
+static uint32_t
+om_hix(uint32_t off)
+{
+	return ((off >> 7) * 2654435761u) >> 17;
+}
+
+static void
+om_put(uint32_t off, uint32_t len, uint16_t tag)
+{
+	uint32_t i = om_hix(off);
+
+#if defined(XNU_TARGET_OS_OSX)
+	if (om_h == NULL) {
+		om_untracked++;
+		return;
+	}
+#endif
+
+	if (om_live_n >= OM_H - OM_H / 8) {
+		om_untracked++;
+		return;
+	}
+	while (om_h[i].key) {
+		i = (i + 1) & (OM_H - 1);
+	}
+	om_h[i].key = off + 1;
+	om_h[i].len = len;
+	om_h[i].tag = tag;
+	om_live_n++;
+}
+
+static bool
+om_take(uint32_t off, uint32_t *len)
+{
+	uint32_t i = om_hix(off), j, k;
+
+#if defined(XNU_TARGET_OS_OSX)
+	if (om_h == NULL) {
+		return false;
+	}
+#endif
+
+	while (om_h[i].key) {
+		if (om_h[i].key == off + 1) {
+			*len = om_h[i].len;
+			om_h[i].key = 0;
+			om_live_n--;
+			/* backward-shift deletion (linear probing) */
+			for (j = (i + 1) & (OM_H - 1); om_h[j].key; j = (j + 1) & (OM_H - 1)) {
+				k = om_hix(om_h[j].key - 1);
+				if ((j > i && (k <= i || k > j)) || (j < i && (k <= i && k > j))) {
+					om_h[i] = om_h[j];
+					om_h[j].key = 0;
+					i = j;
+				}
+			}
+			return true;
+		}
+		i = (i + 1) & (OM_H - 1);
+	}
+	return false;
+}
+
+static uint16_t
+om_tag(uintptr_t pc)
+{
+	for (uint16_t t = 0; t < 15; t++) {
+		if (om_tag_pc[t] == pc || om_tag_pc[t] == 0) {
+			om_tag_pc[t] = pc;
+			om_tag_allocs[t]++;
+			return t;
+		}
+	}
+	om_tag_allocs[15]++;
+	return 15;
+}
+
+static void *
+lx_dma_alloc(size_t n, uint64_t *bus)
+{
+	void *p = lx_dma_alloc0(n, bus);
+
+	if (p != NULL) {
+		uint32_t sa = om_small_align();
+		uint32_t len = n < 0x10000 ? (uint32_t)((n + sa - 1) & ~(size_t)(sa - 1)) : (uint32_t)((n + 0xfffu) & ~0xfffu);
+
+		om_put((uint32_t)((vm_offset_t)p - iceland_ath12k_dma_va), len, om_tag((uintptr_t)__builtin_return_address(0)));
+		om_allocs++;
+	}
+	return p;
+}
+
+static void
+lx_dma_free(size_t n, void *p, uint64_t bus)
+{
+	uint32_t len = 0;
+
+	if (p == NULL || iceland_ath12k_dma_va == 0) {
+		return;
+	}
+	if (!om_take((uint32_t)((vm_offset_t)p - iceland_ath12k_dma_va), &len)) {
+		om_free_unknown++;      /* not a block of ours (or untracked): left alone */
+		return;
+	}
+	(void)n;
+	om_frees++;
+	lx_dma_free0(len, p, bus);
+}
+
+/* the live blocks sorted and merged (adjacent runs), at most 80 lines + the overlap check */
+#if defined(XNU_TARGET_OS_OSX)
+static struct om_srt { uint32_t off, len; } *om_sorted;
+#else
+static struct { uint32_t off, len; } om_sorted[OM_H];
+#endif
+
+static void
+om_arena_map_why(const char *why)
+{
+	uint32_t n = 0, runs = 0, overlaps = 0, shown = 0;
+	uint64_t total = 0;
+
+#if defined(XNU_TARGET_OS_OSX)
+	if (om_h == NULL || om_sorted == NULL) {
+		return;
+	}
+#endif
+	for (uint32_t i = 0; i < OM_H; i++) {
+		if (om_h[i].key) {
+			om_sorted[n].off = om_h[i].key - 1;
+			om_sorted[n].len = om_h[i].len;
+			n++;
+		}
+	}
+	for (uint32_t gap = n / 2; gap > 0; gap /= 2) {       /* shell sort by offset */
+		for (uint32_t i = gap; i < n; i++) {
+			uint32_t o = om_sorted[i].off, l = om_sorted[i].len, j = i;
+
+			for (; j >= gap && om_sorted[j - gap].off > o; j -= gap) {
+				om_sorted[j] = om_sorted[j - gap];
+			}
+			om_sorted[j].off = o;
+			om_sorted[j].len = l;
+		}
+	}
+	for (uint32_t i = 0; i < n;) {
+		uint32_t o = om_sorted[i].off, e = o + om_sorted[i].len, cnt = 1;
+
+		for (i++; i < n && om_sorted[i].off <= e; i++) {
+			if (om_sorted[i].off < e) {
+				overlaps++;
+			}
+			if (om_sorted[i].off + om_sorted[i].len > e) {
+				e = om_sorted[i].off + om_sorted[i].len;
+			}
+			cnt++;
+		}
+		total += e - o;
+		runs++;
+		if (shown < 80) {
+			printf("icepcie: ath12k: 46cn4e DMA map (%s): %#llx + %#x (%u blocks)\n", why, iceland_ath12k_dma_pa + o, e - o, cnt);
+			shown++;
+		}
+	}
+	printf("icepcie: ath12k: 46cn4e DMA map (%s): %u live blocks in %u runs (%u shown), %llu B, %u OVERLAPS; high-water %u of "
+	    "%u B; free list %d blocks; lost %u B; untracked %u, unknown frees %u\n", why, n, runs, shown, total, overlaps,
+	    lx_dma_used, iceland_ath12k_dma_size, lx_dma_free_n, om_dma_lost, om_untracked, om_free_unknown);
+}
+
+static void
+om_arena_map(void)
+{
+	om_arena_map_why("after WMI READY");
+}
+
+/* every 10 s: live blocks by size class and by caller, allocs / frees since the last line */
+static void
+om_dma_stats(void)
+{
+	static uint32_t la, lf, ltag[16];
+	uint32_t cls[4] = { 0 }, tl[16] = { 0 };
+	uint64_t live = 0, freeb = 0;
+	char b[400];
+	int o;
+
+	for (uint32_t i = 0; i < OM_H; i++) {
+		if (om_h[i].key) {
+			uint32_t l = om_h[i].len;
+
+			live += l;
+			cls[l <= 4096 ? 0 : l <= 65536 ? 1 : l <= (1u << 20) ? 2 : 3]++;
+			tl[om_h[i].tag]++;
+		}
+	}
+	for (int i = 0; i < lx_dma_free_n; i++) {
+		freeb += lx_freelist[i].len;
+	}
+	printf("icepcie: ath12k: 46cn4e 10s DMA: live %u blocks / %llu B (<=4K %u, <=64K %u, <=1M %u, >1M %u); high-water %u of %u; "
+	    "free list %d / %llu B; allocs %u frees %u since the last line; lost %u B, untracked %u, unknown frees %u\n", om_live_n,
+	    live, cls[0], cls[1], cls[2], cls[3], lx_dma_used, iceland_ath12k_dma_size, lx_dma_free_n, freeb, om_allocs - la,
+	    om_frees - lf, om_dma_lost, om_untracked, om_free_unknown);
+	la = om_allocs;
+	lf = om_frees;
+	o = snprintf(b, sizeof(b), "live blocks by caller (pc - &nw_wifi_step, live / allocs since):");
+	for (int t = 0; t < 16 && o < (int)sizeof(b) - 40; t++) {
+		if (om_tag_pc[t] || (t == 15 && om_tag_allocs[15])) {
+			o += snprintf(b + o, sizeof(b) - o, " %s%#lx %u/%u", t == 15 ? "other " : "",
+			    t == 15 ? 0ul : (unsigned long)(om_tag_pc[t] - (uintptr_t)nw_wifi_step), tl[t], om_tag_allocs[t] - ltag[t]);
+			ltag[t] = om_tag_allocs[t];
+		}
+	}
+	printf("icepcie: ath12k: 46cn4e 10s DMA %s\n", b);
+}
+
+static uint64_t
+lx_dma_map(void *p, size_t n __unused, int dir __unused)
+{
+	if ((vm_offset_t)p < iceland_ath12k_dma_va ||
+	    (vm_offset_t)p >= iceland_ath12k_dma_va + iceland_ath12k_dma_size) {
+		static uint32_t refused;
+
+		if (refused++ < 8) {    /* 46cn3a W1.4: an address outside the arena is refused, and now said */
+			printf("icepcie: ath12k: 46cn3a W1.4 dma_map refused %p (+%zu B): outside the DMA arena (%u so far)\n",
+			    p, n, refused);
+		}
+		return 0;               /* only memory already in the window is reachable */
+	}
+	return iceland_ath12k_dma_pa + (uint64_t)((vm_offset_t)p - iceland_ath12k_dma_va);
+}
+
+static void
+lx_dma_sync(uint64_t bus __unused, size_t n __unused, int dir __unused)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/*
+ * ---- 46cn3p (kernel scan233, 7 Nov 2026): dadawifi_pcie=MASK - Fedora's PCIe link settings, one bit each ----
+ * 46cn3n: QMI HOST_CAP / WLAN_CFG / IND_REGISTER byte-identical to Fedora's, yet the firmware still faults (MHI SYS_ERR,
+ * EE 3) ~55 ms after the first HTC CONNECT on CE0. Below QMI only the PCIe settings still differ from Fedora (lspci on
+ * this tablet, wifi-k1/fedcap/wificap-20261106-230312): Fedora has on BOTH ends LnkCtl ASPM L0s+L1 + CommClk, DevCtl
+ * MRRS 512 + the four error-reporting enables, DevCtl2 LTR, the L1SS enables with LTR_L1.2_THRESHOLD 156672 ns and
+ * T_PwrOn 80 us, and runs x1 (the device narrowed the link itself). Default 0 = as before (nothing written).
+ * Applied at link-up (in iceland_ath12k_driver before nw_wifi_start: Linux sets them at enumeration, before ath12k
+ * probes), in Linux's enumeration order 4, 2, 1, 16, 32; bit 8 when the driver restores ASPM (ath12k_pci_start ->
+ * ath12k_pci_aspm_restore = the driver's 2nd LnkCtl write, right before the HTC connects):
+ *   0x01 Common Clock Configuration (LnkCtl bit 6), endpoint then root port (pcie_aspm_configure_common_clock), then a
+ *        link retrain (root port LnkCtl bit 5; Link Training clear awaited up to 1 s before and after, DLLLA, LnkSta
+ *        logged). Link not back -> the driver is NOT started.
+ *   0x02 the endpoint's LTR max snoop / no-snoop latency = Fedora's (LTR cap +4 = 0x00000000), then DevCtl2 LTR
+ *        Mechanism Enable (bit 10) root port, then endpoint (pci_configure_ltr); refused unless both DevCap2 say LTR.
+ *   0x04 DevCtl as Fedora: MRRS 512 (bits 14:12 = 2) + CorrErr / NonFatal / Fatal / UnsupReq reporting (bits 3:0),
+ *        root port then endpoint; MPS (bits 7:5) and every other bit as found.
+ *   0x08 ASPM L0s + L1 (LnkCtl bits 1:0 = 3) at the driver's ASPM restore: the root port first, then the endpoint (the
+ *        driver's own write with the two bits added) - Linux enables upstream first.
+ *   0x10 L1 PM substates as Fedora: any enable set is cleared first (endpoint, root port); T_POWER_ON ctl2 0x41 (80 us)
+ *        root port then endpoint; root port ctl1 CM restore 70 us + LTR_L1.2_THRESHOLD 0x4099 (156672 ns), endpoint
+ *        ctl1 the threshold; then the four enables root port then endpoint (final rp 0x4099460f, ep 0x4099000f).
+ *   0x20 LnkCtl Hardware Autonomous Width Disable (bit 9) cleared on both ends if set, and both LnkSta logged every 5 s
+ *        for 60 s from link-up (does the link narrow to x1 as on Fedora?).
+ * Every write is logged with the value before and its read-back, and both ends' state before / after. No undo: the
+ * loader's reset at ~300 s and Fedora's enumeration rewrite all of it.
+ */
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+#define ICE_RP_DBI_PA   0x40000000u     /* the root port's DBI = its config space (harvest.c's e2_dbi mapping) */
+#define ICE_EP_ID       0x110e17cbu
+#define ICE_L1SS_CTL2   0x00000041u     /* T_POWER_ON 80 us: scale 1 (10 us), value 8 */
+#define ICE_L1SS_THR    0x40990000u     /* LTR_L1.2_THRESHOLD 156672 ns: scale 2 (1024 ns), value 153 */
+#define ICE_L1SS_CM     70u             /* the root port's Common_Mode_Restore_Time, us */
+#define ICE_LTR_FEDORA  0x00000000u     /* Fedora's endpoint LTR cap +4 (max snoop 0 ns, max no-snoop 0 ns) */
+static uint32_t ice_pcie;
+static vm_offset_t ice_rp;
+static uint32_t ice_xe, ice_xr, ice_l1e, ice_l1r, ice_ltre, ice_lnk_writes;
+
+static inline uint32_t
+ice_rd(vm_offset_t b, uint32_t o)
+{
+	return *(volatile uint32_t *)(b + o);
+}
+
+static void
+ice_wr(vm_offset_t b, const char *who, const char *what, uint32_t o, uint32_t v)
+{
+	uint32_t was = ice_rd(b, o);
+
+	*(volatile uint32_t *)(b + o) = v;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	printf("icepcie: ath12k: 46cn3p pcie write %s %s +%#x: %08x -> %08x, read back %08x\n", who, what, o, was, v,
+	    ice_rd(b, o));
+}
+
+/* standard capability (0 = none), bounded to the 256-byte header and aligned (device memory) */
+static uint32_t
+ice_cap(vm_offset_t b, uint32_t id)
+{
+	uint32_t p = ice_rd(b, 0x34) & 0xfc;
+
+	for (int i = 0; p >= 0x40 && p <= 0xfc && i < 48; i++) {
+		uint32_t h = ice_rd(b, p);
+
+		if (h == 0xffffffffu) {
+			return 0;
+		}
+		if ((h & 0xff) == id) {
+			return p;
+		}
+		p = (h >> 8) & 0xfc;
+	}
+	return 0;
+}
+
+/* extended capability (0x100 on, below 0x1000) */
+static uint32_t
+ice_extcap(vm_offset_t b, uint32_t id)
+{
+	uint32_t x = 0x100;
+
+	for (int i = 0; x >= 0x100 && x <= 0xffc && i < 64; i++) {
+		uint32_t h = ice_rd(b, x);
+
+		if (h == 0 || h == 0xffffffffu) {
+			return 0;
+		}
+		if ((h & 0xffff) == id) {
+			return x;
+		}
+		x = (h >> 20) & 0xffc;
+	}
+	return 0;
+}
+
+static void
+ice_pcie_end(const char *when, const char *who, vm_offset_t b, uint32_t x, uint32_t l1, uint32_t ltr)
+{
+	uint32_t l = x ? ice_rd(b, x + 0x10) : 0;
+
+	printf("icepcie: ath12k: 46cn3p pcie %s %s: DevCtl/Sta %08x LnkCtl %04x (ASPM %u CCC %u HAWD %u) LnkSta %04x (speed %u "
+	    "width x%u training %u DLLLA %u ABWMgmt %u) DevCtl2 %08x L1SS ctl1 %08x ctl2 %08x LTR %08x\n", when, who,
+	    x ? ice_rd(b, x + 8) : 0, l & 0xffff, l & 3, (l >> 6) & 1, (l >> 9) & 1, l >> 16, (l >> 16) & 0xf, (l >> 20) & 0x3f,
+	    (l >> 27) & 1, (l >> 29) & 1, (l >> 31) & 1, x ? ice_rd(b, x + 0x28) : 0, l1 ? ice_rd(b, l1 + 8) : 0,
+	    l1 ? ice_rd(b, l1 + 0xc) : 0, ltr ? ice_rd(b, ltr + 4) : 0);
+}
+
+static void
+ice_pcie_state(const char *when)
+{
+	ice_pcie_end(when, "endpoint", iceland_ath12k_conf, ice_xe, ice_l1e, ice_ltre);
+	ice_pcie_end(when, "root port", ice_rp, ice_xr, ice_l1r, 0);
+}
+
+/* 0x20: both ends' link width every 5 s for 60 s (reads only; an all-ones endpoint = its config access dropped) */
+static void
+ice_pcie_watch(void)
+{
+	for (int i = 1; i <= 12; i++) {
+		uint32_t r, e;
+
+		IOSleep(5000);
+		r = ice_rd(ice_rp, ice_xr + 0x10) >> 16;
+		e = ice_rd(iceland_ath12k_conf, ice_xe + 0x10);
+		printf("icepcie: ath12k: 46cn3p pcie width watch +%d s: root port LnkSta %04x (speed %u width x%u DLLLA %u ABWMgmt "
+		    "%u) LTSSM %02x; endpoint LnkSta %04x (width x%u)%s\n", 5 * i, r, r & 0xf, (r >> 4) & 0x3f, (r >> 13) & 1,
+		    (r >> 15) & 1, ice_rd(ice_rp, 0x728) & 0x3f, e >> 16, (e >> 20) & 0x3f,
+		    e == 0xffffffffu ? " (endpoint config space all-ones)" : "");
+	}
+}
+
+/* at link-up, before nw_wifi_start; false = the link did not come back from 0x01's retrain (driver not started) */
+static bool
+ice_pcie_linkup(void)
+{
+	vm_offset_t ep = iceland_ath12k_conf, rp;
+	uint32_t a, b;
+	int i;
+
+#if defined(XNU_TARGET_OS_OSX)
+	ice_pcie = 0x27;        /* macOS: the default is the last scan-reaching run's dadawifi_pcie=39 (runs/p4-1) */
+#endif
+	(void)PE_parse_boot_argn("dadawifi_pcie", &ice_pcie, sizeof(ice_pcie));
+	ice_pcie &= 0x3fu;
+	if (ice_pcie == 0) {
+		printf("icepcie: ath12k: 46cn3p dadawifi_pcie 0: PCIe link settings as before (nothing written)\n");
+		return true;
+	}
+	rp = ice_rp = ml_io_map_unmappable(ICE_RP_DBI_PA, 0x2000, VM_WIMG_IO);
+	ice_xe = ice_cap(ep, 0x10);
+	ice_l1e = ice_extcap(ep, 0x1e);
+	ice_ltre = ice_extcap(ep, 0x18);
+	if (rp != 0) {
+		ice_xr = ice_cap(rp, 0x10);
+		ice_l1r = ice_extcap(rp, 0x1e);
+	}
+	printf("icepcie: ath12k: 46cn3p dadawifi_pcie %#x: 1 common clock + retrain %u, 2 LTR %u, 4 DevCtl %u, 8 ASPM at hif start "
+	    "%u, 16 L1SS %u, 32 width %u; endpoint %08x express +%#x L1SS +%#x LTR +%#x; root port %08x class %08x express "
+	    "+%#x L1SS +%#x\n", ice_pcie, ice_pcie & 1, (ice_pcie >> 1) & 1, (ice_pcie >> 2) & 1, (ice_pcie >> 3) & 1,
+	    (ice_pcie >> 4) & 1, (ice_pcie >> 5) & 1, ice_rd(ep, 0), ice_xe, ice_l1e, ice_ltre, rp ? ice_rd(rp, 0) : 0,
+	    rp ? ice_rd(rp, 8) : 0, ice_xr, ice_l1r);
+	/*
+	 * 46cn3t (scan234): the Qualcomm DWC root port's class reads 0xff00 under XNU (46cn3p: class ff000000) - Linux's
+	 * qcom PCIe driver reprograms it to 0x0604 at init, we never do (and do not write it here): accept either
+	 */
+	if (rp == 0 || (ice_rd(rp, 0) & 0xffff) != 0x17cb ||
+	    ((ice_rd(rp, 8) >> 16) != 0x0604 && (ice_rd(rp, 8) >> 16) != 0xff00) || ice_rd(ep, 0) != ICE_EP_ID ||
+	    ice_xe == 0 || ice_xr == 0) {
+		printf("icepcie: ath12k: 46cn3p pcie REFUSED: root port mapping / ids (class 0x0604 or 0xff00) / express "
+		    "capabilities not as expected: nothing written\n");
+		ice_pcie = 0;
+		return true;
+	}
+	ice_pcie_state("before (link-up)");
+	if (ice_pcie & 4) {
+		a = ice_rd(rp, ice_xr + 8) & 0xffff;
+		ice_wr(rp, "root port", "DevCtl (MRRS 512 + error reporting)", ice_xr + 8, (a & ~0x7000u) | 0x2000u | 0xfu);
+		b = ice_rd(ep, ice_xe + 8) & 0xffff;
+		ice_wr(ep, "endpoint", "DevCtl (MRRS 512 + error reporting)", ice_xe + 8, (b & ~0x7000u) | 0x2000u | 0xfu);
+	}
+	if (ice_pcie & 2) {
+		if (!((ice_rd(ep, ice_xe + 0x24) >> 11) & 1) || !((ice_rd(rp, ice_xr + 0x24) >> 11) & 1)) {
+			printf("icepcie: ath12k: 46cn3p pcie 0x02 REFUSED: DevCap2 LTR not supported on both (endpoint %08x root port "
+			    "%08x)\n", ice_rd(ep, ice_xe + 0x24), ice_rd(rp, ice_xr + 0x24));
+		} else {
+			if (ice_ltre != 0) {
+				ice_wr(ep, "endpoint", "LTR max snoop / no-snoop latency (Fedora's)", ice_ltre + 4, ICE_LTR_FEDORA);
+			}
+			ice_wr(rp, "root port", "DevCtl2 (LTR enable)", ice_xr + 0x28, (ice_rd(rp, ice_xr + 0x28) & 0xffff) | 1u << 10);
+			ice_wr(ep, "endpoint", "DevCtl2 (LTR enable)", ice_xe + 0x28, (ice_rd(ep, ice_xe + 0x28) & 0xffff) | 1u << 10);
+		}
+	}
+	if (ice_pcie & 1) {
+		uint32_t st = 0;
+
+		a = ice_rd(ep, ice_xe + 0x10) & 0xffff;
+		b = ice_rd(rp, ice_xr + 0x10) & 0xffff;
+		ice_wr(ep, "endpoint", "LnkCtl (Common Clock Configuration)", ice_xe + 0x10, a | 1u << 6);
+		ice_wr(rp, "root port", "LnkCtl (Common Clock Configuration)", ice_xr + 0x10, b | 1u << 6);
+		for (i = 0; i < 1000 && ((ice_rd(rp, ice_xr + 0x10) >> 27) & 1); i++) {
+			IOSleep(1);
+		}
+		ice_wr(rp, "root port", "LnkCtl (Retrain Link)", ice_xr + 0x10, b | 1u << 6 | 1u << 5);
+		for (i = 0; i < 1000; i++) {
+			IOSleep(1);
+			st = ice_rd(rp, ice_xr + 0x10) >> 16;
+			if (!((st >> 11) & 1) && ((st >> 13) & 1)) {
+				break;
+			}
+		}
+		printf("icepcie: ath12k: 46cn3p pcie retrain: root port LnkSta %04x after ~%d ms (speed %u, width x%u, training %u, "
+		    "DLLLA %u); endpoint id %08x\n", st, i, st & 0xf, (st >> 4) & 0x3f, (st >> 11) & 1, (st >> 13) & 1,
+		    ice_rd(ep, 0));
+		if (i >= 1000 || ice_rd(ep, 0) != ICE_EP_ID) {
+			printf("icepcie: ath12k: 46cn3p pcie LINK NOT BACK after the retrain: the driver is not started\n");
+			ice_pcie_state("link lost");
+			return false;
+		}
+	}
+	if (ice_pcie & 0x10) {
+		uint32_t ecap = ice_l1e ? ice_rd(ep, ice_l1e + 4) : 0, rcap = ice_l1r ? ice_rd(rp, ice_l1r + 4) : 0;
+
+		if (ice_l1e == 0 || ice_l1r == 0 || (ecap & rcap & 0x1f) != 0x1f) {
+			printf("icepcie: ath12k: 46cn3p pcie 0x10 REFUSED: L1SS endpoint +%#x cap %08x, root port +%#x cap %08x (need "
+			    "all four substates on both)\n", ice_l1e, ecap, ice_l1r, rcap);
+		} else {
+			a = ice_rd(ep, ice_l1e + 8);
+			b = ice_rd(rp, ice_l1r + 8);
+			if ((a | b) & 0xf) {
+				/* pcie_config_aspm_l1ss: enables off downstream first, then upstream, before reprogramming */
+				ice_wr(ep, "endpoint", "L1SS ctl1 (enables off first)", ice_l1e + 8, a & ~0xfu);
+				ice_wr(rp, "root port", "L1SS ctl1 (enables off first)", ice_l1r + 8, b & ~0xfu);
+			}
+			ice_wr(rp, "root port", "L1SS ctl2 (T_POWER_ON 80 us)", ice_l1r + 0xc,
+			    (ice_rd(rp, ice_l1r + 0xc) & ~0xfbu) | ICE_L1SS_CTL2);
+			ice_wr(ep, "endpoint", "L1SS ctl2 (T_POWER_ON 80 us)", ice_l1e + 0xc,
+			    (ice_rd(ep, ice_l1e + 0xc) & ~0xfbu) | ICE_L1SS_CTL2);
+			ice_wr(rp, "root port", "L1SS ctl1 (CM restore 70 us + LTR_L1.2_THRESHOLD 156672 ns)", ice_l1r + 8,
+			    (ice_rd(rp, ice_l1r + 8) & ~(0xfu | 0xffu << 8 | 0x3ffu << 16 | 7u << 29)) | ICE_L1SS_CM << 8 | ICE_L1SS_THR);
+			ice_wr(ep, "endpoint", "L1SS ctl1 (LTR_L1.2_THRESHOLD 156672 ns)", ice_l1e + 8,
+			    (ice_rd(ep, ice_l1e + 8) & ~(0xfu | 0x3ffu << 16 | 7u << 29)) | ICE_L1SS_THR);
+			ice_wr(rp, "root port", "L1SS ctl1 (enables PCI-PM L1.2 / L1.1, ASPM L1.2 / L1.1)", ice_l1r + 8,
+			    ice_rd(rp, ice_l1r + 8) | 0xfu);
+			ice_wr(ep, "endpoint", "L1SS ctl1 (enables PCI-PM L1.2 / L1.1, ASPM L1.2 / L1.1)", ice_l1e + 8,
+			    ice_rd(ep, ice_l1e + 8) | 0xfu);
+		}
+	}
+	if (ice_pcie & 0x20) {
+		thread_t t;
+
+		a = ice_rd(rp, ice_xr + 0x10) & 0xffff;
+		b = ice_rd(ep, ice_xe + 0x10) & 0xffff;
+		if (a & 1u << 9) {
+			ice_wr(rp, "root port", "LnkCtl (Hardware Autonomous Width Disable off)", ice_xr + 0x10, a & ~(1u << 9));
+		}
+		if (b & 1u << 9) {
+			ice_wr(ep, "endpoint", "LnkCtl (Hardware Autonomous Width Disable off)", ice_xe + 0x10, b & ~(1u << 9));
+		}
+		printf("icepcie: ath12k: 46cn3p pcie HAWD: root port LnkCtl %04x, endpoint LnkCtl %04x as found (bit 9 %s); width "
+		    "watch every 5 s for 60 s\n", a, b, ((a | b) >> 9) & 1 ? "was set: cleared" : "already clear on both");
+		if (kernel_thread_start((thread_continue_t)ice_pcie_watch, NULL, &t) == KERN_SUCCESS) {
+			thread_deallocate(t);
+		}
+	}
+	ice_pcie_state("after (link-up)");
+	return true;
+}
+
+/*
+ * ---- 46cn3x (kernel scan235, 7 Nov 2026): dadawifi_cfgprobe=1 - READ-ONLY probe of the endpoint's config access ----
+ * 46cn3t: at hif start the endpoint's config space reads all-ones while the root port reads fine; at the driver's
+ * aspm_disable (power-up) it still read. Default 0 = nothing. With 1, reads only:
+ *  1. a sampler thread from link-up until 2 s after the first MHI SYS_ERR (MHISTATUS bit 2; at most until 280 s), every
+ *     ~1 ms (IOSleep(1), its own thread, so the driver's pump is not touched): EP config dword 0 (the normal config
+ *     path), RP DevSta, RP Type-1 status (0x04 high), RP secondary status (0x1c high), RP LnkSta, RP 0x728 (LTSSM),
+ *     RP AER uncorrectable / correctable / root error status, iATU region 0 CTRL1 / CTRL2 (the config window), EP
+ *     MHISTATUS + EXECENV via BAR0. A line on every change (us timestamp) + a heartbeat every 100 ms; the driver's own
+ *     lines (QMIDUMP ids, MHI state changes) interleave with the same kernel timestamps.
+ *  2. all 8 unrolled iATU regions (ATU = DBI + 0x1000, PARF ATU base 0x40001000; per region outbound +0x0..+0x20,
+ *     inbound +0x100..+0x120) at link-up, on every EXECENV change (mission mode), at hif start, at the first SYS_ERR and
+ *     at the end.
+ *  3. once: the config path (the mapping VA, PA 0x40100000, iATU region 0 as found).
+ */
+#define ICE_ATU         0x1000u         /* the unrolled iATU inside the DBI mapping (harvest.c: atu = dbi + 0x1000) */
+static uint32_t ice_cfgprobe;
+static volatile int ice_probe_hif_seen;
+
+static void
+ice_probe_iatu(const char *when)
+{
+	for (uint32_t r = 0; r < 8; r++) {
+		vm_offset_t o = ice_rp + ICE_ATU + r * 0x200, in = o + 0x100;
+
+		printf("icepcie: ath12k: 46cn3x iatu %s region %u: out ctrl1 %08x ctrl2 %08x base %08x_%08x limit %08x_%08x target "
+		    "%08x_%08x | in ctrl1 %08x ctrl2 %08x base %08x_%08x limit %08x target %08x_%08x\n", when, r, ice_rd(o, 0),
+		    ice_rd(o, 4), ice_rd(o, 0xc), ice_rd(o, 8), ice_rd(o, 0x20), ice_rd(o, 0x10), ice_rd(o, 0x18), ice_rd(o, 0x14),
+		    ice_rd(in, 0), ice_rd(in, 4), ice_rd(in, 0xc), ice_rd(in, 8), ice_rd(in, 0x10), ice_rd(in, 0x18),
+		    ice_rd(in, 0x14));
+	}
+}
+
+struct ice_smp {
+	uint32_t ep0, rdevsta, rsts, rsec, rlnksta, ltssm, aer_unc, aer_cor, aer_root, atu1, atu2, mhist, ee;
+};
+
+static void
+ice_probe_sample(struct ice_smp *s, uint32_t xr, uint32_t aer)
+{
+	vm_offset_t bar = iceland_ath12k_bar;
+	uint32_t bhi = *(volatile uint32_t *)(bar + 0x28);
+
+	s->ep0 = ice_rd(iceland_ath12k_conf, 0);
+	s->rdevsta = ice_rd(ice_rp, xr + 8) >> 16;
+	s->rsts = ice_rd(ice_rp, 0x04) >> 16;
+	s->rsec = ice_rd(ice_rp, 0x1c) >> 16;
+	s->rlnksta = ice_rd(ice_rp, xr + 0x10) >> 16;
+	s->ltssm = ice_rd(ice_rp, 0x728);
+	s->aer_unc = aer ? ice_rd(ice_rp, aer + 4) : 0;
+	s->aer_cor = aer ? ice_rd(ice_rp, aer + 0x10) : 0;
+	s->aer_root = aer ? ice_rd(ice_rp, aer + 0x30) : 0;
+	s->atu1 = ice_rd(ice_rp, ICE_ATU);
+	s->atu2 = ice_rd(ice_rp, ICE_ATU + 4);
+	s->mhist = *(volatile uint32_t *)(bar + 0x48);
+	s->ee = (bhi != 0 && bhi < 0x1000 && !(bhi & 3)) ? *(volatile uint32_t *)(bar + bhi + 0x28) : 0xdeadu;
+}
+
+static void
+ice_probe_thread(void)
+{
+	uint32_t xr = ice_cap(ice_rp, 0x10), aer = ice_extcap(ice_rp, 0x0001), lines = 0;
+	unsigned long long t0 = hakios_iceland_us(), last = 0, now, syserr = 0;
+	struct ice_smp p, c;
+	int first = 1;
+
+	memset(&p, 0, sizeof(p));
+	printf("icepcie: ath12k: 46cn3x probe sampler start: root port express +%#x AER +%#x; fields ep0 rp-devsta rp-status "
+	    "rp-secsta rp-lnksta rp-0x728 aer-unc aer-cor aer-root atu0-ctrl1 atu0-ctrl2 mhistatus execenv\n", xr, aer);
+	for (;;) {
+		ice_probe_sample(&c, xr, aer);
+		now = hakios_iceland_us();
+		if (first || memcmp(&c, &p, sizeof(c)) != 0) {        /* 46cn4a G3: no heartbeat */
+			bool chg = first || memcmp(&c, &p, sizeof(c)) != 0;
+
+			if (lines < 300) {
+				printf("icepcie: ath12k: 46cn3x probe +%llu us %s: ep0 %08x rp devsta %04x status %04x secsta %04x lnksta %04x "
+				    "728 %08x aer unc %08x cor %08x root %08x atu0 %08x %08x mhistatus %08x ee %08x%s\n", now - t0,
+				    chg ? "CHANGE" : "beat", c.ep0, c.rdevsta, c.rsts, c.rsec, c.rlnksta, c.ltssm, c.aer_unc, c.aer_cor,
+				    c.aer_root, c.atu1, c.atu2, c.mhist, c.ee, c.ep0 == 0xffffffffu && p.ep0 != 0xffffffffu && !first ?
+				    " <- FIRST all-ones config read" : "");
+				lines += chg;
+			}
+			last = now;
+		}
+		if (!first && c.ee != p.ee) {
+			ice_probe_iatu("at EXECENV change");
+		}
+		if (syserr == 0 && (c.mhist & 4u) && c.mhist != 0xffffffffu) {
+			syserr = now;
+			printf("icepcie: ath12k: 46cn3x probe first SYS_ERR at +%llu us (mhistatus %08x ee %08x)\n", now - t0, c.mhist,
+			    c.ee);
+			ice_probe_iatu("at the first SYS_ERR");
+		}
+		p = c;
+		first = 0;
+		if ((syserr != 0 && now - syserr >= 2000000) || hakios_iceland_us() >= 280000000ull ||
+		    (syserr == 0 && &nw_wifi_om_ready_us != NULL && nw_wifi_om_ready_us != 0 &&
+		    hakios_iceland_us() >= nw_wifi_om_ready_us + 5000000ull)) {
+			break;
+		}
+		IOSleep(1);
+	}
+	ice_probe_iatu("at the end");
+	printf("icepcie: ath12k: 46cn3x probe sampler end at +%llu us (%u change lines)\n", hakios_iceland_us() - t0, lines);
+}
+
+/* at link-up, after ice_pcie_linkup; reads only */
+static void
+ice_probe_start(void)
+{
+	thread_t t;
+
+	(void)PE_parse_boot_argn("dadawifi_cfgprobe", &ice_cfgprobe, sizeof(ice_cfgprobe));
+	if (ice_cfgprobe == 0) {
+		return;
+	}
+	if (ice_rp == 0) {
+		ice_rp = ml_io_map_unmappable(ICE_RP_DBI_PA, 0x2000, VM_WIMG_IO);
+	}
+	if (ice_rp == 0 || iceland_ath12k_bar == 0) {
+		printf("icepcie: ath12k: 46cn3x probe: no root port / BAR mapping: off\n");
+		ice_cfgprobe = 0;
+		return;
+	}
+	printf("icepcie: ath12k: 46cn3x probe config path: endpoint config space = mapping %#lx of PA 0x40100000 (harvest.c "
+	    "e2_cfg, iATU region 0 CFG0 -> bus 1 dev 0), read 32-bit; root port = DBI PA %#x mapped at %#lx, iATU at DBI + %#x; "
+	    "region 0 now ctrl1 %08x ctrl2 %08x base %08x limit %08x target %08x\n", iceland_ath12k_conf, ICE_RP_DBI_PA, ice_rp,
+	    ICE_ATU, ice_rd(ice_rp, ICE_ATU), ice_rd(ice_rp, ICE_ATU + 4), ice_rd(ice_rp, ICE_ATU + 8),
+	    ice_rd(ice_rp, ICE_ATU + 0x10), ice_rd(ice_rp, ICE_ATU + 0x14));
+	ice_probe_iatu("at link-up");
+	if (kernel_thread_start((thread_continue_t)ice_probe_thread, NULL, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
+	}
+}
+
+/* 0x08: the driver's 2nd LnkCtl write is ath12k_pci_aspm_restore (ath12k_pci_start = hif start, before the HTC
+ * connects); the root port gets ASPM L0s + L1 first, then the driver's own endpoint write carries the two bits */
+static uint32_t
+ice_pcie_hifstart(uint32_t v)
+{
+	uint32_t a;
+
+	if (ice_cfgprobe != 0 && ice_lnk_writes == 2) {
+		printf("icepcie: ath12k: 46cn3x probe hif start (the driver's ASPM restore write), endpoint dword 0 %08x\n",
+		    ice_rd(iceland_ath12k_conf, 0));
+		ice_probe_iatu("at hif start");
+		ice_probe_hif_seen = 1;
+	}
+	if (ice_pcie == 0 || ice_lnk_writes != 2) {
+		return v;
+	}
+	ice_pcie_state("at hif start (before the driver's ASPM restore)");
+	if (!(ice_pcie & 8)) {
+		return v;
+	}
+	a = ice_rd(ice_rp, ice_xr + 0x10) & 0xffff;
+	ice_wr(ice_rp, "root port", "LnkCtl (ASPM L0s + L1, at hif start)", ice_xr + 0x10, a | 3u);
+	printf("icepcie: ath12k: 46cn3p pcie endpoint LnkCtl: the driver's ASPM restore %04x -> %04x (ASPM L0s + L1)\n",
+	    v & 0xffff, (v | 3u) & 0xffff);
+	return v | 3u;
+}
+
+/* ---- config space ---- */
+static uint16_t lx_cfg_pcie;
+
+static int
+lx_cfg_read(int off, int size, uint32_t *v)
+{
+	uint32_t real = (off & 0x80000000u) ? (uint32_t)lx_cfg_pcie + (off & 0xffff) : (uint32_t)off;
+	uint32_t word;
+
+	if (iceland_ath12k_conf == 0 || real + 4 > 0x1000) {
+		return 1;
+	}
+	word = *(volatile uint32_t *)(iceland_ath12k_conf + (real & ~3u));
+	*v = size >= 4 ? word : (word >> ((real & 3) * 8)) & ((1u << (size * 8)) - 1);
+	return 0;
+}
+
+static int
+lx_cfg_write(int off, int size, uint32_t v)
+{
+	uint32_t real = (off & 0x80000000u) ? (uint32_t)lx_cfg_pcie + (off & 0xffff) : (uint32_t)off;
+	volatile uint32_t *w;
+	bool lnk = (uint32_t)off == (0x80000000u | 0x10u) && size == 2;   /* PCI_EXP_LNKCTL (46cn3p) */
+
+	if (iceland_ath12k_conf == 0 || real + 4 > 0x1000) {
+		return 1;
+	}
+	if (lnk) {
+		ice_lnk_writes++;
+		v = ice_pcie_hifstart(v);
+	}
+	w = (volatile uint32_t *)(iceland_ath12k_conf + (real & ~3u));
+	if (size < 4 && *w == 0xffffffffu && hakios_iceland_omni(0x80)) {
+		/* 46cn4a G4: a dead config window reads all-ones; its read-modify-write would write ~0 back */
+		printf("icepcie: ath12k: 46cn4a G4 config write +%#x (%d B, value %#x) NOT written: the word reads all-ones\n", real,
+		    size, v);
+		return 1;
+	}
+	if ((uint32_t)off == (0x80000000u | 0x08u) && size == 2 && (ice_pcie & 4) && hakios_iceland_omni(0x100)) {
+		/* 46cn4a G5: the runtime asks for MRRS 128 (nw_pci.c); dadawifi_pcie bit 4 set 512 at link-up and keeps it */
+		printf("icepcie: ath12k: 46cn4a G5 DevCtl write %04x -> %04x (MRRS 512 kept)\n", v & 0xffff, (v & ~0x7000u) | 0x2000u);
+		v = (v & ~0x7000u) | 0x2000u;
+	}
+	if (size >= 4) {
+		*w = v;
+	} else {
+		uint32_t shift = (real & 3) * 8, mask = ((1u << (size * 8)) - 1) << shift;
+		*w = (*w & ~mask) | ((v << shift) & mask);
+	}
+	if (lnk && ice_pcie != 0) {
+		printf("icepcie: ath12k: 46cn3p pcie driver LnkCtl write #%u (%s): %04x, endpoint LnkCtl/Sta read back %08x\n",
+		    ice_lnk_writes, ice_lnk_writes == 1 ? "aspm_disable" : ice_lnk_writes == 2 ? "aspm_restore = hif start" : "later",
+		    v & 0xffff, *(volatile uint32_t *)(iceland_ath12k_conf + (real & ~3u)));
+		if (ice_lnk_writes == 2) {
+			ice_pcie_state("at hif start (after)");
+		}
+	}
+	return 0;
+}
+
+static int
+lx_msi_target(uint32_t *lo, uint32_t *hi, uint32_t *data)
+{
+	if (iceland_ath12k_msi == 0) {
+		return 1;
+	}
+	*lo = (uint32_t)iceland_ath12k_msi;
+	*hi = (uint32_t)(iceland_ath12k_msi >> 32);
+	*data = 0;
+	return 0;
+}
+
+static void *
+lx_map_phys(uint64_t pa, size_t n)
+{
+	return (void *)ml_io_map((vm_offset_t)pa, (vm_size_t)n);
+}
+
+/* ---- firmware ---- */
+static int
+lx_fw_get(const char *name, const uint8_t **data, size_t *size)
+{
+	const char *base = name, *p;
+	uint32_t len = 0;
+	const uint8_t *d;
+
+	for (p = name; *p; p++) {
+		if (*p == '/') {
+			base = p + 1;
+		}
+	}
+	/* the names Linux asks for -> the files in md1 fw/ (iceland-firmware's ath12k set) */
+	if (strcmp(base, "amss.bin") == 0) {
+		d = iceland_ath12k_fw("ath12k_amss.bin", &len);
+	} else if (strcmp(base, "m3.bin") == 0) {
+		d = iceland_ath12k_fw("ath12k_m3.bin", &len);
+	} else if (strcmp(base, "aux_ucode.bin") == 0) {
+		d = iceland_ath12k_fw("ath12k_aux_ucode.bin", &len);
+	} else if (strcmp(base, "board.bin") == 0 || strcmp(base, "board-2.bin") == 0) {
+		d = iceland_ath12k_fw("ath12k_board.bin", &len);
+	} else if (strcmp(base, "regdb.bin") == 0) {
+		d = iceland_ath12k_fw("ath12k_regdb.bin", &len);
+	} else if (strcmp(base, "qdss.cfg") == 0 || strcmp(base, "qdss_trace_config.cfg") == 0) {
+		d = iceland_ath12k_fw("ath12k_qdss.cfg", &len);
+	} else if (strcmp(base, "wlan_mac.bin") == 0 && hakios_iceland_wlan_fw_mac(data, size)) {
+		return 0;       /* K2: the address en0 was made with; the radio takes it (mk-ath12k.sh 13) */
+	} else {
+		/* wlan_mac.bin / anything else: not present; the driver falls back */
+		return 2;
+	}
+	if (d == NULL) {
+		return 2;
+	}
+	*data = d;
+	*size = len;
+	return 0;
+}
+
+/* ---- the platform callbacks ---- */
+static uint64_t
+lx_now_ms(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000ull;
+}
+
+static void
+lx_sleep_ms(unsigned int n)
+{
+	IOSleep(n ? n : 1);
+}
+
+static void
+lx_poll(void)
+{
+}
+
+/* 46cn4a A2: the shape of a line = its first 40 characters with digits as '#'; > 30 of one shape in a 10 s window are
+ * counted, not printed; the counts are said when the window closes */
+#define OM_LIM_N 64
+static struct { char key[41]; uint32_t n, dropped; } om_lim[OM_LIM_N];
+static uint64_t om_lim_win;
+static uint32_t om_lim_total;
+
+static bool
+om_has(const char *s, const char *t)
+{
+	for (; *s; s++) {
+		const char *a = s, *b = t;
+
+		while (*a && *b && *a == *b) {
+			a++;
+			b++;
+		}
+		if (!*b) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+om_exempt(const char *line)
+{
+	return om_has(line, "46cn") || om_has(line, "W0 ") || om_has(line, "W1") || om_has(line, "W2") ||
+	       om_has(line, "QMIDUMP") || om_has(line, "stuck") || om_has(line, "rddm") || om_has(line, "timeout");
+}
+
+static void
+om_lim_flush(void)
+{
+	for (int i = 0; i < OM_LIM_N; i++) {
+		if (om_lim[i].dropped) {
+			printf("icepcie: ath12k: 46cn4a A2 %u lines like '%s' not printed in the last 10 s (%u printed)\n",
+			    om_lim[i].dropped, om_lim[i].key, om_lim[i].n - om_lim[i].dropped);
+		}
+	}
+	bzero(om_lim, sizeof(om_lim));
+}
+
+static bool
+om_limit(const char *line)
+{
+	char k[41];
+	int i, j, free_i = -1;
+	uint64_t now = lx_now_ms();
+
+	if (now - om_lim_win >= 10000) {
+		om_lim_flush();
+		om_lim_win = now;
+	}
+	for (i = 0; i < 40 && line[i]; i++) {
+		k[i] = (line[i] >= '0' && line[i] <= '9') ? '#' : line[i];
+	}
+	k[i] = 0;
+	for (j = 0; j < OM_LIM_N; j++) {
+		if (om_lim[j].key[0] == 0) {
+			if (free_i < 0) {
+				free_i = j;
+			}
+			continue;
+		}
+		if (strcmp(om_lim[j].key, k) == 0) {
+			break;
+		}
+	}
+	if (j == OM_LIM_N) {
+		if (free_i < 0) {
+			return false;   /* table full: printed */
+		}
+		j = free_i;
+		strlcpy(om_lim[j].key, k, sizeof(om_lim[j].key));
+	}
+	if (++om_lim[j].n > 30) {
+		om_lim[j].dropped++;
+		om_lim_total++;
+		return true;
+	}
+	return false;
+}
+
+/* 46cn4a: the run's timeline - the first time each step is seen in the driver's lines; said in a few lines at 285 s */
+static const struct {
+	const char *name, *pat;
+} om_tl_pat[] = {
+	{ "mhi-bhi", "BHIe programming" }, { "mhi-mission", "MHI_CB_EE_MISSION_MODE" }, { "qmi-hostcap", "QMIDUMP id 52 " },
+	{ "qmi-wlan-cfg", "QMIDUMP id 35 " }, { "qmi-wlan-mode", "QMIDUMP id 34 " }, { "htc-ready", "HTC_CONNECT: Control entry" },
+	{ "htt-connect-sent", "HTT Data request sent" }, { "htt-connect-resp", "HTT Data response" },
+	{ "wmi-connect-resp", "CONNECT_SERVICE_RESP" }, { "wmi-ready", " READY len" }, { "svc-ready-ext", "SERVICE_READY_EXT " },
+	{ "reg-chan-list", "REG_CHAN_LIST" }, { "first-scan", "scan starts" }, { "scan-failed", "scan request failed" },
+	{ "first-wmi-timeout", "wmi command" }, { "sys-err", "SYS_ERR" }, { "rddm", "MHI_CB_EE_RDDM" },
+};
+#define OM_TL_N (sizeof(om_tl_pat) / sizeof(om_tl_pat[0]))
+static uint64_t om_tl_ms[OM_TL_N];
+
+static int om_syserr_seen;      /* 46cn4e: 1 = seen, the loop dumps the record; 2 = dumped */
+
+static void
+om_timeline_tap(const char *line)
+{
+	if (!om_syserr_seen && (om_has(line, "MHI_CB_EE_RDDM") || om_has(line, "SYS_ERR"))) {
+		om_syserr_seen = 1;
+	}
+	for (unsigned i = 0; i < OM_TL_N; i++) {
+		if (om_tl_ms[i] == 0 && om_has(line, om_tl_pat[i].pat)) {
+			om_tl_ms[i] = lx_now_ms();
+		}
+	}
+}
+
+/* "hh:hh:hh:hh:hh:hh" starts at s */
+static bool
+lx_mac_at(const char *s)
+{
+	for (int i = 0; i < 17; i++) {
+		char c = s[i];
+
+		if (i % 3 == 2 ? c != ':' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * w3-net: the driver object names the access point in "wifi: connecting to <bssid> on N MHz" (runs/w3-net-2), and no
+ * Ethernet address may reach the log. A line with one is printed with every such address as xx:xx:xx:xx:xx:xx (on the
+ * stack: such lines are short; a longer one is cut at 255 characters).
+ */
+static void
+lx_print_masked(const char *line)
+{
+	char b[256];
+	size_t o = 0;
+	bool masked = false;
+
+	for (const char *p = line; *p; p++) {
+		if (lx_mac_at(p)) {
+			masked = true;
+			break;
+		}
+	}
+	if (!masked) {
+		printf("icepcie: ath12k: %s\n", line);
+		return;
+	}
+	for (const char *p = line; *p && o + 1 < sizeof(b);) {
+		if (lx_mac_at(p) && o + 17 < sizeof(b)) {
+			memcpy(b + o, "xx:xx:xx:xx:xx:xx", 17);
+			o += 17;
+			p += 17;
+		} else {
+			b[o++] = *p++;
+		}
+	}
+	b[o] = 0;
+	printf("icepcie: ath12k: %s\n", b);
+}
+
+static void
+lx_log(int level __unused, const char *line)
+{
+	om_timeline_tap(line);
+#if defined(XNU_TARGET_OS_OSX)
+	{
+		/*
+		 * macOS has one 1 MB message buffer for the whole run, and the driver's per-packet lines wrapped it
+		 * (runs/wifi-2/20261115-053935: 10747 icepcie lines, 8477 of them these four shapes; A2's limit is 30 a
+		 * shape in 10 s, and "event mgmt rx skb 0x..." is a new shape for every pointer). They are counted in the
+		 * 10 s line's "log lines held back", never printed; the stage, W2 per-second and summary lines stay.
+		 */
+		static const char *const chatter[] = { "rx ce pipe ", "tx ce pipe ", "event mgmt rx ", "mgmt rx event status" };
+
+		for (size_t k = 0; k < sizeof(chatter) / sizeof(chatter[0]); k++) {
+			if (om_has(line, chatter[k])) {
+				om_lim_total++;
+				return;
+			}
+		}
+	}
+#endif
+	if (hakios_iceland_omni(2) && !om_exempt(line) && om_limit(line)) {
+		return;
+	}
+	lx_print_masked(line);
+}
+
+static void
+lx_halt(void)
+{
+}
+
+static void *
+lx_alloc(size_t n)
+{
+	uint64_t total = n + 16;
+	uint8_t *p = kalloc_data((vm_size_t)total, Z_WAITOK | Z_ZERO);
+
+	if (p == NULL) {
+		return NULL;
+	}
+	memcpy(p, &total, 8);
+	return p + 16;
+}
+
+static void
+lx_free(void *p)
+{
+	uint64_t total;
+	uint8_t *base;
+
+	if (p == NULL) {
+		return;
+	}
+	base = (uint8_t *)p - 16;
+	memcpy(&total, base, 8);
+	kfree_data(base, (vm_size_t)total);
+}
+
+/*
+ * ---- W2 (46cn3a, bit 0x20): join, then DHCP, ARP and ping, in the kernel, through the runtime's station ----
+ * The network comes from the same private mechanism route A used (46cn1b2/1b3): md1 fw/wifi-pmk.bin, made on the PC
+ * from private-records, records of (FNV-1a hash of the SSID, 32 B PMK). A scanned network whose SSID hashes to a
+ * record is joined with that PMK (handed to the station as 64 hex digits, wiped after). Nothing identifying is logged:
+ * no SSID, BSSID, MAC, PMK; addresses as x.x.x.N. Everything here runs on the driver thread (nw_wifi_step's caller),
+ * which is also where the station's events arrive.
+ */
+static const char *const w2_names[] = {
+	"none", "driver started", "radio registered (WMI ready, services up)", "station interface up", "first scan done",
+	"test network found", "joined (keys in, port open)", "DHCP OFFER", "DHCP ACK: lease", "gateway ARP answered",
+	"gateway ping answered",
+};
+static struct {
+	int stage, st, joins, scans_asked, connect_result, connected;
+	uint32_t scan_mark;              /* the join waits for a scan finished after this count */
+	uint64_t t, t0, stage_ms[11];
+	uint8_t mac[6], gw_mac[6];
+	uint32_t xid, my_ip, srv_ip, gw_ip, prefix, lease;
+	uint32_t tries, ping_sent, ping_ok, rx, rx_ip, rx_arp, rx_bcast, rx_dhcp, tx, tx_fail;
+	uint32_t c_ucast, c_mcast, c_bcast, c_eapol, c_arp, c_ip, c_udp, c_dhcp, c_other;   /* 46cn4e: per-second rx classes */
+	uint32_t disc_sent, uni_sent;
+	uint64_t disc_first, sec_t;
+	int sec_lines;
+	uint64_t ping_at[8];
+	int summary_done;
+} w2;
+
+/*
+ * w3-net (icewifi_net=1, macOS only): after the join the station is en0's. State 8, "handed over": the frames go to
+ * macOS's stack (hakios_iceland_net.c) and configd asks for the lease, so the DHCP, ARP and ping below are left out
+ * (two DHCP clients behind one address would take each other's answers). A lost link scans and joins again.
+ */
+#define W2_NET  8
+static int
+w2_net(void)
+{
+#if defined(XNU_TARGET_OS_OSX)
+	return hakios_iceland_net_mode() == 1;
+#else
+	return 0;
+#endif
+}
+
+static void
+w2_stage(int s)
+{
+	if (s <= w2.stage) {
+		return;
+	}
+	w2.stage = s;
+	w2.stage_ms[s] = lx_now_ms();
+	printf("icepcie: ath12k: 46cn3a W2 stage %d: %s at %llu ms\n", s, w2_names[s], w2.stage_ms[s]);
+}
+
+/*
+ * KBT G1 (27 Nov): the Bluetooth half's start gate (hakios_iceland_bt.c, icebt_wgate) reads how far the Wi-Fi side got:
+ * W2's furthest stage (2 = radio registered), or -1 once it will not get there (icepcie_lx off, no PCIe link, the
+ * driver's start failed). sheng's BluetoothProbe.cpp:449-461 reads native_wifi_stats[0] the same way (negative =
+ * failed). Read only; nothing here waits.
+ */
+static int w2_gone;
+int hakios_iceland_ath12k_w2_stage(void);
+
+int
+hakios_iceland_ath12k_w2_stage(void)
+{
+	return w2_gone ? -1 : w2.stage;
+}
+
+static uint32_t
+w2_fnv(const uint8_t *b, uint32_t n)
+{
+	uint32_t h = 0x811c9dc5u;
+
+	for (uint32_t i = 0; i < n; i++) {
+		h = (h ^ b[i]) * 0x01000193u;
+	}
+	return h;
+}
+
+static void
+w2_be32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static uint32_t
+w2_get32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint16_t
+w2_csum(const uint8_t *p, uint32_t n)
+{
+	uint32_t s = 0;
+
+	for (uint32_t i = 0; i + 1 < n; i += 2) {
+		s += (uint32_t)p[i] << 8 | p[i + 1];
+	}
+	if (n & 1) {
+		s += (uint32_t)p[n - 1] << 8;
+	}
+	while (s >> 16) {
+		s = (s & 0xffff) + (s >> 16);
+	}
+	return (uint16_t)~s;
+}
+
+static uint32_t
+w2_eth(uint8_t *f, const uint8_t *dst, uint16_t type)
+{
+	memcpy(f, dst, 6);
+	memcpy(f + 6, w2.mac, 6);
+	f[12] = (uint8_t)(type >> 8);
+	f[13] = (uint8_t)type;
+	return 14;
+}
+
+static void
+w2_ip(uint8_t *ip, uint32_t src, uint32_t dst, uint8_t proto, uint32_t plen)
+{
+	uint16_t c;
+
+	bzero(ip, 20);
+	ip[0] = 0x45;
+	ip[2] = (uint8_t)((20 + plen) >> 8);
+	ip[3] = (uint8_t)(20 + plen);
+	ip[6] = 0x40;
+	ip[8] = 64;
+	ip[9] = proto;
+	w2_be32(ip + 12, src);
+	w2_be32(ip + 16, dst);
+	c = w2_csum(ip, 20);
+	ip[10] = (uint8_t)(c >> 8);
+	ip[11] = (uint8_t)c;
+}
+
+static void
+w2_send(const uint8_t *f, uint32_t n, const char *what)
+{
+	int r = nw_wifi_tx(f, n);
+
+	if (r == 0) {
+		w2.tx++;
+	} else {
+		w2.tx_fail++;
+	}
+	printf("icepcie: ath12k: 46cn3a W2 tx %s (%u B): %s at %llu ms\n", what, n, r == 0 ? "queued" : "REFUSED", lx_now_ms());
+}
+
+static const uint8_t w2_bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+static void
+w2_dhcp_send(int type)
+{
+	uint8_t f[400];
+	uint32_t o = w2_eth(f, w2_bcast, 0x0800), b = 240, n;
+	uint8_t *udp = f + o + 20, *bp = udp + 8;
+
+	bzero(udp, 8 + 300);
+	bp[0] = 1;
+	bp[1] = 1;
+	bp[2] = 6;
+	w2_be32(bp + 4, w2.xid);
+	bp[10] = hakios_iceland_grp(0x10) ? 0 : 0x80;   /* 46cn4g 0x10: no broadcast flag -> the server answers unicast */
+	memcpy(bp + 28, w2.mac, 6);
+	w2_be32(bp + 236, 0x63825363);
+	bp[b++] = 53; bp[b++] = 1; bp[b++] = (uint8_t)type;
+	if (type == 3) {
+		bp[b++] = 50; bp[b++] = 4; w2_be32(bp + b, w2.my_ip); b += 4;
+		bp[b++] = 54; bp[b++] = 4; w2_be32(bp + b, w2.srv_ip); b += 4;
+	}
+	bp[b++] = 55; bp[b++] = 3; bp[b++] = 1; bp[b++] = 3; bp[b++] = 6;
+	bp[b++] = 255;
+	if (b < 300) {
+		b = 300;
+	}
+	n = 8 + b;
+	udp[1] = 68;
+	udp[3] = 67;
+	udp[4] = (uint8_t)(n >> 8);
+	udp[5] = (uint8_t)n;
+	w2_ip(f + o, 0, 0xffffffffu, 17, n);
+	if (type == 1 && w2.disc_sent++ == 0) {
+		/* 46cn4e: the DISCOVER's bytes once (the address bytes of the station are the radio's own: kept in the private log) */
+		w2.disc_first = lx_now_ms();
+		for (uint32_t k = 0; k < o + 20 + n; k += 48) {
+			char hx[100];
+			int h = 0;
+
+			for (uint32_t j = k; j < o + 20 + n && j < k + 48; j++) {
+				h += snprintf(hx + h, sizeof(hx) - h, "%02x", f[j]);
+			}
+			printf("icepcie: ath12k: 46cn4e W2 DISCOVER +%u: %s\n", k, hx);
+		}
+	}
+	w2_send(f, o + 20 + n, type == 1 ? "DHCP DISCOVER" : "DHCP REQUEST");
+	if (type == 1 && w2.disc_first && lx_now_ms() - w2.disc_first >= 10000 && w2.uni_sent < 3 && nw_wifi_status_get != NULL) {
+		/* 46cn4e: no OFFER in 10 s: the same DISCOVER as a unicast frame to the AP (the pairwise-key TX path instead
+		 * of the group one). An ARP to the gateway needs the gateway's address, which only the lease gives. */
+		struct nw_wifi_status st;
+
+		bzero(&st, sizeof(st));
+		nw_wifi_status_get(&st);
+		memcpy(f, st.bssid, 6);
+		w2.uni_sent++;
+		w2_send(f, o + 20 + n, "DHCP DISCOVER unicast to the AP (46cn4e: no OFFER in 10 s)");
+	}
+}
+
+static void
+w2_arp_send(int op, const uint8_t *tha, uint32_t tip)
+{
+	uint8_t f[60];
+	uint32_t o = w2_eth(f, op == 1 ? w2_bcast : tha, 0x0806);
+	uint8_t *a = f + o;
+
+	bzero(f + o, sizeof(f) - o);
+	a[1] = 1; a[2] = 8; a[4] = 6; a[5] = 4; a[7] = (uint8_t)op;
+	memcpy(a + 8, w2.mac, 6);
+	w2_be32(a + 14, w2.my_ip);
+	if (op == 2) {
+		memcpy(a + 18, tha, 6);
+	}
+	w2_be32(a + 24, tip);
+	w2_send(f, 60, op == 1 ? "ARP request (gateway)" : "ARP reply");
+}
+
+static void
+w2_ping_send(void)
+{
+	uint8_t f[14 + 20 + 40];
+	uint32_t o = w2_eth(f, w2.gw_mac, 0x0800);
+	uint8_t *ic = f + o + 20;
+	uint16_t c;
+
+	bzero(ic, 40);
+	ic[0] = 8;
+	ic[4] = 0x3c; ic[5] = 0x0a;             /* identifier */
+	ic[7] = (uint8_t)(w2.ping_sent + 1);
+	for (int i = 8; i < 40; i++) {
+		ic[i] = (uint8_t)i;
+	}
+	c = w2_csum(ic, 40);
+	ic[2] = (uint8_t)(c >> 8);
+	ic[3] = (uint8_t)c;
+	w2_ip(f + o, w2.my_ip, w2.gw_ip, 1, 40);
+	if (w2.ping_sent < 8) {
+		w2.ping_at[w2.ping_sent] = hakios_iceland_us();
+	}
+	w2.ping_sent++;
+	w2_send(f, sizeof(f), "ICMP echo request (gateway)");
+}
+
+/* received frames, Ethernet header first (the station hands them up once its keys are in) */
+static void
+w2_rx(const uint8_t *e, size_t len)
+{
+	uint16_t type;
+
+	if (len < 14) {
+		return;
+	}
+	w2.rx++;
+	if (e[0] & 1) {
+		w2.rx_bcast++;
+	}
+	type = (uint16_t)(e[12] << 8 | e[13]);
+	/* 46cn4e: rx classes, counted per second (w2_poll's DHCP-window line) */
+	if (memcmp(e, w2_bcast, 6) == 0) {
+		w2.c_bcast++;
+	} else if (e[0] & 1) {
+		w2.c_mcast++;
+	} else {
+		w2.c_ucast++;
+	}
+	if (type == 0x888e) {
+		w2.c_eapol++;
+	} else if (type == 0x0806) {
+		w2.c_arp++;
+	} else if (type == 0x0800 && len >= 14 + 20) {
+		w2.c_ip++;
+		if (e[14 + 9] == 17) {
+			uint32_t ihl = (e[14] & 15) * 4u;
+
+			w2.c_udp++;
+			if (len >= 14 + ihl + 4 && (e[14 + ihl + 3] == 68 || e[14 + ihl + 3] == 67)) {
+				w2.c_dhcp++;
+			}
+		}
+	} else {
+		w2.c_other++;
+	}
+	if (w2.st == W2_NET) {
+		hakios_iceland_net_rx(e, len);  /* w3-net: en0's, as it came */
+		return;
+	}
+	if (type == 0x0806 && len >= 14 + 28) {
+		const uint8_t *a = e + 14;
+		uint32_t spa = w2_get32(a + 14), tpa = w2_get32(a + 24);
+
+		w2.rx_arp++;
+		if (a[7] == 2 && w2.gw_ip && spa == w2.gw_ip && w2.st == 5) {
+			memcpy(w2.gw_mac, a + 8, 6);
+			w2_stage(9);
+			if (hakios_iceland_grp(0x10)) {
+				/* 46cn4g: a gratuitous ARP (who-has our own address) so the gateway and the AP learn us */
+				w2_arp_send(1, w2_bcast, w2.my_ip);
+				printf("icepcie: ath12k: 46cn4g W2 gratuitous ARP for x.x.x.%u sent at %llu ms\n", w2.my_ip & 0xff, lx_now_ms());
+			}
+			w2.st = 6;
+			w2.t = 0;
+		} else if (a[7] == 1 && w2.my_ip && tpa == w2.my_ip) {
+			w2_arp_send(2, a + 8, spa);    /* the gateway asks who we are before it answers a ping */
+		}
+		return;
+	}
+	if (type != 0x0800 || len < 14 + 20) {
+		return;
+	}
+	w2.rx_ip++;
+	{
+		const uint8_t *ip = e + 14;
+		uint32_t ihl = (ip[0] & 15) * 4u;
+
+		if (len < 14 + ihl + 8) {
+			return;
+		}
+		if (ip[9] == 17 && ip[ihl + 2] == 0 && ip[ihl + 3] == 68) {     /* UDP to port 68: DHCP */
+			const uint8_t *bp = ip + ihl + 8;
+			uint32_t blen = (uint32_t)(len - 14 - ihl - 8), o = 240, mt = 0, srv = 0, gw = 0, mask = 0, lease = 0;
+
+			if (blen < 244 || bp[0] != 2 || w2_get32(bp + 4) != w2.xid || w2_get32(bp + 236) != 0x63825363) {
+				return;
+			}
+			w2.rx_dhcp++;
+			while (o + 2 <= blen && bp[o] != 255) {
+				uint8_t t = bp[o], l;
+
+				if (t == 0) {
+					o++;
+					continue;
+				}
+				l = bp[o + 1];
+				if (o + 2 + l > blen) {
+					break;
+				}
+				if (t == 53 && l >= 1) {
+					mt = bp[o + 2];
+				} else if (t == 54 && l >= 4) {
+					srv = w2_get32(bp + o + 2);
+				} else if (t == 3 && l >= 4) {
+					gw = w2_get32(bp + o + 2);
+				} else if (t == 1 && l >= 4) {
+					mask = w2_get32(bp + o + 2);
+				} else if (t == 51 && l >= 4) {
+					lease = w2_get32(bp + o + 2);
+				}
+				o += 2u + l;
+			}
+			if (mt == 2 && w2.st == 3) {
+				w2.my_ip = w2_get32(bp + 16);
+				w2.srv_ip = srv;
+				printf("icepcie: ath12k: 46cn3a W2 DHCP OFFER: address x.x.x.%u from server x.x.x.%u at %llu ms\n",
+				    w2.my_ip & 0xff, srv & 0xff, lx_now_ms());
+				w2_stage(7);
+				w2.st = 4;
+				w2.tries = 0;
+				w2.t = 0;
+			} else if (mt == 5 && w2.st == 4) {
+				uint32_t p = 0;
+
+				for (uint32_t m = mask; m & 0x80000000u; m <<= 1) {
+					p++;
+				}
+				w2.my_ip = w2_get32(bp + 16);
+				w2.gw_ip = gw;
+				w2.prefix = p;
+				w2.lease = lease;
+				printf("icepcie: ath12k: 46cn3a W2 DHCP ACK: LEASE address x.x.x.%u, gateway x.x.x.%u, prefix /%u, lease %u s at %llu ms\n",
+				    w2.my_ip & 0xff, gw & 0xff, p, lease, lx_now_ms());
+				w2_stage(8);
+				w2.st = gw ? 5 : 7;
+				w2.tries = 0;
+				w2.t = 0;
+			} else if (mt == 6) {
+				printf("icepcie: ath12k: 46cn3a W2 DHCP NAK at %llu ms: DISCOVER again\n", lx_now_ms());
+				w2.st = 3;
+				w2.t = 0;
+			}
+			return;
+		}
+		if (ip[9] == 1 && w2.gw_ip && w2_get32(ip + 12) == w2.gw_ip) {
+			const uint8_t *ic = ip + ihl;
+
+			if (ic[0] == 0 && ic[4] == 0x3c && ic[5] == 0x0a) {
+				uint32_t seq = ic[7];
+				uint64_t rtt = seq >= 1 && seq <= 8 ? hakios_iceland_us() - w2.ping_at[seq - 1] : 0;
+
+				w2.ping_ok++;
+				printf("icepcie: ath12k: 46cn3a W2 PING reply %u from the gateway x.x.x.%u: rtt %llu.%03llu ms\n", seq,
+				    w2.gw_ip & 0xff, rtt / 1000, rtt % 1000);
+				w2_stage(10);
+			} else if (ic[0] == 8) {
+				/* the gateway pinging us: answered by nobody here, counted only */
+			}
+		}
+	}
+}
+
+/* icewifi_menu (hakios_iceland_wifimenu.c): airportd's join / leave / scan on this thread, and the station's events */
+extern int hakios_iceland_wifimenu_poll(void);
+extern int hakios_iceland_wifimenu_holds(void);
+extern void hakios_iceland_wifimenu_event(int kind, int value);
+
+static void
+w2_connect_done(int result)
+{
+	hakios_iceland_wifimenu_event(1, result);
+	w2.connect_result = result;
+	printf("icepcie: ath12k: 46cn3a W2 join result %d (%s) at %llu ms\n", result,
+	    result == 0 ? "OK" : result == 1 ? "not found" : result == 2 ? "timeout" : result == 3 ? "rejected" :
+	    result == 4 ? "bad key" : result == 5 ? "unsupported" : "failed", lx_now_ms());
+	if (result == 0) {
+		struct nw_wifi_status s;
+
+		nw_wifi_status_get(&s);
+		memcpy(w2.mac, s.mac, 6);
+		w2.connected = 1;
+		w2_stage(6);
+		if (w2_net()) {
+			w2.st = W2_NET;
+			hakios_iceland_net_joined(s.mac);
+			printf("icepcie: ath12k: w3-net W2 the station is handed to en0 (icewifi_net=1): no in-kernel DHCP at %llu ms\n",
+			    lx_now_ms());
+			return;
+		}
+		w2.st = 3;
+		w2.t = 0;
+		w2.tries = 0;
+		w2.xid = (uint32_t)mach_absolute_time() ^ 0x4e3a0001u;
+	} else {
+		w2.st = 0;                      /* scan again, then try again (at most 3 joins) */
+		w2.t = lx_now_ms();
+		w2.scan_mark = nw_wifi_stats.scans;
+		(void)nw_wifi_scan(NULL, 0);
+	}
+}
+
+static void
+w2_link_lost(int reason)
+{
+	hakios_iceland_wifimenu_event(2, reason);
+	printf("icepcie: ath12k: 46cn3a W2 link lost (reason %d) at %llu ms\n", reason, lx_now_ms());
+	w2.connected = 0;
+	if (w2.st == W2_NET) {
+		hakios_iceland_net_lost();      /* w3-net: en0's link down; then a scan and the join again (w2_poll, case 0) */
+		w2.st = 0;
+		w2.t = lx_now_ms();
+		w2.scan_mark = nw_wifi_stats.scans;
+		(void)nw_wifi_scan(NULL, 0);
+	} else if (w2.st < 7) {
+		w2.st = 0;
+		w2.t = lx_now_ms();
+	}
+}
+
+static void
+w2_scan_done(void)
+{
+	hakios_iceland_wifimenu_event(0, 0);
+}
+
+/*
+ * w3-net, boot-arg icewifi_band=2 (2.4 GHz), 5 (5 GHz) or 0 (any band, the strongest): which band W2 prefers. Absent:
+ * 2 with icewifi_net=1 (run w3-net-3: 2462 MHz, DNS answers and TCP to the internet), else 0. Run w3-net-2 joined 5180 MHz (VHT, 80 MHz, -75 dBm) and its unicast frames were never acknowledged (TQM release
+ * reason CMD_REMOVE_TX 45, 0 on 2462 MHz in wifi-2 and w3-net-1): no DNS answer, while 2462 MHz worked. With the
+ * preference, three scans look for the asked band before any band is taken.
+ */
+static uint32_t
+w2_band(void)
+{
+	static uint32_t band;
+	static bool read;
+
+	if (!read) {
+		read = true;
+		if (!PE_parse_boot_argn("icewifi_band", &band, sizeof(band))) {
+			/* until 5 GHz transmission is understood, icewifi_net's join prefers 2.4 GHz (icewifi_band=0: any band) */
+			band = w2_net() ? 2 : 0;
+		} else if (band != 2 && band != 5) {
+			band = 0;
+		}
+		if (band != 0) {
+			printf("icepcie: ath12k: w3-net W2 icewifi_band=%u: the join prefers %s\n", band, band == 2 ? "2.4 GHz" : "5 GHz");
+		}
+	}
+	return band;
+}
+
+static bool
+w2_band_ok(uint32_t mhz)
+{
+	return w2_band() == 2 ? mhz >= 2400 && mhz < 2500 : w2_band() == 5 ? mhz >= 4900 && mhz < 5900 : true;
+}
+
+/* the join: a scanned network whose SSID hashes to a record of fw/wifi-pmk.bin */
+static void
+w2_join(void)
+{
+	uint64_t size = 0;
+	int disk = -1, best = -1, n = nw_wifi_bss_count(), rec = -1;
+	int8_t best_sig = -128;
+#if defined(XNU_TARGET_OS_OSX)
+	/* macOS has no md1: the same records come from the private build's pack (hakios_iceland_pcie.c), or not at all */
+	const uint8_t *d = hakios_iceland_wifi_blob("wifi-pmk.bin", &size);
+#else
+	const uint8_t *d = redwood_image_file("fw", "wifi-pmk.bin", &size, &disk);
+#endif
+	static struct nw_bss_info b;
+	char hex[65];
+
+	if (d == NULL || size < 36 || size % 36) {
+		printf("icepcie: ath12k: 46cn3a W2 STOP: fw/wifi-pmk.bin not in md1 (or not 36 B records)\n");
+		w2.st = 7;
+		return;
+	}
+	for (int pass = w2_band() ? 0 : 1; pass < 2 && best < 0; pass++) {
+		/* icewifi_band: pass 0 takes only the asked band; pass 1 (or no icewifi_band) any band */
+		for (int i = 0; i < n; i++) {
+			if (nw_wifi_bss_get(i, &b) != 0 || b.ssid_len == 0 || b.ssid_len > 32 ||
+			    (pass == 0 && !w2_band_ok(b.freq_mhz))) {
+				continue;
+			}
+			uint32_t h = w2_fnv(b.ssid, b.ssid_len);
+
+			for (uint64_t o = 0; o + 36 <= size; o += 36) {
+				uint32_t r = d[o] | (uint32_t)d[o + 1] << 8 | (uint32_t)d[o + 2] << 16 | (uint32_t)d[o + 3] << 24;
+
+				if (r == h && (best < 0 || b.signal_dbm > best_sig)) {
+					best = i;
+					best_sig = b.signal_dbm;
+					rec = (int)(o / 36);
+				}
+			}
+		}
+		if (pass == 0 && best < 0 && w2.scans_asked < 3) {
+			printf("icepcie: ath12k: w3-net W2 icewifi_band=%u: no network of the private list on that band among %d "
+			    "scanned (scan %u): scanning again\n", w2_band(), n, w2.scans_asked);
+			w2.scans_asked++;
+			w2.scan_mark = nw_wifi_stats.scans;
+			(void)nw_wifi_scan(NULL, 0);
+			w2.t = lx_now_ms();
+			return;
+		}
+	}
+	if (best < 0) {
+		printf("icepcie: ath12k: 46cn3a W2 no network of the private list among %d scanned (scan %u): scanning again\n", n,
+		    w2.scans_asked);
+		if (w2.scans_asked++ < 6) {
+			w2.scan_mark = nw_wifi_stats.scans;
+			(void)nw_wifi_scan(NULL, 0);
+		} else {
+			w2.st = 7;
+		}
+		w2.t = lx_now_ms();
+		return;
+	}
+	(void)nw_wifi_bss_get(best, &b);
+	for (int i = 0; i < 32; i++) {
+		static const char x[] = "0123456789abcdef";
+		uint8_t v = d[(uint64_t)rec * 36 + 4 + (uint64_t)i];
+
+		hex[2 * i] = x[v >> 4];
+		hex[2 * i + 1] = x[v & 15];
+	}
+	hex[64] = 0;
+	w2_stage(5);
+	printf("icepcie: ath12k: 46cn3a W2 joining network %d of the private list: %u MHz, signal %d dBm, %u networks seen (join %d)\n",
+	    rec + 1, b.freq_mhz, b.signal_dbm, n, w2.joins + 1);
+	w2.joins++;
+	w2.st = 1;
+	w2.t = lx_now_ms();
+	/* icewifi_band: the access point chosen here, not the driver's own pick of the strongest of that name (any band) */
+	(void)nw_wifi_connect(b.ssid, b.ssid_len, w2_band() ? b.bssid : NULL, hex, 64);
+	bzero(hex, sizeof(hex));
+	bzero(&b, sizeof(b));
+}
+
+static void
+w2_summary(const char *why)
+{
+	char tx[200];
+
+	tx[0] = 0;
+	if (nw_wifi_tx_reasons != NULL) {
+		nw_wifi_tx_reasons(tx, sizeof(tx));
+	}
+	printf("icepcie: ath12k: 46cn3a summary (%s): furthest stage %d (%s); driver stage %u, scans %u, networks %u, last error %d; "
+	    "joins %d (result %d); rx %u (IPv4 %u, ARP %u, broadcast %u, DHCP %u); tx %u queued, %u refused; ping %u of %u\n",
+	    why, w2.stage, w2_names[w2.stage], nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
+	    nw_wifi_stats.last_err, w2.joins, w2.connect_result, w2.rx, w2.rx_ip, w2.rx_arp, w2.rx_bcast, w2.rx_dhcp, w2.tx,
+	    w2.tx_fail, w2.ping_ok, w2.ping_sent);
+	printf("icepcie: ath12k: 46cn3a tx completions: %s\n", tx);
+}
+
+/* once per driver loop pass */
+static void
+w2_poll(void)
+{
+	uint64_t now = lx_now_ms();
+	uint32_t s = nw_wifi_stats.stage;
+	int menu = hakios_iceland_wifimenu_poll();
+
+	/* icewifi_menu: 2 the association was left (airportd's leave, or before airportd's join), 1 airportd's join went out */
+	if (menu & 2) {
+		if (w2.st == W2_NET) {
+			hakios_iceland_net_lost();
+		}
+		w2.connected = 0;
+		w2.st = 0;
+		w2.t = now;
+	}
+	if (menu & 1) {
+		w2.st = 1;
+		w2.t = now;
+	}
+	if (s >= 3) {
+		w2_stage(2);
+	}
+	if (s >= 4) {
+		w2_stage(3);
+	}
+	if (nw_wifi_stats.scans >= 1) {
+		w2_stage(4);
+	}
+	if (!hakios_iceland_peach(0x20) || w2.summary_done || w2_ios_owns()) {
+		return;
+	}
+	if (w2.st >= 1 && w2.st <= 6 && now - w2.sec_t >= 1000 && w2.sec_lines < 90) {
+		/* 46cn4e: from the join to the pings, once a second (at most 90 lines): rx by class, tx, the driver's tx
+		 * completion reasons (release source / status / queue manager) */
+		char tr[160];
+
+		tr[0] = 0;
+		if (nw_wifi_tx_reasons != NULL) {
+			nw_wifi_tx_reasons(tr, sizeof(tr));
+		}
+		printf("icepcie: ath12k: 46cn4e W2 second (st %d): rx ucast %u mcast %u bcast %u eapol %u arp %u ipv4 %u udp %u dhcp %u "
+		    "other %u; tx %u fail %u; frames %u beacons %u; tx completions: %s\n", w2.st, w2.c_ucast, w2.c_mcast, w2.c_bcast,
+		    w2.c_eapol, w2.c_arp, w2.c_ip, w2.c_udp, w2.c_dhcp, w2.c_other, w2.tx, w2.tx_fail, nw_wifi_stats.frames,
+		    nw_wifi_stats.beacons, tr);
+		w2.c_ucast = w2.c_mcast = w2.c_bcast = w2.c_eapol = w2.c_arp = w2.c_ip = w2.c_udp = w2.c_dhcp = w2.c_other = 0;
+		w2.sec_t = now;
+		w2.sec_lines++;
+	}
+	switch (w2.st) {
+	case 0:         /* waiting for a finished scan */
+		if (nw_wifi_stats.scans > w2.scan_mark && now - w2.t >= 1500 && w2.joins < (w2_net() ? 12 : 3) &&
+		    !hakios_iceland_wifimenu_holds()) {    /* icewifi_menu: airportd's join first; this one is the fallback */
+			w2_join();
+		}
+		break;
+	case 1:         /* the station joins; connect_done moves on */
+		if (now - w2.t > 30000) {
+			printf("icepcie: ath12k: 46cn3a W2 join gave no result in 30 s\n");
+			w2.st = 0;
+			w2.t = now;
+			w2.scan_mark = nw_wifi_stats.scans;
+			(void)nw_wifi_scan(NULL, 0);
+		}
+		break;
+	case 3:         /* DISCOVER */
+	case 4:         /* REQUEST */
+		if (w2.t == 0 || now - w2.t >= 3000) {
+			if (w2.tries++ >= 10) {
+				printf("icepcie: ath12k: 46cn3a W2 no DHCP %s after 10 tries\n", w2.st == 3 ? "OFFER" : "ACK");
+				w2.st = 7;
+				break;
+			}
+			w2_dhcp_send(w2.st == 3 ? 1 : 3);
+			w2.t = now;
+		}
+		break;
+	case 5:         /* ARP for the gateway */
+		if (w2.t == 0 || now - w2.t >= 1000) {
+			if (w2.tries++ >= 8) {
+				printf("icepcie: ath12k: 46cn3a W2 the gateway never answered ARP\n");
+				w2.st = 7;
+				break;
+			}
+			w2_arp_send(1, w2_bcast, w2.gw_ip);
+			w2.t = now;
+		}
+		break;
+	case 6:         /* five pings, one a second */
+		if (w2.t == 0 || now - w2.t >= 1000) {
+			if (w2.ping_sent >= 5) {
+				w2.st = 7;
+				break;
+			}
+			w2_ping_send();
+			w2.t = now;
+		}
+		break;
+	default:
+		break;
+	}
+	if (w2.st == 7 && !w2.summary_done) {
+		w2.summary_done = 1;
+		printf("icepcie: ath12k: 46cn3a %s\n", w2.ping_ok ? "PASS: lease + gateway ping" : "W2 ended before a gateway ping");
+		w2_summary("W2 done");
+	}
+}
+
+/* 46cn4a A1 / C: counters since the last summary, every 10 s (only the moving ones) */
+static void
+om_summary(void)
+{
+	static unsigned int ext[16], extp[16], extw[16], svc[16], rx[16], tx[16], calls[64], hist[6];
+	char b[400];
+	int o;
+
+	if (&nw_wifi_om_ext[0] == NULL || &nw_wifi_om_irq_calls[0] == NULL) {
+		return;
+	}
+	o = snprintf(b, sizeof(b), "ext-irq/poll/work by group:");
+	for (int g = 0; g < 16; g++) {
+		if (nw_wifi_om_ext[g] != ext[g] || nw_wifi_om_ext_poll[g] != extp[g]) {
+			o += snprintf(b + o, sizeof(b) - o, " g%d %u/%u/%u", g, nw_wifi_om_ext[g] - ext[g], nw_wifi_om_ext_poll[g] - extp[g],
+			    nw_wifi_om_ext_work[g] - extw[g]);
+		}
+		ext[g] = nw_wifi_om_ext[g];
+		extp[g] = nw_wifi_om_ext_poll[g];
+		extw[g] = nw_wifi_om_ext_work[g];
+	}
+	printf("icepcie: ath12k: 46cn4a 10s %s\n", b);
+	o = snprintf(b, sizeof(b), "ce service/rx/tx:");
+	for (int c = 0; c < 16; c++) {
+		if (nw_wifi_om_ce_svc[c] != svc[c]) {
+			o += snprintf(b + o, sizeof(b) - o, " ce%d %u/%u/%u", c, nw_wifi_om_ce_svc[c] - svc[c], nw_wifi_om_ce_rx[c] - rx[c],
+			    nw_wifi_om_ce_tx[c] - tx[c]);
+		}
+		svc[c] = nw_wifi_om_ce_svc[c];
+		rx[c] = nw_wifi_om_ce_rx[c];
+		tx[c] = nw_wifi_om_ce_tx[c];
+	}
+	printf("icepcie: ath12k: 46cn4a 10s %s\n", b);
+	o = snprintf(b, sizeof(b), "handler calls by vector:");
+	for (int i = 0; i < 64 && o < (int)sizeof(b) - 24; i++) {
+		if (nw_wifi_om_irq_calls[i] != calls[i]) {
+			o += snprintf(b + o, sizeof(b) - o, " %u%s %u", nw_wifi_om_irq_num[i], nw_wifi_om_irq_dp[i] ? "dp" : "",
+			    nw_wifi_om_irq_calls[i] - calls[i]);
+		}
+		calls[i] = nw_wifi_om_irq_calls[i];
+	}
+	printf("icepcie: ath12k: 46cn4a 10s %s\n", b);
+	printf("icepcie: ath12k: 46cn4a 10s step us <50 %u <200 %u <1000 %u <5000 %u <20000 %u more %u (max %llu); wmi cmds %u events %u "
+	    "quiet %u; log lines held back %u\n", nw_wifi_om_step_hist[0] - hist[0], nw_wifi_om_step_hist[1] - hist[1],
+	    nw_wifi_om_step_hist[2] - hist[2], nw_wifi_om_step_hist[3] - hist[3], nw_wifi_om_step_hist[4] - hist[4],
+	    nw_wifi_om_step_hist[5] - hist[5], nw_wifi_om_step_max, nw_wifi_om_cmds, nw_wifi_om_evts, nw_wifi_om_quiet, om_lim_total);
+	for (int i = 0; i < 6; i++) {
+		hist[i] = nw_wifi_om_step_hist[i];
+	}
+}
+
+static void
+om_timeline(const char *when)
+{
+	char b[400];
+	int o = 0, k = 0;
+
+	for (unsigned i = 0; i < OM_TL_N; i++) {
+		if (om_tl_ms[i] == 0) {
+			continue;
+		}
+		o += snprintf(b + o, sizeof(b) - o, " %s %llu", om_tl_pat[i].name, om_tl_ms[i]);
+		if (++k == 6) {
+			printf("icepcie: ath12k: 46cn4a timeline (%s, ms):%s\n", when, b);
+			o = k = 0;
+		}
+	}
+	if (k) {
+		printf("icepcie: ath12k: 46cn4a timeline (%s, ms):%s\n", when, b);
+	}
+	o = snprintf(b, sizeof(b), "station stages:");
+	for (int s = 1; s < (int)(sizeof(w2.stage_ms) / sizeof(w2.stage_ms[0])); s++) {
+		if (w2.stage_ms[s]) {
+			static const char *const sn[11] = { "", "drv", "radio", "iface", "scan", "found", "joined", "offer", "ack", "arp",
+				                            "ping" };
+			o += snprintf(b + o, sizeof(b) - o, " %d-%s %llu", s, sn[s], w2.stage_ms[s]);
+		}
+	}
+	printf("icepcie: ath12k: 46cn4a timeline (%s, ms): %s; never seen:%s%s%s%s\n", when, b,
+	    om_tl_ms[9] ? "" : " wmi-ready", om_tl_ms[12] ? "" : " first-scan", om_tl_ms[7] ? "" : " htt-connect-resp",
+	    om_tl_ms[1] ? "" : " mhi-mission");
+}
+
+/*
+ * CHK W1, boot-arg icewifi_idle=1 (default 0: IOSleep(1) whenever the pump had nothing to do, as before): the adaptive wait of
+ * UniXNU-caihong 9977d5de package/PadWifiRuntime.cpp:236-262 (BSD-2-Clause-Patent). 1 ms while anything moves; en0's link up
+ * and quiet for 32 ms: 4 ms; no link and quiet for 128 ms: 16 ms. A frame en0 hands the station (hakios_iceland_net.c,
+ * hakios_iceland_wifi_kick) ends the wait at once. One line when it starts, a count every 60 s.
+ */
+#include <kern/sched_prim.h>        /* CHK W1: assert_wait_timeout, thread_block, thread_wakeup (as hakios_iceland_gpu.c) */
+extern int hakios_chk_word(const char *name, unsigned int bit);  /* pexpert/arm/pe_builtin_args.c */
+
+static struct {
+	int on;                         /* -1 not read yet */
+	uint64_t quiet_since, said;
+	uint32_t waits[3], kicks;       /* 1 / 4 / 16 ms waits; kicks that ended one */
+} w1 = { .on = -1 };
+static int w1_event;
+
+#if defined(XNU_TARGET_OS_OSX)
+extern bool hakios_iceland_net_linked(void);   /* hakios_iceland_net.c */
+#endif
+
+void hakios_iceland_wifi_kick(void);
+void
+hakios_iceland_wifi_kick(void)
+{
+	if (w1.on == 1) {
+		thread_wakeup((event_t)&w1_event);
+	}
+}
+
+#if defined(XNU_TARGET_OS_OSX)
+static void
+w1_wait(void)
+{
+	if (w1.on < 0) {
+		w1.on = hakios_chk_word("icewifi_idle", 0x20);
+		if (w1.on) {
+			printf("icepcie: ath12k: icewifi_idle=1: the pump waits 1 ms, 4 ms linked and quiet 32 ms, 16 ms unlinked and quiet "
+			    "128 ms; en0's frames wake it\n");
+		}
+	}
+	if (w1.on != 1) {
+		IOSleep(1);
+		return;
+	}
+	const uint64_t now = lx_now_ms();
+	const bool linked = hakios_iceland_net_linked();
+	unsigned ms = 1, k = 0;
+
+	if (w1.quiet_since == 0) {
+		w1.quiet_since = now;
+	}
+	if (linked && now - w1.quiet_since >= 32) {
+		ms = 4;
+		k = 1;
+	} else if (!linked && now - w1.quiet_since >= 128) {
+		ms = 16;
+		k = 2;
+	}
+	w1.waits[k]++;
+	assert_wait_timeout((event_t)&w1_event, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
+		w1.kicks++;
+		w1.quiet_since = 0;
+	}
+	if (now - w1.said >= 60000) {
+		w1.said = now;
+		printf("icepcie: ath12k: icewifi_idle=1: waits 1 ms %u, 4 ms %u, 16 ms %u; woken by en0 %u\n", w1.waits[0], w1.waits[1],
+		    w1.waits[2], w1.kicks);
+	}
+}
+#endif
+
+/* ---- the driver: set up and pump ---- */
+static void
+iceland_ath12k_driver(void)
+{
+	static const struct lx_platform plat = {
+		lx_now_ms, lx_sleep_ms, lx_poll, lx_log, lx_halt, lx_alloc, lx_free,
+		lx_dma_alloc, lx_dma_free, lx_dma_map, lx_dma_sync, lx_fw_get,
+	};
+	static struct nw_board board;
+	uint32_t cap, guard;
+
+	if (nw_wifi_start == NULL) {
+		printf("icepcie: ath12k: the driver's object is not in this kernel (tools/mk-ath12k.sh)\n");
+		return;
+	}
+#if defined(XNU_TARGET_OS_OSX)
+	/* the live-block table and its sorted copy: without the table no DMA block is ever given back (om_take) */
+	if (om_h == NULL) {
+		om_h = kalloc_data(OM_H * sizeof(*om_h), Z_WAITOK | Z_ZERO);
+		om_sorted = kalloc_data(OM_H * sizeof(*om_sorted), Z_WAITOK | Z_ZERO);
+	}
+	if (om_h == NULL) {
+		printf("icepcie: ath12k: no memory for the DMA block table: not started\n");
+		return;
+	}
+#endif
+	/* wait for the harvest driver's link-up (iceland_ath12k_link, from its thread after the PCIe link is up) */
+	for (uint32_t waited = 0; iceland_ath12k_bar == 0 && waited < 120; waited++) {
+		IOSleep(1000);
+	}
+	if (iceland_ath12k_bar == 0 || iceland_ath12k_conf == 0) {
+		printf("icepcie: ath12k: the link never came up (icepcie_lx needs icewifi / icepcie in the same run)\n");
+		return;
+	}
+	/* the configuration-space capability list: the MSI capability (0x05) and the PCI Express capability (0x10) */
+	cap = *(volatile uint32_t *)(iceland_ath12k_conf + 0x34) & 0xff;
+	for (guard = 0; cap >= 0x40 && cap + 4 <= 0x1000 && guard < 48; guard++) {
+		uint32_t w = *(volatile uint32_t *)(iceland_ath12k_conf + cap);
+
+		if ((w & 0xff) == 0x05) {
+			board.msi_cap = (uint16_t)cap;
+		} else if ((w & 0xff) == 0x10) {
+			lx_cfg_pcie = (uint16_t)cap;
+		}
+		cap = (w >> 8) & 0xff;
+	}
+	board.bar = (void *)iceland_ath12k_bar;
+	board.bar_len = 0x200000;       /* 2 MB, the endpoint's BAR (matches the Fedora BAR 0 size) */
+	board.device_id = 0x110e;
+	board.irq_base = 1;
+	board.cfg_read = lx_cfg_read;
+	board.cfg_write = lx_cfg_write;
+	board.msi_target = lx_msi_target;
+	board.map_phys = lx_map_phys;
+	printf("icepcie: ath12k: start (BAR msi %#x pcie %#x, dma %u KB at %#llx)\n",
+	    board.msi_cap, lx_cfg_pcie, iceland_ath12k_dma_size >> 10, iceland_ath12k_dma_pa);
+	if (!ice_pcie_linkup()) {               /* 46cn3p: dadawifi_pcie, Fedora's link settings at link-up */
+		return;
+	}
+	ice_probe_start();                      /* 46cn3x: dadawifi_cfgprobe, read-only config-access probe */
+	(void)hakios_iceland_peach(0);          /* 46cn3a: the mask said once, before the driver asks */
+	(void)hakios_iceland_grp(0);            /* 46cn4g: the group-RX switches said once */
+#if !defined(XNU_TARGET_OS_OSX)
+	(void)om_stop_ms();
+#endif
+	if (nw_wifi_set_events != NULL && !w2_ios_owns()) {
+		static const struct nw_wifi_events ev = { w2_scan_done, w2_connect_done, w2_link_lost, w2_rx };
+
+		nw_wifi_set_events(&ev);
+	}
+	hakios_iceland_wlan_events();   /* K2: scan / join / link / frames to en0 and Apple80211 (before the start) */
+	(void)hakios_iceland_omni(0);           /* 46cn4a: the switches said once */
+	(void)hakios_iceland_poll_ms();
+	if (nw_wifi_start(&plat, &board) != 0) {
+		printf("icepcie: ath12k: start failed (stage %u, last error %d)\n",
+		    nw_wifi_stats.stage, nw_wifi_stats.last_err);
+		return;
+	}
+	w2_stage(1);
+	for (;;) {
+#if defined(XNU_TARGET_OS_OSX)
+		if (hakios_iceland_pcie_stopping()) {   /* the run's end (reset-after): stop cleanly, then the PCIe undo */
+			break;
+		}
+#else
+		if (lx_now_ms() >= om_stop_ms()) {     /* 46cn4g: 15 s before loader_return_after */
+			break;  /* the loader hard-resets back to Fedora at ~300 s; stop cleanly first */
+		}
+#endif
+		int moved = nw_wifi_step();
+
+		w2_poll();
+		hakios_iceland_wlan_poll();     /* K2: the station attached once the driver's interface is up */
+#if defined(XNU_TARGET_OS_OSX)
+		hakios_iceland_net_poll();      /* w3-net: what the join / the loss asked of en0's link, and en0's state */
+#endif
+		{
+			static uint64_t om_last;
+			static int om_mapped;
+			uint64_t t = lx_now_ms();
+
+			if (t - om_last >= 10000) {     /* 46cn4a: the counters every 10 s */
+				om_last = t;
+				if (hakios_iceland_omni(1)) {
+					om_summary();
+				}
+				om_dma_stats();         /* 46cn4e */
+			}
+			{
+				static int map120, mapout;
+
+				if (!map120 && t >= 120000) {
+					map120 = 1;
+					om_arena_map_why("at 120 s");
+				}
+				if (!mapout && om_dma_out_first) {
+					mapout = 1;
+					om_arena_map_why("at the first DMA out");
+				}
+				if (om_syserr_seen == 1) {
+					om_syserr_seen = 2;
+					wl_dump("first SYS_ERR / RDDM");
+				}
+			}
+			if (!om_mapped && &nw_wifi_om_ready_us != NULL && nw_wifi_om_ready_us != 0 && hakios_iceland_omni(0x40)) {
+				om_mapped = 1;
+				om_arena_map();         /* 46cn4a G2: once after WMI READY */
+			}
+		}
+		if (!moved) {
+#if defined(XNU_TARGET_OS_OSX)
+			w1_wait();              /* CHK W1: icewifi_idle=1, else IOSleep(1) as before */
+#else
+			IOSleep(1);
+#endif
+		} else {
+			w1.quiet_since = 0;
+		}
+	}
+	if (!w2.summary_done) {
+		w2.summary_done = 1;
+		w2_summary("at 285 s");
+	}
+	om_lim_flush();
+	if (hakios_iceland_omni(1)) {
+		om_summary();
+	}
+	om_timeline("at 285 s");
+	om_dma_stats();
+	om_arena_map_why("at 285 s");
+	wl_dump("at 285 s");
+	hakios_iceland_wlan_stop();     /* K2: link down and the Apple80211 summary before the driver stops */
+#if defined(XNU_TARGET_OS_OSX)
+	hakios_iceland_net_stop();      /* w3-net: en0's link down before the station goes */
+#endif
+	nw_wifi_stop();
+	printf("icepcie: ath12k: stopped cleanly at ~%llu ms\n", lx_now_ms());
+}
+
+#if defined(XNU_TARGET_OS_OSX)
+/* macOS: one thread, the PCIe0 / WCN7860 bring-up (hakios_iceland_pcie.c) and then the driver on what it handed over */
+static void
+iceland_ath12k_macos(void)
+{
+	if (hakios_iceland_pcie_up()) {
+		iceland_ath12k_driver();
+	}
+	if (w2.stage < 2) {
+		w2_gone = 1;                    /* KBT G1: never registered: the Bluetooth gate stops waiting */
+	}
+	hakios_iceland_pcie_driver_done();
+}
+#endif
+
+/* ---- init, gated on icepcie_lx=1 (default off: nothing is mapped, allocated or started) ---- */
+void
+hakios_iceland_ath12k_init(void)
+{
+	uint32_t lx = 0;
+	thread_t thread;
+
+#if defined(XNU_TARGET_OS_OSX)
+	hakios_iceland_net_init();      /* w3-net: boot-arg icewifi_net (default off: returns at once); =2 needs no radio */
+#endif
+	if (!PE_parse_boot_argn("icepcie_lx", &lx, sizeof(lx)) || lx == 0) {
+		w2_gone = 1;                    /* KBT G1: no Wi-Fi side this boot: the Bluetooth gate does not wait */
+		return;
+	}
+#if defined(XNU_TARGET_OS_OSX)
+	if (kernel_thread_start((thread_continue_t)iceland_ath12k_macos, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+#else
+	hakios_iceland_wlan_early();    /* K2 (icewifi_ios=1): en0 now, before iPadOS's Wi-Fi side looks for it */
+	if (kernel_thread_start((thread_continue_t)iceland_ath12k_driver, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+#endif
+}
