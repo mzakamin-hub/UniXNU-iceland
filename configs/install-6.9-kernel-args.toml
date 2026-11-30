@@ -1,0 +1,16 @@
+# INST69 lane (30 Nov 2026, v2): the install-6.9 line. = install-6.8.9's line (install-6.8.7-args-tablet.toml 62721de3, 63 words,
+# 861 B) with, as install defaults, only words whose tablet run PASSED (build/runs/auto/LOG.md; STATE 0z425-0z435):
+#   iceusbh=3 -> iceusbh=469237687 (0x1bf7ffb7): uh11d's exact word (USB host PASS, owner present, 30 Nov 00:02; owner 4b), no RESUME.
+#     Host role only with the cable rule (TC + OTG + APPLE: an OTG adapter with a device, we source VBUS); a PC cable or
+#     nothing keeps the device console.
+#   iceusbh_ma=2000: uh11 / uh11d's VBUS boost limit (the owner's Linux asks 2000; default 500 never powered a device).
+#   icepcie_force=1 icegpu_eco25=1: stabr PASS (3 of 4 STAB words; icedsp_stopfirst FAILED and stays OFF).
+#   icecam_cam3=63: cam3t PASS + cam3o (QuickTime live preview + recording, owner).
+#   agx-usecount=cb: gpa1s / cam3o PASS (GPUADD form); in addon-kit2-all1-1 it is GPU2's alias of m2v-surface-use-cmdbuf=1
+#     (gpb1s PASS): the same code (runs/gpu2/ci/patches/adrenometal-gpu2-bundle.patch :191-199). Owner 1a: lane GPU3's
+#     agx-set=1 replaces it once its add-on (addon-kit2-set-1) is pinned (scripts/s02-swap-agxset.sh).
+# OFF: agx-wsbudget (chgbs FAIL), icedsp_stopfirst, icegpu_restart (stabhr FAIL), agx-cishaderwrite (owner 6b), K2 / PUD / CHK /
+# GAINS-LD / CHX words, iceset. 947 B (948 with the NUL; len + 18 = 965). Made by build/install-s0/install6-9/scripts/e01-mk-line.py.
+[payload]
+size_mib = 240
+kernel_args = ["debug=0x8", "lowdma=0xf4800000", "lowdma_mb=128", "cpus=8", "native-source-storage=1", "gpu-addon=1", "exec_deny=locationd,remotemanagementd", "exec-log=0", "stderr-log=0", "icecpu=5", "psci-panic-reset=20", "iceufs=4", "native-ufs-root=1", "iceufs_smmu=1", "iceufs_write=1", "data-persist=2", "iceusb=1", "icegpu=6", "icegpu_persist=1", "icegpu_metal=1", "iceagx_client=1", "gpu-addon-daemons=1", "agx-mac-profile=1", "ci-mps=0", "offline-legacy-gop=1", "rtc-wait=1", "vm-swapin-io=1", "icehid=1", "icewl=20", "icetouch=3", "icetouch_dig=1", "dpu-direct=1", "icedsp=10", "iceaudio=1", "icesmmu=1", "icesnd=1", "icesnddev=2", "icesnd_loud=1", "icepcie_lx=1", "icewifi_net=1", "disp-sleep=1", "icebl=2", "icebt_tenc=3", "icewl_root=8", "icessh=1", "iceautofix=1", "launchd-disable=2", "aks_ext=1", "metal-flow=2", "ca-free-wakeup=1", "ca-triple-buffer=1", "iceld=12345", "icebatt=6", "iceufs_part=userdata", "iceufs_native=1", "iceusbh=469237687", "iceusbh_ma=2000", "native-ufs-wb=1", "icesdam=1", "iceidle_panel=10", "iceidle_lock=0", "icewk_vt=1", "icewk_map=1", "icecam=5", "icepcie_force=1", "icegpu_eco25=1", "icecam_cam3=63", "agx-usecount=cb"]

@@ -1,0 +1,137 @@
+# SM8850P "CanoeP" (kaanapali) as this board has it: the SoC facts the macOS port needs, with the line of
+# the device tree each one is taken from.
+#
+# Stage S1 (BRINGUP-PLAN-UNIXNU-WAY.md section 2: the SoC repository holds "the SoC facts (DT source,
+# SMMU SIDs, GIC, UFS, GENI)" and SoC-level code; ours is device/sm8850/ because a second kaanapali board
+# would share it). UniXNU's SM8550 repository is the model (UniXNU-sm8550-common: soc.toml, .dtsi, SoC
+# patches).
+#
+# The source of every value is the flat device tree of the tablet's own mainline kernel:
+#   ${ICELAND_ROOT}/build/wf/winaudit/dt/kaanapali-oneplus-iceland.flat.dts
+# "line N" below is a line of that file. It is a decompiled DTS (dtc -I dtb -O dts), so node and property
+# order is the compiled order, not the source order; the values are what the tablet runs with.
+#
+# This file describes the SoC, not the board: regulators, GPIOs, the panel, touch, cameras, audio and the
+# battery are board facts and stay in device/iceland/. Linux is the specification here (plan section 1,
+# principle 6): behaviour is cited as file:function or as a DT node, never as GPL code.
+schema_version = 1
+
+[soc]
+name = "SM8850P"
+market_name = "Snapdragon 8 Elite Gen 5"
+codename = "CanoeP / kaanapali"
+soc_id = 661
+revision = "2.0"
+compatible = ["qcom,kaanapali"]
+cpu_clusters = 2
+cores = 8
+isa = "ARMv9.2-A, Oryon P and M cores, architected PAC (QARMA3), 16 KiB kernel pages / 4 KiB user pages"
+ram = "12 GB (11.4 GiB usable)"
+dt_source = "${ICELAND_ROOT}/build/wf/winaudit/dt/kaanapali-oneplus-iceland.flat.dts"
+dt_nodes = "soc@0: cpus (15-195), psci (344), timer (10602), intc (6981), apps_smmu (6971), ufs_mem_hc (2135), ufs_mem_phy (2119), ice (2186), qupv3_2 (761), qupv3_3 (1567), mdss (3392), gpu (2311), gmu (2486), pcie0 (2003), pcie0_phy (2100)"
+
+[cpus]
+# Six M cores in cluster 0 (MPIDR Aff1 0..5) and two P cores in cluster 1 (Aff2 = 1). PSCI 1.1 by SMC.
+cluster0 = { cores = 6, mpidr_aff1 = [0, 1, 2, 3, 4, 5], max_hz = 3630000000, dt_lines = "15-140" }
+cluster1 = { cores = 2, mpidr = [0x10000, 0x10100], max_hz = 4400000000, dt_lines = "145-190", note = "cpu6/cpu7, cpu@10000/cpu@10100, scmi_perf domain 1; the firmware grants 4.40 GHz, 4.5/4.6 not granted" }
+compatible = "qcom,oryon"
+enable_method = "psci"
+capacity_dmips = { cluster0 = 0x700, cluster1 = 0x766 }
+psci = { compatible = "arm,psci-1.0", method = "smc", dt_line = 344 }
+timebase_hz = 19200000
+timebase_note = "CNTFRQ_EL0; 19.2 MHz on this SoC. UniXNU's sheng board sets timebase-hz=24000000 for its own SM8550: do not copy that number here."
+caches = { cluster0 = { d = 0x10000, i = 0x20000 }, cluster1 = { d = 0x18000, i = 0x30000 } }
+
+[gic]
+# intc: interrupt-controller@17000000, dt_line 6981. GICv3 with one redistributor region.
+dist = 0x17000000
+dist_size = 0x10000
+redist = 0x17080000
+redist_size = 0x200000
+redist_stride = 0x40000
+its = 0x17040000
+its_size = 0x40000
+maintenance_irq = { spi = 9, type = 4, dt_line = 6985 }
+compatible = "arm,gic-v3"
+note = "GICR_TYPER.VLPIS reads 0 under the Qualcomm hypervisor (same as dada); the loader emits redistributor-stride but no ITS or msi-parent yet (loader.c:5306-5314)."
+
+[smmu.apps]
+# apps_smmu: iommu@15000000, dt_line 6971. The display, UFS, GENI, crypto and PCIe masters go through it.
+base = 0x15000000
+size = 0x100000
+compatible = ["qcom,kaanapali-smmu-500", "qcom,smmu-500", "arm,mmu-500"]
+iommu_cells = 2
+global_interrupts = 1
+dma_coherent = true
+note = "UniXNU's ArmSmmu4K is the pattern (S8: bypass per stream). Streams below are the ones this port needs; the full interrupt list is in the DT node."
+
+[smmu.adreno]
+# adreno_smmu: iommu@3da0000, dt_line 2550: the GPU's own SMMU.
+base = 0x3da0000
+compatible = ["qcom,kaanapali-smmu-500", "qcom,adreno-smmu", "qcom,smmu-500", "arm,mmu-500"]
+
+[smmu.streams]
+# SID (and mask) as each node's iommus property gives them.
+ufs = { sid = 0x60, mask = 0, master = "ufs_mem_hc", dt_line = 2149 }
+ice = { sid = 0xc0, mask = 0, master = "crypto@1d88000 (via cryptobam)" }
+geni_qup2 = { sid = 0x423, mask = 0, master = "geniqup@8c0000", dt_line = 766 }
+geni_qup3 = { sid = 0x4c3, mask = 0, master = "geniqup@19c0000", dt_line = 1572 }
+geni_spi19 = { sid = 0x536, mask = 0, master = "spi@1a80000", dt_line = 1804 }
+display = { sid = 0x800, mask = 2, master = "display-subsystem@9800000", dt_line = 3402 }
+pcie0 = { map = [[0x00, 0x1400], [0x100, 0x1401]], master = "pcie@1c00000", dt_line = 2022, note = "iommu-map: RID 0x00 -> 0x1400, 0x100 -> 0x1401" }
+gpu = { sid = 0, mask = 0, master = "gpu@3d00000", dt_line = 2316, smmu = "adreno_smmu", note = "plus stream 1 for cx_mem" }
+gmu = { sid = 5, mask = 0, master = "gmu@3d37000", dt_line = 2496, smmu = "adreno_smmu" }
+
+[ufs]
+# ufs_mem_hc: ufs@1d84000 (dt_line 2135) and ufs_mem_phy: phy@1d80000 (dt_line 2119).
+hc = { base = 0x1d84000, size = 0x3000, reg_name = "std" }
+mcq = { base = 0x1da0000, size = 0x15000, reg_name = "mcq" }
+irq = 0x109
+compatible = ["qcom,kaanapali-ufshc", "qcom,ufshc", "jedec,ufs-2.0"]
+phy = { base = 0x1d80000, size = 0x2000, compatible = ["qcom,kaanapali-qmp-ufs-phy", "qcom,sm8750-qmp-ufs-phy"] }
+lanes_per_direction = 2
+smmu_sid = 0x60
+dma_coherent = true
+msi_parent = { its_sid = 0x60, dt_line = 2151 }
+ice = { base = 0x1d88000, size = 0x18000, compatible = ["qcom,kaanapali-inline-crypto-engine", "qcom,inline-crypto-engine"], dt_line = 2186 }
+note = "UFS 4.0 Samsung 256 GB, 6 LUNs (sda-sdf in Linux's order), 4096-byte blocks. LUN order can change between boots: address partitions by partlabel."
+
+[geni]
+# GENI/QUP serial engines. Only the ones this board's devices sit on; each QUP is a geni-se-qup wrapper
+# with its SEs inside (0x4000 each).
+qup2 = { base = 0x8c0000, size = 0x2000, dt_line = 761, i2c = [{ base = 0x884000, irq = 0x162, dt_line = 806, board = "cameras: rear SC1320CS 0x36, front SC820CS 0x10, focus DW9800K 0x0c, EEPROMs 0x58/0x51; the bus is shared with the ADSP sensor hub" }], spi = [{ base = 0x880000, dt_line = 789 }, { base = 0x884000, dt_line = 900 }] }
+qup3 = { base = 0x19c0000, size = 0x2000, dt_line = 1567, spi = [{ base = 0x1a80000, irq = 0x358, dt_line = 1837, board = "NT36536 touch and pen (spi19)" }], uart = [{ base = 0x1990000, irq = 0x24a, dt_line = 1741, board = "pogo keyboard (uart17), serdev oneplus-pogo-keyboard" }, { base = 0x1994000, irq = 0x24b, dt_line = 1770, board = "Bluetooth WCN7860 (uart18)" }] }
+note = "The GENI UARTs are not PL011: the loader has no serial console on this SoC (platform_iceland .uart = 0, loader.c:1258). A console is either a GENI UART driver or the ESP log (S6)."
+
+[display]
+# mdss: display-subsystem@9800000 (dt_line 3392). The panel itself is a board fact (device/iceland).
+mdss = { base = 0x9800000, size = 0x1000, irq = 0x53, compatible = "qcom,kaanapali-mdss" }
+dsi = [{ base = 0x9ac0000, dt_line = 3496 }, { base = 0x9ac3000, dt_line = 3677 }]
+dsc = true
+framebuffer = { base = 0xfc800000, width = 3392, height = 2400, stride = 13568, format = "a8r8g8b8", note = "U-Boot's GOP framebuffer; same base as dada's, so the loader identifies the board by the size (loader.c:1213-1220)" }
+
+[gpu]
+# gpu@3d00000 (dt_line 2311), gmu@3d37000 (dt_line 2486).
+adreno = { base = 0x3d00000, size = 0x6c000, cx_mem = 0x3d9e000, cx_mem_size = 0x2000, irq = 0x12c, compatible = ["qcom,adreno-44050a01", "qcom,adreno"] }
+gmu = { base = 0x3d37000, size = 0x68000, irq = ["hfi 0x130", "gmu 0x131"], compatible = ["qcom,adreno-gmu-840.1", "qcom,adreno-gmu"] }
+generation = "gen8 (gen80200), Adreno 840, 160 MHz - 1.2 GHz"
+smmu_sids = { gpu = [0, 1], gmu = 5 }
+firmware = "vendor SQE/GMU pair (iceland-gpu-vendor533) for CLX, else linux-firmware's gen80200 trio + zap shader"
+
+[pcie]
+# pcie0: pcie@1c00000 (dt_line 2003) with pcie0_phy: phy@1c06000 (dt_line 2100). The WCN7860 is on this link.
+pcie0 = { base = 0x1c00000, size = 0x3000, dbi = 0x40000000, elbi = 0x40000f20, atu = 0x40001000, config = 0x40100000, mhi = 0x1c03000, compatible = ["qcom,kaanapali-pcie", "qcom,pcie-sm8550"] }
+phy = { base = 0x1c06000, size = 0x2000, compatible = ["qcom,kaanapali-qmp-gen3x2-pcie-phy"] }
+interrupts = { msi = "0x8d-0x94", global = 0x8c, dt_line = 2012 }
+smmu = { rid_to_sid = [[0x00, 0x1400], [0x100, 0x1401]] }
+note = "Upstream's WAKE# polarity series (active low) does not match this board: PCIe0's wake-gpios is GPIO_ACTIVE_HIGH. Watch it at S12."
+
+[watchdog]
+# watchdog@17600000 (dt_line 6998): the APSS watchdog the loader arms for a kernel run (loader.c:1247 wdt).
+apss = { base = 0x17600000, size = 0x1000, irq = 0, compatible = ["qcom,apss-wdt-kaanapali", "qcom,kpss-wdt"] }
+
+[not_present]
+entries = [
+    "no modem/GNSS, no NFC, no fingerprint, no haptics, no SD card: nothing for a modem, SIM, IPA or QMAP area",
+    "no Apple PMGR, no SEP, no CTRR: the ADT reports vmm-present=1 and does not set kernel-ctrr-to-be-enabled",
+]

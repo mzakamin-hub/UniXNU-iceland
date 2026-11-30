@@ -1,0 +1,275 @@
+# Every input of the iceland macOS port, pinned. Stage S1 (BRINGUP-PLAN-UNIXNU-WAY.md section 2, "Device
+# repo": board.toml, feeds.toml, lock.toml, porting.toml), in UniXNU's [[source]] shape
+# (examples/device/feeds.toml:1-6) with three fields ours needs: where the pin lives on this host
+# ("path"), what it is for ("role") and, where the pin alone is not enough, a note.
+#
+# Rules this file follows (plan section 1, principle 1): a build that cannot name its inputs does not
+# count; a source is pinned by a 40-character revision, and a file by a SHA-256. Unpinned inputs are
+# named as such and carry the gap id of ${ICELAND_ROOT}/build/toolchain.lock.
+
+schema_version = 1
+
+# ------------------------------------------------------------------ reference projects (read, not built)
+[[source]]
+name = "unixnu"
+kind = "reference"
+git = "https://github.com/UniXNU/UniXNU"
+commit = "848a97bedaf9f4d63155552d113e0f3992368f86"
+path = "${ICELAND_ROOT}/build/unixnu-ref"
+role = "primary reference: the arch/OS profile mechanism, devicetree.py, the prelink policy (scripts/unixnu/kernel.py), porting records (docs/porting/records.md)"
+notes = "Read only. Nothing from it is built into this kernel yet; code taken from it carries the provenance line of the plan's section 1."
+
+[[source]]
+name = "unixnu-sheng"
+kind = "reference"
+commit = "c7a034617b94e4f0826b8eb70db6bc612e1aa093"
+path = "${ICELAND_ROOT}/research/prior-art/UniXNU-sheng"
+role = "format reference for board.toml/porting.toml ([adt.defaults] vmm-present, kernel_args discipline, prelink roots)"
+notes = "Its values are sheng's (SM8550); none of them is taken as iceland's. Only the shape is read."
+
+[[source]]
+name = "unixnu-piano"
+kind = "reference"
+commit = "7cc6eef"
+path = "${ICELAND_ROOT}/research/prior-art"
+role = "ideas only: its root-media and en0 patterns (S5, S9). No licence to reuse code."
+
+# ---------------------------------------------------------------------------------- toolchain (S0)
+[[source]]
+name = "cctools-port"
+kind = "toolchain"
+git = "https://github.com/tpoechtrager/cctools-port"
+commit = "3e694ee7393af2a4ce8bd6e7dae28fe37450aa87"
+ref = "branch 1030.6.3-ld64-956.6 (describe: cctools-870-ld64-242-1-308-g3e694ee)"
+path = "${ICELAND_ROOT}/build/cctools-956/src -> install/bin/ld"
+role = "ld64-956.6, otool/nm/libtool/lipo/strip built beside it; the macOS link line's linker (UniXNU's pin)"
+built = "by hand: configure --target=arm64-apple-darwin --disable-lto-support plus a hand clone of libdispatch at 024805abec6daa9cdda569fd736b9c7686dfd735 (gap G7 in the toolchain lock)"
+
+[[source]]
+name = "iig-port"
+kind = "toolchain"
+git = "https://github.com/Nyktis/iig-port"
+commit = "ea6d147d668ca15d490da638012243fcd705f30d"
+ref = "DriverKit-440"
+path = "${ICELAND_ROOT}/build/iig-port/iig"
+role = "the DriverKit interface generator the macOS build runs (IIG= in base/xnu-build.sh); UniXNU builds it the same way (setup-toolchain.py:308-317)"
+patches = [
+    "iig-port-darwin-target.patch (UniXNU 848a97b, sha256 aa63f66fdf5422a0af9158734a231852c03fe0c86c4adc09c9bd2eeded9ebf4f)",
+    "hakios-macos base/tools/iig-port-member-function-cast.patch (our deviation D8: kernel member-function casts through OSMemberFunctionCast)",
+]
+built = "base/tools/build-iig-macos.sh; links libclang-18.so.18 while the kernel compiles with clang 22 (gap G2)"
+
+[[source]]
+name = "corecrypto"
+kind = "toolchain"
+git = "https://github.com/ONLYA/corecrypto-2023"
+commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
+path = "${ICELAND_ROOT}/build/corecrypto-2023/src"
+role = "source-built corecrypto 14 provider, namespaced archive linked as CRYPTO_ARCHIVE (deviation D6, under the internal-use licence the owner accepted)"
+built = "base/corecrypto/build-corecrypto-14.py --namespace; the sources and the objects stay outside every repository"
+
+[[source]]
+name = "libpthread"
+kind = "toolchain"
+git = "https://github.com/apple-oss-distributions/libpthread"
+commit = "a6c70ca0e544347a0377babf748f831577ec24f9"
+path = "${ICELAND_ROOT}/build/pthread-macos"
+role = "the pthread kext as a private arm64e archive, linked by path (deviation D7; com.apple.kec.pthread is not a root)"
+built = "base/tools/build-pthread-macos.sh (xnu-clang-ld956 -arch arm64e -mkernel -DXNU_PTRAUTH_SIGNED_DATA_PTRS=1, libtool -static)"
+
+[[source]]
+name = "xnuprelink"
+kind = "toolchain"
+git = "https://github.com/UniXNU/XnuPrelink"
+commit = "8f4f3866545727e2dc3d2c8cb60f8a87a9539c12"
+path = "${ICELAND_ROOT}/build/xnuprelink/src"
+role = "emit_prelink.py: links the pinned 26C5035r kext collection into our kernel (stage S3)"
+driver = "${ICELAND_ROOT}/build/xnuprelink/m2-prelink.sh (sha256 1e8d5f90057413f1fbc9194100af832b98433516644cb048aa7cab237b7d1142)"
+
+[[source]]
+name = "bootstrap_cmds"
+kind = "toolchain"
+git = "https://github.com/markmentovai/bootstrap_cmds"
+commit = "f337e600741638896fb6056ce87c6479f74b89a3"
+path = "${ICELAND_ROOT}/research/hakios-arm64e-iceland/base/xnu-deps/mm_bootstrap_cmds"
+role = "mig/migcom; moves to xnu-deps-macos at S0 task 2"
+
+[[source]]
+name = "unifdef"
+kind = "toolchain"
+commit = "08d12cd3059fe072929ea001ad9833f5487fd355"
+path = "${ICELAND_ROOT}/research/hakios-arm64e-iceland/base/xnu-deps/unifdef"
+role = "conditional compilation filter for the build"
+
+[[source]]
+name = "tcsh"
+kind = "toolchain"
+commit = "b7db07931546178c4cb2542b5fc850c483628ed5"
+path = "${ICELAND_ROOT}/research/hakios-arm64e-iceland/base/xnu-deps/tcsh"
+role = "csh for the BSD makefiles that use csh syntax"
+
+[[source]]
+name = "theos-cctools"
+kind = "toolchain"
+commit = "UNPINNED"
+path = "${HOME}/theos/toolchain/linux/iphone"
+role = "nm, libtool, otool, strip, lipo, nmedit, ctf_insert, as, ar, install_name_tool, codesign_allocate for the macOS build today"
+notes = "Gap G1: a prebuilt tree dated 2023-09-06 with no git, no provenance file, no build log (otool says cctools-973.0.1). Recorded in ${ICELAND_ROOT}/build/toolchain.lock; base/tools/setup-toolchain-macos.sh --check reports it. Do not add a value here that implies it is pinned."
+
+[[source]]
+name = "clang"
+kind = "toolchain"
+commit = "distro: Ubuntu clang 22.1.8 (++20260714014902+ca7933e47d3a)"
+path = "/usr/lib/llvm-22/bin/clang"
+role = "kernel compiler through base/xnu-clang-ld956 (deviation D2: not UniXNU's LLVM 58c46ba + llvm-xnu-builtin-type.patch)"
+notes = "Cannot express Apple's __ptrauth null option, __builtin_xnu_type_* or __builtin_load_member_function_pointer (D8)."
+
+# --------------------------------------------------------------------------- Apple inputs (private)
+# Named here by pin only; the paths and SHA-256s are in proprietary-files.txt and the files themselves
+# live under ${IPSW_DIR} and ${ICELAND_ROOT}/build. None of them is in a repository.
+[[source]]
+name = "ipsw-macos-27.3"
+kind = "apple"
+url = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+sha256 = "1f372fa17c2a6c7e10fd135213b928028e9fbe73d54b949deb6c04bea57c93fa"
+path = "${IPSW_DIR}/macos-27.3-26C5035r"
+role = "kernelcache, DeviceTree.k114cap, kexts, dyld shared cache, trust caches: the OS profile macos-27.3-26C5035r"
+notes = "Extracted with the ipsw CLI, which is not installed any more (gap G3). The per-file list is SHA256SUMS in that directory."
+
+[[source]]
+name = "kernelcache-26C5035r-Mac17"
+kind = "apple"
+sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+path = "${IPSW_DIR}/macos-27.3-26C5035r/components/kernel/26C5035r__Mac17,11/kernelcache.release.Mac17,6_7_8_9_10_11_12_13_14_15_16"
+role = "the prelinked original the collection is rebuilt from (m2-prelink.sh:10-11)"
+
+[[source]]
+name = "identity-k114cap"
+kind = "apple"
+sha256 = "b8f0d4e3eeb5464d52e798969f5af49035e14516381d6bccb29d46a9fcf9e30a"
+path = "${ICELAND_ROOT}/build/m3/identity-k114cap.h"
+role = "the identity header the loader compiles in (IDENTITY_MAC): Apple's device-tree properties of DeviceTree.k114cap, generated by base/xnuloader/mkidentity.py"
+notes = "Generated, private, never committed. Its input is DeviceTree.k114cap.bin (sha256 b9a50b3f7699d8d8718b844cda246b3e3232aeee812f2216367502f48b6e644d)."
+
+# -------------------------------------------------------------------------------------------- SoC
+[[source]]
+name = "sm8850-dts"
+kind = "soc"
+commit = "the iceland mainline kernel's device tree (release queue q90z, observed 2026-11-11)"
+path = "${ICELAND_ROOT}/build/wf/winaudit/dt/kaanapali-oneplus-iceland.flat.dts"
+role = "the SoC and board facts in device/sm8850/soc.toml and [adt.*] of board.toml, with line references"
+notes = "Compiled from the tablet's own mainline DT (kaanapali.dtsi + kaanapali-oneplus-iceland.dts); device/sm8850/README.md names the nodes."
+
+# ------------------------------------------------------------------------ uniXNU components (S5+)
+# Fetched by the S0 task (s0/fetch-unixnu-org.sh) to ${ICELAND_ROOT}/build/unixnu-org/; clones.pins
+# and clones.tsv there are the record of how. None is built into the kernel yet: [components] in
+# board.toml is empty. Listed so that the pin exists before the driver does.
+[[source]]
+name = "ArmDTPlatform"
+kind = "component"
+git = "https://github.com/UniXNU/ArmDTPlatform"
+commit = "e8bd8d5de395c6cbc00d762c1bef57dbd15a448d"
+role = "platform expert with a /arm-io nub per child (S5.2)"
+licence = "BSD-2-Clause-Patent"
+
+[[source]]
+name = "ArmCpu"
+kind = "component"
+git = "https://github.com/UniXNU/ArmCpu"
+commit = "d90e457b8392623853ec85c860feef546c767621"
+role = "CPU driver, GIC/timer/IPIs (S5.2, S7)"
+licence = "BSD-2-Clause-Patent"
+
+[[source]]
+name = "ArmVirtPlatform"
+kind = "component"
+git = "https://github.com/UniXNU/ArmVirtPlatform"
+commit = "d1423a8bceac4be0478a93d9173587111c040084"
+role = "the QEMU side of the platform expert, with armvirt-platform-personality.patch (S5.2)"
+licence = "BSD-2-Clause-Patent"
+
+[[source]]
+name = "ArmSmmu4K"
+kind = "component"
+git = "https://github.com/UniXNU/ArmSmmu4K"
+commit = "83969cd874503e65997ff7639f7dcf3d0a92cd17"
+role = "apps-SMMU 0x15000000 with a bypass per stream (S8)"
+licence = "MIT"
+
+[[source]]
+name = "ShengUfs"
+kind = "component"
+git = "https://github.com/UniXNU/ShengUfs"
+commit = "99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0"
+role = "the UFS pattern (root personality, ufshc nub, IOBlockStorageDevice after IOBSD matches) for S8"
+licence = "BSD-2-Clause-Patent"
+notes = "The clone's HEAD is later than the pin (57f031c99d7f69ffa611626bebaeab0731e93254); clones.pins records both, the pin is the one that matches sheng's .gitmodules."
+
+[[source]]
+name = "RamBlock"
+kind = "component"
+git = "https://github.com/UniXNU/RamBlock"
+commit = "737f6dae119ef11990e77dc06bcead945098865e"
+role = "RAM disk block device (S5.6)"
+licence = "BSD-2-Clause-Patent"
+
+[[source]]
+name = "VirtioMmioBlock"
+kind = "component"
+git = "https://github.com/UniXNU/VirtioMmioBlock"
+commit = "4e1013eb8c45077b57f8d38d61b389fe899ea1c3"
+role = "virtio-mmio root media, published only after IOBSD matches (S5.6)"
+licence = "BSD-2-Clause-Patent"
+
+[[source]]
+name = "GopFramebuffer"
+kind = "component"
+git = "https://github.com/UniXNU/UniXNU"
+commit = "848a97bedaf9f4d63155552d113e0f3992368f86"
+path = "${ICELAND_ROOT}/build/unixnu-ref/drivers/GopFramebuffer"
+role = "the firmware framebuffer as an IOFramebuffer (S10)"
+notes = "In the UniXNU umbrella repository at the pin above, not in unixnu-org/."
+
+[[source]]
+name = "QcomGeniSpi"
+kind = "component"
+git = "https://github.com/UniXNU/QcomGeniSpi"
+commit = "eac47baefe6a5d2368a70351e6ad1b6361bedbe2"
+role = "GENI SPI for the NT36536 touch controller on spi19 (S10)"
+licence = "BSD-2-Clause-Patent"
+
+[[source]]
+name = "SoftwareAES"
+kind = "component"
+git = "https://github.com/UniXNU/UniXNU"
+commit = "848a97bedaf9f4d63155552d113e0f3992368f86"
+path = "${ICELAND_ROOT}/build/unixnu-ref/drivers/SoftwareAES"
+role = "the AES service AppleImage4 waits for (S5.3); needs a 26C5035r IOAESAccelerator fixture"
+notes = "In the UniXNU umbrella repository at the pin above, not in unixnu-org/."
+
+[[source]]
+name = "Adreno740"
+kind = "component"
+git = "https://github.com/UniXNU/UniXNU"
+commit = "848a97bedaf9f4d63155552d113e0f3992368f86"
+path = "${ICELAND_ROOT}/build/unixnu-ref/drivers/Adreno740"
+role = "the GPU driver pattern for the Adreno 840 (S11); its kits are AdrenoFirmware and AdrenoPM4 in unixnu-org/"
+notes = "In the UniXNU umbrella repository at the pin above, not in unixnu-org/."
+
+[[source]]
+name = "AdrenoMetal"
+kind = "component"
+git = "https://github.com/UniXNU/UniXNU"
+commit = "848a97bedaf9f4d63155552d113e0f3992368f86"
+path = "${ICELAND_ROOT}/build/unixnu-ref/drivers/AdrenoMetal"
+role = "the Metal plugin for WindowServer (S11)"
+notes = "In the UniXNU umbrella repository at the pin above, not in unixnu-org/."
+
+[[source]]
+name = "AppleKeyStoreState"
+kind = "component"
+git = "https://github.com/UniXNU/UniXNU"
+commit = "848a97bedaf9f4d63155552d113e0f3992368f86"
+path = "${ICELAND_ROOT}/build/unixnu-ref/drivers/AppleKeyStoreState"
+role = "the keystore stand-in to compare with our MiniAppleKeyStore (S9)"
+notes = "In the UniXNU umbrella repository at the pin above, not in unixnu-org/."

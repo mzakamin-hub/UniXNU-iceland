@@ -1,0 +1,287 @@
+# Board description for the OnePlus Pad 4 "iceland" running macOS 27.3 (26C5035r).
+#
+# Stage S1 (BRINGUP-PLAN-UNIXNU-WAY.md section 3, "Device description and records"). The shape is
+# UniXNU's device repository (examples/device/board.toml at 848a97b), reduced to what this port has:
+#
+#   * [kernel] and [components]: what the kernel build links and what is planned from unixnu-org/.
+#   * [payload] kernel_args and [payload.adt]: the boot arguments and the ADT identity of a run.
+#   * [adt.*]: the values base/xnuloader/loader.c hard-codes today for the Mac identity path, table by
+#     table, each with the loader.c line it is copied from. This file is a record only: the loader does
+#     not read it (D1 keeps our own UEFI loader, it builds the ADT in C). S1 later moves these values
+#     into base/tools/mkboard.py, which emits a header the loader includes; the device-tree dump has to
+#     stay byte-identical while each value moves.
+#   * [firmware]: the boot chain, so that a reader knows what is above and below the loader.
+#
+# The table is named [device] here, where UniXNU names it [board] (examples/device/board.toml:3), so that
+# board.toml and porting.toml carry the same [device] identity that base/tools/check-record.py compares
+# (porting.toml's [device] came from UniXNU's porting records, docs/porting/records.md).
+#
+# Nothing Apple-derived is copied here. The device-tree properties of the identity (DeviceTree.k114cap of
+# the 26C5035r restore image) stay in a generated header outside every repository; see
+# proprietary-files.txt. Values below are either ours (addresses of this SoC, from its mainline device
+# tree) or iBoot conventions that UniXNU's macOS profile records the same way.
+schema_version = 2
+
+[device]
+name = "iceland"
+soc = "SM8850P"
+soc_source = "sm8850"                     # device/sm8850/soc.toml
+os_profile = "macos-27.3-26C5035r"
+description = "OnePlus Pad 4 (OPD2514, project 25978 \"iceland-O IN\"), Snapdragon 8 Elite Gen 5 (CanoeP, soc_id 661 r2.0), 12 GB"
+identity = "K114c / Mac17,11 (base/xnuloader/loader.c IDENTITY_MAC, loader.c:38-53)"
+# The board DTS is not in this tree yet (S1): it starts from the mainline flat copy
+# ${ICELAND_ROOT}/build/wf/winaudit/dt/kaanapali-oneplus-iceland.flat.dts, and only the nodes a driver needs
+# gain unixnu,adt-name / compatible / reg / interrupts. Until then the loader hard-codes the values below.
+dts = "device/iceland/dts/kaanapali-oneplus-iceland.dts"
+notes = [
+    "The macOS kernel is built from the xnu-macos worktree by base/xnu-build.sh (ICELAND_OS=macos); this repository is the fork (loader, kit scripts, records).",
+    "Deviation D1: our own loader (base/xnuloader, MH_FILESET support) builds the ADT; UniXNU uses DarwinBoot plus devicetree.py. [adt.*] below is the hand-over format between the loader and that generator.",
+]
+
+# ------------------------------------------------------------------------------------------- kernel
+[kernel]
+# The archives the macOS link line links by path (deviation D6 and D7). Records, not commands: base/
+# xnu-build.sh still owns them (CRYPTO_ARCHIVE, PTHREAD_ARCHIVE); the generator and the run manifest read
+# the SHA-256s from the toolchain lock.
+archives = [
+    "corecrypto: base/corecrypto/build-corecrypto-14.py --namespace -> libcorecrypto_kernel_noasm-namespaced.a (source-built, D6; linked as CRYPTO_ARCHIVE)",
+    "pthread: base/tools/build-pthread-macos.sh -> libpthread_kext.a (arm64e, -DXNU_PTRAUTH_SIGNED_DATA_PTRS=1, type-discrimination ABI; D7)",
+]
+# What the macOS command line in base/xnu-build.sh sets, quoted there rather than by config tag: the
+# config tags that are set live in config/MASTER and are named in the patches below (check the generated
+# BUILD/obj/DEVELOPMENT_ARM64_BCM2837/DEVELOPMENT/config.DEVELOPMENT_ARM64 after a change: an unknown tag
+# is dropped silently).
+config = [
+    "MACHINE=BCM2837 ARCH_CONFIGS=ARM64 KERNEL_CONFIGS=DEVELOPMENT ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e (xnu-build.sh:33-35)",
+    "DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=<sdk> -DXNU_TARGET_OS_OSX -DPEXPERT_NO_3X_IMAGES=1 -DXNU_PTRAUTH_SIGNED_DATA_PTRS=1 (xnu-build.sh:55)",
+    "CFLAGS_EXTRA=-DXNU_SOURCE_CORECRYPTO14=1 and prng_random.o_CFLAGS_ADD= (xnu-build.sh:60)",
+    "ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=1 (xnu-build.sh:64)",
+    "LD_KERNEL_ARCHIVES=$(LDFLAGS_KERNEL_SDK) -lfirehose_kernel <pthread archive> $(REDWOOD_OBJECTS) <corecrypto archive> (xnu-build.sh:68)",
+]
+# The macOS-side changes live in the xnu-macos worktree, one commit per concern; the loader-facing ones
+# are in this fork. 40-character revisions so that the record names what it describes.
+patch_series = [
+    "xnu-macos c3533e1: data pointers are signed when the build asks for it (M3)",
+    "xnu-macos 1625e47: 3-operand AUTH_NULL qualifier, as clang 22 takes it (deviation D3)",
+    "xnu-macos 2c48cad: finalize tightens kext text around the nested __TEXT (deviation D4)",
+    "xnu-macos 74e3dbf: trust-cache room after the mutable runtime, as UniXNU lays it out",
+    "xnu-macos d3f400b: sleh platform errors name their syndrome and address",
+    "xnu-macos 775d9e9: IOKit matches GenericARMCPU to the cpu nubs ahead of AppleARMCPU (deviation D9)",
+    "hakios-macos fed390a: xnu-build: build the macOS kernel with signed data pointers (M3)",
+    "hakios-macos 7a4e88a: build: pthread and corecrypto archives with signed data pointers (M3)",
+    "hakios-macos 0594c65: iig: member-function casts go through OSMemberFunctionCast without the clang builtin (deviation D8)",
+]
+
+[kernel.prelink]
+# Stage S3: the Apple 26C5035r kext collection is linked into the native kernel by XnuPrelink's
+# emit_prelink.py, run by ${ICELAND_ROOT}/build/xnuprelink/m2-prelink.sh; promotion is
+# base/tools/prelink-promote.sh (candidate, checks, then move).
+tool = "${ICELAND_ROOT}/build/xnuprelink/src/emit_prelink.py"      # XnuPrelink 8f4f3866545727e2dc3d2c8cb60f8a87a9539c12
+roots = "${ICELAND_ROOT}/build/xnuprelink/roots-26C5035r-iceland.txt"  # 67 UniXNU roots plus !com.apple.kec.pthread; closure 86
+roots_sha256 = "2525e1dcd79fcd4a7477b99f6cb534dc1791ebd887f84aaf9c092ac6d768c324"
+kernelcache = "${IPSW_DIR}/macos-27.3-26C5035r/components/kernel/26C5035r__Mac17,11/kernelcache.release.Mac17,6_7_8_9_10_11_12_13_14_15_16"
+kernelcache_sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+slide = "0"                                                             # m2-prelink.sh:27 (--slide=0)
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4"  # m2-prelink.sh:12, 26C5035r fixture
+
+# --------------------------------------------------------------------------------------- components
+[components]
+# Empty: no unixnu-org component is built into the macOS kernel yet. Drivers stay in-tree (deviation D5).
+include = []
+# Planned, in the order BRINGUP-PLAN-UNIXNU-WAY.md reaches them (section 3 S5.2, S8, S10, S11 and section
+# 10 item 5). Each is a component of ${ICELAND_ROOT}/build/unixnu-org/ at the pin in feeds.toml.
+planned = [
+    "ArmDTPlatform, ArmCpu, ArmVirtPlatform (S5.2: platform expert in QEMU; D9 keeps GenericARMPE for now)",
+    "RamBlock, VirtioMmioBlock (S5.6: root media in QEMU)",
+    "ArmSmmu4K (S8: apps-SMMU 0x15000000, bypass per stream)",
+    "ShengUfs (S8: storage and root, as the pattern; our hakios_iceland_ufs.c is the base)",
+    "QcomGeniSpi (S10: touch on spi19)",
+    "GopFramebuffer (S10: display)",
+    "Adreno740, AdrenoMetal, AdrenoFirmware, AdrenoPM4 (S11: GPU)",
+    "SoftwareAES (S5.3: the AES service AppleImage4 waits for)",
+]
+
+# ------------------------------------------------------------------------------------------ payload
+[payload]
+# The payload is a file on the ESP that GRUB loads into the reserved area (loader.c:1183 esp_files,
+# esp_load_payload): there is no payload volume of our own yet, unlike UniXNU's [payload] volume.
+size_mib = 137                            # as built for q19: 142,868,608 B (a measurement, not a limit)
+loader = "esp-files"
+path_on_esp = "\\EFI\\iceland-xnu\\payload.bin"
+title = "HakiosXNU"
+# The payload's own arguments, as mkpayload.py --cmdline gets them. The loader prepends "debug=0x8 "
+# and, when it has low DMA memory, "lowdma=<addr> lowdma_mb=<n> ", and adds "cpus=1 " when the payload
+# names no cpus=/cpumask= (loader.c:4855-4889). q19's line was
+# "debug=0x8 lowdma=0xf2000000 lowdma_mb=128 cpus=1 -v serial=3 debug=0x8 exec-log=1" (81 B).
+# exec_deny=NAME[,NAME...] (bsd/kern/kern_exec.c, q40/G1): a daemon of that file name is not started (EPERM).
+# PerfPowerServices held cluster 0 at 3.5 GHz and 102-105 C at an idle login window on macOS too (lenzhang
+# 04a90a2, docs/power.md 1.2); audiomxd spins as well and stays a watch item. The list takes commas.
+#
+# P4 / S6 (the tablet's first macOS boot, RAM only): the line below is the QEMU kit's, for the tablet.
+# The effective line is "debug=0x8 cpus=1 " + this (227 B; the pack's own line is 210 B), well under the
+# 970 B owner limit (base/tools/run-manifest.py checks it).
+#   kept: exec-log=1, offline-owner-root-check=1, native-source-storage=1, cs-lazy=1, gpu-addon=1,
+#   apfs-boot-shim=1, stderr-log=2, no-lc=1, exec_deny=PerfPowerServices, and vc-text=1 - the kernel
+#   console as text on the panel (v_display stays set for a display driver, and the serial mirror is a
+#   no-op with no serial device).
+#   dropped: -v (the loader's own warning: the verbose console scrolls the 3392x2400 framebuffer and
+#   slows the boot to a crawl), serial=3 (iceland has no PL011 UART: it would silence the panel),
+#   debug=0x8 (the loader's prefix writes it already).
+#   added for P4: memory-outside=0 (adoption off for the first run: the fastboot buffers' entries in the
+#   tablet's map are unknown), loader_return_after=180 (the version line and the platform expert come in
+#   ~20 s and the kernel then waits for root media; 180 s bounds the run; the timed return itself is
+#   unproven on macOS - see runs/p4-prep/RUN-SHEET-P4-1.md), icebatt=4 (the battery current at ~30 s and
+#   ~60 s, the G1 watch item).
+kernel_args = ["exec-log=1", "offline-owner-root-check=1", "native-source-storage=1", "cs-lazy=1", "gpu-addon=1", "apfs-boot-shim=1", "vc-text=1", "stderr-log=2", "no-lc=1", "exec_deny=PerfPowerServices", "memory-outside=0", "loader_return_after=180", "icebatt=4"]
+# Owner rule: no more than 970 bytes of boot arguments on this device, counted over the effective line
+# (loader prefix included) in its NUL-terminated form. The payload area has room for more; the limit is
+# the owner's and base/tools/run-manifest.py refuses a longer line.
+kernel_args_limit = 970
+
+[payload.adt]
+# What the ADT says the machine is, on the Mac identity path (loader.c:41-53): the identity header
+# (proprietary-files.txt) carries the Apple device-tree properties; these are the scalars around it.
+chip_id = "6050"                          # loader.c:42 (ID_CHIP_ID 0x6050, the chip of Mac17,11)
+board_id = "4"                            # loader.c:43 (ID_BOARD_ID, as UniXNU's macOS profile)
+platform_name = "t6050"                   # loader.c:41
+unique_chip_id = "loader-generated"       # loader.c:50: made up per build, never a real Mac's
+chip_serial = "loader-generated"          # loader.c:45-49: made up serial, mlb and part number
+identity_header = "${ICELAND_ROOT}/build/m3/identity-k114cap.h"   # private, never in a repository
+
+# --------------------------------------------------------------------------------- ADT: the tables
+# One table per ADT node the loader writes on the Mac identity path, values only. Every entry names the
+# loader.c line it is copied from; when a value is computed at run time (memory window, CPU list) the
+# rule is recorded and not a number.
+
+[adt.chosen.string]
+crypto-hash-method = "sha2-384"           # loader.c:5057
+cryptex1-certificate-format = "x509"      # loader.c:5058
+cryptex1-key-scheme = "rsa4096"           # loader.c:5059
+secureboot-certificate-format = "x509"    # loader.c:5060
+secureboot-key-scheme = "rsa4096"         # loader.c:5061
+boot-type = "local"                       # loader.c:5062
+osenvironment = "main"                    # loader.c:5067
+psci-method = "smc"                       # loader.c:4992; platform_iceland has psci_hvc = 0 (loader.c:1258)
+firmware-version = "iBoot-18000.0.0"      # loader.c:47 (ID_FIRMWARE, made up)
+# boot-uuid, apfs-preboot-uuid and root-matching are written only when the payload has a rootuuid entry
+# (loader.c:5071-5086); the effective root-matching dictionary is
+# <dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>...</string></dict></dict>
+root_matching_template = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>%s</string></dict></dict>"
+
+[adt.chosen.u32]
+security-domain = 1                       # loader.c:5063
+amfi-only-platform-code = 1               # loader.c:5064
+mix-n-match-prevention-status = 0         # loader.c:5065
+effective-security-mode-sep = 1           # loader.c:5066
+certificate-production-status = 0         # loader.c:5034 (ID_PRODUCTION 0)
+certificate-security-mode = 1             # loader.c:5035
+effective-production-status-ap = 0        # loader.c:5036
+effective-security-mode-ap = 1            # loader.c:5037
+secure-boot = 1                           # loader.c:5091
+production-cert = 1                       # loader.c:5092
+development-cert = 0                      # loader.c:5093
+embedded-panic-log-size = 0x80000         # loader.c:5094 (PANIC_LOG_SIZE, loader.c:105)
+nvram-bank-size = 0x2000                  # loader.c:5098 (NVRAM_BANK_SIZE, loader.c:106)
+nvram-bank-count = 1                      # loader.c:5099
+nvram-current-bank = 0                    # loader.c:5100
+debug-enabled = 1                         # loader.c:4987
+display-scale = 2                         # loader.c:4989 (ID_DISPLAY_SCALE)
+display-rotation = 0                      # loader.c:4990
+chip-id = 0x6050                          # loader.c:5015
+board-id = 4                              # loader.c:5016
+
+[adt.chosen.u64]
+unique-chip-id = 0x00000605C1140001       # loader.c:50 (ID_ECID; made up, never a real Mac's)
+# dram-base and dram-size are the kernel's window (loader.c:4966-4967), computed per boot; see [adt.memory].
+
+[adt.chosen.bytes]
+random-seed = "256 B, from CNTVCT_EL0"    # loader.c:4944-4949, 4965
+boot-manifest-hash = "48 B, zero-filled except 'redwood'"  # loader.c:5009, 5026
+software-behavior = "16 B of zeroes"      # loader.c:5012, 5027
+nvram-proxy-data = "0x2000 B: an empty but well-formed NVRAM image"  # loader.c:5095-5097
+# mac-address-wifi0 / mac-address-bluetooth0: 02:06:05:c1:00:01 and :02 (loader.c:5006-5007, 5017-5018),
+# locally administered and made up.
+
+[adt.defaults.u32]
+kern.vm_compressor = 2                    # loader.c:5151 (VM_PAGER_COMPRESSOR_NO_SWAP)
+vmm-present = 1                           # loader.c:5158: no Apple PMGR and no SEP here, so AMFI must not wait for one
+
+[adt.asmb.u64]
+lp-sip0 = 0                               # loader.c:5139
+
+[adt.asmb.u32]
+lp-sip1 = 1                               # loader.c:5140: adds CSR_ALLOW_UNAUTHENTICATED_ROOT to the boot policy
+
+[adt.manifest-properties]
+# An empty node (loader.c:5132-5137). AppleImage4's start() looks it up and panics without it.
+props = []
+
+[adt.options]
+# An empty node (loader.c:5199-5201): IOKit publishes its NVRAM object on it and asserts without it.
+props = []
+
+[adt.buttons.u32]
+home-button-type = 2                      # loader.c:5197
+opposed-power-vol-buttons = 1             # loader.c:5198
+
+[adt.cpus]
+# /cpus, one child per core the kernel may start (loader.c:5222-5288). Order matters: the boot core first,
+# then its neighbours, then the prime pair (MPIDR Aff2 = 1).
+count = 8                                 # platform_iceland .cores = 8 (loader.c:1259)
+core_shift = 8                            # Qualcomm numbers cores in MPIDR Aff1 (loader.c:1259)
+boot_core_shifted_mpidr = "the core the loader hands the kernel to (loader.c:5219 kernel_mpidr)"
+extra_cores = [0x10000, 0x10100]          # cpu6/cpu7, the prime pair (loader.c:1265; kaanapali.dtsi cpu@10000/10100)
+clock_hz = [3628800000, 4396800000]       # per MPIDR Aff2: SCMI sustained levels, PDP0 L27 / PDP1 L26 (loader.c:1267)
+clock_hz_placeholder = 1800000000         # loader.c:5275, when a cluster has no value
+fixed_frequency = "CNTFRQ_EL0 (loader.c:5272-5273)"
+bus_frequency = 100000000                 # loader.c:5281
+memory_frequency = 100000000              # loader.c:5282
+peripheral_frequency = 24000000            # loader.c:5283
+properties = ["device_type=cpu", "state=running|waiting", "reg=<mpidr>", "cpu-id=<index>",
+              "timebase-frequency", "fixed-frequency", "clock-frequency", "bus-frequency",
+              "memory-frequency", "peripheral-frequency"]
+timebase_hz = "CNTFRQ_EL0; 19.2 MHz on this SoC (plan section 7, and the note on UniXNU's timebase-hz=24000000)"
+
+[adt.gic]
+# /arm-io/gic (loader.c:5306-5314); reg is relative to the arm-io window, not absolute.
+dist = 0x17000000                         # loader.c:1256; flat DTS intc (interrupt-controller@17000000, line 6981)
+redist = 0x17080000                       # loader.c:1256; same DTS reg
+redist_size = 0x200000                    # loader.c:1257
+redist_stride = 0x40000                   # loader.c:1257; DTS redistributor-stride
+device_type = "interrupt-controller"
+compatible = "arm,gic-v3"
+its = 0x17040000                          # DTS gic_its (msi-controller@17040000, line 6995); not described to XNU yet
+windows = "redistributor-stride and reg are emitted; no msi-parent and no ITS node yet"
+
+[adt.memory]
+# The kernel's physical window (loader.c:4010-4109, 4817-4821). A rule, not a value: the window is free
+# RAM chosen at boot, bounded by these.
+window_max = 0x1f0000000                  # loader.c:92 (MAX_MEM_SIZE, 7.75 GB: the bootstrap page tables cover 8 GiB)
+base_align = 0x02000000                   # loader.c:88 (BASE_ALIGN)
+virt_base = 0xfffffff004000000            # loader.c:87 (KERNEL_VIRT_BASE)
+link_offset = 0x03000000                  # loader.c:88 (KERNEL_LINK_OFFSET)
+panic_log_size = 0x80000                  # loader.c:105 (PANIC_LOG_SIZE)
+panic_log_reserve = 0x100000              # loader.c:111: the last MB of the window is not the kernel's memory
+low_dma_size = 0x8000000                  # loader.c:4006 (LOW_DMA_SIZE, 128 MB below 4 GiB, boot-arg lowdma=)
+resident_rd_offset = 0x08000000           # loader.c:97, for a root image too big for the payload area
+io_window = { base = 0x00400000, size = 0x3fc00000, note = "loader.c:1257: /arm-io ranges; must be non-zero" }
+
+[adt.product]
+# Deliberately empty: the /device-tree, /product and /haptics properties are the identity's, copied
+# verbatim out of Apple's DeviceTree.k114cap by mkidentity.py into a generated header (loader.c:4950,
+# 5163-5177). That header is a private input (proprietary-files.txt), never this repository.
+props = []
+
+[firmware]
+# What is above and below the loader, in the order it runs (plan section 3 S4, docs/guide/03 of the
+# iceland-mainline repo for the partition side).
+chain = [
+    "ABL (stock 11.A.38, never written) -> boot_b: our U-Boot (v7, v2026.10-rc5 patch queue) -> EFI -> shim/GRUB -> kernel",
+    "iceland-coexist keeps the boot entries and copies the kernel's own device tree to /boot/dtb-<kver>; the EFI fallback tree is /boot/efi/dtb/qcom",
+    "macOS runs with our own loader (deviation D1), not DarwinBoot: on the tablet it is a file on the ESP that an S6 kit loads (plan section 3 S6); in QEMU the payload is handed over with -device loader,file=payload.bin",
+]
+notes = [
+    "The loader builds the ADT in C, reads the firmware's framebuffer, the UEFI memory map and PSCI state, and returns to itself through loader_return_stub when the kernel panics or returns (loader.c:1290-1330).",
+    "No firmware is written by this port's macOS steps; U-Boot in boot_b is ours and already there (plan section 7, owner rules).",
+    "Firmware the kernel needs later (adsp.mbn, gen80200_zap.mbn, WCN7860 ath12k files) comes from the iceland-firmware package on the tablet, not from the loader.",
+]

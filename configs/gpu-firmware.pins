@@ -1,0 +1,18 @@
+# GPU firmware pins for base/tools/mk-adreno-firmware-object.py (S11 g5; owner decision 1, 12 Nov 2026).
+#
+# The bytes are NOT in this repository and must never be: this file records sha256 and size only. The three
+# images are the ones the iPadOS GPU runs used (hakios-arm64e-iceland userland-ipad/build.sh:315-326): the
+# vendor 5.3.33 GMU with its paired SQE, and the Pad's own zap shader from the iceland-firmware package
+# (updates/qcom/kaanapali/iceland). The generator reads them from where they already are on this PC:
+#
+#   gen80200_gmu.bin  ${ICELAND_ROOT}/gh/iceland-firmware/root/usr/lib/firmware/iceland-gpu-vendor533/qcom/
+#   gen80200_sqe.fw   ... the same directory (vendor 0x094, the pair of that GMU)
+#   gen80200_zap.mbn  ${ICELAND_ROOT}/gh/iceland-firmware/root/usr/lib/firmware/updates/qcom/kaanapali/iceland/
+#
+# The GMU's version word (DTCM +0x3fe0) reads 5.3.33 for the first one. Anything that does not match a line
+# below is refused, so a rebuilt or re-derived image has to be pinned here deliberately.
+#
+# <sha256>                                                            <bytes>   <name in fw/, the kernel's symbol name>
+06f4484fa06f91638aa4ae2412051bcddffdad69a7e2f83849c72412e6daa44d  112030  gen80200_gmu.bin
+e2d4e74282f50e40788b83b9ba4a5f5894c7975ed356c03a0161372d78f12932  119156  gen80200_sqe.fw
+d185bfc9a819394537775a9facd49a6136f1fc66b848ea3de4e4e04ce9053db0   12088  gen80200_zap.mbn
