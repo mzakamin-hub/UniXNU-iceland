@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""
+icevar-prep: the image file XNU's icevar driver may read (icevar=1) and write inside (icevar=2), on Fedora's btrfs.
+
+The file (default /var/lib/iceland-xnu/var.img) is NOCOW (no checksums, no compression, overwritten in place), fully
+written (no preallocated extents), not shared with a snapshot or reflink. `arm` maps it to blocks of its partition
+(FIEMAP -> btrfs logical -> the chunk tree's single stripe -> partition offset), writes a 4 KB header into the file's
+first block (magic, partition, extents, write window, a fresh random tag, SHA-256 of the other blocks, CRC), checks
+that the extents did not move, then reads every extent from the RAW PARTITION (O_DIRECT) and compares it with the
+file byte for byte. Only after that it prints the boot-args (icevar_at=, icevar_tag=) and, for a write kit, the
+confirmation block the owner is shown. Nothing here writes to a partition directly: the header goes in through the
+file system, like any file write.
+
+Fedora's btrfs may sit on a device-mapper device (iceland.carrier.map=dm: /dev/mapper/iceland-fedorap3 = ONE dm-linear
+target over a range of the GPT partition "fedora"). Then the chunk tree's physical offsets are offsets in the dm
+device; they are translated through the linear table (partition block = table offset + device block), every extent
+must lie inside the table's range, and the raw check reads the UNDERLYING PARTITION. Any other dm target (crypt,
+several segments, thin, snapshot, ...) is refused. Such a header is version 2: it also carries the btrfs device's
+place in the partition (first block, blocks) so the driver checks the same range and the superblock copies relative to
+it. A btrfs directly on the partition keeps writing version 1, byte for byte as before.
+
+  icevar-prep create [--size-mib 1024]                 make the zero-filled NOCOW file (refuses if it exists)
+  icevar-prep arm --mode read|write [--window 2:14]    map, header, raw check; prints boot-args + confirmation
+  icevar-prep check-after                              after the run: the test block holds the pattern (write) and
+                                                       every other byte is as armed; extents unchanged
+  icevar-prep undo-test                                put the test block's earlier bytes back (through the file)
+  icevar-prep patch-payload IN OUT [--state S | --at N --tag HEX --mode read|write]
+                                                       fill the kit payload's zero placeholders (same length)
+  icevar-prep selftest-image IMG PATH ORIG [--fs-first N --part-image P]
+                                                       PC: map PATH inside an unmounted btrfs image IMG (no FIEMAP:
+                                                       the fs tree), compare with ORIG, build + parse a header;
+                                                       with --fs-first IMG sits N blocks into P (dm-linear model)
+
+Common: --file F (default /var/lib/iceland-xnu/var.img), --part NAME (GPT name, default fedora).
+"""
+import argparse, base64, fcntl, hashlib, json, mmap, os, re, struct, subprocess, sys, time, zlib
+
+BLOCK = 4096
+MAGIC = b'ICELAND-VARIMG01'
+EXT_AT = 256
+MAX_EXT = (BLOCK - 4 - EXT_AT) // 24
+PLACEHOLDER = b'icevar_at=000000000000 icevar_tag=00000000000000000000000000000000'
+FS_IOC_GETFLAGS, FS_IOC_SETFLAGS = 0x80086601, 0x40086602
+FS_NOCOW_FL, FS_COMPR_FL = 0x00800000, 0x00000004
+FS_IOC_FIEMAP = 0xC020660B
+FIEMAP_FLAG_SYNC = 1
+FE_LAST, FE_MERGED = 0x1, 0x1000
+FE_BAD = {0x2: 'UNKNOWN', 0x4: 'DELALLOC', 0x8: 'ENCODED (compressed)', 0x80: 'ENCRYPTED', 0x100: 'NOT_ALIGNED',
+          0x200: 'INLINE', 0x400: 'TAIL', 0x800: 'UNWRITTEN (preallocated)', 0x2000: 'SHARED (snapshot / reflink)'}
+
+
+def die(msg):
+    print('icevar-prep: REFUSED: ' + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+# ---- the btrfs chunk tree: logical -> physical (single-stripe data chunks only) ----------------------------------
+
+def chunks_of(dev):
+    out = run('btrfs', 'inspect-internal', 'dump-tree', '-t', 'chunk', dev)
+    chunks, cur = [], None
+    for line in out.splitlines():
+        m = re.search(r'key \(FIRST_CHUNK_TREE CHUNK_ITEM (\d+)\)', line)
+        if m:
+            cur = {'logical': int(m.group(1)), 'stripes': []}
+            chunks.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = re.search(r'^\s*length (\d+) owner \d+ stripe_len \d+ type (\S+)', line)
+        if m:
+            cur['length'], cur['type'] = int(m.group(1)), m.group(2)
+        m = re.search(r'num_stripes (\d+)', line)
+        if m:
+            cur['num_stripes'] = int(m.group(1))
+        m = re.search(r'stripe \d+ devid (\d+) offset (\d+)', line)
+        if m:
+            cur['stripes'].append((int(m.group(1)), int(m.group(2))))
+    if not chunks:
+        die('no chunks in the chunk tree of ' + dev)
+    return chunks
+
+
+def to_physical(chunks, logical, length):
+    """[(physical, length)] for btrfs logical [logical, logical+length); refuses anything but single data chunks"""
+    out = []
+    while length > 0:
+        c = next((c for c in chunks if c['logical'] <= logical < c['logical'] + c['length']), None)
+        if c is None:
+            die('logical %d is in no chunk' % logical)
+        t = c['type'].upper()
+        if not t.startswith('DATA') or 'METADATA' in t or any(p in t for p in ('DUP', 'RAID', 'SYSTEM')):
+            die('chunk at %d is %s: only single-profile DATA chunks are used' % (c['logical'], c['type']))
+        if c.get('num_stripes') != 1 or len(c['stripes']) != 1 or c['stripes'][0][0] != 1:
+            die('chunk at %d has %s stripes / not devid 1' % (c['logical'], c.get('num_stripes')))
+        n = min(length, c['logical'] + c['length'] - logical)
+        out.append((c['stripes'][0][1] + logical - c['logical'], n))
+        logical += n
+        length -= n
+    return out
+
+
+def forbidden(pb, n, fs_first=0):
+    """the partition's first MiB, and the btrfs device's first MiB and superblock copies (64 KiB, 64 MiB, 256 GiB;
+    relative to the btrfs device, which starts at partition block fs_first): never a data extent's"""
+    d = pb - fs_first
+    return pb < 256 or d < 256 or any(d <= s < d + n for s in (16, 16384, 67108864))
+
+
+def build_extents(file_logical, chunks, part_blocks, fs_first=0, fs_blocks=None):
+    """file_logical: [(file_offset, btrfs_logical, length)] -> [(file_block, part_block, blocks)], merged;
+    btrfs device block b = partition block fs_first + b (dm-linear), the device has fs_blocks blocks"""
+    if fs_blocks is None:
+        fs_blocks = part_blocks - fs_first
+    if fs_first < 0 or fs_blocks <= 0 or fs_first + fs_blocks > part_blocks:
+        die('the btrfs device (partition blocks %d +%d) does not fit the partition' % (fs_first, fs_blocks))
+    ext = []
+    for foff, logical, length in file_logical:
+        for phys, n in to_physical(chunks, logical, length):
+            if foff % BLOCK or phys % BLOCK or n % BLOCK:
+                die('an extent is not 4 KB aligned (file %d, physical %d, %d bytes)' % (foff, phys, n))
+            if phys + n > fs_blocks * BLOCK:
+                die('physical %d +%d lies past the end of the btrfs device (%d blocks)' % (phys, n, fs_blocks))
+            fb, pb, nb = foff // BLOCK, fs_first + phys // BLOCK, n // BLOCK
+            if ext and ext[-1][0] + ext[-1][2] == fb and ext[-1][1] + ext[-1][2] == pb:
+                ext[-1] = (ext[-1][0], ext[-1][1], ext[-1][2] + nb)
+            else:
+                ext.append((fb, pb, nb))
+            foff += n
+    nxt = 0
+    for i, (fb, pb, nb) in enumerate(ext):
+        if fb != nxt:
+            die('the file has a hole at block %d' % nxt)
+        if pb + nb > part_blocks or pb < fs_first or pb + nb > fs_first + fs_blocks:
+            die('extent %d lies outside the partition / the btrfs device\'s range' % i)
+        if forbidden(pb, nb, fs_first):
+            die('extent %d covers the first MiB or a superblock copy' % i)
+        for j in range(i):
+            if pb < ext[j][1] + ext[j][2] and ext[j][1] < pb + nb:
+                die('extents %d and %d overlap' % (j, i))
+        nxt += nb
+    if len(ext) > MAX_EXT:
+        die('%d extents, at most %d fit the header: make the file again (create) on a less fragmented fs' %
+            (len(ext), MAX_EXT))
+    return ext
+
+
+# ---- the header ------------------------------------------------------------------------------------------------
+
+def make_header(at, part, lun_first, part_blocks, file_blocks, w_first, w_blocks, tag, data_sha, ext, fs=None):
+    """fs = (fs_first, fs_blocks) of a dm-linear btrfs device inside the partition: version 2 (at 160: both, u64);
+    None: version 1, as before"""
+    h = bytearray(BLOCK)
+    h[0:16] = MAGIC
+    struct.pack_into('<IIQQQQQQ', h, 16, 1 if fs is None else 2, len(ext), at, lun_first, part_blocks, file_blocks,
+                     w_first, w_blocks)
+    h[72:88] = tag
+    h[88:120] = data_sha
+    name = part.encode()
+    if len(name) > 39:
+        die('partition name too long')
+    h[120:120 + len(name)] = name
+    if fs is not None:
+        struct.pack_into('<QQ', h, 160, fs[0], fs[1])
+    for i, (fb, pb, nb) in enumerate(ext):
+        struct.pack_into('<QQQ', h, EXT_AT + 24 * i, fb, pb, nb)
+    struct.pack_into('<I', h, BLOCK - 4, zlib.crc32(bytes(h[:BLOCK - 4])) & 0xffffffff)
+    return bytes(h)
+
+
+def parse_header(h):
+    """the kernel's var_accept, in Python (for the self-test): returns a dict or raises"""
+    assert h[0:16] == MAGIC, 'magic'
+    assert zlib.crc32(h[:BLOCK - 4]) & 0xffffffff == struct.unpack_from('<I', h, BLOCK - 4)[0], 'crc'
+    ver, n, at, lun_first, part_blocks, file_blocks, w_first, w_blocks = struct.unpack_from('<IIQQQQQQ', h, 16)
+    assert ver in (1, 2) and 0 < n <= MAX_EXT, 'version / count'
+    assert file_blocks >= 16 and w_first >= 1 and 0 < w_blocks <= file_blocks and w_first <= file_blocks - w_blocks
+    if ver == 2:
+        fs_first, fs_blocks = struct.unpack_from('<QQ', h, 160)
+        assert fs_first >= 256 and fs_blocks >= 256 and fs_blocks <= part_blocks - fs_first, 'btrfs device range'
+        assert not any(h[176:EXT_AT]), 'reserved bytes'
+    else:
+        fs_first, fs_blocks = 0, part_blocks
+    ext, nxt = [], 0
+    for i in range(n):
+        fb, pb, nb = struct.unpack_from('<QQQ', h, EXT_AT + 24 * i)
+        assert fb == nxt and nb and pb + nb <= part_blocks and not forbidden(pb, nb, fs_first), 'extent %d' % i
+        assert fs_first <= pb and pb + nb <= fs_first + fs_blocks, 'extent %d outside the btrfs device' % i
+        assert all(not (pb < q + m and q < pb + nb) for _, q, m in ext), 'overlap'
+        assert i or pb == at, 'first block'
+        ext.append((fb, pb, nb))
+        nxt += nb
+    assert nxt == file_blocks, 'sum'
+    return dict(at=at, lun_first=lun_first, part_blocks=part_blocks, file_blocks=file_blocks, w_first=w_first,
+                w_blocks=w_blocks, tag=h[72:88], sha=h[88:120], part=h[120:160].rstrip(b'\0').decode(), ext=ext,
+                version=ver, fs_first=fs_first, fs_blocks=fs_blocks)
+
+
+def pattern(tag, fb, lba):
+    """the kernel's var_pattern"""
+    p = bytearray(BLOCK)
+    p[0:16] = b'ICELAND-VARTEST1'
+    p[16:32] = tag
+    struct.pack_into('<QQ', p, 32, fb, lba)
+    for i in range(64, BLOCK):
+        p[i] = ((i * 131) ^ tag[i & 15]) & 0xff
+    return bytes(p)
+
+
+def lba_of(ext, lun_first, fb):
+    for f, p, n in ext:
+        if f <= fb < f + n:
+            return lun_first + p + fb - f
+    return None
+
+
+def window_runs(ext, lun_first, w_first, w_blocks):
+    runs = []
+    for fb in range(w_first, w_first + w_blocks):
+        l = lba_of(ext, lun_first, fb)
+        if runs and runs[-1][1] + 1 == l:
+            runs[-1][1] = l
+        else:
+            runs.append([l, l])
+    return runs
+
+
+# ---- on the tablet ---------------------------------------------------------------------------------------------
+
+def fiemap(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        out, start = [], 0
+        while True:
+            count = 256
+            buf = bytearray(struct.pack('<QQIIII', start, 2 ** 64 - 1 - start, FIEMAP_FLAG_SYNC, 0, count, 0) +
+                            b'\0' * (56 * count))
+            fcntl.ioctl(fd, FS_IOC_FIEMAP, buf)
+            mapped = struct.unpack_from('<I', buf, 20)[0]
+            last = False
+            for i in range(mapped):
+                logical, physical, length, _, _, flags = struct.unpack_from('<QQQQQI', buf, 32 + 56 * i)
+                bad = [v for k, v in FE_BAD.items() if flags & k]
+                if bad:
+                    die('extent at file offset %d is %s' % (logical, ', '.join(bad)))
+                out.append((logical, physical, length))
+                start = logical + length
+                last = bool(flags & FE_LAST)
+            if mapped == 0 or last:
+                return out
+    finally:
+        os.close(fd)
+
+
+def fs_of(path):
+    src, fstype = run('findmnt', '-n', '-o', 'SOURCE,FSTYPE', '-T', path).split()
+    if fstype != 'btrfs':
+        die('%s is on %s, not btrfs' % (path, fstype))
+    fsdev = src.split('[')[0]
+    name = os.path.basename(os.path.realpath(fsdev))
+    sysd = '/sys/class/block/' + name
+    fs = None
+    if os.path.isdir(sysd + '/dm'):
+        fs, name = dm_linear(fsdev, sysd)
+        sysd = '/sys/class/block/' + name
+    if not os.path.exists(sysd + '/partition'):
+        die(fsdev + ' is not a partition (nor one dm-linear target over a partition)')
+    rawdev = '/dev/' + name
+    if not os.path.exists(rawdev) or os.path.realpath(rawdev) != rawdev:
+        die('no plain device node ' + rawdev)
+    start = int(open(sysd + '/start').read())          # 512-byte sectors, always
+    size = int(open(sysd + '/size').read())
+    if (start * 512) % BLOCK or (size * 512) % BLOCK:
+        die('the partition is not 4 KB aligned')
+    if fs is not None and fs[0] + fs[1] > size * 512 // BLOCK:
+        die('the dm-linear range lies past the end of %s' % rawdev)
+    label = run('lsblk', '-dno', 'PARTLABEL', rawdev).strip()
+    parent = os.path.basename(os.path.dirname(os.path.realpath(sysd)))
+    lbs = int(open('/sys/block/%s/queue/logical_block_size' % parent).read())
+    if lbs != BLOCK:
+        die('the unit has %d-byte logical blocks, the driver counts 4096' % lbs)
+    return dict(fsdev=fsdev, rawdev=rawdev, label=label, lun_first=start * 512 // BLOCK,
+                part_blocks=size * 512 // BLOCK, fs=fs)
+
+
+def dm_linear(fsdev, sysd):
+    """the btrfs device is a dm device: it must be ONE linear target from 0 over its whole size onto ONE partition, 4 KB
+    aligned. Returns ((fs_first, fs_blocks) in partition blocks, the partition's kernel name). Never prints a table line
+    (a crypt line would hold key material)"""
+    dmname = open(sysd + '/dm/name').read().strip()
+    slaves = os.listdir(sysd + '/slaves')
+    if len(slaves) != 1:
+        die('%s sits on %d devices, not one' % (fsdev, len(slaves)))
+    part = slaves[0]
+    if not os.path.exists('/sys/class/block/%s/partition' % part):
+        die('%s sits on %s, which is not a partition' % (fsdev, part))
+    majmin = open('/sys/class/block/%s/dev' % part).read().strip()
+    dsize = int(open(sysd + '/size').read())            # 512-byte sectors
+    lines = [l for l in run('dmsetup', 'table', dmname).splitlines() if l.strip()]
+    f = lines[0].split() if lines else []
+    if len(lines) != 1 or len(f) != 5 or f[2] != 'linear':
+        die('%s is not ONE dm-linear target (%d table line(s), first target "%s"): only dm-linear can be mapped'
+            % (fsdev, len(lines), f[2] if len(f) > 2 else '?'))
+    start, length, dev, off = int(f[0]), int(f[1]), f[3], int(f[4])
+    if dev != majmin:
+        die('the linear target points at %s, not at %s (%s)' % (dev, part, majmin))
+    if start != 0 or length != dsize:
+        die('the linear target covers %d+%d of %d sectors, not the whole device' % (start, length, dsize))
+    if off % 8 or length % 8:
+        die('the linear target is not 4 KB aligned (offset %d, length %d sectors)' % (off, length))
+    info = run('dmsetup', 'info', '-c', '--noheadings', '-o', 'attr,segments', dmname).split(':')
+    if len(info) != 2 or not info[0].startswith('L') or info[1].strip() != '1':
+        die('%s is not live with one segment (attr %s)' % (fsdev, ':'.join(info).strip()))
+    return (off // 8, length // 8), part
+
+
+def file_flags(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        b = bytearray(4)
+        fcntl.ioctl(fd, FS_IOC_GETFLAGS, b)
+        return struct.unpack('<I', b)[0]
+    finally:
+        os.close(fd)
+
+
+def raw_read(dev, offset, length):
+    """O_DIRECT read of the partition (aligned), past every cache"""
+    fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+    try:
+        m = mmap.mmap(-1, length)
+        got = os.preadv(fd, [m], offset)
+        if got != length:
+            die('short raw read at %d' % offset)
+        return bytes(m)
+    finally:
+        os.close(fd)
+
+
+def state_path(f):
+    return f + '.arm.json'
+
+
+def cmd_create(a):
+    if os.geteuid() != 0:
+        die('run as root')
+    if os.path.exists(a.file):
+        die(a.file + ' exists (undo = rm it, then create again)')
+    if not os.path.isdir(os.path.dirname(a.file)):
+        die('no directory ' + os.path.dirname(a.file))
+    fd = os.open(a.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        b = bytearray(4)
+        fcntl.ioctl(fd, FS_IOC_GETFLAGS, b)
+        fl = struct.unpack('<I', b)[0] | FS_NOCOW_FL
+        fcntl.ioctl(fd, FS_IOC_SETFLAGS, struct.pack('<I', fl))
+        zero = b'\0' * (1 << 20)
+        for _ in range(a.size_mib):
+            os.write(fd, zero)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fl = file_flags(a.file)
+    if not fl & FS_NOCOW_FL:
+        os.unlink(a.file)
+        die('NOCOW did not stick (removed again)')
+    print('created %s: %d MiB of zeros, NOCOW; sha256 %s' % (a.file, a.size_mib, sha(open(a.file, 'rb').read())))
+
+
+def cmd_arm(a):
+    if os.geteuid() != 0:
+        die('run as root')
+    f = a.file
+    st = os.stat(f)
+    if st.st_size % BLOCK or st.st_size < 16 * BLOCK:
+        die('size %d is not a multiple of 4096 of at least 64 KiB' % st.st_size)
+    fl = file_flags(f)
+    if not fl & FS_NOCOW_FL or fl & FS_COMPR_FL:
+        die('the file must be NOCOW and not compressed (flags %#x)' % fl)
+    where = fs_of(f)
+    dev, raw_dev, label = where['fsdev'], where['rawdev'], where['label']
+    lun_first, part_blocks, fs = where['lun_first'], where['part_blocks'], where['fs']
+    fs_first, fs_blocks = fs if fs is not None else (0, part_blocks)
+    if label != a.part:
+        die('the file is on %s ("%s"), not on "%s"' % (raw_dev, label, a.part))
+    if fs is not None:
+        print('icevar-prep: %s = dm-linear over %s ("%s") partition blocks %d..%d (%d MiB in)' %
+              (dev, raw_dev, label, fs_first, fs_first + fs_blocks - 1, fs_first * BLOCK >> 20))
+    mnt = run('findmnt', '-n', '-o', 'TARGET', '-T', f).strip()
+    bal = subprocess.run(['btrfs', 'balance', 'status', mnt], capture_output=True, text=True).stdout
+    if 'No balance found' not in bal:
+        die('a balance is running or paused: ' + bal.strip())
+    sup = run('btrfs', 'inspect-internal', 'dump-super', dev)
+    if not re.search(r'^num_devices\s+1$', sup, re.M) or not re.search(r'^sectorsize\s+4096$', sup, re.M):
+        die('the btrfs must be one device with 4096-byte sectors')
+    file_blocks = st.st_size // BLOCK
+    w_first, w_blocks = (int(x) for x in a.window.split(':'))
+    if not (1 <= w_first and 1 <= w_blocks and w_first + w_blocks <= file_blocks):
+        die('window %s does not fit file blocks 1..%d' % (a.window, file_blocks - 1))
+
+    os.sync()
+    chunks = chunks_of(dev)
+    m1 = fiemap(f)
+    ext = build_extents(m1, chunks, part_blocks, fs_first, fs_blocks)
+    at = ext[0][1]
+    with open(f, 'rb') as fh:
+        fh.seek(BLOCK)
+        data = fh.read()
+    if len(data) != st.st_size - BLOCK:
+        die('short read of the file')
+    data_sha = hashlib.sha256(data).digest()
+    tag = os.urandom(16)
+    h = make_header(at, a.part, lun_first, part_blocks, file_blocks, w_first, w_blocks, tag, data_sha, ext, fs)
+    parse_header(h)
+    fd = os.open(f, os.O_WRONLY)
+    try:
+        if os.pwrite(fd, h, 0) != BLOCK:
+            die('header write short')
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.sync()
+    if fiemap(f) != m1 or chunks_of(dev) != chunks or fs_of(f) != where:
+        die('the extents (or the dm table) moved while arming (the header is written, nothing else): arm again')
+    # the raw partition (under any dm-linear mapping), past every cache: block for block the file
+    with open('/proc/sys/vm/drop_caches', 'w') as dc:
+        dc.write('3\n')
+    hs, t0 = hashlib.sha256(), time.time()
+    for fb, pb, nb in ext:
+        off = 0
+        while off < nb:
+            n = min(nb - off, 1024)
+            raw = raw_read(raw_dev, (pb + off) * BLOCK, n * BLOCK)
+            with open(f, 'rb') as fh:
+                fh.seek((fb + off) * BLOCK)
+                via_fs = fh.read(n * BLOCK)
+            if raw != via_fs:
+                die('RAW PARTITION != FILE at file block %d..%d (partition block %d): the map is wrong'
+                    % (fb + off, fb + off + n - 1, pb + off))
+            hs.update(raw[BLOCK:] if fb + off == 0 else raw)
+            off += n
+    if raw_read(raw_dev, at * BLOCK, BLOCK) != h:
+        die('the raw header block is not the header written')
+    if fs is not None and raw_read(dev, (at - fs_first) * BLOCK, BLOCK) != h:
+        die('the header block read through %s is not the header: the linear offset is wrong' % dev)
+    if hs.digest() != data_sha:
+        die('raw data SHA-256 differs from the file\'s')
+    whole = h + data
+    tb = w_first
+    prior = whole[tb * BLOCK:(tb + 1) * BLOCK]
+    st_json = dict(file=f, mode=a.mode, part=a.part, dev=dev, raw_dev=raw_dev, fs_first=fs_first, fs_blocks=fs_blocks,
+                   header_version=1 if fs is None else 2, at=at, tag=tag.hex(), lun_first=lun_first,
+                   part_blocks=part_blocks, file_blocks=file_blocks, window=[w_first, w_blocks], ext=ext,
+                   data_sha=data_sha.hex(), file_sha=sha(whole), test_block=tb,
+                   test_block_lba=lba_of(ext, lun_first, tb), test_block_prior=base64.b64encode(prior).decode(),
+                   test_block_prior_sha=sha(prior), fiemap=m1, armed=time.strftime('%Y-%m-%d %H:%M:%S'))
+    with open(state_path(f), 'w') as sj:
+        json.dump(st_json, sj, indent=1)
+    print('icevar-prep: armed (%s): %d extents, raw partition == file for all %d blocks (%.1f s)' %
+          (a.mode, len(ext), file_blocks, time.time() - t0))
+    print('boot-args: icevar=%d icevar_at=%012d icevar_tag=%s' % (2 if a.mode == 'write' else 1, at, tag.hex()))
+    print('state: ' + state_path(f))
+    confirmation(st_json)
+
+
+def confirmation(s):
+    ext, lf = s['ext'], s['lun_first']
+    w_first, w_blocks = s['window']
+    print()
+    print('=== CONFIRMATION (icevar %s kit) ===' % s['mode'])
+    print('file:        %s on GPT partition "%s" (%s), LUN 0, 4096-byte blocks' % (s['file'], s['part'],
+          s.get('raw_dev', s['dev'])))
+    print('partition:   LUN blocks %d..%d' % (lf, lf + s['part_blocks'] - 1))
+    if s.get('header_version') == 2:
+        print('btrfs dev:   %s = dm-linear, partition blocks %d..%d = LUN %d..%d (header version 2)'
+              % (s['dev'], s['fs_first'], s['fs_first'] + s['fs_blocks'] - 1, lf + s['fs_first'],
+                 lf + s['fs_first'] + s['fs_blocks'] - 1))
+    print('image:       %d blocks (%d MiB), %d extent(s); header (never written by XNU) at LUN %d'
+          % (s['file_blocks'], s['file_blocks'] * BLOCK >> 20, len(ext), lf + s['at']))
+    for fb, pb, nb in ext:
+        print('  extent:    file blocks %d..%d = partition blocks %d..%d = LUN %d..%d'
+              % (fb, fb + nb - 1, pb, pb + nb - 1, lf + pb, lf + pb + nb - 1))
+    runs = window_runs(ext, lf, w_first, w_blocks)
+    print('window:      file blocks %d..%d (%d blocks, %d KiB) = LUN %s' % (w_first, w_first + w_blocks - 1, w_blocks,
+          w_blocks * 4, ', '.join('%d..%d' % (x, y) for x, y in runs)))
+    if s['mode'] == 'write':
+        print('this run:    writes EXACTLY 1 block: file block %d = LUN %d (byte offset %d in the file), 4096 bytes,'
+              % (s['test_block'], s['test_block_lba'], s['test_block'] * BLOCK))
+        print('             pattern ICELAND-VARTEST1 + tag; its SHA-256 %s' %
+              sha(pattern(bytes.fromhex(s['tag']), s['test_block'], s['test_block_lba'])))
+        print('             the block now holds: SHA-256 %s' % s['test_block_prior_sha'])
+    print('image SHA-256 before (whole file, header included): %s' % s['file_sha'])
+    print('undo:        icevar-prep undo-test   (writes the block\'s %s bytes back through the file)' %
+          ('earlier' if s['mode'] == 'write' else 'unchanged'))
+    print('             or: rm %s %s   (the whole image; nothing else was ever written)' % (s['file'], state_path(s['file'])))
+    print('after run:   icevar-prep check-after ; btrfs scrub start -Bdr %s' % '/')
+
+
+def cmd_check_after(a):
+    s = json.load(open(state_path(a.file)))
+    whole = open(a.file, 'rb').read()
+    tb, tag = s['test_block'], bytes.fromhex(s['tag'])
+    blk = whole[tb * BLOCK:(tb + 1) * BLOCK]
+    prior = base64.b64decode(s['test_block_prior'])
+    fails = 0
+    if [tuple(x) for x in s['fiemap']] != fiemap(a.file):
+        print('check: the file\'s extents CHANGED since the arm'); fails += 1
+    else:
+        print('check: extents as armed')
+    if s['mode'] == 'write':
+        want = pattern(tag, tb, s['test_block_lba'])
+        if blk == want:
+            print('check: file block %d holds the test pattern (SHA-256 %s): the write landed in the file' % (tb, sha(blk)))
+        elif blk == prior:
+            print('check: file block %d unchanged (the write did not happen, or not here)' % tb)
+        else:
+            print('check: file block %d holds OTHER bytes (!) sha %s' % (tb, sha(blk))); fails += 1
+        rest = whole[:tb * BLOCK] + prior + whole[(tb + 1) * BLOCK:]
+    else:
+        rest = whole
+    if sha(rest) == s['file_sha']:
+        print('check: every other byte of the image as armed (SHA-256 %s)' % s['file_sha'])
+    else:
+        print('check: OTHER BYTES OF THE IMAGE CHANGED (!)'); fails += 1
+    print('check: %s' % ('PASS' if fails == 0 else 'FAIL'))
+    print('also:  btrfs scrub start -Bdr / (read-only: every checksummed block of the fs)')
+    sys.exit(1 if fails else 0)
+
+
+def cmd_undo_test(a):
+    if os.geteuid() != 0:
+        die('run as root')
+    s = json.load(open(state_path(a.file)))
+    prior = base64.b64decode(s['test_block_prior'])
+    fd = os.open(a.file, os.O_WRONLY)
+    try:
+        os.pwrite(fd, prior, s['test_block'] * BLOCK)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    ok = sha(open(a.file, 'rb').read()) == s['file_sha']
+    print('undo-test: file block %d written back; image SHA-256 %s the armed one' % (s['test_block'],
+          'IS' if ok else 'is NOT'))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_patch_payload(a):
+    if a.state:
+        s = json.load(open(a.state))
+        at, tag, mode = s['at'], s['tag'], s['mode']
+    else:
+        at, tag, mode = a.at, a.tag, a.mode
+    if at is None or not tag or not re.fullmatch(r'[0-9a-f]{32}', tag) or not mode:
+        die('need --state or --at, --tag (32 hex) and --mode')
+    new = ('icevar_at=%012d icevar_tag=%s' % (at, tag)).encode()
+    assert len(new) == len(PLACEHOLDER)
+    p = bytearray(open(a.input, 'rb').read())
+    magic, size = struct.unpack_from('<II', p, 0)
+    if magic != 0x50554E58:
+        die('not an XNUP payload')
+    off, cmd = 8, None
+    while off + 24 <= 8 + size:
+        name, n, _ = struct.unpack_from('<16sII', p, off)
+        name = name.rstrip(b'\0')
+        if not name:
+            break
+        if name == b'cmdline':
+            cmd = (off + 24, n)
+        off += 24 + ((n + 15) & ~15)
+    if cmd is None:
+        die('no cmdline entry')
+    text = bytes(p[cmd[0]:cmd[0] + cmd[1]])
+    if text.count(PLACEHOLDER) != 1:
+        die('the cmdline has %d placeholders (want exactly 1; an already patched payload?)' % text.count(PLACEHOLDER))
+    want_mode = b' icevar=2 ' if mode == 'write' else b' icevar=1 '
+    if want_mode not in b' ' + text.rstrip(b'\0') + b' ':
+        die('the payload is not an icevar %s kit (icevar=%s missing)' % (mode, want_mode.strip()[-1:].decode()))
+    i = cmd[0] + text.index(PLACEHOLDER)
+    p[i:i + len(new)] = new
+    open(a.output, 'wb').write(p)
+    print('patched: %s -> %s\n  in : %s\n  out: %s\n  args: %s' % (a.input, a.output, sha(open(a.input, 'rb').read()),
+          sha(bytes(p)), new.decode()))
+
+
+def cmd_selftest_image(a):
+    """PC: the mapping on an unmounted image (no root, no FIEMAP): the fs tree's EXTENT_DATA items for PATH"""
+    chunks = chunks_of(a.image)
+    fst = run('btrfs', 'inspect-internal', 'dump-tree', '-t', 'fs', a.image)
+    base = os.path.basename(a.path)
+    ino = None
+    for m in re.finditer(r'key \((\d+) INODE_REF \d+\).*?\n\s+index \d+ namelen \d+ name: (\S+)', fst):
+        if m.group(2) == base:
+            ino = int(m.group(1))
+    if ino is None:
+        die('no inode for ' + base)
+    fl = []
+    for m in re.finditer(r'key \(%d EXTENT_DATA (\d+)\)[^\n]*\n[^\n]*type 1 \(regular\)\s*\n\s*extent data disk byte (\d+) '
+                         r'nr (\d+)\s*\n\s*extent data offset (\d+) nr (\d+) ram (\d+)' % ino, fst):
+        foff, disk, _, eoff, nr, _ = (int(x) for x in m.groups())
+        fl.append((foff, disk + eoff, nr))
+    if not fl:
+        die('no regular extents for ' + base)
+    # --fs-first N: the btrfs image sits N blocks into a "partition" file (--part-image: N blocks + the image), as
+    # behind a dm-linear target; extents are then partition blocks, read from the partition file
+    fs_first = a.fs_first or 0
+    fs_blocks = os.path.getsize(a.image) // BLOCK
+    part_img = a.part_image or a.image
+    part_blocks = os.path.getsize(part_img) // BLOCK
+    ext = build_extents(fl, chunks, part_blocks, fs_first, fs_blocks)
+    orig = open(a.orig, 'rb').read()
+    img = open(part_img, 'rb')
+    got = bytearray()
+    for fb, pb, nb in ext:
+        img.seek(pb * BLOCK)
+        got += img.read(nb * BLOCK)
+    print('selftest: %d extent(s): %s' % (len(ext), ext))
+    print('selftest: image bytes through the map %s the original file (%d bytes)' %
+          ('==' if bytes(got[:len(orig)]) == orig else '!=', len(orig)))
+    tag = bytes(range(16))
+    h = make_header(ext[0][1], 'fedora', 1000, part_blocks, len(orig) // BLOCK, 2, 14, tag,
+                    hashlib.sha256(orig[BLOCK:]).digest(), ext, (fs_first, fs_blocks) if a.fs_first else None)
+    d = parse_header(h)
+    print('selftest: header round trip ok (version %d, btrfs device at partition block %d +%d, %d extents, '
+          'window %d+%d, crc %#x)' % (d['version'], d['fs_first'], d['fs_blocks'], len(d['ext']), d['w_first'],
+                                      d['w_blocks'], struct.unpack_from('<I', h, BLOCK - 4)[0]))
+    p = pattern(tag, 2, lba_of(ext, 1000, 2))
+    print('selftest: pattern sha %s; window LUN %s' % (sha(p), window_runs(ext, 1000, 2, 14)))
+    open(a.orig + '.hdr', 'wb').write(h)
+    sys.exit(0 if bytes(got[:len(orig)]) == orig else 1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--file', default='/var/lib/iceland-xnu/var.img')
+    ap.add_argument('--part', default='fedora')
+    sp = ap.add_subparsers(dest='cmd', required=True)
+    c = sp.add_parser('create'); c.add_argument('--size-mib', type=int, default=1024)
+    c = sp.add_parser('arm'); c.add_argument('--mode', choices=('read', 'write'), required=True)
+    c.add_argument('--window', default='2:14', help='first:count in file blocks (never 0, the header)')
+    sp.add_parser('check-after'); sp.add_parser('undo-test')
+    c = sp.add_parser('patch-payload'); c.add_argument('input'); c.add_argument('output')
+    c.add_argument('--state'); c.add_argument('--at', type=int); c.add_argument('--tag'); c.add_argument('--mode')
+    c = sp.add_parser('selftest-image'); c.add_argument('image'); c.add_argument('path'); c.add_argument('orig')
+    c.add_argument('--fs-first', type=int); c.add_argument('--part-image')
+    a = ap.parse_args()
+    {'create': cmd_create, 'arm': cmd_arm, 'check-after': cmd_check_after, 'undo-test': cmd_undo_test,
+     'patch-payload': cmd_patch_payload, 'selftest-image': cmd_selftest_image}[a.cmd](a)
+
+
+if __name__ == '__main__':
+    main()

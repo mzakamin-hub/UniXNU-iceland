@@ -1,0 +1,352 @@
+#!/bin/bash
+# iceland-xnu-test: the iPadOS (XNU) test of U-Boot v8 from Fedora, on the tablet (hakios-arm64e-iceland). Run as root.
+#
+#   iceland-xnu-test status                     the ESP flag file arm.bin, the reboot-reason field (PMIC SDAM byte
+#                                               0x48, bits 1-7), boot_b, the files of the test, the last start's
+#                                               watchdog status, a pending probe
+#   iceland-xnu-test install DIR [esp|var]      WRITE B: put DIR's loader-iceland.efi + payload.bin (checked against
+#                                               DIR/SHA256SUMS) on the ESP (\EFI\iceland-xnu\, default) or into
+#                                               /var/lib/iceland-xnu/ (Fedora btrfs, root-only, next to system.apfs;
+#                                               then the ESP's pair is removed: it would win), make
+#                                               \EFI\iceland-xnu\xnulog.bin afresh (8 MiB of zeros, contiguous, its
+#                                               header verified on the device) and, if missing, the flag file
+#                                               \EFI\iceland-xnu\arm.bin (one block, not armed). Nothing else is written.
+#   iceland-xnu-test arm once|root|rootdsp [--no-reboot|--bootloader]
+#                                               set the flag file's mode and RTC time in place (its own block, verified
+#                                               on the device) and reboot normally: U-Boot v8z (patches 0023-0025) takes it
+#                                               (clears it in place, flushes, reads back) and runs the test once with
+#                                               the log into xnulog.bin, then one reset and Fedora through ABL. It runs only within 300 s of the
+#                                               arm (U-Boot's xnu_arm_window, by the PMIC RTC); later it is dropped.
+#                                               --bootloader: reboot into ABL's fastboot instead, for the RAM test of
+#                                               the v8z twin (the PC's `fastboot boot` within those 300 s)
+#   iceland-xnu-test probe [--no-reboot]        the read-only proof, before write A, that the flag file's block
+#                                               survives a normal reboot through ABL: a new seq / RTC time in place
+#                                               (mode stays 0: no U-Boot runs anything), recorded in
+#                                               /var/lib/iceland-xnu/probe.state, then a normal reboot
+#   iceland-xnu-test probe-check                after that reboot: PASS when the device block is the one written, a
+#                                               reboot happened, the RTC ran on, and the write-to-Linux time fits the
+#                                               window (prints the numbers)
+#   iceland-xnu-test arm-ram                    (USB route) 0x58 in the field, then reboot into ABL's fastboot (Linux
+#                                               then stores "bootloader" there: the PC's `fastboot boot` arms the run)
+#   iceland-xnu-test cellprobe [--no-reboot]    (31 Oct 2026: FAILED, ABL clears the field) store 0x5f in the field and
+#                                               reboot normally
+#   iceland-xnu-test disarm                     the flag file's mode 0 (in place) and the field cleared
+#   iceland-xnu-test remove                     UNDO of write B: copy xnulog.bin to ~/iceland-xnu-test/, then remove
+#                                               \EFI\iceland-xnu\ (arm.bin with it) and
+#                                               /var/lib/iceland-xnu/{loader-iceland.efi,payload.bin} (system.apfs stays)
+#
+# The flag file is written only in place (same size, same block: the FAT never changes) and only after its header is
+# found on the device where it says it is. Only the 7-bit reboot-reason field is touched in the SDAM (bit 0 kept).
+# `arm` refuses unless boot_b holds a U-Boot listed in V8_IMAGES (or --bootloader) and the files of the test are in
+# place.
+set -euo pipefail
+NV=/sys/bus/nvmem/devices/spmi_sdam1/nvmem
+OFF=72                  # 0x48 (pmk8850.dtsi: reboot-reason@48, bits <1 7>)
+ESP=/boot/efi
+D=$ESP/EFI/iceland-xnu
+ARMF=$D/arm.bin
+VAR=/var/lib/iceland-xnu
+PROBE=$VAR/probe.state
+LOGSIZE=$((8 << 20))
+WINDOW=300              # U-Boot's xnu_arm_window (patch 0023)
+# sha256 of boot_b images that take the ESP flag file (U-Boot v8z footered, patch 0023,
+# wf/xnuwifi/priv/WRITE-RECORD-v8z.txt; v8x 3a6621ce... faulted after the take, v8y efc7a39a... started Fedora without ABL: never written). v8w (0022, 98392d41...) is not listed: it reads only the reboot-reason
+# field, which ABL clears on a normal reboot.
+V8_IMAGES="eacafb5ff86ba3f252f5b75fcc289e52ccf79850c57ac66e9f17878ec03c0765"
+V8W_IMAGE=98392d413ecc3111b801009602265b5648fb4a4383e9a46a0547e127801ffdcf
+V7_IMAGE=8ef94a08d7eabac35c8bc97173fa818f13c2d1e53ff14375bcf1207c614f68a3
+die() { echo "iceland-xnu-test: STOP: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root"
+tr '\0' '\n' < /sys/firmware/devicetree/base/compatible | grep -qx 'oneplus,iceland' || die "not the OnePlus Pad 4"
+case "$(readlink -f /sys/bus/nvmem/devices/spmi_sdam1/of_node)" in
+	*/pmic@0/nvram@7100) ;; *) die "spmi_sdam1 is not PMK8850's SDAM at 0x7100" ;; esac
+rd() { dd if=$NV bs=1 skip=$OFF count=1 status=none | od -An -tu1 | tr -d ' '; }
+wr() { printf "\\x$(printf %02x "$1")" | dd of=$NV bs=1 seek=$OFF count=1 conv=notrunc status=none; }
+setfield() {	# setfield VALUE: field = VALUE, bit 0 kept, read back
+	local b new
+	b=$(rd); new=$(( (b & 1) | ($1 << 1) ))
+	wr $new
+	[ "$(rd)" = "$new" ] || die "the reboot-reason byte did not read back ($(rd) instead of $new)"
+	printf "reboot-reason byte 0x48: 0x%02x -> 0x%02x (field 0x%02x)\n" "$b" "$new" "$1"
+}
+bootb_sha() { dd if=/dev/disk/by-partlabel/boot_b bs=4M status=none | sha256sum | cut -d' ' -f1; }
+bootb_ok() {
+	local h; h=$(bootb_sha)
+	for v in $V8_IMAGES; do [ "$h" = "$v" ] && return 0; done; return 1
+}
+mode_num() { case "$1" in once) echo 1 ;; root) echo 2 ;; rootdsp) echo 3 ;; *) return 1 ;; esac; }
+mode_name() { case "$1" in 88) echo " (0022 armed: once)" ;; 89) echo " (0022 armed: root)" ;; 90) echo " (0022 armed: rootdsp)" ;;
+	1) echo " (Linux: recovery)" ;; 2) echo " (Linux: bootloader)" ;; 95) echo " (cellprobe: the value survived)" ;;
+	*) echo "" ;; esac; }
+pair_at() {	# where U-Boot takes the loader pair from: esp, var or none
+	if [ -f $D/loader-iceland.efi ] && [ -f $D/payload.bin ]; then echo esp
+	elif [ -f $VAR/loader-iceland.efi ] && [ -f $VAR/payload.bin ]; then echo var
+	else echo none; fi
+}
+espdev() { findmnt -no SOURCE $ESP; }
+esp_rw() { mount -o remount,rw $ESP; trap 'mount -o remount,ro '$ESP' 2>/dev/null || true' EXIT; }
+esp_ro() { sync; mount -o remount,ro $ESP; trap - EXIT; }
+RTC_SANE=1790000000     # 21 Sep 2026: U-Boot (xnu_arm_take) takes an earlier RTC time as no RTC
+rtc_now() {	# the PMIC RTC's seconds as Linux's rtc-pm8xxx gives them (U-Boot reads the same counter + SDAM offset).
+		# Use only as V=$(rtc_now) (an assignment: a STOP here then stops the caller). A hard reset can leave
+		# the RTC without a valid time (31 Oct 2026: since_epoch EINVAL, the clock back at 18 Oct).
+	local r v
+	for r in /sys/class/rtc/rtc*; do
+		case "$(cat "$r/name" 2>/dev/null)" in *pm8xxx*|*pmk8*)
+			v=$(cat "$r/since_epoch" 2>/dev/null) || v=
+			case "$v" in ""|*[!0-9]*) die "the PMIC RTC has no valid time ($r: ${v:-unreadable}): let chronyd set the clock (chronyc makestep; hwclock --systohc), then again" ;; esac
+			[ "$v" -ge $RTC_SANE ] || die "the PMIC RTC says $v (before Sep 2026): set the clock first (chronyc makestep; hwclock --systohc)"
+			echo "$v"; return 0 ;;
+		esac
+	done
+	die "no PMIC RTC (rtc-pm8xxx) in /sys/class/rtc"
+}
+
+# The flag file's header (patch 0023, cmd/xnu_arm.c): magic[16] "ICELAND-XNUARM01", u64 first_lba (its own block on
+# the ESP, in block_size units), u32 block_size, u32 mode (0 none, 1 once, 2 root, 3 rootdsp), u32 taken (U-Boot: the
+# mode it took last; | 0x100 cleared but not run: stale; | 0x200 no RTC), u32 0, u64 armed_at (RTC s), u64 taken_at
+# (U-Boot, RTC s), u64 seq (one more per write), u8 tag[32] (random, made with the file). Little-endian, 96 bytes.
+armhdr() {	# armhdr new BS | set FILE FIRST MODE ARMED_AT (new block on stdout, seq + 1) | show FILE
+	python3 - "$@" <<'EOF'
+import os, struct, sys
+FMT = "<16sQIIIIQQQ32s"; N = struct.calcsize(FMT); MAGIC = b"ICELAND-XNUARM01"
+op = sys.argv[1]
+if op == "new":
+    bs = int(sys.argv[2])
+    sys.stdout.buffer.write(struct.pack(FMT, MAGIC, 0, bs, 0, 0, 0, 0, 0, 0, os.urandom(32)).ljust(bs, b"\0"))
+    sys.exit(0)
+d = open(sys.argv[2], "rb").read()
+m, first, bs, mode, taken, _, armed, takenat, seq, tag = struct.unpack(FMT, d[:N])
+if m != MAGIC or bs < N or len(d) != bs:
+    sys.exit("no valid header in " + sys.argv[2])
+if op == "set":
+    first, mode, armed = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+    sys.stdout.buffer.write(struct.pack(FMT, MAGIC, first, bs, mode, taken, 0, armed, takenat, seq + 1, tag) + d[N:])
+elif op == "show":
+    names = {0: "none", 1: "once", 2: "root", 3: "rootdsp"}
+    t = names.get(taken & 0xff, "?") + (" (stale: cleared, not run)" if taken & 0x100 else "") + \
+        (" (no RTC: cleared, not run)" if taken & 0x200 else "")
+    print("%d %d %d %d %d %d %d mode=%s taken=%s" % (first, bs, mode, taken, armed, takenat, seq,
+                                                    names.get(mode, str(mode)), t if taken else "never"))
+EOF
+}
+arm_first() {	# the flag file's first block on the ESP device (in the device's logical blocks), from the file system
+	local bs; bs=$(blockdev --getss "$(espdev)")
+	filefrag -b"$bs" -e "$ARMF" | awk '/^ *0:/ {gsub(/\.\./, " "); print $4}'
+}
+arm_check() {	# the file's header is in its own block on the device (the place U-Boot will check), else STOP
+	local dev bs first
+	dev=$(espdev); bs=$(blockdev --getss "$dev")
+	[ -f "$ARMF" ] || die "no $ARMF (install first, or probe makes it)"
+	[ "$(stat -c %s "$ARMF")" = "$bs" ] || die "$ARMF is not one block of $bs bytes"
+	first=$(arm_first)
+	[ "$(armhdr show "$ARMF" | cut -d' ' -f1)" = "$first" ] || die "$ARMF's header does not name its block $first"
+	echo 3 > /proc/sys/vm/drop_caches
+	dd if="$dev" of=/tmp/iceland-xnuarm.chk bs="$bs" skip="$first" count=1 iflag=direct status=none
+	cmp -s "$ARMF" /tmp/iceland-xnuarm.chk || die "block $first of $dev is not $ARMF's content"
+	rm -f /tmp/iceland-xnuarm.chk
+}
+arm_write() {	# arm_write MODE ARMED_AT: the file's one block rewritten in place, then verified on the device
+	local dev bs first
+	arm_check
+	dev=$(espdev); bs=$(blockdev --getss "$dev"); first=$(arm_first)
+	armhdr set "$ARMF" "$first" "$1" "$2" > /tmp/iceland-xnuarm.new
+	esp_rw
+	dd if=/tmp/iceland-xnuarm.new of="$ARMF" bs="$bs" count=1 conv=notrunc,fsync status=none
+	esp_ro
+	echo 3 > /proc/sys/vm/drop_caches
+	[ "$(arm_first)" = "$first" ] || die "$ARMF moved (from block $first): the flag is NOT usable; disarm"
+	dd if="$dev" of=/tmp/iceland-xnuarm.chk bs="$bs" skip="$first" count=1 iflag=direct status=none
+	cmp -s /tmp/iceland-xnuarm.new /tmp/iceland-xnuarm.chk || die "block $first of $dev does not read back as written"
+	rm -f /tmp/iceland-xnuarm.new /tmp/iceland-xnuarm.chk
+	echo "arm.bin: block $first of $dev now: $(armhdr show "$ARMF" | cut -d' ' -f7-)"
+}
+make_arm() {	# a fresh flag file (not armed): one block, its header naming its own place, verified on the device
+	local dev bs first
+	dev=$(espdev); bs=$(blockdev --getss "$dev")
+	rm -f "$ARMF"
+	armhdr new "$bs" > "$ARMF"
+	sync
+	first=$(arm_first)
+	[ -n "$first" ] || die "no block for $ARMF"
+	armhdr set "$ARMF" "$first" 0 0 > /tmp/iceland-xnuarm.new
+	dd if=/tmp/iceland-xnuarm.new of="$ARMF" bs="$bs" count=1 conv=notrunc,fsync status=none
+	rm -f /tmp/iceland-xnuarm.new
+	sync
+	arm_check
+	echo "arm.bin: block $first of $dev, header verified on the device (not armed)"
+}
+
+make_log() {	# a fresh xnulog.bin: LOGSIZE bytes of zeros, contiguous, then its header in its first block
+	local dev bs ext first blocks
+	dev=$(espdev); bs=$(blockdev --getss "$dev")
+	# (1 Nov: an install got 3 extents with 476 MB free.) An existing xnulog.bin of the right size in ONE extent is
+	# reused: zeroed in place (conv=notrunc keeps its clusters), only its header rewritten below. Otherwise up to 5
+	# tries: each failed (fragmented) try is kept aside as a placeholder so the next allocation lands elsewhere, and all
+	# placeholders go once a contiguous file exists.
+	ext=
+	if [ -f $D/xnulog.bin ] && [ "$(stat -c %s $D/xnulog.bin)" = "$LOGSIZE" ]; then
+		ext=$(filefrag -b"$bs" -e $D/xnulog.bin | awk '/^ *[0-9]+:/ {gsub(/\.\./, " "); print $4}')
+		if [ "$(echo "$ext" | wc -l)" = 1 ]; then
+			dd if=/dev/zero of=$D/xnulog.bin bs=1M count=$((LOGSIZE >> 20)) conv=notrunc,fsync status=none
+			echo "xnulog.bin: the existing contiguous file reused (zeroed in place)"
+		else
+			ext=
+		fi
+	fi
+	if [ -z "$ext" ]; then
+		local try
+		rm -f $D/xnulog.bin
+		for try in 1 2 3 4 5; do
+			fallocate -l "$LOGSIZE" $D/xnulog.bin 2>/dev/null || true
+			dd if=/dev/zero of=$D/xnulog.bin bs=1M count=$((LOGSIZE >> 20)) conv=notrunc,fsync status=none
+			sync
+			ext=$(filefrag -b"$bs" -e $D/xnulog.bin | awk '/^ *[0-9]+:/ {gsub(/\.\./, " "); print $4}')
+			[ "$(echo "$ext" | wc -l)" = 1 ] && break
+			echo "xnulog.bin: try $try gave $(echo "$ext" | wc -l) extents: kept aside, trying again"
+			mv $D/xnulog.bin $D/xnulog-frag$try.tmp
+			sync; echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+		done
+		rm -f $D/xnulog-frag*.tmp
+		sync
+	fi
+	[ "$(echo "$ext" | wc -l)" = 1 ] || die "xnulog.bin is not contiguous after 5 tries (free space on the ESP is fragmented)"
+	first=${ext%%[^0-9]*}; blocks=$((LOGSIZE / bs))
+	python3 - "$first" "$blocks" "$bs" > /tmp/iceland-xnulog-hdr.bin <<'EOF'
+import os, struct, sys
+first, blocks, bs = map(int, sys.argv[1:4])
+h = b"ICELAND-XNULOG01" + struct.pack("<QQII", first, blocks, bs, 0) + os.urandom(32)
+sys.stdout.buffer.write(h + b"\0" * (bs - len(h)))
+EOF
+	dd if=/tmp/iceland-xnulog-hdr.bin of=$D/xnulog.bin bs="$bs" count=1 conv=notrunc,fsync status=none
+	sync
+	echo 3 > /proc/sys/vm/drop_caches
+	dd if="$dev" of=/tmp/iceland-xnulog-hdr.chk bs="$bs" skip="$first" count=1 iflag=direct status=none
+	cmp -s /tmp/iceland-xnulog-hdr.bin /tmp/iceland-xnulog-hdr.chk || die "the header is not at block $first of $dev"
+	[ "$(filefrag -b"$bs" -e $D/xnulog.bin | awk '/^ *0:/ {gsub(/\.\./, " "); print $4}')" = "$first" ] || die "the file moved"
+	rm -f /tmp/iceland-xnulog-hdr.bin /tmp/iceland-xnulog-hdr.chk
+	echo "xnulog.bin: block $first of $dev, $blocks blocks of $bs, header verified on the device"
+}
+
+case "${1:-status}" in
+status)
+	if [ -f "$ARMF" ]; then
+		read -r _ _ m _ armed tat seq rest <<< "$(armhdr show "$ARMF")"
+		now=$(rtc_now 2>/dev/null) || now=
+		if [ -n "$now" ]; then
+			echo "arm.bin: $rest, seq $seq, armed_at $armed (RTC now $now, $((now - armed)) s ago), taken_at $tat"
+			[ "$m" != 0 ] && [ $((now - armed)) -gt $WINDOW ] && echo "  (armed more than $WINDOW s ago: U-Boot v8z will drop it)"
+		else
+			echo "arm.bin: $rest, seq $seq, armed_at $armed, taken_at $tat (the PMIC RTC has NO valid time now: arm refuses; U-Boot drops any arm)"
+		fi
+		(arm_check >/dev/null && echo "  in place: its header is in its own block on the device") || true
+	else echo "arm.bin: none"; fi
+	b=$(rd); printf "reboot-reason byte 0x48 = 0x%02x, field 0x%02x%s\n" "$b" $((b >> 1)) "$(mode_name $((b >> 1)))"
+	h=$(bootb_sha)
+	if bootb_ok; then echo "boot_b: U-Boot v8z (patches 0023-0025: the ESP flag file) $h"
+	elif [ "$h" = "$V8W_IMAGE" ]; then echo "boot_b: U-Boot v8w $h (0022: the reboot-reason field only, which ABL clears)"
+	elif [ "$h" = "$V7_IMAGE" ]; then echo "boot_b: U-Boot v7 $h (no arming from Fedora)"
+	else echo "boot_b: UNKNOWN $h"; fi
+	echo "loader pair: $(pair_at)"
+	for f in $D/loader-iceland.efi $D/payload.bin $D/xnulog.bin $VAR/loader-iceland.efi $VAR/payload.bin; do
+		[ -f "$f" ] && echo "  $f $(stat -c %s "$f") $(sha256sum "$f" | cut -c1-16)"
+	done
+	[ -f $PROBE ] && echo "probe pending: $(cat $PROBE) (iceland-xnu-test probe-check)"
+	[ -r /sys/class/watchdog/watchdog0/bootstatus ] &&
+		echo "watchdog0 bootstatus $(cat /sys/class/watchdog/watchdog0/bootstatus) (32 = the last reset was a watchdog bite)"
+	true ;;
+install)
+	SRC=${2:?usage: install DIR [esp|var]}; WHERE=${3:-esp}
+	case "$WHERE" in esp|var) ;; *) die "install DIR esp|var" ;; esac
+	(cd "$SRC" && sha256sum -c --quiet SHA256SUMS) || die "$SRC: files do not match SHA256SUMS"
+	[ -f "$SRC/loader-iceland.efi" ] && [ -f "$SRC/payload.bin" ] || die "$SRC has no loader-iceland.efi + payload.bin"
+	[ "$(espdev)" != "" ] || die "$ESP is not mounted"
+	esp_rw
+	mkdir -p $D
+	if [ "$WHERE" = esp ]; then
+		cp "$SRC/loader-iceland.efi" "$SRC/payload.bin" $D/
+	else
+		install -d -m 700 $VAR
+		cp "$SRC/loader-iceland.efi" "$SRC/payload.bin" $VAR/
+		chmod 600 $VAR/loader-iceland.efi $VAR/payload.bin
+		rm -f $D/loader-iceland.efi $D/payload.bin       # (the ESP's pair would win in U-Boot)
+	fi
+	make_log
+	[ -f "$ARMF" ] || make_arm
+	esp_ro
+	echo "install: done ($WHERE); U-Boot will take the pair from: $(pair_at)"
+	"$0" status ;;
+arm)
+	MODE=${2:?usage: arm once|root|rootdsp [--no-reboot|--bootloader]}; HOW=${3:-}
+	M=$(mode_num "$MODE") || die "mode: once, root or rootdsp"
+	case "$HOW" in ""|--no-reboot|--bootloader) ;; *) die "arm MODE [--no-reboot|--bootloader]" ;; esac
+	[ "$HOW" = --bootloader ] || bootb_ok ||
+		die "boot_b is not U-Boot v8z (patches 0023-0025): it would ignore the flag file (--bootloader for the RAM test)"
+	[ "$(pair_at)" != none ] || die "no loader-iceland.efi + payload.bin on the ESP or in $VAR: U-Boot would not offer the entry"
+	[ -f $D/xnulog.bin ] || die "no $D/xnulog.bin: the run's log would be lost (install first)"
+	if [ "$MODE" != once ]; then [ -f $VAR/system.apfs ] || die "no $VAR/system.apfs for mode $MODE"; fi
+	[ -f "$ARMF" ] || die "no $ARMF: install first (or probe, which makes it)"
+	[ "$(armhdr show "$ARMF" | cut -d' ' -f3)" = 0 ] || die "arm.bin is armed already: disarm first"
+	[ -f $PROBE ] && die "a probe is pending: probe-check first"
+	T=$(rtc_now)
+	arm_write "$M" "$T"
+	case "$HOW" in
+	--no-reboot) echo "armed ($MODE): U-Boot v8z takes it only within $WINDOW s by the RTC" ;;
+	--bootloader) echo "armed ($MODE); rebooting into ABL's fastboot: the PC must \`fastboot boot\` the v8z twin within $WINDOW s"
+		systemctl reboot --reboot-argument=bootloader ;;
+	*) echo "rebooting into the iPadOS test ($MODE; U-Boot v8z menu 5 s, then the test, a reset, then Fedora through ABL)"; systemctl reboot ;;
+	esac ;;
+probe)	# before write A: does the flag file's block survive a normal reboot through ABL (and v7/v8 U-Boot)?
+	[ "$(espdev)" != "" ] || die "$ESP is not mounted"
+	[ -f $PROBE ] && die "a probe is pending: probe-check first"
+	if [ ! -f "$ARMF" ]; then mkdir -p $VAR; esp_rw; mkdir -p $D; make_arm; esp_ro; fi
+	[ "$(armhdr show "$ARMF" | cut -d' ' -f3)" = 0 ] || die "arm.bin is armed: disarm first (a probe never arms)"
+	T=$(rtc_now)
+	arm_write 0 "$T"
+	install -d -m 700 $VAR
+	echo "$(sha256sum < "$ARMF" | cut -d' ' -f1) $(cat /proc/sys/kernel/random/boot_id) $T $(date +%s)" > $PROBE
+	echo "probe written (mode 0, RTC $T); recorded in $PROBE"
+	[ "${2:-}" = --no-reboot ] || { echo "rebooting normally; afterwards: iceland-xnu-test probe-check"; systemctl reboot; } ;;
+probe-check)
+	[ -f $PROBE ] || die "no pending probe ($PROBE)"
+	read -r SHA BOOT T0 _ < $PROBE
+	dev=$(espdev); bs=$(blockdev --getss "$dev"); first=$(arm_first); fails=0
+	echo 3 > /proc/sys/vm/drop_caches
+	got=$(dd if="$dev" bs="$bs" skip="$first" count=1 iflag=direct status=none | sha256sum | cut -d' ' -f1)
+	if [ "$got" = "$SHA" ]; then echo "PASS the flag file's block $first on the device is the one written before the reboot"
+	else echo "FAIL block $first of $dev is not what was written ($got, expected $SHA)"; fails=1; fi
+	if [ "$(sha256sum < "$ARMF" | cut -d' ' -f1)" = "$SHA" ]; then echo "PASS arm.bin through the file system: the same"
+	else echo "FAIL arm.bin through the file system differs"; fails=1; fi
+	if [ "$(cat /proc/sys/kernel/random/boot_id)" != "$BOOT" ]; then echo "PASS a reboot happened since the probe"
+	else echo "FAIL no reboot since the probe (same boot_id)"; fails=1; fi
+	T1=$(rtc_now); UP=$(cut -d. -f1 /proc/uptime)
+	if [ "$T1" -ge "$T0" ] && [ $((T1 - T0)) -ge "$UP" ]; then
+		echo "PASS the RTC ran on: $((T1 - T0)) s since the probe, $UP s of them in this boot ($(( T1 - T0 - UP )) s from the write to this kernel's start)"
+	else echo "FAIL the RTC: $T0 then, $T1 now, uptime $UP s"; fails=1; fi
+	[ $((T1 - T0 - UP)) -lt $((WINDOW / 2)) ] && echo "PASS write-to-kernel $(( T1 - T0 - UP )) s: well inside the $WINDOW s window" ||
+		{ echo "WARN write-to-kernel $(( T1 - T0 - UP )) s: close to or over the $WINDOW s window"; }
+	echo "RTC vs system clock now: $(( T1 - $(date +%s) )) s"
+	rm -f $PROBE
+	[ "$fails" = 0 ] && echo "probe: PASS (the ESP flag file survives a normal reboot)" || { echo "probe: FAIL"; exit 1; } ;;
+arm-ram)
+	[ "$(pair_at)" != none ] || die "no loader pair on the ESP or in $VAR"
+	setfield 0x58
+	echo "rebooting into the boot loader's fastboot: the PC runs \`fastboot boot\` with the v8 image"
+	systemctl reboot --reboot-argument=bootloader ;;
+cellprobe)	# (31 Oct 2026: FAILED - ABL clears the field on a normal reboot; kept for the record)
+	[ "$(( $(rd) >> 1 ))" = 0 ] || die "the field is not empty ($(rd)): disarm first"
+	setfield 0x5f
+	[ "${2:-}" = --no-reboot ] || { echo "rebooting normally; afterwards: iceland-xnu-test status (field 0x5f = kept), then disarm"; systemctl reboot; } ;;
+disarm)
+	# (armed_at kept as it was: disarming must work with no valid RTC too)
+	if [ -f "$ARMF" ] && [ "$(armhdr show "$ARMF" | cut -d' ' -f3)" != 0 ]; then
+		arm_write 0 "$(armhdr show "$ARMF" | cut -d' ' -f5)"; fi
+	setfield 0 ;;
+remove)
+	mkdir -p ~/iceland-xnu-test
+	[ -f $D/xnulog.bin ] && cp $D/xnulog.bin ~/iceland-xnu-test/xnulog-last.bin
+	rm -f $VAR/loader-iceland.efi $VAR/payload.bin $PROBE
+	if [ -d $D ]; then esp_rw; rm -rf $D; esp_ro; fi
+	echo "remove: done (U-Boot's iPadOS entry is gone from the menu; $VAR/system.apfs, if any, stays)" ;;
+*)	sed -n '2,42p' "$0"; exit 1 ;;
+esac

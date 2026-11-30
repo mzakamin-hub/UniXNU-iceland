@@ -1,0 +1,29 @@
+#!/bin/bash
+# clang wrapper for the macOS target: xnu-deps' xnu-clang, with the ld64-956.6 linker cctools-port 1030.6.3
+# provides (UniXNU's pinned toolchain, scripts/linux/setup-toolchain.py:28). ld64-609, the branch of that repo
+# the shared xnu-deps host tools were built from, encodes a pointer that names the address one past the end of
+# a section (__copyio_vectors, __commpage_text) as offset 0 of that section, which XnuPrelink's split-segment
+# consistency check rightly rejects. The iPadOS build keeps ld64-609: this script is used only when
+# ICELAND_OS=macos (base/xnu-build.sh).
+#
+# Everything else is xnu-deps/host/bin/xnu-clang verbatim: force an Apple Mach-O target, drop the flags only
+# Apple's clang understands, and link with the Mach-O linker.
+HB="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+XNUDEPS_HOST="${XNULDEPS_HOST:-${ICELAND_ROOT}/research/hakios-arm64e-iceland/base/xnu-deps/host}"
+LD64_956="${LD64_956:-${ICELAND_ROOT}/build/cctools-956/install/bin/ld}"
+case "$(basename "$0")" in *++) drv=clang++; extra=(-fno-use-cxa-atexit);; *) drv=clang; extra=();; esac
+args=()
+for a in "$@"; do
+  case "$a" in
+    -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang) ;;
+    -fapple-kext-vtable-verify|-Wno-vla-cxx-extension) ;;
+    -mno-implicit-sme|-mnocrc) ;;
+    -Werror|-Werror=*|-Weverything|-pedantic-errors) ;;
+    *) args+=("$a");;
+  esac
+done
+# -fptrauth-function-pointer-type-discrimination: Apple's arm64e kernel ABI signs plain C function pointers with
+# a discriminator derived from the function type (on for -mkernel in Apple clang, opt-in upstream); UniXNU passes
+# it too (scripts/linux/clang:32).
+exec /usr/bin/$drv -include "$XNUDEPS_HOST/../hostinc/xnu_clang_compat.h" -target arm64-apple-ios${XNU_SDK_VERSION:-16.5} \
+  -fptrauth-function-pointer-type-discrimination --ld-path="$LD64_956" -w "${extra[@]}" "${args[@]}"
