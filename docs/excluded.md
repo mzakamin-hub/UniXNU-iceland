@@ -1,0 +1,20 @@
+# What is not in this repository, and why
+
+| Left out | Why | What is here instead |
+| --- | --- | --- |
+| Firmware (GPU GMU / SQE / ZAP, audio DSP, Wi-Fi and Bluetooth, touch, camera tuning) | Qualcomm / OnePlus property | `proprietary-files.txt` (paths), `configs/gpu-firmware.pins` (hashes) |
+| Apple's kernel collection, OS volumes, trust caches, metallibs, shader corpus, SDK stubs (e.g. an IOGPU `.tbd`) | Apple property | build steps in `docs/building.md` |
+| `iokit/Native/*/native_*_{addresses,stubs}_26C5035r.s` (10 files) | generated from Apple's 26C5035r kernel collection: they hold its symbol addresses | the generators (`gen_abi.py`, `gen_bindings.py`) beside each driver |
+| The kernel tree's committed `BUILD/obj` (5,424 files of build output) | build products of Apple's sources | none needed |
+| A stray editor backup of `hakios_iceland_harvest.c` | not source | the file itself |
+| The Wi-Fi driver object, its fetched Linux sources and the build recipe that edits Linux's MHI / QMI files | GPL-2.0 | `docs/wifi-ath12k.md` (upstream revisions) |
+| The U-Boot tree | a separate local tree with its own upstream | not published |
+| The iPadOS user space and the parked iPadOS 27 project | a separate project | not published |
+| Owner keys (verified-root signing key, SSH keys), credentials, the login seed, identity headers | secrets | placeholders such as `${TABLET_SSH_KEY}` |
+| Personal data (names, e-mail, network names, addresses, serial numbers, host names, user paths) | privacy | path placeholders (`${ICELAND_ROOT}`, `${HOME}`, `${LEAD_DIR}`) |
+| The test tablet's own GPT GUIDs (userdata partition, LUN 0 disk) | unique to one device | an all-zero GUID that matches no device (docs/building.md, section 6) |
+| Run logs, consoles, photos, crash reports | they hold device addresses and personal data | summaries in `docs/test-results.md` |
+| Lane reports and session state files | internal working notes with private paths | condensed in `docs/` |
+
+The kernel's dada base, which this repository does not copy, is public: Apple's xnu-12377.121.6 plus the
+hakios-arm64e-dada kernel patch at 85896d8 (APSL-2.0, with libdeflate MIT and libzbitmap taken under MIT).

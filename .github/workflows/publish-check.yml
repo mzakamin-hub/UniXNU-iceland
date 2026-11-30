@@ -1,0 +1,16 @@
+name: Publish check
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No firmware, Apple material, secrets, personal data or GPL source
+        run: bash scripts/check-publishable.sh --history
