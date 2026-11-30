@@ -1,0 +1,6 @@
+# all1 (orchestrator, 30 Nov): kit2-all1 492b8450 unattended line 57648707 (set 1 without icefb_finfo); generic checks + these
+MUST kmsg-all.txt boot-args: iceset: set 1
+MUSTNOT kmsg-all.txt icefb_finfo=1
+EMPTY crashes.txt
+INFO kmsg-all.txt icepmap: longest pass
+INFO kmsg-all.txt icecam: svc: session [0-9]+: streaming

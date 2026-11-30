@@ -1,0 +1,25 @@
+# pbva (PBV, 30 Nov): unattended Photo Booth with agx-cishaderwrite=1 + pbcap v2 (icepb_auto=1). Files in results/pbva/:
+# the collector's kmsg / ulog / crashes, and pb/ from runs/pbv/scripts/pbva-pull.sh (summary.txt, shots.txt, persist.txt, logs).
+MUST kmsg.txt svc: session [0-9]+: streaming
+INFO kmsg.txt svc: frame gaps:
+MUST pb/summary.txt capture v2 \(PBV add-on\)
+MUST pb/summary.txt auto: launched Photo Booth pid [0-9]+
+MUST pb/summary.txt auto: Photo Booth alive at \+240 s: yes
+MUST pb/summary.txt auto: counts \(auto-4m, since the launch\): shaderwrite-refusal 0,
+MUST pb/summary.txt auto: counts \(auto-4m, since the launch\): .* destination-nil [0-5],
+MUST pb/summary.txt auto: counts \(auto-4m, since the launch\): .*\(Photo Booth [1-9][0-9]*\)
+INFO pb/summary.txt nan-transform
+MUSTNOT pb/summary.txt [1-9][0-9]* crash report\(s\)
+INFO crashes.txt Photo Booth|WindowServer|Dock
+MUST ulog.txt Photo Booth\[.*agx-cishaderwrite: a texture made with Unknown usage .*answers usage 0x17
+INFO ulog.txt agx-cishaderwrite: surface texture
+INFO pb/summary.txt auto: shot [123] .*route asuser-root rc
+INFO pb/summary.txt route asuser-sudo-user
+INFO pb/shots.txt ^shot-[123](-user)?\.png [0-9]+x[0-9]+ [0-9]+ bytes: .*verdict NONBLACK
+INFO pb/shots.txt verdict
+INFO pb/shots.txt changed-between
+INFO pb/persist.txt ^samples with change: [1-9]
+INFO pb/persist.txt persist samples
+# 30 Nov 01:45 orchestrator: shots and persist made INFO (screencapture refused: no Screen Recording grant; the persist
+# sampler reads a buffer that stops changing ~12 s after its start in every run, cam3o included); the summary's word
+# list is printed empty by pbcap v2, so the header rule no longer asks for icepb_auto=1

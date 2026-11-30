@@ -1,0 +1,8 @@
+MUST kmsg.txt icepon: ponlog ptr
+MUST kmsg.txt icepcie: pipe cbcr \(icepcie_force=1\)
+MUST kmsg.txt icegpu: icegpu_eco25=1
+INFO kmsg.txt carve-?out
+INFO kmsg.txt MANAGED|ADOPTED
+INFO kmsg.txt AER
+INFO kmsg.txt icedsp: stop asked first
+MUSTNOT kmsg.txt stop asked first .*NOT ACKNOWLEDGED

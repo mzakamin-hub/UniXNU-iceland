@@ -1,0 +1,11 @@
+# rst1o (orchestrator, 30 Nov): the default GPU hang restart (icegpu_restart=1) under two forced hangs, owner present
+MUST kmsg-all.txt api: hang restart ON.*icegpu_hangtest set
+MUST kmsg-all.txt hangtest 1: fence [0-9]+: a CP_WAIT_REG_MEM
+MUST kmsg-all.txt restart 1 \(.*fence [0-9]+ hung
+MUST kmsg-all.txt restart 1: DONE in
+MUST kmsg-all.txt hangtest 1: fence [0-9]+ .*restart\(s\) since \(icegpu_restart=1
+MUST kmsg-all.txt hangtest 2: fence [0-9]+ .*restart\(s\) since \(icegpu_restart=1
+MUSTNOT kmsg-all.txt restart [0-9]+ FAILED
+INFO kmsg-all.txt restart [0-9]+: DONE
+INFO kmsg-all.txt CX GDSC|collapsed
+EMPTY crashes.txt

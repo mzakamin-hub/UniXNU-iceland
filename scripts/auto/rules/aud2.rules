@@ -1,0 +1,27 @@
+# aud2 (AUD2, 30 Nov): UNATTENDED RAM boot of kit2-aud2 (A-1a per-connection stream ownership, pure; A-1b icesnd_volctl=1)
+# on ALL1's all1 line + icesnd_volctl=1 icesnddev_own=2 icesnddev_beep=300. Files of results/aud2/ (kmsg.txt = kmsg-all.txt
+# when the collector merged one). The speaker / mic devices as on every audio line:
+MUST kmsg.txt icesnddev: "Speaker" published as an IOAudio2Device
+MUST kmsg.txt icesnddev: "Mic" published as an IOAudio2Device
+# A-1b: the controls are published, and the audio server still takes both devices with them (clients 2, maps 4 as on all1)
+MUST kmsg.txt icesnddev: icesnd_volctl=1: "Speaker" publishes a volume
+MUST kmsg.txt icesnddev: clients 2, maps [4-9]
+# A-1a: two kernel owners: the first one's stop leaves the engine running
+MUST kmsg.txt icesnddev: own check: of 2 owners the first stopped: engine kept running .*: PASS
+MUSTNOT kmsg.txt icesnddev: own check.*: FAIL
+# A-1a during the audio server's own IO (the alert sounds of icesnddev_beep=300): a probe owner opened and closed, no stop
+INFO kmsg.txt icesnddev: own check [123], during the audio server's IO: .*PASS
+INFO kmsg.txt icesnddev: own check [123], during the audio server's IO
+INFO kmsg.txt icesnddev: beep [1-6] of 6
+INFO kmsg.txt icesnddev: (Speaker|Mic): a StopIO / close
+# A-1b: whatever the HAL sets by itself at start (its saved volume), and anything it refuses
+INFO kmsg.txt icesnddev: volctl: (volume|mute)
+INFO kmsg.txt icesnddev: SetControlValue on .*refused
+INFO kmsg.txt icesnddev: selector [0-9]+ is not one this device knows
+# the sound service as on every SOUND=stock line: the cap -8 dBFS, no guard alarm
+MUST kmsg.txt snd: SERVICE UP for [0-9]+ s: .*cap 13045 of 32767
+MUSTNOT kmsg.txt snd: GUARD
+MUSTNOT kmsg.txt snd: .*a sample above the cap
+INFO kmsg.txt snd: the audio server started IO at
+INFO kmsg.txt snd: SERVICE ENDED
+INFO crashes.txt coreaudiod|audiomxd|Finder

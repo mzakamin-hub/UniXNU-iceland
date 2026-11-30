@@ -1,0 +1,6 @@
+MUST kmsg.txt CAM3 words \(icecam_cam3 0x3f\)
+MUST kmsg.txt published: 6 buffers of 3 MB
+MUST kmsg.txt svc: session 1: streaming
+INFO kmsg.txt csiphy5: left in reset at the stop
+INFO kmsg.txt svc: frame gaps:
+INFO kmsg.txt MM0|SH1

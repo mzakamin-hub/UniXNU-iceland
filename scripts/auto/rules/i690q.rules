@@ -1,0 +1,10 @@
+# i690q (orchestrator, 30 Nov): the install-6.9 RAM test boot (kernel 642f4b87, add-on all1-1, CHK syscfg ADT, iceusbh=469237687),
+# no device plugged in: the PC console must stay the whole boot; INST69's pass lines (runs: install-s0/install6-9/REPORT.md)
+MUST kmsg-all.txt gate closed
+MUSTNOT kmsg-all.txt CONSOLE GOES AWAY
+INFO kmsg-all.txt UH10: apple write look
+INFO kmsg-all.txt UH11: devon
+INFO kmsg-all.txt pcie_force|eco25|icepon
+MUSTNOT kmsg-all.txt icedsp: stopfirst|iceset:|icechk:
+INFO kmsg-all.txt syscfg
+EMPTY crashes.txt

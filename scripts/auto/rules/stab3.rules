@@ -1,0 +1,16 @@
+MUST kmsg-all.txt icedsp: service: up on cpu
+MUST kmsg-all.txt icedsp: fwatch: clients stopped: slave-kernel 0x[0-9a-f]+ at [0-9]+ ms
+MUST kmsg-all.txt icedsp: fwatch: ports back: slave-kernel 0x[0-9a-f]+ at [0-9]+ ms
+MUST kmsg-all.txt icedsp: stop asked first \(icedsp_stopfirst=1: before the GLINK CLOSEs\): acknowledged after [0-9]+ ms
+MUSTNOT kmsg-all.txt stop asked first .*NOT ACKNOWLEDGED
+MUSTNOT kmsg-all.txt icedsp: stop asked.*: fatal before the stop
+MUSTNOT kmsg-all.txt THE ADSP HAS GIVEN UP
+INFO kmsg-all.txt icedsp: fwatch:
+INFO kmsg-all.txt icedsp: the DSP's last words
+INFO kmsg-all.txt icedsp: quiesce: stop
+MUST kmsg-all.txt icewl_0x200: [0-9]+ attach / [0-9]+ touch of [0-9]+ workloop kevents have 0x200
+INFO kmsg-all.txt icewl_0x200: [1-9][0-9]* attach|icewl_0x200: [0-9]+ attach / [1-9]
+INFO kmsg-all.txt icesysctl: EAGAIN
+MUSTNOT kmsg-all.txt icesysctl: .*loop ended
+INFO kmsg-all.txt panic: a losing core|icepanic
+INFO kmsg-all.txt icesns: .*SUID

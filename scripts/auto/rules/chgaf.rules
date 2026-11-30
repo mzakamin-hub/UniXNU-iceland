@@ -1,0 +1,10 @@
+EMPTY crashes.txt
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+MUST ulog.txt compiler-extra-args-v1 forwarded
+INFO ulog.txt refused
+INFO kmsg.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+MUST kmsg.txt icegst|icegesture
+INFO kmsg.txt icedtr
+MUSTNOT ulog.txt agx-cbwait|agx-wsbudget
+MUST kmsg.txt icedtr: [0-9]+ s: flips [0-9]+

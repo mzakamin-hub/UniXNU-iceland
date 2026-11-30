@@ -1,0 +1,11 @@
+EMPTY crashes.txt
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+MUST ulog.txt compiler-extra-args-v1 forwarded
+INFO ulog.txt refused
+INFO kmsg.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+MUST ulog.txt m2v-surface-use-cmdbuf=1: render-server IOSurface use counted per in-flight command buffer
+MUST ulog.txt agx-present-sync=1:
+MUST ulog.txt agx-bindcache=1: binds made
+INFO ulog.txt agx-cbsched=1:
+MUSTNOT crashes.txt Turnip|vulkan

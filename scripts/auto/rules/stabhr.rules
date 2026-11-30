@@ -1,0 +1,6 @@
+MUST kmsg.txt hang restart ON as a CX power cycle
+MUST kmsg.txt CX GDSC OFF: collapsed
+MUST kmsg.txt hangtest 1: .*PASS
+MUST kmsg.txt hangtest 2: .*PASS
+MUSTNOT kmsg.txt not collapsed|STILL ON|FAILED at step
+INFO kmsg.txt restart [0-9]+: DONE

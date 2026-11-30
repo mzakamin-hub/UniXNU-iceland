@@ -1,0 +1,5 @@
+MUST kmsg.txt svc: session [0-9]+: streaming
+MUST kmsg.txt svc: client pid [0-9]+ opened
+INFO kmsg.txt svc: frame gaps:
+INFO kmsg.txt torn
+INFO kmsg.txt CAM3 words

@@ -1,0 +1,4 @@
+MUST kmsg.txt uh11 pm (in|grace|ep0)
+MUSTNOT kmsg.txt uh10: port [0-9]+ in U3 .*resumed
+INFO kmsg.txt enumerated 0x
+INFO kmsg.txt apple: [0-9]+ USB devices

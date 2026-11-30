@@ -1,0 +1,6 @@
+MUST kmsg.txt UH11: devon 1
+MUST kmsg.txt uh11 pm (in|grace|ep0)
+INFO kmsg.txt uh11 pm ep0
+INFO kmsg.txt enumerated 0x
+INFO kmsg.txt apple: [0-9]+ USB devices
+INFO kmsg.txt uh10: pm floor

@@ -1,0 +1,11 @@
+EMPTY crashes.txt
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+MUST ulog.txt compiler-extra-args-v1 forwarded
+INFO ulog.txt refused
+INFO kmsg.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+MUST kmsg.txt icegst|icegesture
+INFO kmsg.txt icedtr
+MUST ulog.txt agx-cbwait=1:
+MUSTNOT ulog.txt agx-wsbudget
+MUSTNOT ulog.txt completion wait failed|waitUntilScheduled refused

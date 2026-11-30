@@ -1,0 +1,15 @@
+# pwra (PWR, 30 Nov): the power A/B's BASELINE (kit2-pwr kernel, no PWR word). Files in results/pwra/: the collector's kmsg
+# (kmsg-all) / ulog / crashes, ping.txt from pulls/pwra.sh (read-only ping bursts). The numbers (the tablet's mW, lit / dark)
+# come from runs/pwr/scripts/pwr-cmp.py pwra pwrb, not from these rules.
+MUST kmsg.txt icebl: idle: 8 min without touch or key: the panel dark
+MUST kmsg.txt icebatt: power [0-9]+: .* the tablet takes -?[0-9]+ mW
+MUST kmsg.txt icepcie: ath12k: wifi: connected
+MUST kmsg.txt 46cn3p dadawifi_pcie 0x27:
+MUST kmsg.txt iceufs: native: ON, self-test PASS
+MUSTNOT kmsg.txt icewifi_ps: power save on|ath12k: pwr: |iceufs_ah8=2|icebatt: dark [01]
+MUSTNOT kmsg.txt SYS_ERR
+MUSTNOT kmsg.txt LINK NOT BACK
+MUST ping.txt ^lit .*loss 0%
+INFO ping.txt ^dark[12] .*loss
+INFO kmsg.txt battery mean -?[0-9]+ mA of [0-9]+ samples
+INFO kmsg.txt icebl: idle: input: the panel lit again

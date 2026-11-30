@@ -1,0 +1,18 @@
+# gpu3s (GPU3, 30 Nov): the kit2-set baseline (install-6.9 add-on addon-kit2-set-1) on the gpu3 line s1-gpu3-args-tablet.toml.
+EMPTY crashes.txt
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+MUST ulog.txt compiler-extra-args-v1 forwarded
+MUST ulog.txt agx-set=1: on by the set: agx-usecount=cb agx-present-sync=1 agx-bindcache=1 agx-cbsched=1 agx-cbwait=1; named themselves: none
+MUST ulog.txt agx-usecount=cb: render-server IOSurface use counted per in-flight command buffer
+MUST ulog.txt agx-present-sync=1:
+MUST ulog.txt agx-bindcache=1: binds made
+INFO ulog.txt agx-cbsched=1:
+MUST ulog.txt agx-cbwait=1: [0-9]+ waits for a command buffer.s own submission
+MUSTNOT ulog.txt agx-wsbudget|m2v-surface-use-cmdbuf=2|agx-cishaderwrite
+MUSTNOT ulog.txt completion wait failed|waitUntilScheduled refused
+INFO ulog.txt refused
+INFO kmsg.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+MUST kmsg.txt icegst|icegesture
+MUST kmsg.txt icedtr: [0-9]+ s: flips [0-9]+
+MUSTNOT ulog.txt m2v-discard-uncommitted

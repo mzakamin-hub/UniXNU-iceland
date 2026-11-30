@@ -1,0 +1,11 @@
+# Reviewed exceptions for scripts/check-publishable.sh: a hit line containing one of these fixed strings is allowed.
+# The publishing identity (GitHub's no-reply address) in the next-kernel patch headers.
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+# The scanner itself names the patterns and the publishing identity.
+check-publishable.sh:
+# The 802.11 broadcast address.
+bssid ff:ff:ff:ff:ff:ff
+# The loader's made-up, locally administered addresses (the 0x02 bit), the same on every tablet; not hardware.
+02:06:05:c1:00:01 and :02 (loader.c
+# A log folder on the tablet's Linux, not a user's home.
+"$f"/home/iceland-xnu-logs/
