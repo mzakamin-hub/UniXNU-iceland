@@ -10,13 +10,13 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (2 December 2026)
 
-The kernel in this repository is the **install-7.2 kernel** (source commit 83ad67cd, `kit2-dpa3`): install 7.1's
-kernel plus DisplayPort audio. It was booted on the test tablet with a USB-C dock and a TV (run `dpa3s`, owner
-present); the install-7.2 kit pairs it with the GPU user-space add-on `nm2-1` built by
-[iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland) and the boot line in
-`configs/install-7.2-kernel-args.toml` (install 7.1's line plus `icedpa=79`). The last system written to the tablet's
-storage is install 7.1 (2 Dec 2026, kernel `kit2-g3` e49591f0, the same add-on). What changed since the first
-publication is in [docs/changelog.md](docs/changelog.md).
+Installed system on the test tablet: **install 7.2** (written 2 Dec 2026 and read back; not yet booted from storage):
+the kernel of `patches/xnu-12377/` (source commit 83ad67cd, `kit2-dpa3`: install 7.1's kernel plus DisplayPort
+audio), the GPU user-space add-on `nm2-1` built by
+[iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland), the storage drivers of `drivers/storage/`
+and the boot line in `configs/install-7.2-kernel-args.toml` (install 7.1's line plus `icedpa=79`). The kernel was
+RAM-booted on the tablet with a USB-C dock and a TV before the write (runs `dpa2s`, `dpa3s`). What changed since the
+first publication is in [docs/changelog.md](docs/changelog.md).
 
 | Area | Works | Does not work yet |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ publication is in [docs/changelog.md](docs/changelog.md).
 | Display and GPU | desktop on the 120 Hz panel at Retina 2x, Adreno 840 with Turnip and Metal for the system UI, direct scan-out, brightness and auto-brightness, hardware H.264 decode, a shader cache that settles after the first boot, 64 GPU address spaces; **external display over USB-C** (DisplayPort alt mode through a DP-to-HDMI dock: link trained at HBR2, 5.4 Gbit/s x 2 lanes, 1920x1080 at 60 Hz as a second macOS display, both plug orientations, hot plug) | rare picture glitches while moving windows, scaled modes, some Core Image paths; only one dock and its converter's placeholder EDID tested |
 | Input | touchscreen, keyboard, power and volume keys | touch doze; touch and button interrupts proven idle only (off on the line until an attended test) |
 | Connectivity | Wi-Fi (2.4 GHz; 5 GHz joins at HT20) with the macOS Wi-Fi menu, SSH over Wi-Fi, Bluetooth classic and LE (keyboard, mouse, phone), USB device mode, USB host (USB 2 and USB 3 storage, keyboards) | Wi-Fi HT40 |
-| Audio | speakers, microphone (bottom), 24 MHz timebase, the audio DSP stops cleanly at the run's end (the DSP stop crash is fixed); **DisplayPort / HDMI audio as a macOS output** ("DisplayPort" in Sound settings, 2-channel LPCM 48 kHz; switching to the speakers and unplugging the dock fall back to the speakers) | multichannel and compressed formats over DisplayPort |
+| Audio | speakers, microphone (bottom), 24 MHz timebase, the audio DSP stops cleanly at the run's end (the DSP stop crash is fixed); **DisplayPort / HDMI audio**: a kernel test tone on the TV at both plugs; macOS's "DisplayPort" output device (2-channel LPCM 48 kHz) published as the default output, short playbacks and its volume slider proven in the log, clean removal at unplug | DisplayPort audio partly proven: continuous play, mute, unplug while playing, the second plug and the switch to the speakers are not in the log yet; the DisplayPort and speaker volumes may move together; multichannel and compressed formats |
 | Camera | both sensors, frames through CoreMediaIO, QuickTime Player live preview and recording, Photo Booth capture | Photo Booth live viewfinder (fix written, not installed), FaceTime (needs an Apple ID sign-in) |
 | Sensors and power | thermals and performance limits (threshold interrupts), battery reading | light and motion sensors off on the installed line (they share the audio DSP), charging under macOS partial |
 

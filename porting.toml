@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.1 (2 Dec 2026); this repository's kernel is the install-7.2 kernel (kit2-dpa3, DisplayPort audio added). Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.2 (written 2 Dec 2026, not yet booted from storage), this repository's kernel (kit2-dpa3, DisplayPort audio added). Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
@@ -32,7 +32,7 @@ next_action = "Find the flaky ABL fastboot hang"
 [[area.evidence]]
 kind = "device"
 feature = "boot-storage"
-result = "install 7.1 written 2 Dec 2026 (owner approved; kernel kit2-g3 e49591f0, GPU add-on nm2-1): one range at the macOS boot slot, read back equal; storage write protection re-armed; rollback image kept. Before it 7.0b (1 Dec) and 6.10 (30 Nov); the install-7.2 kit (kernel kit2-dpa3 83ad67cd) is built. Earlier: install-6.8.8 written 27 Nov 10:27 (0z341): macos-boot 01991690 = kit2-fix7 0077b846 + addon-kit2-cam2 + line 62721de3; 6.8.4 desktop proven, 6.8.8 not yet booted"
+result = "install 7.2 written 2 Dec 2026 09:29 (owner approved; kernel kit2-dpa3 83ad67cd, GPU add-on nm2-1): one range at the macOS boot slot, read back equal, the rest of the storage unchanged; storage write protection re-armed; not yet booted from storage; no rollback image kept (the owner deleted the older images). Before it 7.1 and 7.0b (1-2 Dec) and 6.10 (30 Nov). Earlier: install-6.8.8 written 27 Nov 10:27 (0z341): macos-boot 01991690 = kit2-fix7 0077b846 + addon-kit2-cam2 + line 62721de3; 6.8.4 desktop proven, 6.8.8 not yet booted"
 
 [[area.evidence]]
 kind = "device"
@@ -376,19 +376,19 @@ result = "uh11 / uh11d (29 Nov 2026, owner present): a USB 3 stick enumerated at
 [[area]]
 id = "audio"
 title = "Audio"
-status = "device-verified"
+status = "in-progress"
 features = [
     { id = "audio", feature = "Sound from the speakers", status = "device-verified", estimate_pct = 80 },
     { id = "mic", feature = "Microphone", status = "device-verified", estimate_pct = 70 },
     { id = "timebase", feature = "24 MHz timebase (sheng way)", status = "device-verified", estimate_pct = 100 },
-    { id = "dp-audio", feature = "DisplayPort / HDMI audio output", status = "device-verified", estimate_pct = 75 },
+    { id = "dp-audio", feature = "DisplayPort / HDMI audio output", status = "in-progress", estimate_pct = 65 },
     { id = "dsp-stop", feature = "Audio DSP stops cleanly (no fatal at the timed-sound stop)", status = "device-verified", estimate_pct = 95 },
 ]
 
 [[area.evidence]]
 kind = "device"
 feature = "audio"
-result = "Speakers through the audio DSP with per-stream ownership and volume (AUD2, on the line since 6.10); dpa3s (2 Dec 2026, owner): switching between the speakers and DisplayPort and unplugging the dock while playing both work; the DSP stop crash fixed by icedsp_holdclk (g3dsp, g3all). Earlier: 6.8 / k1v / k2t: the sound service refused (ADSP SMMU slots taken by the video driver, 0z282); fixed in 6.8.2 (slots picked at setup, 0z286), not yet heard"
+result = "Speakers through the audio DSP with per-stream ownership and volume (AUD2, on the line since 6.10); the DSP stop crash fixed by icedsp_holdclk (g3dsp, g3all). DisplayPort audio: see dp-audio. Earlier: 6.8 / k1v / k2t: the sound service refused (ADSP SMMU slots taken by the video driver, 0z282); fixed in 6.8.2 (slots picked at setup, 0z286), not yet heard"
 
 [[area.evidence]]
 kind = "device"
@@ -405,8 +405,8 @@ next_action = "-"
 [[area.evidence]]
 kind = "device"
 feature = "dp-audio"
-result = "dpa1s: the sink offers 2-channel LPCM 48 kHz, the audio engine on and off cleanly. dpa2s (2 Dec 2026, owner, TV): a kernel tone through the ADSP DISPLAY_PORT_RX_0 graph at both plugs. dpa3s (2 Dec, owner): macOS's \"DisplayPort\" output device plays on the TV, switching to the speakers works, unplugging while playing falls back to the speakers, re-plug brings it back. icedpa=79 on the install-7.2 line."
-next_action = "Multichannel and compressed formats; more sinks."
+result = "dpa1s: the sink offers 2-channel LPCM 48 kHz, the audio engine on and off cleanly. dpa2s (2 Dec 2026, owner, TV): PASS, a kernel tone (10 beeps) through the ADSP DISPLAY_PORT_RX_0 graph at both plugs. dpa3s (2 Dec, owner): PARTIAL, in the log: macOS's \"DisplayPort\" device published as the default output, two playbacks on plug 1 (3.3 s / 3.9 s, 47-48 k frames/s, 0 late, 0 lost), the volume slider drives it (-16 .. -39.75 dB), clean unpublish at HPD low, no ADSP stop / PRM release, 0 panics. icedpa=79 on the install-7.2 line."
+next_action = "Log continuous play >= 10 s, mute, unplug while playing, plug 2 playback and the speaker switch; check that the DisplayPort and speaker volumes are separate; then multichannel formats and more sinks."
 
 [[area.evidence]]
 kind = "device"

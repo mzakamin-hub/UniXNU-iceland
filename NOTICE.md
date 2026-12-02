@@ -32,7 +32,8 @@ under BSD-2-Clause-Patent (the licence the UniXNU device repositories use). This
 | `drivers/xnu/bsd/dev/hakios_iceland_ath12k.c`, `hakios_iceland_bt.c`, `hakios_iceland_pcie.c` | board glue for the ath12k driver and the WCN7860 | BSD-3-Clause-Clear, as marked in each file |
 | `drivers/softmetal/` | piano's NativeSoftMetal plugin (after macOS-DroidVM's NativeAdrenoMetalPlugin), see its `UPSTREAM` and `LICENSE` | BSD-2-Clause-Patent |
 | `tools/iceland/*` marked `SPDX-License-Identifier: MIT` | ours, written under the MIT convention of hakios-arm64e-dada's `tools/` | MIT |
-| `drivers/storage/` | after UniXNU storage components (RamBlock, SourceStorage, sheng's ShengUfs design) | as marked in each file, BSD-2-Clause-Patent |
+| `drivers/storage/` | after UniXNU storage components (RamBlock, SourceStorage, VirtioMmioBlock, sheng's ShengUfs design) | as marked in each file, BSD-2-Clause-Patent |
+| `drivers/storage/ramblock/iceland-ice2.patch` | our change to UniXNU RamBlock 737f6da | BSD-2-Clause-Patent, as RamBlock |
 
 Code ported from the projects below is named at the place it is used, with the upstream commit and file, as our
 commits did.

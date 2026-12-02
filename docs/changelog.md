@@ -3,8 +3,12 @@
 ## 2 December 2026: the install-7.2 kernel
 
 The published kernel moves from install 6.9's (642f4b87, 30 Nov) to install 7.2's (`kit2-dpa3` 83ad67cd).
-`patches/xnu-12377/` and `drivers/xnu/` are regenerated from it against the same base; the first publication's
-next-kernel series is part of it now and is no longer a separate series.
+`patches/xnu-12377/` and `drivers/xnu/` are regenerated from it against the same base. The separate next-kernel
+series (`patches/xnu-12377-next/`, the lanes on kit2-int3 d54d5da9) is retired: every lane of it is inside the
+install-7.2 kernel and was tested and installed since; it stays in this repository's history at commit 0d9d074.
+`drivers/storage/` now holds the storage sources the install-7.2 kernel actually links (hakios-macos `k1-coll`
+868dd143: the verified-root table-page cache `VrootTableCache.h`, the UFS store's cached writes) and the RamBlock
+change as a patch (`drivers/storage/ramblock/`); the first publication carried an older revision of them.
 
 ### Installs since the first publication
 
@@ -13,10 +17,12 @@ next-kernel series is part of it now and is no longer a separate series.
 | 6.10 | 30 Nov | `kit2-final1` 650e6fef (6.9 + the next-kernel lanes + FINAL1) | gpu3-1 | the tested final1 line without the Wi-Fi power-save words |
 | 7.0b | 1 Dec | `kit2-all` b5294060 (the merge below) | nm2-1 | + the gains set (`iceset=10`), DisplayPort out at HBR2 first |
 | 7.1 | 2 Dec | `kit2-g3` e49591f0 (+ KIT3) | nm2-1 | + `icekit3=59` |
-| 7.2 (kit built, this repository's kernel) | 2 Dec | `kit2-dpa3` 83ad67cd (+ DisplayPort audio) | nm2-1 | + `icedpa=79` (`configs/install-7.2-kernel-args.toml`) |
+| 7.2 (installed, this repository's kernel) | 2 Dec, 09:29 | `kit2-dpa3` 83ad67cd (+ DisplayPort audio) | nm2-1 | + `icedpa=79` (`configs/install-7.2-kernel-args.toml`) |
 
 Each install writes one range (the macOS boot slot) with the owner's approval, reads it back and re-arms the storage
-write protection; each has its rollback to the previous one.
+write protection; the rest of the tablet's storage is checked unchanged. Install 7.2 was written and read back on
+2 Dec 2026 and has not been booted from storage yet. The owner has since deleted the older install images and
+backups, so no rollback image is kept (the rollback script in `scripts/install/7.2/` has nothing to write back).
 
 ### What works now that did not on 30 Nov
 
@@ -28,10 +34,14 @@ write protection; each has its rollback to the previous one.
   2.7 and at 5.4 Gbit/s a lane (HBR2) x 2 lanes, the macOS desktop extended onto the monitor, both plug orientations,
   re-plug and unplug (runs dp9s2, all1dp, all1dp2).
 - **DisplayPort / HDMI audio.** The sink's CTA audio capabilities, the DP controller's audio SDPs, ACR and engine
-  (DPA1); the ADSP's DISPLAY_PORT_RX_0 graph fed from the kernel (DPA2: a test tone on the TV at both plugs); a
-  macOS output device "DisplayPort" in Sound settings fed by macOS's own audio (DPA3, run dpa3s: plays on the TV,
-  switching to the speakers works, unplugging while playing moves the sound to the speakers, re-plugging brings the
-  device back). 2-channel LPCM at 48 kHz. No PRM release and never an ADSP stop on this path.
+  (DPA1); the ADSP's DISPLAY_PORT_RX_0 graph fed from the kernel (DPA2, run dpa2s, a full PASS: a test tone, 10
+  beeps on the TV at the first plug and again after the flipped re-plug); a macOS output device "DisplayPort" fed by
+  macOS's own audio (DPA3, run dpa3s, PARTIAL). Proven in dpa3s's log: the device published (transport DisplayPort,
+  the default output), two macOS playbacks on the first plug (3.3 s and 3.9 s, 47-48 k frames a second, 0 late,
+  0 lost), the volume slider driving it (-16 to -39.75 dB), a clean unpublish at HPD low before the engine went off.
+  Not in the log yet: continuous play of 10 s or more, mute, unplug while playing, playback on the second plug and
+  the switch to the speakers (reported by the owner, not logged). 2-channel LPCM at 48 kHz. No PRM release and never
+  an ADSP stop on this path.
 - **The audio DSP stop crash is fixed.** At the end of a timed sound the DSP went fatal ("Island SCID 12 is not
   configured"): the LLCC island slice cannot be programmed under the hypervisor (its per-bank pages abort), so the TDM
   clock vote is now held across graph closes while the island is not set up (`icedsp_holdclk`, after yzddmr6's
@@ -77,6 +87,10 @@ write protection; each has its rollback to the previous one.
   teardown (normal use has no reset-after); open, low priority.
 - The external display is tested with one dock, whose converter offers a placeholder EDID (1360x768 preferred; the
   CTA block gives 1080p60). Other sinks, higher modes and multichannel or compressed audio are untested.
+- **DisplayPort audio is only partly proven** (dpa3s): continuous play, mute, unplug while playing, the second plug
+  and the speaker switch are not in the log; the DisplayPort and speaker volumes moved together in the run (to be
+  checked); the run's automatic `say -a` test crashed inside `say` itself (its own exception), so it gave no result.
+- Install 7.2 has not been booted from storage yet, and no rollback image is kept.
 - Frame pacing: frames are late on WindowServer's side (its frame is one serial chain per refresh), not the
   display's, so display-side changes (a deeper pipe, the VSync lock) do not raise the gesture test's rate (~27-29 fps
   across a whole motion).
@@ -91,4 +105,5 @@ P2 variant, and the Wi-Fi power-save words.
 
 ## 30 November 2026: first publication
 
-The install-6.9 kernel (642f4b87) and the next-kernel lanes on kit2-int3 (d54d5da9), commit 0d9d074.
+The install-6.9 kernel (642f4b87) and the next-kernel lanes on kit2-int3 (d54d5da9, `patches/xnu-12377-next/`,
+retired on 2 Dec), commit 0d9d074.

@@ -19,7 +19,10 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/storage/RootWindows.cpp` | BSD-2-Clause-Patent |  |
 | `drivers/storage/RootWindows.h` | BSD-2-Clause-Patent |  |
 | `drivers/storage/SourceStorage.cpp` | BSD-2-Clause-Patent |  |
+| `drivers/storage/VrootTableCache.h` | BSD-2-Clause-Patent |  |
 | `drivers/storage/native_verified_policy.h` | BSD-2-Clause-Patent |  |
+| `drivers/storage/ramblock/README.md` | (ours) |  |
+| `drivers/storage/ramblock/iceland-ice2.patch` | BSD-2-Clause-Patent |  |
 | `drivers/storage/verified_root_policies.cpp` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_adsp.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_adsp.h` | (ours) |  |
