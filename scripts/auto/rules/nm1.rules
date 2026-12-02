@@ -1,0 +1,257 @@
+# nm1 (NM1, 01 Dec): ws1 again without the three words the owner dropped, with the NM1 add-on. UNATTENDED RAM boot, short
+# standard: kernel kit2-ws1 7637574 (strong-pmk lxpwr d04f2eac), add-on addon-kit2-nm1-1 (sc3-1 + CI kit2-nm1 afa0d1b:
+# agx-failsignal), CHK syscfg ADT, line s1-nm1-args-tablet.toml 285cf727 (ws1's minus icegpu_uifloor=1200 icecpu_floor0=27
+# icecpu_keyboost=1, + agx-failsignal=1), SOUND=stock.
+# = runs/ws1/lines/ws1.rules (fps1a.rules on the short standard, until 810 s / armed 780 s, FT1's and FPS1's probe sections, WS1's
+# numbers) made by runs/nm1/scripts/n41-mk-rules.py, with WS1's dropped words as MUSTNOTs and NM1's sections at the end.
+# Files of results/nm1/: kmsg-all.txt, ulog.txt, probe-ci.txt, crashes.txt; ping.txt, wdt-1/2.txt, nm1-ws.txt / nm1-ws-sum.txt /
+# nm1-kmsg.txt / nm1-ft.txt / nm1-ft-full.txt / nm1-shc-1.txt / nm1-shc-2.txt from pulls/nm1.sh. Numbers: python3 -I
+# runs/ws1/scripts/ft-table.py nm1 (the whole kmsg-all.txt; ws1 and fps1a likewise for the comparison)
+#
+# ---- generic: no panic, no SError-class abort, no SMMU fault, no crash report, CI probe, userland up
+EMPTY crashes.txt
+MUSTNOT kmsg-all.txt panic\(cpu|esr 0x96000010|smmu.*FAULT|SMMU FAULT
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+INFO kmsg-all.txt exc: pid|userabort|ReportCrash
+#
+# ---- SIZE (kit2-size): the built-ins (exec-log / stderr-log / gpu-addon const), set 4 from the kernel (iceset=8), the GPU
+# firmware linked from __BOOTDATA, the touch firmware running (from the Data add-on on this line: icefw_addon=1 built in)
+MUST kmsg-all.txt boot-args: built in \([0-9]+ B, the line wins\): exec-log=0
+MUST kmsg-all.txt boot-args: built in .* icepon=1 icewdt=2 icewdt_bark=20
+MUST kmsg-all.txt boot-args: iceset: set 4 \(the line wins\): user \+ kernel:  \| debug=0x8 lowdma=0xf4800000
+MUSTNOT kmsg-all.txt boot-args: iceset: set [123]
+MUST kmsg-all.txt icegpu: fw/gen80200_gmu.bin linked into this kernel: 112030 bytes
+MUST kmsg-all.txt icegpu: core: fw/gen80200_sqe.fw 119156 bytes, first word 0x1510094
+MUST kmsg-all.txt icegpu: zap: 12088 bytes, 3 headers
+MUST kmsg-all.txt icetouch: download [0-9]+: the firmware runs
+MUSTNOT kmsg-all.txt icetouch: no firmware|icegpu: no firmware|zap: does not fit|zap: not an ELF32
+INFO kmsg-all.txt dwifi: ath12k:
+INFO kmsg-all.txt icetouch: firmware
+INFO kmsg-all.txt iceargs: boot-args [0-9]+ bytes
+#
+# ---- touch doze (install 6.9's built-in icetouch_doze=3, now a line word): the ask is made (the chip refuses it, but doze_asked
+# gives the 100 ms idle poll, not 2 ms), and the 30 s status line counts it
+MUST kmsg-all.txt icetouch: icetouch_doze=3: after 3 s with no finger down the chip is asked back into doze
+MUST kmsg-all.txt icetouch: icetouch_doze: (request [0-9]+ was not taken|after [0-9]+ s idle the chip is asked back into doze)
+MUST kmsg-all.txt icetouch: doze: [1-9][0-9]* requests, [0-9]+ refused, [0-9]+ wakes after the last, idle [0-9]+ s
+INFO kmsg-all.txt icetouch: icetouch_doze: after [0-9]+ s idle the chip is asked back into doze
+#
+# ---- Wi-Fi + DHCP, as install 6.9 / 6.10 (PWR's power save and ASPM L1 words are off the line)
+MUST kmsg-all.txt icepcie: ath12k: wifi: hardware registered
+MUST kmsg-all.txt icepcie: ath12k: wifi: connected
+MUST kmsg-all.txt icenet: DHCP ACK in: LEASE
+MUSTNOT kmsg-all.txt icepcie: ath12k: icewifi_ps: power save on
+MUSTNOT kmsg-all.txt failed to set (inactivity time|sta power save mode)
+MUST kmsg-all.txt dadawifi_pcie 0x27:
+MUSTNOT kmsg-all.txt pcie write root port LnkCtl \(ASPM L1 only\)
+MUST kmsg-all.txt driver LnkCtl write #2 \(aspm_restore = hif start\): 0040
+MUSTNOT kmsg-all.txt pwr: 0x40 refused
+INFO kmsg-all.txt ath12k: pwr: L1 [0-9]+ \(\+[0-9]+\) L0s [0-9]+ ltssm [0-9a-f]+ pm [0-9a-f]+
+MUSTNOT kmsg-all.txt SYS_ERR|LINK NOT BACK
+INFO kmsg-all.txt icepcie: ath12k: .*(beacon miss|link lost|disconnect)
+MUST ping.txt ^lit .*loss 0%
+INFO ping.txt ^dark|rtt
+#
+# ---- PWR EL-P4 / P5: UFS auto-hibernate clock-request bits read back, native UFS up; the dark gauge rounds (INFO: the
+# panel stays lit through the gesture series, 10 min idle falls after reset-after)
+MUST kmsg-all.txt iceufs: native: iceufs_ah8=2: AH8_CFG (0|0x[0-9a-f]+) -> 0x[0-9a-f]*[37bf][c-f]([^0-9a-f]|$)
+MUST kmsg-all.txt iceufs: native: ON, self-test PASS
+MUST kmsg-all.txt icebatt: power [0-9]+: .* the tablet takes -?[0-9]+ mW
+INFO kmsg-all.txt icebatt: dark [01]: gauge every
+INFO kmsg-all.txt iceufs: .*(timeout|error|FAIL|cleared)
+#
+# ---- STAB3: DSP fatal watch, the stop asked first and acknowledged at the run's end, the sysctl EAGAIN log, the panic owner
+MUST kmsg-all.txt icedsp: service: up on cpu
+MUST kmsg-all.txt icedsp: stop asked first \(icedsp_stopfirst=1: before the GLINK CLOSEs\): acknowledged after [0-9]+ ms
+MUSTNOT kmsg-all.txt stop asked first .*NOT ACKNOWLEDGED
+MUSTNOT kmsg-all.txt icedsp: stop asked.*: fatal before the stop
+MUSTNOT kmsg-all.txt THE ADSP HAS GIVEN UP
+MUSTNOT kmsg-all.txt icesysctl: .*loop ended
+INFO kmsg-all.txt icedsp: fwatch:|icedsp: the DSP's last words|icesysctl: EAGAIN|panic: a losing core|icepanic
+#
+# ---- AUD2 + CH2 item 3 (SOUND=stock): both devices, the volume control published, the TDM clock before the amplifiers,
+# the sound service at the stock cap, no guard alarm
+MUST kmsg-all.txt icesnddev: "Speaker" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: "Mic" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: icesnd_volctl=1: "Speaker" publishes a volume
+MUST kmsg-all.txt icesnddev: clients 2, maps [4-9]
+MUST kmsg-all.txt snd: icesnd_clkfirst=1: level B after the TDM clock \(running\)
+MUST kmsg-all.txt tone: amplifiers: 6 of 6 initialised \(level B\)
+MUSTNOT kmsg-all.txt snd: icesnd_clkfirst=1: no TDM clock|level B after the TDM clock \(NOT running\)
+MUST kmsg-all.txt snd: SERVICE UP for [0-9]+ s: .*cap 13045 of 32767
+MUSTNOT kmsg-all.txt snd: GUARD|snd: FAIL|snd: .*a sample above the cap
+MUSTNOT kmsg-all.txt no clock / clock out of range latched
+INFO kmsg-all.txt icesnddev: volctl: (volume|mute)|icesnddev: (Speaker|Mic): a StopIO / close|snd: the audio server started IO at
+#
+# ---- CH2 item 1: the DPU's own vblank interrupt paces the refresh tick, no fallback; the presentation trace flips
+MUST kmsg-all.txt icedpu: vblirq=2: mdss [0-9a-f]+ en [0-9a-f]+ st [0-9a-f]+ en2 [0-9a-f]+ -> en 0: on
+MUST kmsg-all.txt icedpu: vblirq [0-9]+ s: irq [1-9][0-9]* frames
+MUSTNOT kmsg-all.txt FELL BACK to the timer
+MUSTNOT kmsg-all.txt icedpu: vblirq=[12]: .*: (busy|no SPI|not here|not mapped): off
+MUST kmsg-all.txt icedtr: [0-9]+ s: flips [0-9]+
+INFO kmsg-all.txt icedtr: ANOMALY|icedpu: vblirq [0-9]+ s: .*(spur|under|timer) [1-9]
+#
+# ---- the built-in watchdog (icewdt=2 + reset-after): armed over smc with the 20 s bark; CH2 item 2: the IOWatchdog published
+# only because it is armed, Apple's kext without its userspace IOKit monitoring, no quiet-wait / busy panic
+MUST kmsg-all.txt icewdt: Gunyah watchdog over smc .*armed 30000 ms \(bark 20000 ms\), a ping every 10 s \(until 810 s\)
+MUSTNOT kmsg-all.txt icewdt: icewdt=2: no reset-after armed: off|icewdt: set time .*not armed|icewdt: .*not supported, off
+MUST kmsg-all.txt icewdt: apple: IOWatchdog published, IOPMUPrimary 1 \(0\)
+MUSTNOT kmsg-all.txt icewdt: apple: the watchdog is not armed
+MUST kmsg-all.txt watchdog configured .*userspace IOKit monitoring disabled
+MUSTNOT kmsg-all.txt busy timeout\[[0-9]+\], \([0-9]+s\).*@IOService|IOKit Daemon \(kernelmanagerd\) stall.*@IOService|userspace watchdog timeout
+MUSTNOT kmsg-all.txt icewdt: apple: (enable|extend) 1: not armed
+INFO kmsg-all.txt icewdt: apple: (enable|disable|extend) [0-9]+:|icewdt: apple: no panic for this IOKit quiet wait|icewdt: the pings end here
+MUST wdt-2.txt IOPMUPrimary
+MUST wdt-2.txt state = running
+INFO wdt-2.txt IOPMUBootStage|last exit code|runs =
+#
+# ---- ELD1 (eldb's settings, iceeld=511 = CPU items 1-5) + icewi_ops=1: WindowServer's op 6 answered, the callout counting
+# (the eldc-only GPU items, IFPC and the 422 floor must NOT act)
+MUST kmsg-all.txt icecpu: governor: started
+MUST kmsg-all.txt icecpu: governor: this thread costs
+MUST kmsg-all.txt icecpu: eld: wi 1 touch 1500 fling 1500/[0-9]+ floor 768/[0-9]+/[0-9]+ idle 1 rest 50 storm 1/[0-9]+/[0-9]+ lmh 1 turbo 0
+MUST kmsg-all.txt icecpu: eld: wi [1-9][0-9]*/[1-9][0-9]*/[0-9]+ .* ops [1-9][0-9]*/[0-9]+/[0-9]+
+MUST kmsg-all.txt icecpu: eld: storm over [01]
+MUST kmsg-all.txt iceidle: on;.*; ui [1-9][0-9]*
+MUST kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op 6 -> 0 len 96
+MUSTNOT kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op [678] -> (22|45)
+MUSTNOT kmsg-all.txt icecpu: eld: turbo -?[0-9]
+MUSTNOT kmsg-all.txt icegpu: dcvs: eld: |icegpu: ifpc: |HFI > IFPC|HFI < IFPC|dcvs: ui floor 422 MHz
+# WS1: "dcvs: OFF (the way down)" is reset-after's normal stop of the GPU at the run's end (fps1a FAILed on it at 875 s);
+# the failure is "OFF (a level vote was not answered or refused)" (hakios_iceland_gpu.c dcvs_off's other reason)
+MUSTNOT kmsg-all.txt restart [0-9]+ FAILED|icegpu: dcvs: OFF \(a level vote|HFI < GX_BW_PERF_VOTE: (REFUSED|NO ANSWER)
+INFO kmsg-all.txt icegpu: dcvs: OFF
+INFO kmsg-all.txt icecpu: governor: d0 level|icegpu: dcvs: 10 s:|icecpu: (rise|pressure|bootcap|hot):|icecpu: ui floor: domain|icewi2: .* op [78] ->
+#
+# ---- the gesture series (unattended: nobody touches the tablet) for the fps numbers
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 1 end: [0-9]+ frames
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 2 end: [0-9]+ frames
+MUSTNOT kmsg-all.txt icegesture: t=[0-9]+ stopped
+#
+# ---- GPU add-on (nm1-1 = sc3-1 + agx-failsignal; sc3-1 = gpu4-1 = gpu3-1: #79 private locks + 0090, + GPUX): the preset cut to chgb1f's trio, 0090 on, no wait failures
+# WS1: the next four are said by the add-on only when a Core Image kernel is built with extra compiler arguments (not
+# in the gesture series: fps1a FAILed it) or, for the GLOG lines, when the process has SHENG_LOG_GPU in its environment
+# (NativeBridgeMetalFrontend.mm GLOG: os_log only if getenv("SHENG_LOG_GPU")): the features are on (the agx-set line
+# above names them; fps1a: every render-server frame's GPU fence back before its swap, agx-present-sync's wait); INFO
+INFO ulog.txt compiler-extra-args-v1 forwarded
+MUST ulog.txt agx-set=1: on by the set: agx-usecount=cb agx-present-sync=1 agx-cbwait=1; named themselves: agx-bindcache\(off\) agx-cbsched\(off\)
+INFO ulog.txt agx-usecount=cb: render-server IOSurface use counted per in-flight command buffer
+INFO ulog.txt agx-present-sync=1:
+INFO ulog.txt agx-cbwait=1: [0-9]+ waits for a command buffer.s own submission
+MUSTNOT ulog.txt agx-bindcache=1: binds made|agx-wsbudget|m2v-surface-use-cmdbuf=2|agx-cishaderwrite
+MUSTNOT ulog.txt completion wait failed|waitUntilScheduled refused
+INFO ulog.txt m2v-discard-uncommitted=1: [0-9]+ enqueued command buffers released without a commit|refused
+INFO kmsg-all.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+#
+# ---- the run's end: reset-after fires and U-Boot takes the tablet back (the watchdog disarmed first)
+MUST kmsg-all.txt reset-after: armed 780 s \(then reenter-uboot\)
+INFO kmsg-all.txt reset-after: [0-9]+ s reached|reset-after: firing
+#
+#
+# ---- FT1 (iceft=1): the frame-time probe (as runs/ft1/lines/ft1.rules). Every 10 s "iceft: #n t=<s> sum:" (+ gaps / a / b / c
+# / in / p / d when frames came); the swaps are WindowServer's; the direct path flips; the GPU fences timed by the interrupt
+# (MASKED: (b) not readable); the gesture player's key chords marked.
+MUST kmsg-all.txt iceft: frame-time probe ON \(iceft=1\)
+MUST kmsg-all.txt iceft: swaps from WindowServer\[[0-9]+\]
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ sum: [0-9]+ ms, frames [1-9][0-9]* \(direct [1-9]
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ gaps: latch 1/2/3/4-7/8-30/idle [0-9]+
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ b: glat [1-9][0-9]*/
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ c: kq [1-9][0-9]*/
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ in: none [0-9]+/[0-9]+ key [1-9][0-9]*/
+MUSTNOT kmsg-all.txt iceft: no memory|iceft: no report thread|MASKED \(GPU times late\)
+INFO kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ sum: .* late [1-9]
+INFO kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ sum: .*copy [1-9]
+#
+# ---- FPS1: the gesture player waited for the touch digitizer and plays drags (icegesture_wait=1), on the short schedule
+# (icegst=240: idle 1 240-360, move 1 360-480, idle 2 480-600, move 2 600-720 s; reset-after 780); the drags reach the
+# digitizer (touch reports in each move phase)
+MUST kmsg-all.txt icegesture: icegesture_wait=1: digitizer present after [0-9]+ ms \(limit [0-9]+ ms\): the player plays drags and key chords
+MUST kmsg-all.txt icegesture: armed: from 240 s after boot: idle 120 s, move 120 s, idle 120 s, move 120 s \(digitizer present\)
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 1 end: [1-9][0-9]* frames, [0-9]+ cycles, [1-9][0-9]* touch reports
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 2 end: [1-9][0-9]* frames, [0-9]+ cycles, [1-9][0-9]* touch reports
+# ---- FPS1: piano's per-swap anchors ("p:" counts, "d:" histograms; osfmk/arm64/hakios_frametime.c). INFO: the family's
+# ready bit at take-up, the frame counter from flip to latch (1 = the next refresh), the latches at the vblank interrupt
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ p: ready validate [0-9]+/[1-9]
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ d: se [1-9][0-9]*/
+INFO kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ p: ready validate [0-9]+/[0-9]+ take-up [1-9]
+INFO kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ p: .*frames flip-latch 0/1/2/3/4\+ [0-9]+ [1-9]
+INFO kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ p: .*latch irq [1-9]
+# ---- WS1: the numbers, from the pull's nm1-ft.txt (runs/ws1/scripts/ft-table.py --summary on the kernel lines the pull
+# took every 30 s): per move phase fps while drawing, late %, the a (WindowServer) / b (GPU) / c (display) split; the
+# input kinds' fps (drag2 = two-finger scroll: fps1a 105.7 / 107.6), the late share by WindowServer's CPU and the clocks
+MUST nm1-ft.txt ^FPS1 move1: fps while drawing [0-9.]+ 
+MUST nm1-ft.txt ^FPS1 move2: fps while drawing [0-9.]+ 
+MUST nm1-ft.txt ^WS1 move1: reports [1-9]
+MUST nm1-ft.txt ^WS1 move2: reports [1-9]
+INFO nm1-ft.txt ^(FPS1|WS1) move[12]: 
+INFO nm1-ft-full.txt FPS WHILE DRAWING|\(w\)
+INFO nm1-ws-sum.txt WindowServer|kernel_task|RedwoodGPU|threads
+# ---- the shader cache this add-on primes (SC3): a priming worker during the series would cost frames; shown, not judged
+INFO kmsg-all.txt iceshadercache: (priming|cache settled|cache complete|worker exit)
+INFO kmsg-all.txt icewl:   procs: .*ShaderCacheWorker
+#
+# ---- FPS1 A: icefps_pipe off (the display path as kit2-ft1's)
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ p: .*; pipe off: queued 0:
+MUSTNOT kmsg-all.txt disp: icefps_pipe=1|iceft: #[0-9]+ t=[0-9.]+ p: .*; pipe on:
+#
+# ---- WS1 (kit2-ws1, default-off words): the two the owner kept acted; the three dropped are off the line and must not act
+MUST kmsg-all.txt icegesture: icegesture_hz=120: drags at 120 touch reports a second \(absolute deadlines
+MUST kmsg-all.txt icecpu: ramp: iceramp=1: the first SwapEnd, finger or key after 50 ms without one runs this tick
+MUSTNOT kmsg-all.txt icecpu: governor: headroom 125%, ui floor levels 27 / 26
+MUSTNOT kmsg-all.txt icecpu: keyboost: a key or pointer report holds
+MUSTNOT kmsg-all.txt icegpu: dcvs: ui floor 1200 MHz|icegpu_uifloor=1200
+# the GPU floor is the default 726 MHz again, as fps1a ("ui floor 726 MHz held N ticks")
+INFO kmsg-all.txt icegpu: dcvs: 10 s: .*ui floor [0-9]+ MHz held [0-9]+ ticks
+INFO kmsg-all.txt icecpu: ui floor: domain 0 held at level|icecpu: ui floor: domain 1 held
+INFO kmsg-all.txt icegpu: dcvs: 10 s: busy [0-9]+%, MHz:time
+# no power-off for heat (the floors are back to the defaults; the thermal caps and trips INFO)
+MUSTNOT kmsg-all.txt icecpu: shutdown: (battery|die) .*powering off|icecpu: shutdown: levels set to the lowest
+INFO kmsg-all.txt icegpu: dcvs: thermal: |icegpu: dcvs: caps: pressure|icecpu: (rise|pressure|hot|trips?): 
+# ---- WS1: the probe's two new lines (osfmk/arm64/hakios_frametime.c): drawing frames and late ones by WindowServer's CPU
+# at the swap and by the GPU / d0 / d1 clocks then
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ w: cpu [0-9,]+ late [0-9,]+; gpu MHz <=222/<=726/<=1050/>=1100 [0-9,]+ late
+MUST kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ f: d0 MHz <1500/<2500/<3500/>=3500 [0-9,]+ late [0-9,]+; d1 [0-9,]+ late
+INFO kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ w: cpu 
+INFO kmsg-all.txt iceft: #[0-9]+ t=[0-9.]+ f: d0 
+#
+# ==== NM1 ====
+# ---- NM1 stability: the add-on's change runs only on the failure path (a command buffer the frontend refuses); nothing new may
+# crash or hang WindowServer. The ws1 known artifacts stay as judged there (dp3's WindowServer userspace_watchdog_timeout spins
+# in crashes.txt, the built-in line, ping lit, dsp lines; the Wi-Fi teardown abort after the reset); anything else in crashes.txt
+# or a WindowServer crash / restart is this add-on's.
+MUSTNOT crashes.txt WindowServer.*\.(crash|ips)|NativeAdrenoMetal|ShaderCache.*\.(crash|ips)
+MUSTNOT kmsg-all.txt WindowServer\[[0-9]+\].*(exited|killed|signal 6|SIGABRT)|launchd.*WindowServer.*(exited|crash)
+MUSTNOT ulog.txt EXC_BAD_ACCESS|NativeBridgeMetalDevice.*(abort|assert)
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 2 end: [1-9][0-9]* frames
+#
+# ---- NM1 agx-failsignal=1 (adrenometal-fail-signal.patch): the word is on, so the "left ... unsignalled" line must not come; the
+# "sent" line comes only if a command buffer was refused with encoded event signals in it (none expected in the gesture series:
+# INFO). A carrier that could not be made / encoded / committed is a FAIL. One os_log line at the 1st, 64th and every 1024th.
+MUSTNOT ulog.txt refused command buffers left their encoded event signals unsignalled
+INFO ulog.txt agx-failsignal=1: [0-9]+ refused command buffers had their encoded event signals sent
+MUSTNOT ulog.txt agx-failsignal=1: .*\); [1-9][0-9]* could not
+#
+# ---- NM1 fps while drawing and late % (nm1-ft.txt, ft-table.py --summary): the add-on's change is off the frame path, so the
+# numbers sit between fps1a (no WS1 words: 89.1 / 95.3 fps while drawing, late 12.4 / 10.4 %) and ws1 (all five WS1 words: 94.7 /
+# 99.0, 9.7 / 8.7 %). FAIL: fps while drawing below 85 in either move (fps1a - ~4), or late above 15.0 % (fps1a + ~3 points).
+MUSTNOT nm1-ft.txt ^FPS1 move[12]: fps while drawing ([0-9]|[1-7][0-9]|8[0-4])\.[0-9]
+MUSTNOT nm1-ft.txt ^FPS1 move[12]: .*; late [0-9]+ of [0-9]+ direct = (1[5-9]\.[0-9]*[1-9]|1[6-9]\.|[2-9][0-9]\.|100\.)
+INFO nm1-ft.txt ^FPS1 move[12]: fps while drawing [0-9.]+ .*late .*%
+#
+# ---- NM1 refused pipelines (the Shader Cache's own status, nm1-shc-1/2.txt): the cache build is sc3-1's (same translator and
+# Turnip UUID), so the pass SC3 settled is kept: no "was outdated", no worker, the refusals as sc3bq (failedFunctions 571,
+# unprimable 13, missing 0, settled true). FAIL: another build, a failed / outdated state, failedFunctions 600 or more, a missing
+# library. If an add-on with another cache build ran on the tablet between sc3-1's runs and this one, the job primes once here:
+# then "was outdated" (INFO) and look 2 may still say priming; judge the counts against sc3a then.
+MUST nm1-shc-1.txt "build" : "c55b813d0e523e653c5f2eff87f2c7f7-ee7400f94b4b5f12b3f2558158212cfb"
+MUSTNOT nm1-shc-1.txt "state" : "(failed|outdated)"
+MUSTNOT nm1-shc-2.txt "state" : "(failed|outdated)"
+MUSTNOT nm1-shc-2.txt "failedFunctions" : ([6-9][0-9]{2}|[0-9]{4,})
+MUSTNOT nm1-shc-2.txt "missing" : [1-9]
+MUST nm1-shc-2.txt "settled" : true
+INFO nm1-shc-2.txt "(failedFunctions|unprimable|functions|failedLibraries|libraries|total|missing|settled|state)" :
+INFO nm1-shc-2.txt prime-fn2|prime-refused2|prime-na2|prime-done
+INFO nm1-shc-1.txt ShaderCacheWorker|no ShaderCacheWorker process
+INFO kmsg-all.txt iceshadercache: priming the system shader cache \(was outdated
+MUSTNOT kmsg-all.txt iceshadercache: no worker at|iceshadercache: no system shader cache directory

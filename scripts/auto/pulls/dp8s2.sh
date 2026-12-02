@@ -1,0 +1,50 @@
+#!/bin/bash
+# dp8s2's extra pull (DP8, 1 Dec; the orchestrator copies this to runs/auto/pulls/dp8s2.sh): runs/dp7/lines/pulls/dp7s2.sh
+# with its file names dp7 -> dp8; nothing else changed. READ ONLY on the tablet (no sudo, never sysctl -a).
+# (DP7) dp7s2's extra pull: runs/dp6/lines/pulls/dp6s2.sh with its file names dp6 -> dp7. DP6's header follows.
+# (DP6) dp6s2's extra pull: runs/dp4/lines/pulls/dp4s2.sh with its
+# file names dp4 -> dp6 and M 20 -> 17 (the short standard); nothing else changed. READ ONLY on the tablet (no sudo, never sysctl -a). DP4's header follows.
+# (DP4) dp4s2's extra pull: READ ONLY on the tablet, nothing
+# written there, no sudo, never sysctl -a. With the dock in the tablet's only USB-C port there is NO PC USB console: this pull
+# and auto-collect.sh's own (Wi-Fi SSH: the kmsg mirror boot.txt / last.txt and `log show --last boot`) are the evidence.
+#   dp8-live.txt  every 30 s for (M - 3) min: the DP4 / Type-C / charger lines of the kmsg mirror's last.txt (Apple dmesg every
+#                 15 s) and of `log show --last 2m` (the kernel's unified-log lines), new lines only, each with the PC's time
+#   dp8-disp-<n>.txt  twice (+9 min, +(M - 4) min): system_profiler SPDisplaysDataType (how many displays macOS lists: S2 does
+#                 no link training, so one is expected), serial-number lines dropped, UUIDs redacted
+# Beside it final1's pulls (PWR's ping bursts, CH2's watchdog look), as runs/final1/lines/pulls/final1.sh runs them.
+C=${1:-dp8s2}; M=${2:-17}   # (DP6: the short standard, watch 17 min)
+A=${ICELAND_ROOT}/build/runs/auto
+D=${ICELAND_ROOT}/build/runs/macos-live-diag
+O=$A/results/$C
+OPTS="-i ${TABLET_SSH_KEY:?set TABLET_SSH_KEY} -o BatchMode=yes -o ConnectTimeout=8 -o UserKnownHostsFile=$D/known_hosts"
+IP=$(cat $D/last-ip 2>/dev/null)
+mkdir -p $O
+[ -n "$IP" ] || { echo "no last-ip" > $O/dp8-live.txt; exit 0; }
+P='icedp|iceusbh: (tc|pan|ucsi|ss|gate|host)|icetypec|charger: '
+clean() { sed -E 's/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/<uuid>/g' | grep -v -i -E 'serial'; }
+bash ${ICELAND_ROOT}/build/runs/pwr/scripts/pwr-pull.sh "$C" &
+bash ${ICELAND_ROOT}/build/runs/ch2/scripts/ch2-pull.sh "$C" "$M" &
+t0=$(date +%s); : > $O/.dp8seen; d1=0; d2=0
+while [ $(( $(date +%s) - t0 )) -lt $(( (M - 3) * 60 )) ] && [ ! -e $A/STOP ]; do
+	{
+		timeout 40 ssh $OPTS iceland@$IP "cat /private/var/tmp/iceland-kmsg/last.txt 2>/dev/null" 2>/dev/null
+		timeout 60 ssh $OPTS iceland@$IP "/usr/bin/log show --last 2m --style compact --predicate 'process BEGINSWITH \"kernel\"' 2>/dev/null" 2>/dev/null
+	} | grep -a -E "$P" | cut -c1-600 | clean > $O/.dp8new
+	awk 'NR==FNR {s[$0]=1; next} !s[$0]' $O/.dp8seen $O/.dp8new > $O/.dp8add
+	if [ -s $O/.dp8add ]; then
+		sed "s/^/$(date +%T) /" $O/.dp8add >> $O/dp8-live.txt
+		cat $O/.dp8add >> $O/.dp8seen
+	fi
+	el=$(( $(date +%s) - t0 ))
+	for n in 1 2; do
+		at=$([ $n = 1 ] && echo 540 || echo $(( (M - 4) * 60 ))); eval "dn=\$d$n"
+		if [ "$dn" = 0 ] && [ $el -ge $at ]; then
+			eval "d$n=1"
+			timeout 90 ssh $OPTS iceland@$IP "/usr/sbin/system_profiler SPDisplaysDataType 2>&1 | head -60" 2>&1 | clean > $O/dp8-disp-$n.txt
+		fi
+	done
+	sleep 30
+done
+rm -f $O/.dp8new $O/.dp8add
+echo "done $(date +%T): $(wc -l < $O/dp8-live.txt 2>/dev/null || echo 0) lines" >> $O/dp8-live.txt
+wait

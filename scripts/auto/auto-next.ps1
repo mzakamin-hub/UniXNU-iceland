@@ -22,12 +22,15 @@ Start-Process wsl -ArgumentList '-d','Ubuntu-24.04','bash',"$L/mem-probe.sh",$c 
 & pwsh -File '${ICELAND_ROOT_WIN}\build\runs\k1\run-one.ps1' -Case $c -WatchMin $w
 $r1 = (Get-Content "${ICELAND_ROOT_WIN}\build\runs\k1\run-$c.out" -Tail 1)
 Note "${c}: run-one: $r1"
-if ($r1 -match 'not started') { if (-not $col.HasExited) { Stop-Process -Id $col.Id -ErrorAction SilentlyContinue }; Note "${c}: gate not met: left in the queue"; exit 5 }
+# 30 Nov: a boot that never started must not leave its collector waiting for the NEXT case's macOS (it pulled stab3 into sizet1)
+function Stop-Collect { if (-not $col.HasExited) { Stop-Process -Id $col.Id -ErrorAction SilentlyContinue }; wsl -d Ubuntu-24.04 -- bash "$L/stop-collect.sh" $c | ForEach-Object { Note "${c}: collector $_" } }
+if ($r1 -match 'not started') { Stop-Collect; Note "${c}: gate not met: left in the queue"; exit 5 }
 $g = "$go\go-$c.out"
 if ((Test-Path $g) -and ((Get-Item $g).LastWriteTime -gt $t0) -and (Select-String -Path $g -Pattern 'kit incomplete|go failed' -Quiet)) {
-  if (-not $col.HasExited) { Stop-Process -Id $col.Id -ErrorAction SilentlyContinue }
+  Stop-Collect
   "$c KIT-FAIL $(Get-Date -f HH:mm)" | Out-File "$A\done.txt" -Append -Encoding utf8; Note "${c}: KIT FAILED before the reboot: STOP set"; New-Item "$A\STOP" -ItemType File | Out-Null; Release-Lane 'kit failure'; exit 6
 }
+if ($r1 -match 'go refused') { Stop-Collect; Note "${c}: go refused before the boot (not a kit failure): left in the queue"; exit 5 }
 $col.WaitForExit(($w + 35) * 60000) | Out-Null
 # the PC's own capture of the tablet's USB console has the whole boot (the macOS kmsg mirror keeps only the newest 1 MiB)
 # pick by the console file's own time (a folder's time does not change when a file inside it grows)

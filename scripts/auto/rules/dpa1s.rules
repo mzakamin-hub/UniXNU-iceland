@@ -1,0 +1,554 @@
+# dpa1s (DPA1, 01 Dec): kernel kit2-dpa1 b151328 (strong-pmk lxpwr kernel-dc 29add94c), line s1-dpa1s-args-tablet.toml 449a6ded;
+# = runs/all/lines/all1dp2.rules (502bdb9a) less its four i2ctest MUSTs (icedp_i2ctest is off this line), + the DPA1 block.
+# all1dp2 (MERGE, 01 Dec): kernel kit2-all b529406 (strong-pmk lxpwr e0c4f1e3), add-on addon-kit2-nm2-1 (817222e9 / 65f5b992),
+# CHK syscfg ADT, line s1-all1dp2-args-tablet.toml 7883bc36 (iceset=10: set 2 = the gains), SOUND=stock.
+# = runs/dp11/lines/dp11s2.rules (24f7c9d8) from its generic block on, with: set 2 said and sets 1 / 3 not; the stop-first
+# MUSTs as INFO (dsp1b's form: the DSP's fatal at the stop is pre-existing); the add-on block in nm2.rules' form; then
+# the gain blocks of the lanes' own rules (irqa1.rules 896d5f45, dsp1b.rules 8ff0f16f, wifi1.rules 2b27f546, usb1.rules db7c58c3, btt1.rules 0f6d8947, pmt1.rules 864b368b), WS1's ramp line, NM1 / NM2, and the MERGE lines.
+#
+# ---- generic: no panic, no SError-class abort, no SMMU fault, no crash report, CI probe, userland up
+EMPTY crashes.txt
+MUSTNOT kmsg-all.txt panic\(cpu|esr 0x96000010|smmu.*FAULT|SMMU FAULT
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+INFO kmsg-all.txt exc: pid|userabort|ReportCrash
+#
+# ---- SIZE (kit2-size): the built-ins (exec-log / stderr-log / gpu-addon const), set 4 from the kernel (iceset=8), the GPU
+# firmware linked from __BOOTDATA, the touch firmware running (from the Data add-on on this line: icefw_addon=1 built in)
+MUST kmsg-all.txt boot-args: built in \([0-9]+ B, the line wins\): exec-log=0
+MUST kmsg-all.txt boot-args: built in .* icepon=1 icewdt=2 icewdt_bark=20
+MUST kmsg-all.txt boot-args: iceset: set 4 \(the line wins\): user \+ kernel:  \| debug=0x8 lowdma=0xf4800000
+MUST kmsg-all.txt boot-args: iceset: set 2 \(the line wins\): user \+ kernel:  \| icedsp_irq=1 icewifi_irq=1 iceusb_tiers=1 iceusb_irq=1 icebt_irq=1 icetherm_irq=1 icevideo_park=1 icevideo_irq=1 icegpu_dcvs_park=1 iceramp=1
+MUSTNOT kmsg-all.txt boot-args: iceset: set [13]
+MUST kmsg-all.txt icegpu: fw/gen80200_gmu.bin linked into this kernel: 112030 bytes
+MUST kmsg-all.txt icegpu: core: fw/gen80200_sqe.fw 119156 bytes, first word 0x1510094
+MUST kmsg-all.txt icegpu: zap: 12088 bytes, 3 headers
+MUST kmsg-all.txt icetouch: download [0-9]+: the firmware runs
+MUSTNOT kmsg-all.txt icetouch: no firmware|icegpu: no firmware|zap: does not fit|zap: not an ELF32
+INFO kmsg-all.txt dwifi: ath12k:
+INFO kmsg-all.txt icetouch: firmware
+INFO kmsg-all.txt iceargs: boot-args [0-9]+ bytes
+#
+# ---- touch doze (install 6.9's built-in icetouch_doze=3, now a line word): the ask is made (the chip refuses it, but doze_asked
+# gives the 100 ms idle poll, not 2 ms), and the 30 s status line counts it
+MUST kmsg-all.txt icetouch: icetouch_doze=3: after 3 s with no finger down the chip is asked back into doze
+MUST kmsg-all.txt icetouch: icetouch_doze: (request [0-9]+ was not taken|after [0-9]+ s idle the chip is asked back into doze)
+MUST kmsg-all.txt icetouch: doze: [1-9][0-9]* requests, [0-9]+ refused, [0-9]+ wakes after the last, idle [0-9]+ s
+INFO kmsg-all.txt icetouch: icetouch_doze: after [0-9]+ s idle the chip is asked back into doze
+#
+# ---- Wi-Fi + DHCP, as install 6.9 / 6.10 (PWR's power save and ASPM L1 words are off the line)
+MUST kmsg-all.txt icepcie: ath12k: wifi: hardware registered
+MUST kmsg-all.txt icepcie: ath12k: wifi: connected
+MUST kmsg-all.txt icenet: DHCP ACK in: LEASE
+MUSTNOT kmsg-all.txt icepcie: ath12k: icewifi_ps: power save on
+MUSTNOT kmsg-all.txt failed to set (inactivity time|sta power save mode)
+MUST kmsg-all.txt dadawifi_pcie 0x27:
+MUSTNOT kmsg-all.txt pcie write root port LnkCtl \(ASPM L1 only\)
+MUST kmsg-all.txt driver LnkCtl write #2 \(aspm_restore = hif start\): 0040
+MUSTNOT kmsg-all.txt pwr: 0x40 refused
+INFO kmsg-all.txt ath12k: pwr: L1 [0-9]+ \(\+[0-9]+\) L0s [0-9]+ ltssm [0-9a-f]+ pm [0-9a-f]+
+MUSTNOT kmsg-all.txt SYS_ERR|LINK NOT BACK
+INFO kmsg-all.txt icepcie: ath12k: .*(beacon miss|link lost|disconnect)
+MUST ping.txt ^lit .*loss 0%
+INFO ping.txt ^dark|rtt
+#
+# ---- PWR EL-P4 / P5: UFS auto-hibernate clock-request bits read back, native UFS up; the dark gauge rounds (INFO: the
+# panel stays lit through the gesture series, 10 min idle falls after reset-after)
+MUST kmsg-all.txt iceufs: native: iceufs_ah8=2: AH8_CFG (0|0x[0-9a-f]+) -> 0x[0-9a-f]*[37bf][c-f]([^0-9a-f]|$)
+MUST kmsg-all.txt iceufs: native: ON, self-test PASS
+MUST kmsg-all.txt icebatt: power [0-9]+: .* the tablet takes -?[0-9]+ mW
+INFO kmsg-all.txt icebatt: dark [01]: gauge every
+INFO kmsg-all.txt iceufs: .*(timeout|error|FAIL|cleared)
+#
+# ---- STAB3: DSP fatal watch, the stop asked first and acknowledged at the run's end, the sysctl EAGAIN log, the panic owner
+MUST kmsg-all.txt icedsp: service: up on cpu
+INFO kmsg-all.txt icedsp: stop asked first \(icedsp_stopfirst=1: before the GLINK CLOSEs\): acknowledged after [0-9]+ ms
+INFO kmsg-all.txt stop asked first .*NOT ACKNOWLEDGED
+INFO kmsg-all.txt icedsp: stop asked.*: fatal before the stop
+INFO kmsg-all.txt THE ADSP HAS GIVEN UP
+MUSTNOT kmsg-all.txt icesysctl: .*loop ended
+INFO kmsg-all.txt icedsp: fwatch:|icedsp: the DSP's last words|icesysctl: EAGAIN|panic: a losing core|icepanic
+#
+# ---- AUD2 + CH2 item 3 (SOUND=stock): both devices, the volume control published, the TDM clock before the amplifiers,
+# the sound service at the stock cap, no guard alarm
+MUST kmsg-all.txt icesnddev: "Speaker" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: "Mic" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: icesnd_volctl=1: "Speaker" publishes a volume
+MUST kmsg-all.txt icesnddev: clients 2, maps [4-9]
+MUST kmsg-all.txt snd: icesnd_clkfirst=1: level B after the TDM clock \(running\)
+MUST kmsg-all.txt tone: amplifiers: 6 of 6 initialised \(level B\)
+MUSTNOT kmsg-all.txt snd: icesnd_clkfirst=1: no TDM clock|level B after the TDM clock \(NOT running\)
+MUST kmsg-all.txt snd: SERVICE UP for [0-9]+ s: .*cap 13045 of 32767
+MUSTNOT kmsg-all.txt snd: GUARD|snd: FAIL|snd: .*a sample above the cap
+MUSTNOT kmsg-all.txt no clock / clock out of range latched
+INFO kmsg-all.txt icesnddev: volctl: (volume|mute)|icesnddev: (Speaker|Mic): a StopIO / close|snd: the audio server started IO at
+#
+# ---- CH2 item 1: the DPU's own vblank interrupt paces the refresh tick, no fallback; the presentation trace flips
+MUST kmsg-all.txt icedpu: vblirq=2: mdss [0-9a-f]+ en [0-9a-f]+ st [0-9a-f]+ en2 [0-9a-f]+ -> en 0: on
+MUST kmsg-all.txt icedpu: vblirq [0-9]+ s: irq [1-9][0-9]* frames
+MUSTNOT kmsg-all.txt FELL BACK to the timer
+MUSTNOT kmsg-all.txt icedpu: vblirq=[12]: .*: (busy|no SPI|not here|not mapped): off
+MUST kmsg-all.txt icedtr: [0-9]+ s: flips [0-9]+
+INFO kmsg-all.txt icedtr: ANOMALY|icedpu: vblirq [0-9]+ s: .*(spur|under|timer) [1-9]
+#
+# ---- the built-in watchdog (icewdt=2 + reset-after): armed over smc with the 20 s bark; CH2 item 2: the IOWatchdog published
+# only because it is armed, Apple's kext without its userspace IOKit monitoring, no quiet-wait / busy panic
+MUST kmsg-all.txt icewdt: Gunyah watchdog over smc .*armed 30000 ms \(bark 20000 ms\), a ping every 10 s \(until 810 s\)
+MUSTNOT kmsg-all.txt icewdt: icewdt=2: no reset-after armed: off|icewdt: set time .*not armed|icewdt: .*not supported, off
+MUST kmsg-all.txt icewdt: apple: IOWatchdog published, IOPMUPrimary 1 \(0\)
+MUSTNOT kmsg-all.txt icewdt: apple: the watchdog is not armed
+MUST kmsg-all.txt watchdog configured .*userspace IOKit monitoring disabled
+MUSTNOT kmsg-all.txt busy timeout\[[0-9]+\], \([0-9]+s\).*@IOService|IOKit Daemon \(kernelmanagerd\) stall.*@IOService|userspace watchdog timeout
+MUSTNOT kmsg-all.txt icewdt: apple: (enable|extend) 1: not armed
+INFO kmsg-all.txt icewdt: apple: (enable|disable|extend) [0-9]+:|icewdt: apple: no panic for this IOKit quiet wait|icewdt: the pings end here
+MUST wdt-2.txt IOPMUPrimary
+MUST wdt-2.txt state = running
+INFO wdt-2.txt IOPMUBootStage|last exit code|runs =
+#
+# ---- ELD1 (eldb's settings, iceeld=511 = CPU items 1-5) + icewi_ops=1: WindowServer's op 6 answered, the callout counting
+# (the eldc-only GPU items, IFPC and the 422 floor must NOT act)
+MUST kmsg-all.txt icecpu: governor: started
+MUST kmsg-all.txt icecpu: governor: this thread costs
+MUST kmsg-all.txt icecpu: eld: wi 1 touch 1500 fling 1500/[0-9]+ floor 768/[0-9]+/[0-9]+ idle 1 rest 50 storm 1/[0-9]+/[0-9]+ lmh 1 turbo 0
+MUST kmsg-all.txt icecpu: eld: wi [1-9][0-9]*/[1-9][0-9]*/[0-9]+ .* ops [1-9][0-9]*/[0-9]+/[0-9]+
+MUST kmsg-all.txt icecpu: eld: storm over [01]
+MUST kmsg-all.txt iceidle: on;.*; ui [1-9][0-9]*
+MUST kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op 6 -> 0 len 96
+MUSTNOT kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op [678] -> (22|45)
+MUSTNOT kmsg-all.txt icecpu: eld: turbo -?[0-9]
+MUSTNOT kmsg-all.txt icegpu: dcvs: eld: |icegpu: ifpc: |HFI > IFPC|HFI < IFPC|dcvs: ui floor 422 MHz
+# WS1: "dcvs: OFF (the way down)" is reset-after's normal stop of the GPU at the run's end (fps1a FAILed on it at 875 s);
+# ws1.rules / p2a.rules / nm2.rules' form: only a refused level vote is a FAIL
+MUSTNOT kmsg-all.txt restart [0-9]+ FAILED|icegpu: dcvs: OFF \(a level vote|HFI < GX_BW_PERF_VOTE: (REFUSED|NO ANSWER)
+INFO kmsg-all.txt icegpu: dcvs: OFF
+INFO kmsg-all.txt icecpu: governor: d0 level|icegpu: dcvs: 10 s:|icecpu: (rise|pressure|bootcap|hot):|icecpu: ui floor: domain|icewi2: .* op [78] ->
+#
+# ---- the gesture series (unattended: nobody touches the tablet) for the fps numbers
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 1 end: [0-9]+ frames
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 2 end: [0-9]+ frames
+INFO kmsg-all.txt icegesture: t=[0-9]+ stopped   # (MERGE all1dp2: the owner handles the cables)
+#
+# ---- GPU add-on nm2-1 (= sc3-1 + NM1 agx-failsignal + NM2 agx-xpevent, both ON on this line; sc3-1 = gpu4-1 = gpu3-1: #79
+# private locks + 0090, + GPUX): the preset cut to chgb1f's trio, 0090 on, no wait failures; nm2.rules' form (the four lines
+# the gesture series need not make are INFO, as WS1 / NM2 found)
+INFO ulog.txt compiler-extra-args-v1 forwarded
+MUST ulog.txt agx-set=1: on by the set: agx-usecount=cb agx-present-sync=1 agx-cbwait=1; named themselves: agx-bindcache\(off\) agx-cbsched\(off\)
+INFO ulog.txt agx-usecount=cb: render-server IOSurface use counted per in-flight command buffer
+INFO ulog.txt agx-present-sync=1:
+INFO ulog.txt agx-cbwait=1: [0-9]+ waits for a command buffer.s own submission
+MUSTNOT ulog.txt agx-bindcache=1: binds made|agx-wsbudget|m2v-surface-use-cmdbuf=2|agx-cishaderwrite
+MUSTNOT ulog.txt completion wait failed|waitUntilScheduled refused
+INFO ulog.txt m2v-discard-uncommitted=1: [0-9]+ enqueued command buffers released without a commit|refused
+INFO kmsg-all.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+#
+# ---- the run's end: reset-after fires and U-Boot takes the tablet back (the watchdog disarmed first)
+MUST kmsg-all.txt reset-after: armed 780 s \(then reenter-uboot\)
+INFO kmsg-all.txt reset-after: [0-9]+ s reached|reset-after: firing
+#
+# ---- GPUX (elden dd5b19bf): block-compressed texture transfers sized in block rows. The os_log line is once per process at its first
+# block-compressed replaceRegion / getBytes, whatever log-gpu says (INFO: whether a process of this run uploads one is not known;
+# no earlier ulog has a compressed-transfer line to compare). The refusal lines are NBLOG (os_log only with log-gpu=1, not on this
+# line), so their MUSTNOT is weak here; a crash in a transfer still shows in crashes.txt (EMPTY above).
+INFO ulog.txt native-metal: texture-transfer: fmt [0-9]+ [0-9]+x[0-9]+x[0-9]+ bytesPerRow [0-9]+ in [0-9]+x[0-9]+ blocks of (8|16) bytes
+MUSTNOT ulog.txt (replaceRegion|getBytes) invalid transfer layout
+MUSTNOT ulog.txt do not hold the region
+INFO ulog.txt (replaceRegion|getBytes) refused
+#
+#
+# ---- SC3 add-on (kmsg only: sc3a's pull files are not this case's)
+MUSTNOT kmsg-all.txt iceshadercache: no worker at|iceshadercache: no system shader cache directory
+INFO kmsg-all.txt iceshadercache: (priming|cache settled|cache complete|worker exit)
+#
+# ---- DP4 S1b: the census (read only), at 60 s and at the first plug
+MUST kmsg-all.txt icedp: icedp=0xbf icedp_census=1: census at 60 s
+MUST kmsg-all.txt icedp: census boot: read only \(loads; each block behind its gate\)
+MUST kmsg-all.txt icedp: census boot: qup1: vote
+MUST kmsg-all.txt icedp: census boot: i2c3 se: 
+MUST kmsg-all.txt icedp: census boot: done: [0-9]+ loads, 0 stores
+MUSTNOT kmsg-all.txt icedp: .*(cannot map|no memory or no mapping|not here)
+INFO kmsg-all.txt icedp: census [a-z]+: (dispcc dptx0|dp controller|dp ahb|dp aux|dpu verdict|qmp|pins|i2c3 se)
+#
+# ---- DP6: the I2C3 SE-DMA read test at 90 s (nothing plugged): the SMMU route, the engine, the WCD9395 read, all put back
+MUST kmsg-all.txt icedp: smmu: sCR0 [0-9a-f]+; stream 0xa3: SMR [0-9]+ [0-9a-f]+ S2CR [0-9a-f]+ (as found|written|re-pointed)
+MUST kmsg-all.txt icedp: i2c dma: engine as found: 
+MUST kmsg-all.txt icedp: i2c: i2c3 se fw [0-9a-f]+ if_disable [0-9a-f]+: SE-DMA engine
+MUST kmsg-all.txt icedp: i2c dma: [1-9][0-9]* transfers .*engine back as found \(0 of [0-9]+ words differ\)
+MUST kmsg-all.txt icedp: smmu off: the UFS.s route \(SMR [0-9]+, S2CR, bank [0-9]+ SCTLR / FSR\) unchanged
+MUSTNOT kmsg-all.txt icedp: smmu off: the UFS.s route CHANGED
+MUSTNOT kmsg-all.txt icedp: (i2ctest|i2c|i2c dma|smmu): .*(FAILED|refused|not taken|not run|busy)
+INFO kmsg-all.txt icedp: (i2ctest|i2c|i2c dma|smmu|smmu off): 
+INFO kmsg-all.txt icedp: census boot: i2c3 se: .*\(FIFO_IF_DISABLE: SE-DMA, DP6\)
+#
+# ---- DP4 / DP6 S2 (owner present): PAN with the DP SVID, each plug up and undone; DP6: the sbu step over SE-DMA
+MUST kmsg-all.txt icedp: pan: port 0 svid ff01 
+MUST kmsg-all.txt icedp: s2: plug 1: pin [A-F], mux [23]
+MUST kmsg-all.txt icedp: census plug: done: [0-9]+ loads, 0 stores
+MUST kmsg-all.txt icedp: s2: undone 
+MUSTNOT kmsg-all.txt icedp: s2 sbu: i2c3 se fw [0-9a-f]+ if_disable [0-9a-f]+: no I2C engine here
+MUST kmsg-all.txt icedp: s2 sbu: wcd9395 as found: 080=
+INFO kmsg-all.txt icedp: s2 sbu: wcd9395 AUX on the SBU pins
+MUST kmsg-all.txt icedp: s2 undo sbu: i2c3 se, smmu route, pins, votes as found
+INFO kmsg-all.txt icedp: s2 undo sbu: wcd9395 back to 
+INFO kmsg-all.txt icedp: pan: |icetypec: < PAN
+INFO kmsg-all.txt icedp: s2 (clk|phy|sbu|aux|edid|undo)
+INFO kmsg-all.txt icedp: s2: (plug|stop|all steps|undo|undone)
+INFO kmsg-all.txt icedp: s2 aux: DPCD rev|icedp: s2 edid: maker
+INFO kmsg-all.txt iceusbh: ss: icedp \(DP4\) holds|iceusbh: tc v
+INFO dp11-live.txt icedp|iceusbh: tc
+INFO dp11-disp-1.txt Resolution|Main Display|Online|Connection Type
+INFO dp11-disp-2.txt Resolution|Main Display|Online|Connection Type
+#
+# ---- DP7: S2's aux step in Linux's order (SW_RESET + AUX enable, PHY_CTRL pulse, the PHY's AUX setup again), the aux census
+MUST kmsg-all.txt icedp: aux census found: dp ahb: hw_version
+MUST kmsg-all.txt icedp: s2 aux \(DP7\): controller hw_version [0-9a-f]+: sw_reset pulsed
+MUST kmsg-all.txt icedp: s2 aux: phy_ctrl pulsed \(5, 1 ms, 0;
+MUST kmsg-all.txt icedp: s2 aux: qmp_v4_dp_aux_init after the pulse: .*, 0 readback differences
+MUST kmsg-all.txt icedp: aux census ready: qmp dp_com: 
+MUST kmsg-all.txt icedp: s2 aux: dpcd 0x000 read OK after [0-9]+ transfer
+MUST kmsg-all.txt icedp: s2 aux: DPCD rev [1-9]\.[0-9], max link rate
+MUST kmsg-all.txt icedp: s2 edid: maker .{3} product [0-9a-f]{4}
+MUST kmsg-all.txt icedp: s2: all steps done \(DPCD and EDID read\)
+MUST kmsg-all.txt icedp: s2 undo aux: aux_ctrl [0-9a-f]+ timeout
+MUSTNOT kmsg-all.txt icedp: s2 aux: the DP PHY does not keep its AUX setup
+INFO kmsg-all.txt icedp: aux census (found|ready|no status|v1 failed|failed): 
+INFO kmsg-all.txt icedp: s2 aux: (phy_ctrl pulsed|dp_com after the pulse|qmp_v4_dp_aux_init|aux_ctrl reset pulsed|hpd block on)
+INFO kmsg-all.txt icedp: s2 aux: dpcd 0x000.*(no status bit|FAILED)
+INFO kmsg-all.txt icedp: s2 aux: dpcd 0x200-0x205|icedp: s2 edid: |icedp: s2 undo aux: 
+#
+# ---- DP8: the aux variants (v1 Linux's retry policy, v2 the PHY-side clear + AUX_CFG1, v3 the WCD9395's Linux bits), census line 5
+MUST kmsg-all.txt icedp: aux census ready: phy irq / pll: dp_phy aux_clear [0-9a-f]+ aux_int v4
+MUST kmsg-all.txt icedp: s2 aux v1 \(Linux.s policy: .*\): .* after [1-9][0-9]* transfers \(0x102 reads [0-9a-f]+\); first
+MUST kmsg-all.txt icedp: s2 aux: dpcd 0x000 read OK after [0-9]+ transfers? \(status DONE, aux_status [0-9a-f]+; variant v[123]
+MUSTNOT kmsg-all.txt icedp: s2 aux v3: wcd9395 as Linux leaves it: .*: FAILED
+MUSTNOT kmsg-all.txt icedp: s2 undo aux: wcd9395 .* NOT put back
+INFO kmsg-all.txt icedp: s2 aux v[123]
+INFO kmsg-all.txt icedp: aux census [a-z1 ]+: phy irq / pll: 
+INFO kmsg-all.txt icedp: s2 undo aux: (wcd9395|dp_phy aux_clear)
+#
+# ---- DP9 / DP11: stage S3 under icedp_out (the branch, the modes, the pick, the link, held while plugged)
+MUST kmsg-all.txt icedp: icedp_s3=0x1 icedp_out=3: S3 after S2.s EDID step: the link and the mode for DP10.s DPU
+MUST kmsg-all.txt icedp: s3: start \(icedp_s3=0x1\)
+MUST kmsg-all.txt icedp: s3 branch: 
+MUST kmsg-all.txt icedp: s3 edid: [1-9][0-9]* modes
+MUST kmsg-all.txt icedp: s3 mode +[0-9]+: .*: fits
+MUST kmsg-all.txt icedp: s3 pick: mode [0-9]+ [0-9]+x[0-9]+@
+INFO kmsg-all.txt icedp: s3 pick: .*the CTA 1920x1080 at 60 Hz: the EDID is a placeholder
+MUST kmsg-all.txt icedp: s3 train: PASSED at [0-9]+ Mbit/s a lane x [124] lanes
+MUSTNOT kmsg-all.txt icedp: s3 train: FAILED
+MUST kmsg-all.txt icedp: s3: test pattern on the monitor \(mode [0-9]+x[0-9]+@[0-9]+, .*until the DPU.s stream on
+MUST kmsg-all.txt icedp: s3 dpu: link published UP \(link up\): seq [0-9]+, [1-9][0-9]* modes, chosen
+MUST kmsg-all.txt icedp: s3 dpu: link published UP \(link up\): seq ([3-9]|[1-9][0-9]+),
+MUST kmsg-all.txt icedp: s2: plug 2: pin [A-F], mux [23]
+MUST kmsg-all.txt icedp: s3 dpu: link published DOWN \(HPD low|icedp: s3 dpu: link published DOWN \(another SVID|icedp: s3 dpu: link published DOWN \(mux not DP
+MUST kmsg-all.txt icedp: s3: undone \(.*\): [1-9][0-9]* words put back, 0 read back otherwise
+MUSTNOT kmsg-all.txt icedp: s3: undone \(.*\): [0-9]+ words put back, [1-9][0-9]* read back otherwise
+MUSTNOT kmsg-all.txt icedp: s3: undone .*JOURNAL FULL
+MUSTNOT kmsg-all.txt icedp: s3 undo: [a-z][0-9a-f]+ reads 
+MUSTNOT kmsg-all.txt icedp: s3: undo \(icedp_s3_hold time\)|icedp: s2: undo \(icedp_hold time\)|icedp: s3 mode change test
+INFO kmsg-all.txt icedp: s3 phy: |icedp: s3 clk: |icedp: s3 stream: |icedp: s3 stream off: |icedp: s3 hold 
+INFO kmsg-all.txt icedp: s3 (settle|edid|branch|pick|train|mode change)
+INFO kmsg-all.txt icedp: s3: (undo|no mode|HPD high again)|icedp: s3 train: (attempt|FAILED)
+INFO kmsg-all.txt icedp: s3 edid: .*PLACEHOLDER EDID
+INFO kmsg-all.txt icedp: s3: .*(a transient, going on|the sink is gone|already holds HPD low)|icedp: pan: message [0-9]+ skipped
+INFO kmsg-all.txt icedp: s2: HPD high while S2 holds a plug with no S3 link
+#
+# ---- DP11: the hand-over (the TPG off + SEND_VIDEO at the DPU's start; PUSH_IDLE before it stops; the DPU let go first)
+MUST kmsg-all.txt icedp: s3 dpu: stream on: the TPG off, the DPU.s INTF_0 on the monitor
+MUSTNOT kmsg-all.txt icedp: s3 dpu: stream on asked with no S3 stream
+MUST kmsg-all.txt icedp: s3 dpu: stream off: idle pattern
+MUST kmsg-all.txt icedp: s3 dpu: .*: the DPU let go after [0-9]+ ms
+MUSTNOT kmsg-all.txt icedp: s3 dpu: .*: the DPU did NOT let go
+INFO kmsg-all.txt icedp: s3 dpu: (mode [0-9]+ asked by macOS|link published)
+INFO kmsg-all.txt icedp: s3 mode change: 
+#
+# ---- DP10: the DPU's DP-out (the self-test 10 s, then the second display), its watch, its undo; the panel untouched
+MUST kmsg-all.txt icedpo: icedp_out=3: the pattern 10 s, then the desktop; DMA0 > LM_4 > PP_4 > INTF_0 on CTL_1
+MUST kmsg-all.txt dpout: the DP-out display waits for the link \(icedp_out\): registered
+MUST kmsg-all.txt icedpo: link seq [0-9]+: [124] lanes x [0-9]+ kHz
+MUST kmsg-all.txt icedpo: start: [0-9]+x[0-9]+@[0-9.]+, [0-9]+ kHz; DMA0 > LM_4 > PP_4 > INTF_0 on CTL_1; the self-test pattern
+MUST kmsg-all.txt icedpo: on: flush 00000000 after [0-9]+ ms
+MUST kmsg-all.txt icedpo: self-test pattern on \(10 s, then the desktop\)
+MUST kmsg-all.txt icedpo: flip to 0x[0-9a-f]+: latched
+MUST kmsg-all.txt icedpo: the second display: hot plug 1
+MUST kmsg-all.txt dpout: hot plug 1
+MUST kmsg-all.txt icedpo: [0-9]+ s: frames [0-9]+ \(\+[1-9][0-9]*\)
+MUSTNOT kmsg-all.txt icedpo: [0-9]+ s: frames [0-9]+ \(\+0\)
+MUST kmsg-all.txt icedpo: panel before: ctl0 top
+MUST kmsg-all.txt icedpo: panel after the start: .*\(unchanged\)
+MUST kmsg-all.txt icedpo: panel after the undo: .*\(unchanged\)
+MUSTNOT kmsg-all.txt icedpo: panel .*\(CHANGED\)
+MUST kmsg-all.txt icedpo: link (down|changed) \(seq [0-9]+ > [0-9]+\): unplug, stop
+MUST kmsg-all.txt icedpo: undo: [0-9]+ words put back as found, 0 read back otherwise; ctl1 flushed
+MUSTNOT kmsg-all.txt icedpo: undo: [0-9]+ words put back as found, [1-9][0-9]* read back otherwise
+MUSTNOT kmsg-all.txt icedpo: undo [0-9a-f]+ > 
+MUSTNOT kmsg-all.txt icedpo: (REFUSED|journal full|not started|no memory|the second display did not take mode)
+MUSTNOT kmsg-all.txt icedpo: stopped \(a bank fault|icedpo: flip to 0x[0-9a-f]+: NOT latched
+MUSTNOT kmsg-all.txt icedpo: on: flush [0-9a-f]*[1-9a-f][0-9a-f]* after
+INFO kmsg-all.txt icedpo: [0-9]+ s: .*underrun SEEN
+INFO kmsg-all.txt icedpo: (link seq|  ?mode [0-9]+:|start:|on:|as found:|mode [0-9]+ asked of the link)
+INFO kmsg-all.txt dpout: (RAM surface|mode set|hot plug|- -)
+INFO dp11-disp-1.txt Resolution|Main Display|Online|Connection Type|Mirror
+INFO dp11-disp-2.txt Resolution|Main Display|Online|Connection Type|Mirror
+
+#
+# ==== the gains (MERGE): IRQA video / DCVS, the callout probe, dsp1b, wifi1, usb1 (no console), btt1 without touch,
+# pmt1 without keys ====
+# ---- IRQA VIDEO0 + VIDEO1: the poll parked while the VPU is off (it is off at boot until a session), the Iris line attached
+# masked through iceirq and its minute line in irq mode; no storm, no dead line
+MUST kmsg-all.txt icevideo: stage 6 \(ready\)
+MUST kmsg-all.txt icevideo: icevideo_irq=1: the Iris interrupt \(SPI 174, INTID 206\) attached, masked until the first power-on
+MUST kmsg-all.txt iceirq: icevideo: INTID 206 \(SPI 174\) level attached, routed to CPU0, masked; storm guard 2000 in 100 ms, miss guard 3
+MUST kmsg-all.txt icevideo: icevideo_park=1: the doorbell poll sleeps while the VPU is off
+MUST kmsg-all.txt icevideo: poll parked \(VPU off\)
+MUST kmsg-all.txt iceirq: icevideo: irq [0-9]+, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUSTNOT kmsg-all.txt iceirq: .*(STORM|dead, polling for good|refused)
+MUSTNOT kmsg-all.txt iceirq: icevideo: .*mode poll
+MUSTNOT kmsg-all.txt icevideo: icevideo_irq=1: .*NOT attached
+INFO kmsg-all.txt icevideo: (backstop|poll parked)|iceirq: icevideo: irq [1-9]
+#
+# ---- IRQA: the GPU DCVS park (said at the start; the 10 s line only while it parked: INFO, the screen may never idle 200 ms)
+MUST kmsg-all.txt icegpu: dcvs: ON: levels
+MUST kmsg-all.txt icegpu: dcvs: park: icegpu_dcvs_park=1: the tick sleeps 1 s after 200 ms without work
+INFO kmsg-all.txt icegpu: dcvs: park: 10 s: parked
+#
+# ---- the callout / timer probe (icecallout=3, nxacall.rules): the RATE rows name the wakers; expected against nxacall
+# (kernel_task/iceland-video-poll 397-442/s there): the video poll row gone or about 1/s; the DCVS thread about 1/s at rest
+MUST kmsg-all.txt icecallout: icecallout=3: thread calls \+ IOKit timer actions \(CPU, wall\) \+ timer pops; [0-9]+ B \(64 in-flight slots, 256 keys\)
+MUST kmsg-all.txt icecallout: [0-9]+ ms: thread calls \+[0-9]+, IOKit timer actions \+[0-9]+, timer pops \+[1-9][0-9]*, thread wait timeouts \+[0-9]+; keys [0-9]+/256
+MUST kmsg-all.txt icecallout: RATE kind=[0-3] (fn|tid|pid)=
+MUSTNOT kmsg-all.txt icecallout: icecallout=[0-9]+: no memory
+INFO kmsg-all.txt icecallout: RATE kind=3|icecallout: .*dropped [1-9]|iceland-video-poll
+
+#
+# ---- DSP1 FIX 2 (icedsp_irq=1): the DSP thread (glink listen / the sound service) and the battery thread sleep on the IPCC's
+# SPI 246 (INTID 278) instead of 1-2 ms / 10 ms polls. Before (nxacall, icecallout=3): two kernel threads at 820-870 wait
+# timeouts a second on the idle screen, two more at ~90. A 10 s line counts interrupts by doorbell, each thread's wakes
+# (irq / kick / timeout / busy), misses and falls. What each result means:
+#  - "lpass glink N" and "batt wakes .. (irq N" with N > 0, dsp wakes per 10 s in the low hundreds (100 ms safety timeout +
+#    the doorbells; ~8000 before), no FELL BACK: interrupts are delivered under Gunyah and the wake rate dropped; icecallout's
+#    RATE kind=3 rows for the two tids of the start lines show it from the scheduler's side;
+#  - "FELL BACK to polling: MISSED": doorbells do not arrive as interrupts (enables or routing): polled as before;
+#  - "FELL BACK to polling: STORM": the level line does not drop after RECV_CLEAR: masked within 2000 entries, polled;
+#  - the sound service, the sensors (icesns ACCEL) and the battery rounds go on as in final1 either way.
+MUST kmsg-all.txt iceipcc: icedsp_irq=1: IPCC 0x1106000, SPI 246 \(INTID 278, level\) attached on cpu [0-9]+; enabled
+MUST kmsg-all.txt iceipcc: the battery thread \(tid [0-9]+\) sleeps on the SoCCP.s doorbell
+MUST kmsg-all.txt iceipcc: 10 s: irq [1-9][0-9]* \(lpass glink [1-9]
+MUST kmsg-all.txt iceipcc: 10 s: .*; dsp wakes ([0-9]{1,3}|1[0-9]{3}) \(irq [0-9]+, kick [0-9]+, timeout [0-9]+, busy [0-9]+\); batt wakes [0-9]+ \(irq [1-9]
+MUSTNOT kmsg-all.txt iceipcc: .*FELL BACK|iceipcc: icedsp_irq=1: .*(not attached|no memory|could not be mapped)
+INFO kmsg-all.txt iceipcc: off \(the run.s end\): since the start irq [1-9]
+INFO kmsg-all.txt icedsp: snd: SERVICE ENDED after
+MUST kmsg-all.txt icesns: < ACCEL
+INFO kmsg-all.txt iceipcc: |icecallout: RATE kind=3 tid=|iceidle: on;
+INFO kmsg-all.txt iceipcc: |iceidle: on;
+# (no LLCC word on this line: "Island SCID 12" and the fatal at the stop are expected as in final1; INFO)
+INFO kmsg-all.txt Island SCID 12|THE DSP WENT FATAL
+# MERGE: with IRQA I1 the IPCC line is routed to CPU0 ("attached on cpu 0"; the DSP thread's own cpu said beside it)
+MUST kmsg-all.txt iceipcc: icedsp_irq=1: IPCC 0x1106000, SPI 246 \(INTID 278, level\) attached on cpu 0; enabled .*the DSP thread \(tid [0-9]+, cpu [0-9]+\)
+#
+# ---- WIFI1: the Wi-Fi pump on the PCIe0 iMSI (icewifi_irq=1). The endpoint MSI is the sink, 16 vectors from data 0; the
+# receiver set up (each write logged and read back), the line attached through iceirq, live, and in irq mode at every minute
+# line; no storm, no dead line, no refusal, no fallback to polling
+MUST kmsg-all.txt icepcie: ath12k: icewifi_irq=1: the endpoint.s MSI: control [0-9a-f]+ \(enabled 1, 64-bit [01], 16 vectors\)
+MUST kmsg-all.txt icepcie: imsi as found: addr [0-9a-f]+_[0-9a-f]+ enable [0-9a-f]+ mask [0-9a-f]+ status [0-9a-f]+; asked: addr [0-9a-f]+_[0-9a-f]+ \(the sink\) enable 0000ffff
+MUST kmsg-all.txt icepcie: imsi enable \+828 [0-9a-f]+ > 0000ffff = 0000ffff
+MUST kmsg-all.txt iceirq: icewifi: INTID 173 \(SPI 141\) level attached, routed to CPU0; storm guard 2000 in 100 ms, miss guard 3
+MUST kmsg-all.txt icepcie: ath12k: icewifi_irq=1: live: iMSI bits 0xffff on INTID 173
+MUST kmsg-all.txt iceirq: icewifi: irq [1-9][0-9]*, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUST kmsg-all.txt icepcie: ath12k: icewifi_irq: [0-9]+ s: MSIs [1-9][0-9]*, sleeps [1-9][0-9]* \(ended by an MSI or en0 [1-9][0-9]*, .*mode irq
+MUSTNOT kmsg-all.txt iceirq: icewifi: .*mode poll|icepcie: ath12k: icewifi_irq: [0-9]+ s: .*mode poll
+MUSTNOT kmsg-all.txt imsi REFUSED|icewifi_irq=1: .*the pump polls|icewifi_irq=1: INTID 173 refused|icewifi_irq: no MSI in
+INFO kmsg-all.txt iceirq: icewifi: irq|icepcie: ath12k: icewifi_irq: [0-9]+ s:|iMSI bits seen
+INFO kmsg-all.txt icecallout: RATE .*iceland_ath12k|icecallout: RATE kind=3 tid=
+#
+# ---- WIFI1: the station as without the word: hardware registered, connected, DHCP lease, ping lit loss 0% (the base block
+# above), the DP groups every round while the interrupt is live
+MUST kmsg-all.txt icepcie: ath12k: 46cn4a DP ext groups polled every
+MUSTNOT kmsg-all.txt icepcie: ath12k: start failed
+INFO kmsg-all.txt icenet: en0: bytes out [0-9]+ in [0-9]+
+#
+# ---- WIFI1: the run.s end (reset-after 780 s) in the fixed order: the iMSI given back and as found, the Wi-Fi menu closed,
+# en0 down, the driver stopped cleanly, the PCIe undo; NO end-of-run data abort (nw_wifi_status_get + 0xb4 in dp4c, dp4s2,
+# nxar40, nxb1b, nxb2, gpu3, chgms, stabr, rst1o)
+INFO kmsg-all.txt iceirq: icewifi: INTID 173 detached \(the line given back\)
+INFO kmsg-all.txt icepcie: imsi off \(the run.s end\): addr [0-9a-f]+_[0-9a-f]+ enable [0-9a-f]+ .*\(as found\)
+MUSTNOT kmsg-all.txt imsi off .*NOT as found
+INFO kmsg-all.txt icepcie: ath12k: icewifi_irq: [0-9]+ s, the run.s end: .*mode off \(given back\)
+INFO kmsg-all.txt icewifi_menu: closed at the run.s end
+INFO kmsg-all.txt icenet: en0: the link goes down \(the run.s end\)
+INFO kmsg-all.txt icepcie: ath12k: stopped cleanly at
+INFO kmsg-all.txt icepcie: undo \(stop\): done
+MUSTNOT kmsg-all.txt == PANIC|Kernel data abort|nw_wifi_status_get|icepcie: undo \(quiesce\)
+INFO kmsg-all.txt icewifi_menu: the station is closing|icepcie: undo done:
+#
+# ---- USB1 (IRQ-PLAN P5): piano's wait tiers on the USB console thread (iceusb_tiers=1) and the DWC3 device-role interrupt, INTID 165
+# through iceirq as "iceusb" (iceusb_irq=1): said once at the start, attached at the device role's start, its minute line in irq mode
+# with interrupts delivered, the thread's 60 s tier line in irq mode with waits ended by the interrupt; no storm, no dead line, no
+# fall-back to polling, no EP0 watchdog, no controller error event
+MUST kmsg-all.txt iceusb: iceusb_tiers=1 iceusb_irq=1: the wait follows the link \(piano UsbIdle.h\): busy 1, port open 20, configured 50, no host 250 ms polled; 10 / 20 / 200 / 1000 ms with the interrupt; host role (4|20) ms
+MUST kmsg-all.txt iceusb: iceusb_irq=1: the core.s interrupt \(SPI 133, INTID 165\) attached: events end the wait \(the device role, #1\); DEV_IMOD [0-9a-f]{8}
+MUST kmsg-all.txt iceirq: iceusb: INTID 165 \(SPI 133\) level attached, routed to CPU0; storm guard 2000 in 100 ms, miss guard 3
+MUST kmsg-all.txt iceirq: iceusb: irq [1-9][0-9]*, kicks [1-9][0-9]*, empty [0-9]+, timeouts [0-9]+, mode irq
+MUSTNOT kmsg-all.txt iceirq: iceusb: .*mode poll
+MUST kmsg-all.txt iceusb: tiers [0-9]+ s: [0-9]+ s: passes busy [0-9]+ open [0-9]+ configured [0-9]+ no-host [0-9]+, host 0; waits irq [1-9][0-9]* kick [0-9]+ timeout [0-9]+; mode irq
+MUST kmsg-all.txt iceusb: tiers [0-9]+ s: [0-9]+ s: passes busy [0-9]+ open [1-9][0-9]* configured [0-9]+ no-host [0-9]+
+MUSTNOT kmsg-all.txt iceusb: tiers .*mode polled
+MUSTNOT kmsg-all.txt iceusb: irq: off|iceusb: iceusb_irq=1: .*(NOT attached|REFUSED)
+# (MERGE: the cable swap to the dock may end the device role with these events: INFO here)
+INFO kmsg-all.txt iceusb: EP0 stuck|iceusb: device event (9|11)
+INFO kmsg-all.txt iceusb: tiers [0-9]+ s:|iceirq: iceusb: irq
+INFO kmsg-all.txt iceusb: not configured after|iceusb: usb:
+#
+# ---- USB1: no host role on this line (no iceusbh word): INTID 165 never changes hands, the xHCI half stays silent
+MUSTNOT kmsg-all.txt iceusb: irq: INTID 165 given back|iceusbh: (ipoll|apple: INTID)
+MUSTNOT kmsg-all.txt iceirq: iceusb: INTID 165 detached
+#
+# (MERGE all1dp*: no PC USB console while the dock is in: the console.txt lines of usb1 are not judged here)
+# (MERGE all1dp*: the run's-end MUSTs above are INFO: a dock run's kernel log is the Wi-Fi mirror, which stops before reset-after; dp9s2's kmsg-all.txt ended at ~342 s)
+#
+# ---- BTT1: the TLMM dispatcher (IRQA I3) up: the scan found no pin enabled to the AP that is not ours; no SPMI client here
+MUST kmsg-all.txt iceirq: tlmm: scan: [0-9]+ pins \(reserved 36-43, 74, 119-120, 144-147 left out\): [0-9]+ target the AP \([0-9]+ enabled\), [0-9]+ another target \([0-9]+ enabled\)
+MUST kmsg-all.txt iceirq: icetlmm: INTID 240 \(SPI 208\) level shared attached, routed to CPU0; storm guard 2000 in 100 ms, miss guard 3
+MUST kmsg-all.txt iceirq: icetlmm: irq [0-9]+, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUSTNOT kmsg-all.txt iceirq: tlmm: gpio[0-9]+ is enabled to the AP by someone else|the summary line is not ours this boot|iceirq: tlmm: .*(refused|put back)
+MUSTNOT kmsg-all.txt iceirq: icetlmm: .*mode poll
+MUSTNOT kmsg-all.txt iceirq: spmi:
+INFO kmsg-all.txt iceirq: tlmm: gpio158 \(touch\) INTR_CFG|iceirq: icetlmm: irq [1-9]
+# ---- BTT1 Bluetooth (icebt_irq=1): uart18 INTID 619 attached (the engine's words logged with their read-back), the RX-wake pin
+# gpio27 falling edge on 240; the pump in irq mode with interrupts delivered (bluetoothd drives the controller from its start:
+# its answers and the LE scan's reports arrive while the pump waits); the controller served as before, no UART error
+MUST kmsg-all.txt icebt: se5 SE_IRQ_EN \(BTT1: the gate shut until the pump waits\) \+e1c [0-9a-f]{8} > 00000000 = 00000000
+MUST kmsg-all.txt icebt: se5 S_IRQ_EN \(BTT1: \+ RX watermark, RX last\) \+644 [0-9a-f]{8} > [0-9a-f]*[c-f][0-9a-f]{6} = [0-9a-f]*[c-f][0-9a-f]{6}
+MUST kmsg-all.txt iceirq: icebt: INTID 619 \(SPI 587\) level attached, routed to CPU0; storm guard 2000 in 100 ms, miss guard 3
+MUST kmsg-all.txt iceirq: tlmm: icebt-rxw: gpio27: INTR_CFG 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(read back 0x[0-9a-f]+\): falling edge, raw status, target 3 \(AP\), PDC route off, masked; on the summary INTID 240
+MUST kmsg-all.txt icebt: \(d\) BTT1 icebt_irq=1: the pump sleeps on uart18.s interrupt \(INTID 619, SPI 587: RX watermark, RX last, the engine.s errors; gate SE_IRQ_EN bit 3\) and, while both in-band sleep sides sleep, on gpio27.s falling edge
+MUSTNOT kmsg-all.txt icebt: \(d\) BTT1 icebt_irq=1: .*NOT attached
+MUST kmsg-all.txt iceirq: icebt: irq [1-9][0-9]*, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUSTNOT kmsg-all.txt iceirq: icebt: .*mode poll
+MUST kmsg-all.txt iceirq: icebt-rxw: irq [0-9]+, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUSTNOT kmsg-all.txt iceirq: icebt-rxw: .*mode poll
+MUST kmsg-all.txt icebt: \(d\) BTT1 irq: [1-9][0-9]* interrupt waits over the last [0-9]+ s, [0-9]+ ended by a kick, [0-9]+ with the RX wake armed; mode irq
+MUSTNOT kmsg-all.txt icebt: \(d\) BTT1 irq: .*mode poll
+MUST kmsg-all.txt icebt: \(d\) the controller is up for /dev/cu.BLTH
+MUST kmsg-all.txt icebt: /dev/cu.BLTH opened by bluetoothd\[[0-9]+\]: ok
+MUST kmsg-all.txt icebt: \(d\) G4 nap: [0-9]+ wakeups/s over the last [0-9]+ s
+MUSTNOT kmsg-all.txt icebt: TX stuck|icebt: rx: .*; uart [1-9]
+MUST kmsg-all.txt icebt: \(d\) PASS:
+INFO kmsg-all.txt icebt: \(d\) G4 nap: |icebt: \(d\) BTT1 irq: |iceirq: icebt-rxw: irq [1-9]|icebt: \(d\) G3 icebt_pwr|icebt: rx: bytes
+# MERGE: icetouch_irq is OFF on this line (a tap test is pending): the touch thread polls as before
+MUSTNOT kmsg-all.txt icetouch: icetouch_irq=1|iceirq: tlmm: icetouch: gpio158
+#
+# ---- PMT1 thermal (icetherm_irq=1): the seven uplow lines attached through iceirq (tsens0-3 INTID 803-806, the first lines above
+# 800 on this tablet; tsens4-6 575-577), piano's proof passed on each controller (an interrupt for the upper and for the lower
+# threshold), live, no OFF before the run's end, no storm
+MUST kmsg-all.txt icetsens: mapped: 7 controllers, 55 sensors; icetherm_irq=1
+MUST kmsg-all.txt icetsens: irq: icetherm_irq=1: the up/low threshold interrupts of tsens0-6
+MUST kmsg-all.txt iceirq: icetsens0: INTID 803 \(SPI 771\) level attached, routed to CPU0
+MUST kmsg-all.txt iceirq: icetsens1: INTID 804 \(SPI 772\) level attached, routed to CPU0
+MUST kmsg-all.txt iceirq: icetsens2: INTID 805 \(SPI 773\) level attached, routed to CPU0
+MUST kmsg-all.txt iceirq: icetsens3: INTID 806 \(SPI 774\) level attached, routed to CPU0
+MUST kmsg-all.txt iceirq: icetsens4: INTID 575 \(SPI 543\) level attached, routed to CPU0
+MUST kmsg-all.txt iceirq: icetsens5: INTID 576 \(SPI 544\) level attached, routed to CPU0
+MUST kmsg-all.txt iceirq: icetsens6: INTID 577 \(SPI 545\) level attached, routed to CPU0
+MUST kmsg-all.txt icetsens: irq: tsens0: proof on s[0-9]+ at [0-9.]+ C: upper [0-9.]+ C -> interrupt in [0-9]+ ms, lower [0-9.]+ C -> interrupt in [0-9]+ ms \(INTID 803
+MUST kmsg-all.txt icetsens: irq: tsens1: proof on s[0-9]+ at [0-9.]+ C: upper [0-9.]+ C -> interrupt in [0-9]+ ms, lower [0-9.]+ C -> interrupt in [0-9]+ ms \(INTID 804
+MUST kmsg-all.txt icetsens: irq: tsens2: proof on s[0-9]+ at [0-9.]+ C: upper [0-9.]+ C -> interrupt in [0-9]+ ms, lower [0-9.]+ C -> interrupt in [0-9]+ ms \(INTID 805
+MUST kmsg-all.txt icetsens: irq: tsens3: proof on s[0-9]+ at [0-9.]+ C: upper [0-9.]+ C -> interrupt in [0-9]+ ms, lower [0-9.]+ C -> interrupt in [0-9]+ ms \(INTID 806
+MUST kmsg-all.txt icetsens: irq: tsens4: proof on s[0-9]+ at [0-9.]+ C: upper [0-9.]+ C -> interrupt in [0-9]+ ms, lower [0-9.]+ C -> interrupt in [0-9]+ ms \(INTID 575
+MUST kmsg-all.txt icetsens: irq: tsens5: proof on s[0-9]+ at [0-9.]+ C: upper [0-9.]+ C -> interrupt in [0-9]+ ms, lower [0-9.]+ C -> interrupt in [0-9]+ ms \(INTID 576
+MUST kmsg-all.txt icetsens: irq: tsens6: proof on s[0-9]+ at [0-9.]+ C: upper [0-9.]+ C -> interrupt in [0-9]+ ms, lower [0-9.]+ C -> interrupt in [0-9]+ ms \(INTID 577
+MUST kmsg-all.txt icetsens: irq: live: [0-9]+ sensors on 7 controllers
+MUSTNOT kmsg-all.txt icetsens: irq: OFF \((tsens|proof|storm|missed|stormy|no )
+MUSTNOT kmsg-all.txt iceirq: (icetsens[0-6]|icetherm|icespmi0|icebtn|icebtn-pon|icebtn-voldn): .*(STORM|dead, polling for good)
+MUSTNOT kmsg-all.txt icetsens: irq: .*no memory
+INFO kmsg-all.txt icetsens: irq: OFF \(the run's end\)|icetsens: irq: tsens[0-9]: no valid sensor
+#
+# ---- PMT1 governor rest + threshold events counted + temperatures still reported: the governor said the rule, rested on the
+# interrupt (long rests every 10 s line, the waiter's full-length timeouts), the minute line counts the threshold events, both
+# domains' temperatures in the 10 s line and the 2 s governor lines (20 s apart at rest)
+MUST kmsg-all.txt icecpu: governor: icetherm_irq=1: on a quiet screen the tick rests on the TSENS threshold interrupts
+MUST kmsg-all.txt icecpu: governor: therm: 10 s: [1-9][0-9]* long rests, [0-9]+ ended by a threshold or a key; now (resting|ticking); d0 [0-9]+\.[0-9] C d1 [0-9]+\.[0-9] C
+MUST kmsg-all.txt icetsens: irq: 60 s: threshold events [0-9]+ \(upper [0-9]+, lower [0-9]+ in all\), armed [1-9][0-9]* times, rests [1-9][0-9]* of 200 ms \([0-9]+ ms each\), kicked [0-9]+; now (armed|masked)
+MUST kmsg-all.txt iceirq: icetherm: irq [0-9]+, kicks [0-9]+, empty [0-9]+, timeouts [1-9][0-9]*, mode irq
+MUST kmsg-all.txt iceirq: icetsens0: irq [0-9]+, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUSTNOT kmsg-all.txt iceirq: icet(sens[0-6]|herm): .*mode poll
+MUST kmsg-all.txt icecpu: governor: d0 level [0-9]+ \([0-9]+ MHz, busy [0-9.]+%, [0-9]+\.[0-9] C, cap [0-9]+\)  d1 level
+INFO kmsg-all.txt icetsens: irq: event [0-9]+: tsens[0-6] s[0-9]+ (upper|lower) threshold crossed|icetsens: irq: 60 s: threshold events [1-9]
+INFO kmsg-all.txt icecpu: governor: therm: 10 s: [0-9]+ long rests, [1-9][0-9]* ended
+# MERGE: icebtn_irq / icebuttons are OFF on this line (an owner press test is pending): no SPMI client
+MUSTNOT kmsg-all.txt iceirq: spmi:|icebuttons: irq: icebtn_irq=1
+#
+# ---- WS1 iceramp=1 (set 2; the owner kept the ramp only): said by the governor; ws1's floors / keyboost / 120 Hz drags NOT on
+MUST kmsg-all.txt icecpu: ramp: iceramp=1: the first SwapEnd, finger or key after 50 ms without one runs this tick
+MUSTNOT kmsg-all.txt icegesture: icegesture_hz=120|icecpu: keyboost: a key or pointer report holds|iceft: #[0-9]+ t=
+MUSTNOT kmsg-all.txt disp: icep2=1|disp: icefps_pipe=1|icellcc: icellcc_island=
+#
+# ---- MERGE all1dp2: the faster link (icedp_rate_try=hbr2): HBR2 trained first on the dock's sink (dp9s2: DPCD 1.4,
+# max 5400 Mbit/s x 2 lanes, the converter's placeholder EDID -> CTA 1080p60); PASSED at 5400 is the proof; a
+# fallback to 2700 (Linux's order) still gives the picture but FAILs the proof line
+MUST kmsg-all.txt icedp: icedp_rate=\(sink.s\) icedp_rate_try=hbr2: S3.s link at most 5400 Mbit/s a lane
+MUST kmsg-all.txt icedp: s3 rate: icedp_rate_try: trained first at 5400 Mbit/s a lane \(mode [0-9]+ needs
+MUST kmsg-all.txt icedp: s3 train: attempt 1: 5400 Mbit/s a lane x 2 lanes
+MUST kmsg-all.txt icedp: s3 train: PASSED at 5400 Mbit/s a lane x [12] lanes
+MUST kmsg-all.txt icedp: s3 pick: mode [0-9]+ 1920x1080@(59|60)\.
+INFO kmsg-all.txt icedp: s3 train: attempt [2-4]: |icedp: s3 train: PASSED at (1620|2700) |icedp: s3 train cr [0-9]+: |icedp: s3 train eq [0-9]+: 
+INFO kmsg-all.txt icedpo: link seq [0-9]+: [124] lanes x [0-9]+ kHz
+#
+# ==== NM1 / NM2 (add-on nm2-1, both words on this line) ====
+# ---- NM2 agx-xpevent=1: every process that opens the device installs the import methods and encode hooks and says so once
+MUST ulog.txt agx-xpevent=1: shared events cross processes \(kernel event class present, listener present, encode hooks on\)
+MUSTNOT ulog.txt agx-xpevent=1: shared events cross processes .*MISSING
+INFO ulog.txt agx-xpevent=1: a (shared event handle made for|shared event imported from) another process
+INFO ulog.txt agx-xpevent=1: a (shared event handle|shared event import|wait) (refused|not followed)
+MUSTNOT ulog.txt notifyListener refused|imported shared event refused
+# ---- NM1 agx-failsignal=1: the "left ... unsignalled" line must not come; "sent" only if a command buffer was refused (INFO)
+MUSTNOT ulog.txt refused command buffers left their encoded event signals unsignalled
+INFO ulog.txt agx-failsignal=1: [0-9]+ refused command buffers had their encoded event signals sent
+MUSTNOT ulog.txt agx-failsignal=1: .*\); [1-9][0-9]* could not
+# ---- NM stability (nm2.rules): no WindowServer crash / restart, no bridge abort
+MUSTNOT crashes.txt WindowServer.*\.(crash|ips)|NativeAdrenoMetal|ShaderCache.*\.(crash|ips)
+MUSTNOT kmsg-all.txt WindowServer\[[0-9]+\].*(exited|killed|signal 6|SIGABRT)|launchd.*WindowServer.*(exited|crash)
+MUSTNOT ulog.txt EXC_BAD_ACCESS|NativeBridgeMetalDevice.*(abort|assert)
+#
+# ---- MERGE: the gains set and the joins (kit2-all's own lines)
+MUST kmsg-all.txt iceirq: icevideo: INTID 206 .*routed to CPU0
+MUST kmsg-all.txt icegpu: dcvs: park: icegpu_dcvs_park=1
+# (with iceramp + the DCVS park a ramp kick unparks the tick: the 10 s park line counts it among its kicks; INFO)
+INFO kmsg-all.txt icegpu: dcvs: park: 10 s: parked [0-9]+ times, [0-9]+ ticks parked \(1 s\), [1-9][0-9]* kicks
+# (with iceramp + icetherm_irq an animation's start ends the governor's long rest: counted in "ended by a threshold or a key")
+INFO kmsg-all.txt icecpu: governor: therm: 10 s: [0-9]+ long rests, [1-9][0-9]* ended
+# every iceirq client of this line in irq mode, none dead or stormy (one line for all of them)
+MUSTNOT kmsg-all.txt iceirq: [a-z0-9-]+: .*(STORM|dead, polling for good)
+MUSTNOT kmsg-all.txt gic: INTID [0-9]+: .*refused
+
+
+#
+# ==== DPA1 (kit2-dpa1): icedpa=31 (caps, peek, sdp, engine, force), icedpa_hold=120; icedp_i2ctest=1 off this line ====
+MUSTNOT kmsg-all.txt icedp: icedp_i2ctest=
+MUST kmsg-all.txt icedp: icedpa=0x1f \(DPA1\): caps peek sdp engine force; at 20 s after S3.s link up and the DPU.s stream on, engine held 120 s; once a plug
+MUSTNOT kmsg-all.txt icedp: icedpa=0x1f: 0x02-0x08 need S3|icedp: icedpa: no EDID step|icedp: icedpa=0x[0-9a-f]+ needs icedp
+# ---- caps (read only, no MMIO): the converter's CTA block in hex and its audio side, every EDID read
+MUST kmsg-all.txt icedp: dpa caps \(plug 1\): CTA block 1 \+000:
+MUST kmsg-all.txt icedp: dpa caps \(plug 1\): CTA block 1 revision [0-9]+: basic audio (YES|no), underscan
+MUST kmsg-all.txt icedp: dpa caps \(plug 1\): CTA block 1: speaker allocation.*; HDMI VSDB \(000c03\) .*; verdict: LPCM 2 ch 48 kHz 16 bit (OFFERED|NOT offered)
+INFO kmsg-all.txt icedp: dpa caps \(plug [0-9]+\): CTA block 1 (revision|\+[0-9]+: |: speaker)
+INFO kmsg-all.txt icedp: dpa caps .*(no extension block|not CTA-861|runs past)
+# ---- peek (loads only) before and after the SDP words
+MUST kmsg-all.txt icedp: dpa peek \(before\): levels [0-9a-f]{8} timing
+MUST kmsg-all.txt icedp: dpa peek \(before\): sdp_cfg [0-9a-f]{8}
+MUST kmsg-all.txt icedp: dpa peek \(after sdp\): sdp_cfg [0-9a-f]{8}
+INFO kmsg-all.txt icedp: dpa peek
+# ---- sdp: Linux's prepare order through S3's journal (each word read back on the "s3 w" line)
+MUST kmsg-all.txt icedp: s3 dpa sdp \(msm_dp_audio_prepare: .*\): writing
+MUST kmsg-all.txt icedp: dpa sdp: 1[0-9] words journalled \(2 channels; acr 800041[0-2]0 for [0-9]+ Mbit/s; safe-to-exit level (5|8|14) for [124] lanes
+MUSTNOT kmsg-all.txt icedp: dpa sdp: .*(no room|offers no 2-channel)|icedp: dpa: S3.s stream or its clocks are not on
+INFO kmsg-all.txt icedp: s3 w dpa |icedp: dpa sdp:
+# ---- the engine: on 120 s with a status line every 10 s (the video must stay: mainlink_ready's video bit), then off and put back
+MUST kmsg-all.txt icedp: dpa engine: ON for 120 s \(no sample source
+MUST kmsg-all.txt icedp: dpa engine: [0-9]+ s: cfg [0-9a-f]{7}[13579bdf] status [0-9a-f]{8} acr 800041[0-2]0 sdp_cfg [0-9a-f]{8}; state [0-9a-f]{8} mainlink_ready [0-9a-f]{7}[13579bdf]
+MUSTNOT kmsg-all.txt icedp: dpa engine: [0-9]+ s: .*mainlink_ready [0-9a-f]{7}[02468ace]
+MUST kmsg-all.txt icedp: dpa: off \(icedpa_hold time\): engine off after 1[12][0-9] s, 1[0-9] audio words put back
+MUST kmsg-all.txt icedp: dpa: off \((HPD low|another SVID|mux not DP|icedpa_hold time|the DPU.s stream off|mode change)\)
+MUSTNOT kmsg-all.txt icedp: dpa: off \(.*\): .* \([1-9][0-9]* read back otherwise in all\)
+MUSTNOT kmsg-all.txt icedp: s3 undo: l(44|2[0-9a-f][0-9a-f]) reads
+INFO kmsg-all.txt icedp: dpa (engine|:)
+INFO dp11-live.txt icedp: dpa

@@ -1,0 +1,25 @@
+# ch2 (CH2, 30 Nov): UNATTENDED RAM boot of kit2-ch2 0cdcfcb (items 1 + 3; every word off but icedpu_vblirq=1) on ALL1's
+# line - the audio words, iceset=1, reset-after=1200 + the gesture series (icegst=1 icedtr=1 icerender=10 icemem=5) +
+# icedpu_vblirq=1 (the DPU vblank interrupt, LOG ONLY). Files of results/ch2/ (kmsg.txt = kmsg-all.txt when merged;
+# wdt-1.txt / wdt-2.txt from pulls/ch2.sh). The numbers: python3 -I runs/ch2/scripts/ch2-cmp.py ch2 [<gesture baseline case>].
+EMPTY crashes.txt
+# item 1, the read-only facts and the interrupt (INTF_1 vsync alone enabled, SPI 115 attached)
+MUST kmsg.txt icedpu: vblirq=1: mdss [0-9a-f]+ en [0-9a-f]+ st [0-9a-f]+ en2 [0-9a-f]+ -> en 8000000: on
+MUSTNOT kmsg.txt icedpu: vblirq=[12]: .*: (busy|no SPI|not here|not mapped): off
+MUST kmsg.txt icedpu: vblirq [0-9]+ s: irq [1-9][0-9]* frames [1-9][0-9]* spur [0-9]+ under [0-9]+ timer [0-9]+; dt [0-9]+-[0-9]+ \([0-9]+\) us; tick [0-9]+-[0-9]+ us after
+MUSTNOT kmsg.txt FELL BACK to the timer
+INFO kmsg.txt icedpu: vblirq [0-9]+ s: .*spur [1-9]
+INFO kmsg.txt icedpu: vblirq [0-9]+ s: .*under [1-9]
+INFO kmsg.txt icedpu: vblirq: off, en
+# the refresh lock the tick keeps (vsync-lock=1 built in) and the presentation trace of the gesture series
+MUST kmsg.txt icedpu: refresh lock: frames from intf2
+MUST kmsg.txt icegst|icegesture
+MUST kmsg.txt icedtr: [0-9]+ s: flips [0-9]+
+INFO kmsg.txt icedtr: ANOMALY
+INFO kmsg.txt icedtr: [0-9]+ s: refreshes between flips
+# items 2 and 3 are not on this line: nothing of them may act
+MUSTNOT kmsg.txt icewdt: apple:|icesnd_clkfirst=1
+# the read-only watchdog check (baseline: no IOWatchdog service, watchdogd as today: "exit: watchdogd status 0")
+INFO wdt-1.txt IOWatchdog|AppleARMWatchdogTimer|state =|last exit code|runs =
+INFO wdt-2.txt IOWatchdog|AppleARMWatchdogTimer|state =|last exit code|runs =
+INFO kmsg.txt exit: pid [0-9]+ watchdogd status

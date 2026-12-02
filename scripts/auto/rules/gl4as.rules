@@ -1,0 +1,168 @@
+# gl4a (GL4, 01 Dec): GL4 A, the attribution only (the baseline: what writes the shown buffers). UNATTENDED RAM boot: kernel kit2-gl4 (strong-pmk lxpwr), add-on addon-kit2-gpu3-1
+# (3983f9f4 / ad2889a9), CHK syscfg ADT, line s1-gl4a-args-tablet.toml (final1's words - icewifi_ps=1 - dadawifi_pcie=103,
+# icedtr=3 for icedtr=1, + icegl4_log=1), SOUND=stock. Every final1 check is kept but the five Wi-Fi PCIe / power-save MUSTs whose words are
+# off the line (now INFO); the GL4 section is at the end. Files of results/gl4a/: kmsg-all.txt, ulog.txt, probe-ci.txt,
+# crashes.txt; ping.txt + wdt-1/2.txt from pulls/gl4a.sh (= final1's pull). Numbers: gst-cmp.py move fps against final1
+# (28.3 / 28.8) and gl4a (for gl4b).
+#
+# ---- generic: no panic, no SError-class abort, no SMMU fault, no crash report, CI probe, userland up
+EMPTY crashes.txt
+MUSTNOT kmsg-all.txt panic\(cpu|esr 0x96000010|smmu.*FAULT|SMMU FAULT
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+INFO kmsg-all.txt exc: pid|userabort|ReportCrash
+#
+# ---- SIZE (kit2-size): the built-ins (exec-log / stderr-log / gpu-addon const), set 4 from the kernel (iceset=8), the GPU
+# firmware linked from __BOOTDATA, the touch firmware running (from the Data add-on on this line: icefw_addon=1 built in)
+MUST kmsg-all.txt boot-args: built in \([0-9]+ B, the line wins\): exec-log=0
+MUST kmsg-all.txt boot-args: built in .* icepon=1 icewdt=2 icewdt_bark=20
+MUST kmsg-all.txt boot-args: iceset: set 4 \(the line wins\): user \+ kernel:  \| debug=0x8 lowdma=0xf4800000
+MUSTNOT kmsg-all.txt boot-args: iceset: set [123]
+MUST kmsg-all.txt icegpu: fw/gen80200_gmu.bin linked into this kernel: 112030 bytes
+MUST kmsg-all.txt icegpu: core: fw/gen80200_sqe.fw 119156 bytes, first word 0x1510094
+MUST kmsg-all.txt icegpu: zap: 12088 bytes, 3 headers
+MUST kmsg-all.txt icetouch: download [0-9]+: the firmware runs
+MUSTNOT kmsg-all.txt icetouch: no firmware|icegpu: no firmware|zap: does not fit|zap: not an ELF32
+INFO kmsg-all.txt dwifi: ath12k:
+INFO kmsg-all.txt icetouch: firmware
+INFO kmsg-all.txt iceargs: boot-args [0-9]+ bytes
+#
+# ---- touch doze (install 6.9's built-in icetouch_doze=3, now a line word): the ask is made (the chip refuses it, but doze_asked
+# gives the 100 ms idle poll, not 2 ms), and the 30 s status line counts it
+MUST kmsg-all.txt icetouch: icetouch_doze=3: after 3 s with no finger down the chip is asked back into doze
+MUST kmsg-all.txt icetouch: icetouch_doze: (request [0-9]+ was not taken|after [0-9]+ s idle the chip is asked back into doze)
+MUST kmsg-all.txt icetouch: doze: [1-9][0-9]* requests, [0-9]+ refused, [0-9]+ wakes after the last, idle [0-9]+ s
+INFO kmsg-all.txt icetouch: icetouch_doze: after [0-9]+ s idle the chip is asked back into doze
+#
+# ---- Wi-Fi + DHCP (and PWR EL-P1 / P2: power save after the join, ASPM L1 only, the link keeps working)
+MUST kmsg-all.txt icepcie: ath12k: wifi: hardware registered
+MUST kmsg-all.txt icepcie: ath12k: wifi: connected
+MUST kmsg-all.txt icenet: DHCP ACK in: LEASE
+INFO kmsg-all.txt icepcie: ath12k: icewifi_ps: power save on, 100 ms   # GL4: its word is off this line
+MUSTNOT kmsg-all.txt failed to set (inactivity time|sta power save mode)
+INFO kmsg-all.txt dadawifi_pcie 0x67:   # GL4: its word is off this line
+INFO kmsg-all.txt pcie write root port LnkCtl \(ASPM L1 only\)   # GL4: its word is off this line
+INFO kmsg-all.txt driver LnkCtl write #2 \(aspm_restore = hif start\): 0042,   # GL4: its word is off this line
+MUSTNOT kmsg-all.txt pwr: 0x40 refused
+INFO kmsg-all.txt ath12k: pwr: L1 [0-9]+ \(\+[0-9]+\) L0s [0-9]+ ltssm [0-9a-f]+ pm [0-9a-f]+   # GL4: its word is off this line
+MUSTNOT kmsg-all.txt SYS_ERR|LINK NOT BACK
+INFO kmsg-all.txt icepcie: ath12k: .*(beacon miss|link lost|disconnect)
+MUST ping.txt ^lit .*loss 0%
+INFO ping.txt ^dark|rtt
+#
+# ---- PWR EL-P4 / P5: UFS auto-hibernate clock-request bits read back, native UFS up; the dark gauge rounds (INFO: the
+# panel stays lit through the gesture series, 10 min idle falls after reset-after)
+MUST kmsg-all.txt iceufs: native: iceufs_ah8=2: AH8_CFG (0|0x[0-9a-f]+) -> 0x[0-9a-f]*[37bf][c-f]([^0-9a-f]|$)
+MUST kmsg-all.txt iceufs: native: ON, self-test PASS
+MUST kmsg-all.txt icebatt: power [0-9]+: .* the tablet takes -?[0-9]+ mW
+INFO kmsg-all.txt icebatt: dark [01]: gauge every
+INFO kmsg-all.txt iceufs: .*(timeout|error|FAIL|cleared)
+#
+# ---- STAB3: DSP fatal watch, the stop asked first and acknowledged at the run's end, the sysctl EAGAIN log, the panic owner
+MUST kmsg-all.txt icedsp: service: up on cpu
+MUST kmsg-all.txt icedsp: stop asked first \(icedsp_stopfirst=1: before the GLINK CLOSEs\): acknowledged after [0-9]+ ms
+MUSTNOT kmsg-all.txt stop asked first .*NOT ACKNOWLEDGED
+MUSTNOT kmsg-all.txt icedsp: stop asked.*: fatal before the stop
+MUSTNOT kmsg-all.txt THE ADSP HAS GIVEN UP
+MUSTNOT kmsg-all.txt icesysctl: .*loop ended
+INFO kmsg-all.txt icedsp: fwatch:|icedsp: the DSP's last words|icesysctl: EAGAIN|panic: a losing core|icepanic
+#
+# ---- AUD2 + CH2 item 3 (SOUND=stock): both devices, the volume control published, the TDM clock before the amplifiers,
+# the sound service at the stock cap, no guard alarm
+MUST kmsg-all.txt icesnddev: "Speaker" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: "Mic" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: icesnd_volctl=1: "Speaker" publishes a volume
+MUST kmsg-all.txt icesnddev: clients 2, maps [4-9]
+MUST kmsg-all.txt snd: icesnd_clkfirst=1: level B after the TDM clock \(running\)
+MUST kmsg-all.txt tone: amplifiers: 6 of 6 initialised \(level B\)
+MUSTNOT kmsg-all.txt snd: icesnd_clkfirst=1: no TDM clock|level B after the TDM clock \(NOT running\)
+MUST kmsg-all.txt snd: SERVICE UP for [0-9]+ s: .*cap 13045 of 32767
+MUSTNOT kmsg-all.txt snd: GUARD|snd: FAIL|snd: .*a sample above the cap
+MUSTNOT kmsg-all.txt no clock / clock out of range latched
+INFO kmsg-all.txt icesnddev: volctl: (volume|mute)|icesnddev: (Speaker|Mic): a StopIO / close|snd: the audio server started IO at
+#
+# ---- CH2 item 1: the DPU's own vblank interrupt paces the refresh tick, no fallback; the presentation trace flips
+MUST kmsg-all.txt icedpu: vblirq=2: mdss [0-9a-f]+ en [0-9a-f]+ st [0-9a-f]+ en2 [0-9a-f]+ -> en 0: on
+MUST kmsg-all.txt icedpu: vblirq [0-9]+ s: irq [1-9][0-9]* frames
+MUSTNOT kmsg-all.txt FELL BACK to the timer
+MUSTNOT kmsg-all.txt icedpu: vblirq=[12]: .*: (busy|no SPI|not here|not mapped): off
+MUST kmsg-all.txt icedtr: [0-9]+ s: flips [0-9]+
+INFO kmsg-all.txt icedtr: ANOMALY|icedpu: vblirq [0-9]+ s: .*(spur|under|timer) [1-9]
+#
+# ---- the built-in watchdog (icewdt=2 + reset-after): armed over smc with the 20 s bark; CH2 item 2: the IOWatchdog published
+# only because it is armed, Apple's kext without its userspace IOKit monitoring, no quiet-wait / busy panic
+MUST kmsg-all.txt icewdt: Gunyah watchdog over smc .*armed 30000 ms \(bark 20000 ms\), a ping every 10 s \(until 1230 s\)
+MUSTNOT kmsg-all.txt icewdt: icewdt=2: no reset-after armed: off|icewdt: set time .*not armed|icewdt: .*not supported, off
+MUST kmsg-all.txt icewdt: apple: IOWatchdog published, IOPMUPrimary 1 \(0\)
+MUSTNOT kmsg-all.txt icewdt: apple: the watchdog is not armed
+MUST kmsg-all.txt watchdog configured .*userspace IOKit monitoring disabled
+MUSTNOT kmsg-all.txt busy timeout\[[0-9]+\], \([0-9]+s\).*@IOService|IOKit Daemon \(kernelmanagerd\) stall.*@IOService|userspace watchdog timeout
+MUSTNOT kmsg-all.txt icewdt: apple: (enable|extend) 1: not armed
+INFO kmsg-all.txt icewdt: apple: (enable|disable|extend) [0-9]+:|icewdt: apple: no panic for this IOKit quiet wait|icewdt: the pings end here
+MUST wdt-2.txt IOPMUPrimary
+MUST wdt-2.txt state = running
+INFO wdt-2.txt IOPMUBootStage|last exit code|runs =
+#
+# ---- ELD1 (eldb's settings, iceeld=511 = CPU items 1-5) + icewi_ops=1: WindowServer's op 6 answered, the callout counting
+# (the eldc-only GPU items, IFPC and the 422 floor must NOT act)
+MUST kmsg-all.txt icecpu: governor: started
+MUST kmsg-all.txt icecpu: governor: this thread costs
+MUST kmsg-all.txt icecpu: eld: wi 1 touch 1500 fling 1500/[0-9]+ floor 768/[0-9]+/[0-9]+ idle 1 rest 50 storm 1/[0-9]+/[0-9]+ lmh 1 turbo 0
+MUST kmsg-all.txt icecpu: eld: wi [1-9][0-9]*/[1-9][0-9]*/[0-9]+ .* ops [1-9][0-9]*/[0-9]+/[0-9]+
+MUST kmsg-all.txt icecpu: eld: storm over [01]
+MUST kmsg-all.txt iceidle: on;.*; ui [1-9][0-9]*
+MUST kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op 6 -> 0 len 96
+MUSTNOT kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op [678] -> (22|45)
+MUSTNOT kmsg-all.txt icecpu: eld: turbo -?[0-9]
+MUSTNOT kmsg-all.txt icegpu: dcvs: eld: |icegpu: ifpc: |HFI > IFPC|HFI < IFPC|dcvs: ui floor 422 MHz
+MUSTNOT kmsg-all.txt restart [0-9]+ FAILED|icegpu: dcvs: OFF|HFI < GX_BW_PERF_VOTE: (REFUSED|NO ANSWER)
+INFO kmsg-all.txt icecpu: governor: d0 level|icegpu: dcvs: 10 s:|icecpu: (rise|pressure|bootcap|hot):|icecpu: ui floor: domain|icewi2: .* op [78] ->
+#
+# ---- the gesture series (unattended: nobody touches the tablet) for the fps numbers
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 1 end: [0-9]+ frames
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 2 end: [0-9]+ frames
+MUSTNOT kmsg-all.txt icegesture: t=[0-9]+ stopped
+#
+# ---- GPU add-on (gpu3-1: #79 private locks + 0090): the preset cut to chgb1f's trio, 0090 on, no wait failures
+MUST ulog.txt compiler-extra-args-v1 forwarded
+MUST ulog.txt agx-set=1: on by the set: agx-usecount=cb agx-present-sync=1 agx-cbwait=1; named themselves: agx-bindcache\(off\) agx-cbsched\(off\)
+MUST ulog.txt agx-usecount=cb: render-server IOSurface use counted per in-flight command buffer
+MUST ulog.txt agx-present-sync=1:
+MUST ulog.txt agx-cbwait=1: [0-9]+ waits for a command buffer.s own submission
+MUSTNOT ulog.txt agx-bindcache=1: binds made|agx-wsbudget|m2v-surface-use-cmdbuf=2|agx-cishaderwrite
+MUSTNOT ulog.txt completion wait failed|waitUntilScheduled refused
+INFO ulog.txt m2v-discard-uncommitted=1: [0-9]+ enqueued command buffers released without a commit|refused
+INFO kmsg-all.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+#
+# ---- the run's end: reset-after fires and U-Boot takes the tablet back (the watchdog disarmed first)
+MUST kmsg-all.txt reset-after: armed 1200 s \(then reenter-uboot\)
+INFO kmsg-all.txt reset-after: [0-9]+ s reached|reset-after: firing
+#
+# ---- GL4 (the glitch row): the presentation trace with the scan-write check (icedtr=3), the attribution (icegl4_log=1).
+# How to read a FAIL here (each is glitch evidence, so gl4a, the baseline, is expected to FAIL some of them: they are its measurement):
+#  - "icedtr: ... scan-write: ... by its latch N", N > 0: N shown buffers were written while the panel scanned them (the tear /
+#    jump the owner sees); the "gl4: write" lines name each one (the first 40) and the summary counts them;
+#  - "gl4: write ...: a reuse is possible": the buffer was released at its own latch (a release while in scan-out: every direct
+#    swap is, by design, the "released at its own latch" count) and GPU jobs queued after that release ran before the check:
+#    WindowServer may have redrawn a buffer it got back -> the next step is a lifetime fix (the IOSurface use count held from
+#    the latch to the replacing latch, MiniIOMobileFramebuffer's iceinuse way), not p5g's hold;
+#  - "gl4: write ...: not a reuse (late GPU work)": every job that could have written it was queued before its release, i.e.
+#    before WindowServer could reuse it: the frame's own GPU work (or an older job) landed after the flip, a write the fence the
+#    flip took did not cover (a reuse before the fence) -> what icegl4_fix=1 is for;
+#  - "gl4: write ...: no GPU job ran while it was shown": not the GPU (or a check artefact);
+#  - "copied instead" above 0: frames fell back to the CPU copy (the direct path's rule broke).
+MUST kmsg-all.txt icedtr: scan-write check ON \(icedtr_scanw=1 or icedtr=3\)
+MUST kmsg-all.txt icedtr: [0-9]+ s: scan-write: [1-9][0-9]* shown buffers checked
+MUST kmsg-all.txt gl4: icegl4_log=1 icegl4_fix=0: shown buffers' writes attributed
+MUST kmsg-all.txt gl4: [0-9]+ s: latched [1-9][0-9]*; written on the screen
+MUST kmsg-all.txt disp: [0-9]+ s: direct: [1-9][0-9]* flips
+MUSTNOT kmsg-all.txt disp: [0-9]+ s: direct: .*, [1-9][0-9]* copied instead
+MUSTNOT kmsg-all.txt icedtr: [0-9]+ s: scan-write: [0-9]+ shown buffers checked; written while on the screen: before the next flip [0-9]+ \([0-9]+ words\), by its latch [1-9]
+MUSTNOT kmsg-all.txt gl4: write [0-9]+: .*a reuse is possible
+MUSTNOT kmsg-all.txt gl4: write [0-9]+: .*not a reuse \(late GPU work\)
+MUSTNOT kmsg-all.txt gl4: write [0-9]+: .*no GPU job ran while it was shown
+INFO kmsg-all.txt gl4: [0-9]+ s: latched
+INFO kmsg-all.txt gl4: write [0-9]+:
+INFO kmsg-all.txt icedtr: SCANW [0-9]+:
+INFO kmsg-all.txt icedtr: ANOMALY [0-9]+ (late|scanout|pending|same)
+INFO kmsg-all.txt icegesture: t=[0-9]+ (move|idle) [12] end

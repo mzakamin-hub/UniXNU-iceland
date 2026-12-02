@@ -1,0 +1,19 @@
+# sizet1b (SIZE1, 30 Nov): sizet1 with install-6.9's words intact (icewl_root / iceautofix / iceidle_lock back).
+MUST kmsg-all.txt icetouch: firmware: 258048 bytes linked in \(109953 packed\)
+MUST kmsg-all.txt icetouch: download [0-9]+: the firmware runs
+MUSTNOT kmsg-all.txt icetouch: firmware fw/novatek_nt36536_fw.bin: [0-9]+ bytes from the Data addon
+MUSTNOT kmsg-all.txt icetouch: no firmware|icegpu: no firmware|zap: does not fit|zap: not an ELF32
+MUST kmsg-all.txt icegpu: fw/gen80200_gmu.bin linked into this kernel: 112030 bytes
+MUST kmsg-all.txt icegpu: core: fw/gen80200_sqe.fw 119156 bytes, first word 0x1510094
+MUST kmsg-all.txt icegpu: zap: 12088 bytes, 3 headers
+MUST kmsg-all.txt boot-args: built in \([0-9]+ B, the line wins\): exec-log=0
+MUST kmsg-all.txt icepcie: ath12k: wifi: hardware registered
+MUST kmsg-all.txt icenet: DHCP ACK in: LEASE
+MUST kmsg-all.txt dwifi: ath12k: idle power save is
+MUST kmsg-all.txt vroot page cache allocated
+MUST kmsg-all.txt iceautofix: .*the autofix
+MUSTNOT kmsg-all.txt iceidle_lock=0 not on the line
+MUSTNOT kmsg-all.txt boot-args: iceset:
+MUSTNOT kmsg-all.txt esr 0x96000010|smmu.*FAULT|panic\(cpu
+INFO kmsg-all.txt icessh: the sshd enabler|icesshkey:
+EMPTY crashes.txt

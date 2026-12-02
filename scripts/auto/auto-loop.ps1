@@ -9,7 +9,7 @@ while ($true) {
   if (Test-Path "$A\STOP") { Note "auto-loop: STOP present: end"; break }
   $done = @(); if (Test-Path "$A\done.txt") { $done = Get-Content "$A\done.txt" | ForEach-Object { ($_ -split ' ')[0] } }
   $left = Get-Content "$A\queue.txt" | Where-Object { $_ -match '^\s*[a-z]' } | Where-Object { $done -notcontains (($_ -split '\s+')[0]) }
-  if ($left) { & pwsh -NoProfile -File "$A\auto-next.ps1"; continue }
+  if ($left) { & pwsh -NoProfile -File "$A\auto-next.ps1"; if ($LASTEXITCODE -eq 5) { Start-Sleep 120 }; continue }   # 5 = left in the queue: no tight retry loop
   if (Get-ChildItem "$A" -Filter 'P*-ACTIVE' -ErrorAction SilentlyContinue) { Start-Sleep 60; continue }
   Note "auto-loop: queue empty, no P*-ACTIVE pipeline: end"; break
 }

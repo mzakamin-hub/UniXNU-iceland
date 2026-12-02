@@ -13,9 +13,12 @@ O=$A/results/$C; mkdir -p "$O"
 OPTS="-i ${TABLET_SSH_KEY:?set TABLET_SSH_KEY} -o BatchMode=yes -o ConnectTimeout=8 -o UserKnownHostsFile=$D/known_hosts"
 log() { echo "$(date +%T) $*" | tee -a "$O/collect.log"; }
 start=${SINCE:-$(date +%s)}; log "$C: waiting for macOS (last-ip newer than $(date -d @$start +%T))"
+# 30 Nov: if this case's run ends (run-one logs "<case> finished") while macOS never reached the network, stop waiting
+fin0=$(grep -c "$C: run-one: .* $C finished" $A/LOG.md)
 while [ "$(stat -c %Y $D/last-ip)" -le "$start" ]; do
   # run-one's gate can hold a case for up to 180 min before it boots, so wait 210 min (STOP file ends it early)
   [ -e $A/STOP ] && { log "STOP: collector ends"; exit 4; }
+  [ "$(grep -c "$C: run-one: .* $C finished" $A/LOG.md)" -gt "$fin0" ] && { log "run ended with no macOS on the network (no Wi-Fi?)"; echo NONET > "$O/boot.txt"; exit 3; }
   [ $(( $(date +%s) - start )) -gt 12600 ] && { log "no macOS in 210 min"; echo NOBOOT > "$O/boot.txt"; exit 3; }
   sleep 10
 done

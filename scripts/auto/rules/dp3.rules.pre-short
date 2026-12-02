@@ -1,0 +1,182 @@
+# dp3 (DP3, 30 Nov): the fake second display converts 'b3a8' frames, UNATTENDED RAM boot: kernel kit2-dp2 284823e (strong-pmk lxpwr
+# 20d46c65), add-on addon-kit2-gpu3-1 (3983f9f4 / ad2889a9), CHK syscfg ADT, line s1-dp3-args-tablet.toml 7c5c6c5a (dp2's 3f712759 words),
+# SOUND=stock. Every final1 and DP2 check below is kept unchanged (runs/dp2/lines/dp2.rules 96a41a4b; DP2's dp2-N.txt read
+# dp3-N.txt); the DP3 section is at the end. Files of results/dp3/: kmsg-all.txt, ulog.txt, probe-ci.txt, crashes.txt; ping.txt
+# + wdt-1/2.txt + dp3-1/2.txt + dp3-shots/shots.txt from pulls/dp3.sh.
+#
+# ---- generic: no panic, no SError-class abort, no SMMU fault, no crash report, CI probe, userland up
+EMPTY crashes.txt
+MUSTNOT kmsg-all.txt panic\(cpu|esr 0x96000010|smmu.*FAULT|SMMU FAULT
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+INFO kmsg-all.txt exc: pid|userabort|ReportCrash
+#
+# ---- SIZE (kit2-size): the built-ins (exec-log / stderr-log / gpu-addon const), set 4 from the kernel (iceset=8), the GPU
+# firmware linked from __BOOTDATA, the touch firmware running (from the Data add-on on this line: icefw_addon=1 built in)
+MUST kmsg-all.txt boot-args: built in \([0-9]+ B, the line wins\): exec-log=0
+MUST kmsg-all.txt boot-args: built in .* icepon=1 icewdt=2 icewdt_bark=20
+MUST kmsg-all.txt boot-args: iceset: set 4 \(the line wins\): user \+ kernel:  \| debug=0x8 lowdma=0xf4800000
+MUSTNOT kmsg-all.txt boot-args: iceset: set [123]
+MUST kmsg-all.txt icegpu: fw/gen80200_gmu.bin linked into this kernel: 112030 bytes
+MUST kmsg-all.txt icegpu: core: fw/gen80200_sqe.fw 119156 bytes, first word 0x1510094
+MUST kmsg-all.txt icegpu: zap: 12088 bytes, 3 headers
+MUST kmsg-all.txt icetouch: download [0-9]+: the firmware runs
+MUSTNOT kmsg-all.txt icetouch: no firmware|icegpu: no firmware|zap: does not fit|zap: not an ELF32
+INFO kmsg-all.txt dwifi: ath12k:
+INFO kmsg-all.txt icetouch: firmware
+INFO kmsg-all.txt iceargs: boot-args [0-9]+ bytes
+#
+# ---- touch doze (install 6.9's built-in icetouch_doze=3, now a line word): the ask is made (the chip refuses it, but doze_asked
+# gives the 100 ms idle poll, not 2 ms), and the 30 s status line counts it
+MUST kmsg-all.txt icetouch: icetouch_doze=3: after 3 s with no finger down the chip is asked back into doze
+MUST kmsg-all.txt icetouch: icetouch_doze: (request [0-9]+ was not taken|after [0-9]+ s idle the chip is asked back into doze)
+MUST kmsg-all.txt icetouch: doze: [1-9][0-9]* requests, [0-9]+ refused, [0-9]+ wakes after the last, idle [0-9]+ s
+INFO kmsg-all.txt icetouch: icetouch_doze: after [0-9]+ s idle the chip is asked back into doze
+#
+# ---- Wi-Fi + DHCP (and PWR EL-P1 / P2: power save after the join, ASPM L1 only, the link keeps working)
+MUST kmsg-all.txt icepcie: ath12k: wifi: hardware registered
+MUST kmsg-all.txt icepcie: ath12k: wifi: connected
+MUST kmsg-all.txt icenet: DHCP ACK in: LEASE
+MUST kmsg-all.txt icepcie: ath12k: icewifi_ps: power save on, 100 ms
+MUSTNOT kmsg-all.txt failed to set (inactivity time|sta power save mode)
+MUST kmsg-all.txt dadawifi_pcie 0x67:
+MUST kmsg-all.txt pcie write root port LnkCtl \(ASPM L1 only\)
+MUST kmsg-all.txt driver LnkCtl write #2 \(aspm_restore = hif start\): 0042,
+MUSTNOT kmsg-all.txt pwr: 0x40 refused
+MUST kmsg-all.txt ath12k: pwr: L1 [0-9]+ \(\+[0-9]+\) L0s [0-9]+ ltssm [0-9a-f]+ pm [0-9a-f]+
+MUSTNOT kmsg-all.txt SYS_ERR|LINK NOT BACK
+INFO kmsg-all.txt icepcie: ath12k: .*(beacon miss|link lost|disconnect)
+MUST ping.txt ^lit .*loss 0%
+INFO ping.txt ^dark|rtt
+#
+# ---- PWR EL-P4 / P5: UFS auto-hibernate clock-request bits read back, native UFS up; the dark gauge rounds (INFO: the
+# panel stays lit through the gesture series, 10 min idle falls after reset-after)
+MUST kmsg-all.txt iceufs: native: iceufs_ah8=2: AH8_CFG (0|0x[0-9a-f]+) -> 0x[0-9a-f]*[37bf][c-f]([^0-9a-f]|$)
+MUST kmsg-all.txt iceufs: native: ON, self-test PASS
+MUST kmsg-all.txt icebatt: power [0-9]+: .* the tablet takes -?[0-9]+ mW
+INFO kmsg-all.txt icebatt: dark [01]: gauge every
+INFO kmsg-all.txt iceufs: .*(timeout|error|FAIL|cleared)
+#
+# ---- STAB3: DSP fatal watch, the stop asked first and acknowledged at the run's end, the sysctl EAGAIN log, the panic owner
+MUST kmsg-all.txt icedsp: service: up on cpu
+MUST kmsg-all.txt icedsp: stop asked first \(icedsp_stopfirst=1: before the GLINK CLOSEs\): acknowledged after [0-9]+ ms
+MUSTNOT kmsg-all.txt stop asked first .*NOT ACKNOWLEDGED
+MUSTNOT kmsg-all.txt icedsp: stop asked.*: fatal before the stop
+MUSTNOT kmsg-all.txt THE ADSP HAS GIVEN UP
+MUSTNOT kmsg-all.txt icesysctl: .*loop ended
+INFO kmsg-all.txt icedsp: fwatch:|icedsp: the DSP's last words|icesysctl: EAGAIN|panic: a losing core|icepanic
+#
+# ---- AUD2 + CH2 item 3 (SOUND=stock): both devices, the volume control published, the TDM clock before the amplifiers,
+# the sound service at the stock cap, no guard alarm
+MUST kmsg-all.txt icesnddev: "Speaker" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: "Mic" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: icesnd_volctl=1: "Speaker" publishes a volume
+MUST kmsg-all.txt icesnddev: clients 2, maps [4-9]
+MUST kmsg-all.txt snd: icesnd_clkfirst=1: level B after the TDM clock \(running\)
+MUST kmsg-all.txt tone: amplifiers: 6 of 6 initialised \(level B\)
+MUSTNOT kmsg-all.txt snd: icesnd_clkfirst=1: no TDM clock|level B after the TDM clock \(NOT running\)
+MUST kmsg-all.txt snd: SERVICE UP for [0-9]+ s: .*cap 13045 of 32767
+MUSTNOT kmsg-all.txt snd: GUARD|snd: FAIL|snd: .*a sample above the cap
+MUSTNOT kmsg-all.txt no clock / clock out of range latched
+INFO kmsg-all.txt icesnddev: volctl: (volume|mute)|icesnddev: (Speaker|Mic): a StopIO / close|snd: the audio server started IO at
+#
+# ---- CH2 item 1: the DPU's own vblank interrupt paces the refresh tick, no fallback; the presentation trace flips
+MUST kmsg-all.txt icedpu: vblirq=2: mdss [0-9a-f]+ en [0-9a-f]+ st [0-9a-f]+ en2 [0-9a-f]+ -> en 0: on
+MUST kmsg-all.txt icedpu: vblirq [0-9]+ s: irq [1-9][0-9]* frames
+MUSTNOT kmsg-all.txt FELL BACK to the timer
+MUSTNOT kmsg-all.txt icedpu: vblirq=[12]: .*: (busy|no SPI|not here|not mapped): off
+MUST kmsg-all.txt icedtr: [0-9]+ s: flips [0-9]+
+INFO kmsg-all.txt icedtr: ANOMALY|icedpu: vblirq [0-9]+ s: .*(spur|under|timer) [1-9]
+#
+# ---- the built-in watchdog (icewdt=2 + reset-after): armed over smc with the 20 s bark; CH2 item 2: the IOWatchdog published
+# only because it is armed, Apple's kext without its userspace IOKit monitoring, no quiet-wait / busy panic
+MUST kmsg-all.txt icewdt: Gunyah watchdog over smc .*armed 30000 ms \(bark 20000 ms\), a ping every 10 s \(until 1230 s\)
+MUSTNOT kmsg-all.txt icewdt: icewdt=2: no reset-after armed: off|icewdt: set time .*not armed|icewdt: .*not supported, off
+MUST kmsg-all.txt icewdt: apple: IOWatchdog published, IOPMUPrimary 1 \(0\)
+MUSTNOT kmsg-all.txt icewdt: apple: the watchdog is not armed
+MUST kmsg-all.txt watchdog configured .*userspace IOKit monitoring disabled
+MUSTNOT kmsg-all.txt busy timeout\[[0-9]+\], \([0-9]+s\).*@IOService|IOKit Daemon \(kernelmanagerd\) stall.*@IOService|userspace watchdog timeout
+MUSTNOT kmsg-all.txt icewdt: apple: (enable|extend) 1: not armed
+INFO kmsg-all.txt icewdt: apple: (enable|disable|extend) [0-9]+:|icewdt: apple: no panic for this IOKit quiet wait|icewdt: the pings end here
+MUST wdt-2.txt IOPMUPrimary
+MUST wdt-2.txt state = running
+INFO wdt-2.txt IOPMUBootStage|last exit code|runs =
+#
+# ---- ELD1 (eldb's settings, iceeld=511 = CPU items 1-5) + icewi_ops=1: WindowServer's op 6 answered, the callout counting
+# (the eldc-only GPU items, IFPC and the 422 floor must NOT act)
+MUST kmsg-all.txt icecpu: governor: started
+MUST kmsg-all.txt icecpu: governor: this thread costs
+MUST kmsg-all.txt icecpu: eld: wi 1 touch 1500 fling 1500/[0-9]+ floor 768/[0-9]+/[0-9]+ idle 1 rest 50 storm 1/[0-9]+/[0-9]+ lmh 1 turbo 0
+MUST kmsg-all.txt icecpu: eld: wi [1-9][0-9]*/[1-9][0-9]*/[0-9]+ .* ops [1-9][0-9]*/[0-9]+/[0-9]+
+MUST kmsg-all.txt icecpu: eld: storm over [01]
+MUST kmsg-all.txt iceidle: on;.*; ui [1-9][0-9]*
+MUST kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op 6 -> 0 len 96
+MUSTNOT kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op [678] -> (22|45)
+MUSTNOT kmsg-all.txt icecpu: eld: turbo -?[0-9]
+MUSTNOT kmsg-all.txt icegpu: dcvs: eld: |icegpu: ifpc: |HFI > IFPC|HFI < IFPC|dcvs: ui floor 422 MHz
+MUSTNOT kmsg-all.txt restart [0-9]+ FAILED|icegpu: dcvs: OFF|HFI < GX_BW_PERF_VOTE: (REFUSED|NO ANSWER)
+INFO kmsg-all.txt icecpu: governor: d0 level|icegpu: dcvs: 10 s:|icecpu: (rise|pressure|bootcap|hot):|icecpu: ui floor: domain|icewi2: .* op [78] ->
+#
+# ---- the gesture series (unattended: nobody touches the tablet) for the fps numbers
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 1 end: [0-9]+ frames
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 2 end: [0-9]+ frames
+MUSTNOT kmsg-all.txt icegesture: t=[0-9]+ stopped
+#
+# ---- GPU add-on (gpu3-1: #79 private locks + 0090): the preset cut to chgb1f's trio, 0090 on, no wait failures
+MUST ulog.txt compiler-extra-args-v1 forwarded
+MUST ulog.txt agx-set=1: on by the set: agx-usecount=cb agx-present-sync=1 agx-cbwait=1; named themselves: agx-bindcache\(off\) agx-cbsched\(off\)
+MUST ulog.txt agx-usecount=cb: render-server IOSurface use counted per in-flight command buffer
+MUST ulog.txt agx-present-sync=1:
+MUST ulog.txt agx-cbwait=1: [0-9]+ waits for a command buffer.s own submission
+MUSTNOT ulog.txt agx-bindcache=1: binds made|agx-wsbudget|m2v-surface-use-cmdbuf=2|agx-cishaderwrite
+MUSTNOT ulog.txt completion wait failed|waitUntilScheduled refused
+INFO ulog.txt m2v-discard-uncommitted=1: [0-9]+ enqueued command buffers released without a commit|refused
+INFO kmsg-all.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+#
+# ---- the run's end: reset-after fires and U-Boot takes the tablet back (the watchdog disarmed first)
+MUST kmsg-all.txt reset-after: armed 1200 s \(then reenter-uboot\)
+INFO kmsg-all.txt reset-after: [0-9]+ s reached|reset-after: firing
+#
+# ---- DP2 (icedpfake=3): the second display is made and started, WindowServer is offered it; the panel goes on as in final1
+MUST kmsg-all.txt dpfake: icedpfake=3: the second display started on NativeDpFakeFramebuffer \(/arm-io dpfake-display\)
+MUST kmsg-all.txt dpfake: RAM surface 1920x1080, 7680 B a row \(8294400 bytes\)
+MUST kmsg-all.txt dpfake: icedpfake=3: disconnected until the schedule plugs it
+MUSTNOT kmsg-all.txt dpfake: .*(did not start|not started|no RAM surface|no watch thread|no default surface|not 1, 2 or 3)
+MUST kmsg-all.txt dpfake: [0-9]+ s: plugged [01] 
+MUST kmsg-all.txt dpfake: [0-9]+ s: the schedule starts \(the panel.s first swap\)
+MUST kmsg-all.txt dpfake: [0-9]+ s: hot plug 1, 10 s into the schedule \(connection 1 of 2\)
+MUST kmsg-all.txt dpfake: [0-9]+ s: hot plug 0, 35 s into the schedule
+MUST kmsg-all.txt dpfake: [0-9]+ s: hot plug 1, 60 s into the schedule \(connection 2 of 2\); the schedule is done
+INFO kmsg-all.txt dpfake: .* opens the display|dpfake: mode set|dpfake: first swap accepted|dpfake: first frame copied|dpfake: copy not done|dpfake: swap refused|dpfake: refused surface
+INFO kmsg-all.txt dpfake: thumb
+INFO kmsg-all.txt dpfake: refused surface .*format 62336138|dpfake: swap refused, reason
+INFO crashes.txt WindowServer
+INFO kmsg-all.txt dpfake: [0-9]+ s: plugged
+INFO dp3-1.txt Resolution|Main Display|Mirror|Online|Connection Type|UniXNU|Display Type
+INFO dp3-2.txt Resolution|Main Display|Mirror|Online|Connection Type|UniXNU|Display Type
+#
+# ---- DP3 (icedpfake=3 with the b3a8 conversion): after the plug WindowServer presents to the fake display, its 'b3a8' frames
+# are converted, and the RAM surface holds a non-black picture (the 10 s report line: "b3a8 <n> conv" with n >= 1 and "RAM
+# <fnv> <x>% lit" with x > 0; DP2's all-zero RAM is 9a9dedc5, its black fill 429dedc5) and a thumbnail is printed.
+# What a failure looks like (each leaves its own line):
+#  - no "first swap accepted": WindowServer never presented to the second display (or did so in a format refused at validation:
+#    "dpfake: refused surface WxH format <fourcc>" names it; 62336138 there plus "dpfake: b3a8 surface refused (<code>)" with the
+#    plane words means the planes did not fit: code 2 planes, 3 sizes, 4 offset words differ, 5 rows, 6 past the memory);
+#  - "dpfake: refused surface ... format <other>": a format the fake does not take: next lever (26623338 = '&b38', Core
+#    Animation's lossless-compressed 'b3a8' (QuartzCore fourcc_compressed_of_type), would mean the compressed framebuffer);
+#  - "dpfake: b3a8 frame not converted (layout|RAM surface|mapping|convert)": the copy-time check failed (the swap still retires);
+#  - converted frames but "0.0% lit" every report after the plug: the picture is black (XR values at or under 384), e.g. a black
+#    mirrored panel or an empty extended desktop; the thumbnail and dp3-shots tell which;
+#  - a WindowServer crash (crashes.txt, final1's EMPTY rule): the new path did not stop it.
+MUST kmsg-all.txt dpfake: first swap accepted \(reason 0\): WindowServer presents to the second display
+MUST kmsg-all.txt dpfake: first b3a8 frame converted into the RAM surface in [0-9]+ us: plane 0 at [0-9]+, [0-9]+ B a row
+MUST kmsg-all.txt dpfake: [0-9]+ s: plugged 1 \(\+[12] -[01]\), .* b3a8 [1-9][0-9]* conv .* RAM [0-9a-f]{8} ([1-9][0-9]*\.[0-9]|0\.[1-9])% lit
+MUST kmsg-all.txt dpfake: thumb at [0-9]+ s: 1920x1080, [0-9]+\.[0-9]% lit
+MUSTNOT kmsg-all.txt dpfake: b3a8 surface refused|dpfake: b3a8 frame not converted
+INFO kmsg-all.txt dpfake: first b3a8 frame converted|dpfake: b3a8 surface refused|dpfake: b3a8 frame not converted
+INFO kmsg-all.txt dpfake: refused surface .*format
+INFO kmsg-all.txt dpfake: [0-9]+ s: plugged 1 .* b3a8 [0-9]+ conv
+INFO kmsg-all.txt dpfake: thumb (at|[0-9]{2} )
+INFO dp3-1.txt screencapture|exit [0-9]+|copied
+INFO dp3-2.txt screencapture|exit [0-9]+|copied
+INFO dp3-shots/shots.txt NONBLACK|shot-d2

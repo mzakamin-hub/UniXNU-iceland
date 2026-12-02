@@ -1,0 +1,217 @@
+# wifi1 (WIFI1, 1 Dec): kernel kit2-wifi1 3ef4427 (strong-pmk lxpwr adbc58b5; = kit2-irqa 1b0c5e75 + WIFI1: the Wi-Fi pump on PCIe0's
+# iMSI, INTID 173, through iceirq; the run's-end teardown order), video object hakios-macos kit2-irqa c348c8ed, add-on
+# addon-kit2-sc3-1 (24a29b18 / 792581d4), CHK syscfg ADT, line s1-wifi1-args-tablet.toml = runs/irqa/lines/s1-irqa1-args-tablet.toml
+# f1711ba6 + icewifi_irq=1, SOUND=stock.
+# = runs/irqa/lines/irqa1.rules 896d5f45 from its generic block on (dp6t's base with the short standard + the IRQA block), then
+# the WIFI1 block.
+#
+# ---- generic: no panic, no SError-class abort, no SMMU fault, no crash report, CI probe, userland up
+EMPTY crashes.txt
+MUSTNOT kmsg-all.txt panic\(cpu|esr 0x96000010|smmu.*FAULT|SMMU FAULT
+MUSTNOT probe-ci.txt ^FAIL
+MUST probe-ci.txt ^OK +CIKL-color gpu
+INFO kmsg-all.txt exc: pid|userabort|ReportCrash
+#
+# ---- SIZE (kit2-size): the built-ins (exec-log / stderr-log / gpu-addon const), set 4 from the kernel (iceset=8), the GPU
+# firmware linked from __BOOTDATA, the touch firmware running (from the Data add-on on this line: icefw_addon=1 built in)
+MUST kmsg-all.txt boot-args: built in \([0-9]+ B, the line wins\): exec-log=0
+MUST kmsg-all.txt boot-args: built in .* icepon=1 icewdt=2 icewdt_bark=20
+MUST kmsg-all.txt boot-args: iceset: set 4 \(the line wins\): user \+ kernel:  \| debug=0x8 lowdma=0xf4800000
+MUSTNOT kmsg-all.txt boot-args: iceset: set [123]
+MUST kmsg-all.txt icegpu: fw/gen80200_gmu.bin linked into this kernel: 112030 bytes
+MUST kmsg-all.txt icegpu: core: fw/gen80200_sqe.fw 119156 bytes, first word 0x1510094
+MUST kmsg-all.txt icegpu: zap: 12088 bytes, 3 headers
+MUST kmsg-all.txt icetouch: download [0-9]+: the firmware runs
+MUSTNOT kmsg-all.txt icetouch: no firmware|icegpu: no firmware|zap: does not fit|zap: not an ELF32
+INFO kmsg-all.txt dwifi: ath12k:
+INFO kmsg-all.txt icetouch: firmware
+INFO kmsg-all.txt iceargs: boot-args [0-9]+ bytes
+#
+# ---- touch doze (install 6.9's built-in icetouch_doze=3, now a line word): the ask is made (the chip refuses it, but doze_asked
+# gives the 100 ms idle poll, not 2 ms), and the 30 s status line counts it
+MUST kmsg-all.txt icetouch: icetouch_doze=3: after 3 s with no finger down the chip is asked back into doze
+MUST kmsg-all.txt icetouch: icetouch_doze: (request [0-9]+ was not taken|after [0-9]+ s idle the chip is asked back into doze)
+MUST kmsg-all.txt icetouch: doze: [1-9][0-9]* requests, [0-9]+ refused, [0-9]+ wakes after the last, idle [0-9]+ s
+INFO kmsg-all.txt icetouch: icetouch_doze: after [0-9]+ s idle the chip is asked back into doze
+#
+# ---- Wi-Fi + DHCP, as install 6.9 / 6.10 (PWR's power save and ASPM L1 words are off the line)
+MUST kmsg-all.txt icepcie: ath12k: wifi: hardware registered
+MUST kmsg-all.txt icepcie: ath12k: wifi: connected
+MUST kmsg-all.txt icenet: DHCP ACK in: LEASE
+MUSTNOT kmsg-all.txt icepcie: ath12k: icewifi_ps: power save on
+MUSTNOT kmsg-all.txt failed to set (inactivity time|sta power save mode)
+MUST kmsg-all.txt dadawifi_pcie 0x27:
+MUSTNOT kmsg-all.txt pcie write root port LnkCtl \(ASPM L1 only\)
+MUST kmsg-all.txt driver LnkCtl write #2 \(aspm_restore = hif start\): 0040
+MUSTNOT kmsg-all.txt pwr: 0x40 refused
+INFO kmsg-all.txt ath12k: pwr: L1 [0-9]+ \(\+[0-9]+\) L0s [0-9]+ ltssm [0-9a-f]+ pm [0-9a-f]+
+MUSTNOT kmsg-all.txt SYS_ERR|LINK NOT BACK
+INFO kmsg-all.txt icepcie: ath12k: .*(beacon miss|link lost|disconnect)
+MUST ping.txt ^lit .*loss 0%
+INFO ping.txt ^dark|rtt
+#
+# ---- PWR EL-P4 / P5: UFS auto-hibernate clock-request bits read back, native UFS up; the dark gauge rounds (INFO: the
+# panel stays lit through the gesture series, 10 min idle falls after reset-after)
+MUST kmsg-all.txt iceufs: native: iceufs_ah8=2: AH8_CFG (0|0x[0-9a-f]+) -> 0x[0-9a-f]*[37bf][c-f]([^0-9a-f]|$)
+MUST kmsg-all.txt iceufs: native: ON, self-test PASS
+MUST kmsg-all.txt icebatt: power [0-9]+: .* the tablet takes -?[0-9]+ mW
+INFO kmsg-all.txt icebatt: dark [01]: gauge every
+INFO kmsg-all.txt iceufs: .*(timeout|error|FAIL|cleared)
+#
+# ---- STAB3: DSP fatal watch, the stop asked first and acknowledged at the run's end, the sysctl EAGAIN log, the panic owner
+MUST kmsg-all.txt icedsp: service: up on cpu
+MUST kmsg-all.txt icedsp: stop asked first \(icedsp_stopfirst=1: before the GLINK CLOSEs\): acknowledged after [0-9]+ ms
+MUSTNOT kmsg-all.txt stop asked first .*NOT ACKNOWLEDGED
+MUSTNOT kmsg-all.txt icedsp: stop asked.*: fatal before the stop
+MUSTNOT kmsg-all.txt THE ADSP HAS GIVEN UP
+MUSTNOT kmsg-all.txt icesysctl: .*loop ended
+INFO kmsg-all.txt icedsp: fwatch:|icedsp: the DSP's last words|icesysctl: EAGAIN|panic: a losing core|icepanic
+#
+# ---- AUD2 + CH2 item 3 (SOUND=stock): both devices, the volume control published, the TDM clock before the amplifiers,
+# the sound service at the stock cap, no guard alarm
+MUST kmsg-all.txt icesnddev: "Speaker" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: "Mic" published as an IOAudio2Device
+MUST kmsg-all.txt icesnddev: icesnd_volctl=1: "Speaker" publishes a volume
+MUST kmsg-all.txt icesnddev: clients 2, maps [4-9]
+MUST kmsg-all.txt snd: icesnd_clkfirst=1: level B after the TDM clock \(running\)
+MUST kmsg-all.txt tone: amplifiers: 6 of 6 initialised \(level B\)
+MUSTNOT kmsg-all.txt snd: icesnd_clkfirst=1: no TDM clock|level B after the TDM clock \(NOT running\)
+MUST kmsg-all.txt snd: SERVICE UP for [0-9]+ s: .*cap 13045 of 32767
+MUSTNOT kmsg-all.txt snd: GUARD|snd: FAIL|snd: .*a sample above the cap
+MUSTNOT kmsg-all.txt no clock / clock out of range latched
+INFO kmsg-all.txt icesnddev: volctl: (volume|mute)|icesnddev: (Speaker|Mic): a StopIO / close|snd: the audio server started IO at
+#
+# ---- CH2 item 1: the DPU's own vblank interrupt paces the refresh tick, no fallback; the presentation trace flips
+MUST kmsg-all.txt icedpu: vblirq=2: mdss [0-9a-f]+ en [0-9a-f]+ st [0-9a-f]+ en2 [0-9a-f]+ -> en 0: on
+MUST kmsg-all.txt icedpu: vblirq [0-9]+ s: irq [1-9][0-9]* frames
+MUSTNOT kmsg-all.txt FELL BACK to the timer
+MUSTNOT kmsg-all.txt icedpu: vblirq=[12]: .*: (busy|no SPI|not here|not mapped): off
+MUST kmsg-all.txt icedtr: [0-9]+ s: flips [0-9]+
+INFO kmsg-all.txt icedtr: ANOMALY|icedpu: vblirq [0-9]+ s: .*(spur|under|timer) [1-9]
+#
+# ---- the built-in watchdog (icewdt=2 + reset-after): armed over smc with the 20 s bark; CH2 item 2: the IOWatchdog published
+# only because it is armed, Apple's kext without its userspace IOKit monitoring, no quiet-wait / busy panic
+MUST kmsg-all.txt icewdt: Gunyah watchdog over smc .*armed 30000 ms \(bark 20000 ms\), a ping every 10 s \(until 810 s\)
+MUSTNOT kmsg-all.txt icewdt: icewdt=2: no reset-after armed: off|icewdt: set time .*not armed|icewdt: .*not supported, off
+MUST kmsg-all.txt icewdt: apple: IOWatchdog published, IOPMUPrimary 1 \(0\)
+MUSTNOT kmsg-all.txt icewdt: apple: the watchdog is not armed
+MUST kmsg-all.txt watchdog configured .*userspace IOKit monitoring disabled
+MUSTNOT kmsg-all.txt busy timeout\[[0-9]+\], \([0-9]+s\).*@IOService|IOKit Daemon \(kernelmanagerd\) stall.*@IOService|userspace watchdog timeout
+MUSTNOT kmsg-all.txt icewdt: apple: (enable|extend) 1: not armed
+INFO kmsg-all.txt icewdt: apple: (enable|disable|extend) [0-9]+:|icewdt: apple: no panic for this IOKit quiet wait|icewdt: the pings end here
+MUST wdt-2.txt IOPMUPrimary
+MUST wdt-2.txt state = running
+INFO wdt-2.txt IOPMUBootStage|last exit code|runs =
+#
+# ---- ELD1 (eldb's settings, iceeld=511 = CPU items 1-5) + icewi_ops=1: WindowServer's op 6 answered, the callout counting
+# (the eldc-only GPU items, IFPC and the 422 floor must NOT act)
+MUST kmsg-all.txt icecpu: governor: started
+MUST kmsg-all.txt icecpu: governor: this thread costs
+MUST kmsg-all.txt icecpu: eld: wi 1 touch 1500 fling 1500/[0-9]+ floor 768/[0-9]+/[0-9]+ idle 1 rest 50 storm 1/[0-9]+/[0-9]+ lmh 1 turbo 0
+MUST kmsg-all.txt icecpu: eld: wi [1-9][0-9]*/[1-9][0-9]*/[0-9]+ .* ops [1-9][0-9]*/[0-9]+/[0-9]+
+MUST kmsg-all.txt icecpu: eld: storm over [01]
+MUST kmsg-all.txt iceidle: on;.*; ui [1-9][0-9]*
+MUST kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op 6 -> 0 len 96
+MUSTNOT kmsg-all.txt icewi2: WindowServer\[[0-9]+\] op [678] -> (22|45)
+MUSTNOT kmsg-all.txt icecpu: eld: turbo -?[0-9]
+MUSTNOT kmsg-all.txt icegpu: dcvs: eld: |icegpu: ifpc: |HFI > IFPC|HFI < IFPC|dcvs: ui floor 422 MHz
+MUSTNOT kmsg-all.txt restart [0-9]+ FAILED|icegpu: dcvs: OFF|HFI < GX_BW_PERF_VOTE: (REFUSED|NO ANSWER)
+INFO kmsg-all.txt icecpu: governor: d0 level|icegpu: dcvs: 10 s:|icecpu: (rise|pressure|bootcap|hot):|icecpu: ui floor: domain|icewi2: .* op [78] ->
+#
+# ---- the gesture series (unattended: nobody touches the tablet) for the fps numbers
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 1 end: [0-9]+ frames
+MUST kmsg-all.txt icegesture: t=[0-9]+ move 2 end: [0-9]+ frames
+MUSTNOT kmsg-all.txt icegesture: t=[0-9]+ stopped
+#
+# ---- GPU add-on (sc3-1 = gpu4-1 = gpu3-1: #79 private locks + 0090, + GPUX): the preset cut to chgb1f's trio, 0090 on, no wait failures
+MUST ulog.txt compiler-extra-args-v1 forwarded
+MUST ulog.txt agx-set=1: on by the set: agx-usecount=cb agx-present-sync=1 agx-cbwait=1; named themselves: agx-bindcache\(off\) agx-cbsched\(off\)
+MUST ulog.txt agx-usecount=cb: render-server IOSurface use counted per in-flight command buffer
+MUST ulog.txt agx-present-sync=1:
+MUST ulog.txt agx-cbwait=1: [0-9]+ waits for a command buffer.s own submission
+MUSTNOT ulog.txt agx-bindcache=1: binds made|agx-wsbudget|m2v-surface-use-cmdbuf=2|agx-cishaderwrite
+MUSTNOT ulog.txt completion wait failed|waitUntilScheduled refused
+INFO ulog.txt m2v-discard-uncommitted=1: [0-9]+ enqueued command buffers released without a commit|refused
+INFO kmsg-all.txt icegpu: .*(hang|restart|fault|FAULT|timeout)
+#
+# ---- the run's end: reset-after fires and U-Boot takes the tablet back (the watchdog disarmed first)
+MUST kmsg-all.txt reset-after: armed 780 s \(then reenter-uboot\)
+INFO kmsg-all.txt reset-after: [0-9]+ s reached|reset-after: firing
+#
+# ---- GPUX (elden dd5b19bf): block-compressed texture transfers sized in block rows. The os_log line is once per process at its first
+# block-compressed replaceRegion / getBytes, whatever log-gpu says (INFO: whether a process of this run uploads one is not known;
+# no earlier ulog has a compressed-transfer line to compare). The refusal lines are NBLOG (os_log only with log-gpu=1, not on this
+# line), so their MUSTNOT is weak here; a crash in a transfer still shows in crashes.txt (EMPTY above).
+INFO ulog.txt native-metal: texture-transfer: fmt [0-9]+ [0-9]+x[0-9]+x[0-9]+ bytesPerRow [0-9]+ in [0-9]+x[0-9]+ blocks of (8|16) bytes
+MUSTNOT ulog.txt (replaceRegion|getBytes) invalid transfer layout
+MUSTNOT ulog.txt do not hold the region
+INFO ulog.txt (replaceRegion|getBytes) refused
+#
+#
+# ---- SC3 add-on (kmsg only: sc3a's pull files are not this case's)
+MUSTNOT kmsg-all.txt iceshadercache: no worker at|iceshadercache: no system shader cache directory
+INFO kmsg-all.txt iceshadercache: (priming|cache settled|cache complete|worker exit)
+#
+# ---- IRQA VIDEO0 + VIDEO1: the poll parked while the VPU is off (it is off at boot until a session), the Iris line attached
+# masked through iceirq and its minute line in irq mode; no storm, no dead line
+MUST kmsg-all.txt icevideo: stage 6 \(ready\)
+MUST kmsg-all.txt icevideo: icevideo_irq=1: the Iris interrupt \(SPI 174, INTID 206\) attached, masked until the first power-on
+MUST kmsg-all.txt iceirq: icevideo: INTID 206 \(SPI 174\) level attached, routed to CPU0, masked; storm guard 2000 in 100 ms, miss guard 3
+MUST kmsg-all.txt icevideo: icevideo_park=1: the doorbell poll sleeps while the VPU is off
+MUST kmsg-all.txt icevideo: poll parked \(VPU off\)
+MUST kmsg-all.txt iceirq: icevideo: irq [0-9]+, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUSTNOT kmsg-all.txt iceirq: .*(STORM|dead, polling for good|refused)
+MUSTNOT kmsg-all.txt iceirq: icevideo: .*mode poll
+MUSTNOT kmsg-all.txt icevideo: icevideo_irq=1: .*NOT attached
+INFO kmsg-all.txt icevideo: (backstop|poll parked)|iceirq: icevideo: irq [1-9]
+#
+# ---- IRQA: the GPU DCVS park (said at the start; the 10 s line only while it parked: INFO, the screen may never idle 200 ms)
+MUST kmsg-all.txt icegpu: dcvs: ON: levels
+MUST kmsg-all.txt icegpu: dcvs: park: icegpu_dcvs_park=1: the tick sleeps 1 s after 200 ms without work
+INFO kmsg-all.txt icegpu: dcvs: park: 10 s: parked
+#
+# ---- IRQA: the infrastructure otherwise inert (no TLMM / SPMI client on this line)
+MUSTNOT kmsg-all.txt iceirq: (tlmm|spmi):
+#
+# ---- the callout / timer probe (icecallout=3, nxacall.rules): the RATE rows name the wakers; expected against nxacall
+# (kernel_task/iceland-video-poll 397-442/s there): the video poll row gone or about 1/s; the DCVS thread about 1/s at rest
+MUST kmsg-all.txt icecallout: icecallout=3: thread calls \+ IOKit timer actions \(CPU, wall\) \+ timer pops; [0-9]+ B \(64 in-flight slots, 256 keys\)
+MUST kmsg-all.txt icecallout: [0-9]+ ms: thread calls \+[0-9]+, IOKit timer actions \+[0-9]+, timer pops \+[1-9][0-9]*, thread wait timeouts \+[0-9]+; keys [0-9]+/256
+MUST kmsg-all.txt icecallout: RATE kind=[0-3] (fn|tid|pid)=
+MUSTNOT kmsg-all.txt icecallout: icecallout=[0-9]+: no memory
+INFO kmsg-all.txt icecallout: RATE kind=3|icecallout: .*dropped [1-9]|iceland-video-poll
+#
+# ---- WIFI1: the Wi-Fi pump on the PCIe0 iMSI (icewifi_irq=1). The endpoint MSI is the sink, 16 vectors from data 0; the
+# receiver set up (each write logged and read back), the line attached through iceirq, live, and in irq mode at every minute
+# line; no storm, no dead line, no refusal, no fallback to polling
+MUST kmsg-all.txt icepcie: ath12k: icewifi_irq=1: the endpoint.s MSI: control [0-9a-f]+ \(enabled 1, 64-bit [01], 16 vectors\)
+MUST kmsg-all.txt icepcie: imsi as found: addr [0-9a-f]+_[0-9a-f]+ enable [0-9a-f]+ mask [0-9a-f]+ status [0-9a-f]+; asked: addr [0-9a-f]+_[0-9a-f]+ \(the sink\) enable 0000ffff
+MUST kmsg-all.txt icepcie: imsi enable \+828 [0-9a-f]+ > 0000ffff = 0000ffff
+MUST kmsg-all.txt iceirq: icewifi: INTID 173 \(SPI 141\) level attached, routed to CPU0; storm guard 2000 in 100 ms, miss guard 3
+MUST kmsg-all.txt icepcie: ath12k: icewifi_irq=1: live: iMSI bits 0xffff on INTID 173
+MUST kmsg-all.txt iceirq: icewifi: irq [1-9][0-9]*, kicks [0-9]+, empty [0-9]+, timeouts [0-9]+, mode irq
+MUST kmsg-all.txt icepcie: ath12k: icewifi_irq: [0-9]+ s: MSIs [1-9][0-9]*, sleeps [1-9][0-9]* \(ended by an MSI or en0 [1-9][0-9]*, .*mode irq
+MUSTNOT kmsg-all.txt iceirq: icewifi: .*mode poll|icepcie: ath12k: icewifi_irq: [0-9]+ s: .*mode poll
+MUSTNOT kmsg-all.txt imsi REFUSED|icewifi_irq=1: .*the pump polls|icewifi_irq=1: INTID 173 refused|icewifi_irq: no MSI in
+INFO kmsg-all.txt iceirq: icewifi: irq|icepcie: ath12k: icewifi_irq: [0-9]+ s:|iMSI bits seen
+INFO kmsg-all.txt icecallout: RATE .*iceland_ath12k|icecallout: RATE kind=3 tid=
+#
+# ---- WIFI1: the station as without the word: hardware registered, connected, DHCP lease, ping lit loss 0% (the base block
+# above), the DP groups every round while the interrupt is live
+MUST kmsg-all.txt icepcie: ath12k: 46cn4a DP ext groups polled every
+MUSTNOT kmsg-all.txt icepcie: ath12k: start failed
+INFO kmsg-all.txt icenet: en0: bytes out [0-9]+ in [0-9]+
+#
+# ---- WIFI1: the run.s end (reset-after 780 s) in the fixed order: the iMSI given back and as found, the Wi-Fi menu closed,
+# en0 down, the driver stopped cleanly, the PCIe undo; NO end-of-run data abort (nw_wifi_status_get + 0xb4 in dp4c, dp4s2,
+# nxar40, nxb1b, nxb2, gpu3, chgms, stabr, rst1o)
+MUST kmsg-all.txt iceirq: icewifi: INTID 173 detached \(the line given back\)
+MUST kmsg-all.txt icepcie: imsi off \(the run.s end\): addr [0-9a-f]+_[0-9a-f]+ enable [0-9a-f]+ .*\(as found\)
+MUSTNOT kmsg-all.txt imsi off .*NOT as found
+MUST kmsg-all.txt icepcie: ath12k: icewifi_irq: [0-9]+ s, the run.s end: .*mode off \(given back\)
+MUST kmsg-all.txt icewifi_menu: closed at the run.s end
+MUST kmsg-all.txt icenet: en0: the link goes down \(the run.s end\)
+MUST kmsg-all.txt icepcie: ath12k: stopped cleanly at
+MUST kmsg-all.txt icepcie: undo \(stop\): done
+MUSTNOT kmsg-all.txt == PANIC|Kernel data abort|nw_wifi_status_get|icepcie: undo \(quiesce\)
+INFO kmsg-all.txt icewifi_menu: the station is closing|icepcie: undo done:

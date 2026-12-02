@@ -5,9 +5,10 @@
 | `apply-xnu.sh` | assembles the kernel source tree (xnu + dada base + `drivers/xnu/` + the patch series) |
 | `check-publishable.sh` | checks the tree (and with `--history` every commit) for firmware, Apple material, secrets, personal data and GPL source; `publishable-allow.txt` lists the reviewed exceptions |
 | `configure-paths.sh` | fills the path placeholders below in a copy of `auto/`, `install/`, `q7/` and `tools/` for your host |
-| `auto/` | the automated tablet test loop: queue, collector, judge, rules per case, the GPU CI dispatcher |
+| `auto/` | the automated tablet test loop: queue, collector, judge, rules per case, pulls, the GPU CI dispatcher |
 | `install/` | the install-6.9 kit: build, QEMU twin and rehearsal, PC dry run, the one-range write and its rollback |
-| `q7/q7-oc.sh` | the tablet test runner: one case per boot, battery and lock gates, boot over fastboot, console capture, return to Linux |
+| `install/7.2/` | the install-7.2 kit (2 Dec 2026): the line maker, the payload and boot-image build, the one-range write with its owner-yes gate, and the rollback to 7.1 |
+| `q7/q7-oc.sh` | the tablet test runner: one case per boot, battery and lock gates, boot over fastboot, console capture, return to Linux; the case table at its end is the one the runs in `docs/test-results.md` used |
 
 These scripts are the project's working automation, published as they ran, with host paths replaced by placeholders:
 
@@ -21,4 +22,6 @@ These scripts are the project's working automation, published as they ran, with 
 | `${TABLET_IP}`, `${TABLET_SSH_KEY}` | the tablet's address on your network and the SSH key for its macOS user |
 
 Paths under `${ICELAND_ROOT}/build/private/` hold the built kits, firmware packs and keys; they never leave the host.
-The tablet runs need an unlocked bootloader, U-Boot in the boot partition and Linux on the tablet's storage.
+The tablet runs need an unlocked bootloader, U-Boot in the boot partition and Linux on the tablet's storage. The
+install kits write only with an explicit owner word on the command line (`--owner-yes-install-7.2`), check the range's
+previous content first and read it back.

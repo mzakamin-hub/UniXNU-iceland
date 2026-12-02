@@ -1,0 +1,7 @@
+#!/bin/bash
+# irqa0 / irqa1's extra pull (IRQA, 1 Dec; the orchestrator copies this to runs/auto/pulls/irqa0.sh and irqa1.sh): READ ONLY.
+# final1's pulls (PWR's ping bursts, CH2's watchdog look) with the short standard's 17 min (dp6t's form, without its icedp grep).
+C=${1:?case}
+bash ${ICELAND_ROOT}/build/runs/pwr/scripts/pwr-pull.sh "$C" &
+bash ${ICELAND_ROOT}/build/runs/ch2/scripts/ch2-pull.sh "$C" 17
+wait
