@@ -27,7 +27,7 @@ index 7879d3e599f59bfe14db37a0557be14290cb7f65..e67bebcc13f61f29ede16d0141e3ff1d
  #endif
  	}
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..08ae241a5cb3da6d513c503a963b486be3e90a19 100644
+index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..0a739f92c3abb0fefddab70a45070519e2c94d9e 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -1273,8 +1273,12 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
@@ -45,15 +45,107 @@ index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..08ae241a5cb3da6d513c503a963b486b
  		extern void loader_log_line(const char *);
  		char rbuf[256];
  		va_list ap;
-@@ -1387,6 +1391,7 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -1387,11 +1391,99 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  }
  
  extern void loader_return(void);
 +extern void psci_panic_reset_wait(void);        /* osfmk/arm64/psci_halt.c (K2): psci-panic-reset=<s>, else nothing */
++
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++/*
++ * STAB3 (EL-S1, after elden e46c7d4 xnu-patches/elden-24b156-smp-panic-diagnostics.patch, BSD-2-Clause-Patent: its root-51
++ * incident), icepanic_owner=1 (default 0): a processor that lost the race to panic (panic_stop() after
++ * debug_fatal_panic_begin() or DebuggerLock() said no) came straight to loader_return() below while the owner may still be
++ * halting the others and writing the panic text: the ADSP / DPU / UFS quiesces and psci_smp_stop_others() under it, and an
++ * empty or cut panic log. With the word the loser waits up to 8 s for the owner to reach this function; then it only waits
++ * to be switched off (psci_smp_stop_here(): the owner's return, or the boot processor's turn at it); an owner silent for
++ * 8 s is taken over as before.
++ */
++static TUNABLE(uint32_t, icepanic_owner, "icepanic_owner", 0);
++static volatile uint32_t panic_owner_at_end;
++#if defined(GENERIC_PSCI_SMP)
++extern void psci_smp_stop_here(void);
++#endif
++
++/* icepanic_test=S (default 0; the QEMU proof of icepanic_owner, never a tablet line): cpus 1 and 2 panic together at S s */
++static TUNABLE(uint32_t, icepanic_test, "icepanic_test", 0);
++
++static void
++icepanic_test_thread(void *arg, __unused wait_result_t wr)
++{
++	processor_t p;
++	uint64_t at;
++
++	nanoseconds_to_absolutetime((uint64_t)icepanic_test * NSEC_PER_SEC, &at);
++	assert_wait_deadline((event_t)&icepanic_test, THREAD_UNINT, at);
++	thread_block(THREAD_CONTINUE_NULL);
++	p = cpu_to_processor((int)(uintptr_t)arg);
++	if (p != PROCESSOR_NULL) {
++		thread_bind(p);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	nanoseconds_to_absolutetime(((uint64_t)icepanic_test * 1000 + 200) * NSEC_PER_MSEC, &at);
++	(void)ml_set_interrupts_enabled(FALSE);
++	while (mach_absolute_time() < at) {
++	}
++	panic("icepanic_test: cpu %d", cpu_number());
++}
++
++static void
++icepanic_test_start(void)
++{
++	thread_t t;
++
++	for (int c = 1; icepanic_test != 0 && c <= 2; c++) {
++		if (kernel_thread_start(icepanic_test_thread, (void *)(uintptr_t)c, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		}
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, icepanic_test_start);
++#endif /* __arm64__ */
  
  /* We rely on this symbol being visible in the debugger for triage automation */
  void __attribute__((noinline, optnone))
-@@ -1405,6 +1410,17 @@ panic_spin_forever(void)
+ panic_spin_forever(void)
+ {
++#if defined(__arm64__)
++	{
++		/* STAB3 (EL-S1): the loser of the race to panic leaves the end to the owner (icepanic_owner=1) */
++		int owner = atomic_load(&debugger_cpu);
++		bool lost = owner != cpu_number() && (owner != DEBUGGER_NO_CPU || os_atomic_load(&panic_stop_count, relaxed) != 0);
++
++		if (!lost) {
++			panic_owner_at_end = 1;
++		} else if (icepanic_owner != 0) {
++			uint64_t end;
++
++			nanoseconds_to_absolutetime(8 * NSEC_PER_SEC, &end);
++			end += mach_absolute_time();
++			while (!panic_owner_at_end && mach_absolute_time() < end) {
++#if defined(GENERIC_PSCI_SMP)
++				psci_smp_stop_here();
++#endif
++			}
++			extern void loader_log_line(const char *);
++			if (panic_owner_at_end) {
++				loader_log_line("\npanic: a loser waits for the owner (icepanic_owner)\n");
++				for (;;) {
++#if defined(GENERIC_PSCI_SMP)
++					psci_smp_stop_here();
++#endif
++					__builtin_arm_wfe();
++				}
++			}
++			loader_log_line("\npanic: the owner silent 8 s: a loser goes on (icepanic_owner)\n");
++		}
++	}
++#endif /* __arm64__ */
+ 	/* redwood: hand the panic text to the loader log, so a QEMU bring-up boot shows why it stopped. */
+ 	{
+ 		extern char *debug_buf_base, *debug_buf_ptr;
+@@ -1405,6 +1497,17 @@ panic_spin_forever(void)
  			loader_log_putc('\n');
  		}
  	}
@@ -71,7 +163,7 @@ index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..08ae241a5cb3da6d513c503a963b486b
  	loader_return();
  	for (;;) {
  #if defined(__arm__) || defined(__arm64__)
-@@ -1426,6 +1442,10 @@ panic_stackshot_release_lock(void)
+@@ -1426,6 +1529,10 @@ panic_stackshot_release_lock(void)
  static void
  kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
  {
@@ -369,7 +461,7 @@ index b31ff706a5f50c207610606ed8bbd68cdd1eb7f9..506d97f9f4d719e02869013eac5733d0
  	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
  
 diff --git a/osfmk/kern/static_if_common.c b/osfmk/kern/static_if_common.c
-index 1e553d6ed3720ba33195dd6a80ec029fa65ee43c..0b378167290eabf5a5e8fcc34818c5b670b38e13 100644
+index 1e553d6ed3720ba33195dd6a80ec029fa65ee43c..b143e56b4cbab6fffb210d8ddac2220bb7c26b20 100644
 --- a/osfmk/kern/static_if_common.c
 +++ b/osfmk/kern/static_if_common.c
 @@ -177,8 +177,9 @@ get_val(const char *s, uint64_t *val)
@@ -390,7 +482,7 @@ index 1e553d6ed3720ba33195dd6a80ec029fa65ee43c..0b378167290eabf5a5e8fcc34818c5b6
  
 +#ifndef STATIC_IF_TEST
 +/* The arguments a board builds into its kernel: its own object defines them, a kernel without one gets this empty string. */
-+__attribute__((weak)) char PE_builtin_boot_args[] = "";
++__attribute__((weak)) const char PE_builtin_boot_args[] = "";
 +#endif /* STATIC_IF_TEST */
 +
 +/*
@@ -453,6 +545,54 @@ index 8e4e7460a1aebbfcc69b9d96776f19445ab0c23b..eea0188eea7f0a15e22bc0e15a37ba2b
  		panic("Returning to userspace with rw lock held, thread %p sched_flag %u rwlock_count %d", thread, thread->sched_flags, thread->rwlock_count);
  	}
  
+diff --git a/osfmk/kern/thread_call.c b/osfmk/kern/thread_call.c
+index c65772c7b4b7dd1d9920dd919911cf8f604e28d8..bdf0e5aec6e437c1c6250fca41c775eb3b84d2b2 100644
+--- a/osfmk/kern/thread_call.c
++++ b/osfmk/kern/thread_call.c
+@@ -53,6 +53,8 @@
+ #endif
+ #include <machine/machine_routines.h>
+ 
++#include <kern/boot_callout_probe.h>     /* NXA: icecallout=<bits> (CrossDarwin test_27 probe, BSD-2-Clause-Patent) */
++
+ static KALLOC_TYPE_DEFINE(thread_call_zone, thread_call_data_t,
+     KT_PRIV_ACCT | KT_NOEARLY);
+ 
+@@ -1690,7 +1692,9 @@ thread_call_invoke(thread_call_func_t func,
+ 	    (unsigned) (tc_ttd & 0xFFFFFFFF), is_delayed, call);
+ #endif
+ 
++	uint64_t probe = boot_callout_begin((uint64_t)VM_KERNEL_UNSLIDE(func), (uint64_t)param0, 0);
+ 	(*func)(param0, param1);
++	boot_callout_end(probe);
+ 
+ #if CONFIG_DTRACE
+ 	DTRACE_TMR6(thread_callout__end, thread_call_func_t, func, int, 0, int, (tc_ttd >> 32),
+diff --git a/osfmk/kern/timer_call.c b/osfmk/kern/timer_call.c
+index ef2992227516403497c211042fa7aca20a94e1e7..b8a263ff550bf5e97c667560e84ea1eeb9a90978 100644
+--- a/osfmk/kern/timer_call.c
++++ b/osfmk/kern/timer_call.c
+@@ -41,6 +41,10 @@
+ #include <kern/thread_group.h>
+ #include <kern/policy_internal.h>
+ 
++/* NXA: icecallout bit 0x2, the timer pops (osfmk/kern/boot_callout_probe.h, in thread_call.c) */
++extern uint64_t boot_callout_pop_begin(uint64_t function, void *param0, uint64_t *key);
++extern void boot_callout_pop_end(uint64_t t0, uint64_t key);
++
+ #include <sys/kdebug.h>
+ 
+ #if CONFIG_DTRACE
+@@ -1028,7 +1032,9 @@ timer_queue_expire_with_options(
+ 			 */
+ 			uint64_t *ttdp = &current_processor()->timer_call_ttd;
+ 			*ttdp = call->tc_ttd;
++			uint64_t bc_key = 0, bc_t0 = boot_callout_pop_begin((uint64_t)VM_KERNEL_UNSLIDE(func), param0, &bc_key);
+ 			(*func)(param0, param1);
++			boot_callout_pop_end(bc_t0, bc_key);
+ 			*ttdp = 0;
+ #if CONFIG_DTRACE
+ 			DTRACE_TMR4(callout__end, timer_call_func_t, func,
 diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
 index 9edf8c5c0c01702423f99ce25e64de1804079520..fe567602314ebbb96c1a4802c21842ba06f061c5 100644
 --- a/osfmk/kern/zalloc.c

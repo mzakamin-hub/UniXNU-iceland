@@ -1,11 +1,23 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
-index c99e22e8cd014b5ff181418308efe3cb5e1d075e..daa70049ead1962c62c2e070961ebe1cbe6ab6a4 100644
+index c99e22e8cd014b5ff181418308efe3cb5e1d075e..00a039a59cf6224993a93eb774cb94497fce2508 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -120,6 +120,28 @@ bsd/dev/hakios_dada_wifi.c	standard
- bsd/dev/hakios_dada_btsk.c	optional skywalk
- bsd/dev/hakios_dada_wlan.c	standard
- bsd/dev/hakios_dada_cpu.c	standard
+@@ -109,21 +109,35 @@ bsd/dev/unix_startup.c			standard
+ 
+ bsd/dev/monotonic.c         optional config_cpu_counters
+ bsd/dev/redwood_input.c	standard
++bsd/dev/hakios_dada_wifi.c	standard
+ bsd/dev/redwood_virtio_input.c	standard
+ bsd/dev/redwood_goodix.c	standard
+-bsd/dev/hakios_dada_touch.c	standard
+-bsd/dev/hakios_dada_gauge.c	standard
+-bsd/dev/hakios_dada_amp.c	standard
+-bsd/dev/hakios_dada_audio.c	standard
+-bsd/dev/hakios_dada_camera.c	standard
+-bsd/dev/hakios_dada_wifi.c	standard
+-bsd/dev/hakios_dada_btsk.c	optional skywalk
+-bsd/dev/hakios_dada_wlan.c	standard
+-bsd/dev/hakios_dada_cpu.c	standard
 +bsd/dev/hakios_iceland_cpu.c	standard
 +bsd/dev/hakios_iceland_tsens.c	standard
 +bsd/dev/hakios_iceland_touch.c	standard
@@ -13,6 +25,8 @@ index c99e22e8cd014b5ff181418308efe3cb5e1d075e..daa70049ead1962c62c2e070961ebe1c
 +bsd/dev/hakios_iceland_backlight.c	standard
 +bsd/dev/hakios_iceland_battery.c	standard
 +bsd/dev/hakios_iceland_adsp.c	standard
++bsd/dev/hakios_iceland_llcc.c	standard
++bsd/dev/hakios_iceland_ipcc.c	standard
 +bsd/dev/hakios_iceland_sensors.c	standard
 +bsd/dev/hakios_iceland_ufs.c	standard
 +bsd/dev/hakios_iceland_gpu.c	standard
@@ -20,6 +34,7 @@ index c99e22e8cd014b5ff181418308efe3cb5e1d075e..daa70049ead1962c62c2e070961ebe1c
 +bsd/dev/hakios_iceland_ath12k.c	standard
 +bsd/dev/hakios_iceland_pcie.c	standard
 +bsd/dev/hakios_iceland_dpu.c	standard
++bsd/dev/hakios_iceland_dp.c	standard
 +bsd/dev/hakios_iceland_bt.c	standard
 +bsd/dev/hakios_iceland_wlan.c	standard
 +bsd/dev/hakios_iceland_net.c	standard
@@ -29,8 +44,31 @@ index c99e22e8cd014b5ff181418308efe3cb5e1d075e..daa70049ead1962c62c2e070961ebe1c
 +bsd/dev/hakios_iceland_camera.c	standard
 +bsd/dev/hakios_iceland_video.c	standard
  bsd/dev/hakios_cputop.c	standard
- bsd/dev/hakios_dada_gpu.c	standard
- bsd/dev/hakios_dada_dpu.c	standard
+-bsd/dev/hakios_dada_gpu.c	standard
+-bsd/dev/hakios_dada_dpu.c	standard
+-bsd/dev/hakios_mhi_boot.c	standard
+ bsd/dev/redwood_buttons.c	standard
+ bsd/dev/redwood_battery.c	standard
+ bsd/dev/redwood_ufs.c	standard
+@@ -135,18 +149,12 @@ bsd/dev/redwood_cpufreq.c	standard
+ bsd/dev/redwood_adreno.c	standard
+ bsd/dev/redwood_audio.c	standard
+ bsd/dev/redwood_virtio_sound.c	standard
+-bsd/dev/redwood_speaker.c	standard
+-bsd/dev/redwood_guard.c	standard
+-bsd/dev/redwood_haptic.c	standard
+ bsd/dev/redwood_torch.c	standard
+ bsd/dev/redwood_camera.c	standard
+-bsd/dev/redwood_mic.c	standard
+ bsd/dev/redwood_wifi.c	standard
+-bsd/dev/redwood_adsp.c	standard
+ bsd/dev/redwood_image.c	standard
+ bsd/dev/redwood_virtio_blk.c	standard
+ bsd/dev/redwood_sparse.c	standard
+-bsd/dev/redwood_sound.c	standard
+ bsd/dev/redwood_qmi.c	standard
+ bsd/dev/redwood_wlfw.c	standard
+ bsd/dev/redwood_lx.c	standard
 diff --git a/config/BSDKernel.exports b/config/BSDKernel.exports
 index 6d16d339170ede58c973c05114bf41d859c5c9fd..ecdd33babeb5bd3d8acd82669a60a9115d58667f 100644
 --- a/config/BSDKernel.exports
@@ -192,10 +230,10 @@ index 9c32b7960e28b9af86a55f51640b985d7eba8dc1..b67174c02242751234cecb5993b29bd5
  _vnode_parent
  _vnode_getparent_and_name
 diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
-index 1a2bbebc52805d45855085d36a7e91d59388085e..d83561513e054eba2daccd891fa834d6332936de 100644
+index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e0c6531da 100644
 --- a/iokit/conf/Makefile.template
 +++ b/iokit/conf/Makefile.template
-@@ -202,6 +202,60 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+@@ -202,6 +202,67 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  Tests.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  IODMACommand.iig.cpo_CXXWARNFLAGS_ADD += -Wno-duplicate-decl-specifier
  
@@ -253,10 +291,17 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..d83561513e054eba2daccd891fa834d6
 +NATIVE_DATA_FILES = IcelandXhciHost.cpo
 +NATIVE_DATA_MOVE ?= python3 -I $(SRCROOT)/iokit/Native/IcelandUsbHost/datamove.py
 +
++# CH2 item 2 (30 Nov): IcelandWatchdog, an IOWatchdog of the 26C5035r collection's AppleARMWatchdogTimer kext (UniXNU-caihong
++# 9977d5de package/PadWatchdog.cpp's way). OriginalWatchdogABI.h is checked and the bindings are made by
++# iokit/Native/IcelandWatchdog/gen_bindings.py from the fixture build/runs/ch2/scripts/g01-wdt-fixture.py writes. A late
++# object, as NativeAES: its probe makes the metaclass once the kext is loaded (icewdt_apple=1 only).
++IcelandWatchdog.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes
++NATIVE_LATE_FILES += IcelandWatchdog.cpo
++
  # Rebuild if per-file overrides change
  ${OBJS}: $(firstword $(MAKEFILE_LIST))
  
-@@ -222,6 +276,16 @@ $(COMPONENT).filelist: $(OBJS)
+@@ -222,6 +283,16 @@ $(COMPONENT).filelist: $(OBJS)
                  $(SEG_HACK) -n __HIB -o $${hib_file}__ $${hib_file} || exit 1; \
                  mv $${hib_file}__ $${hib_file} || exit 1; \
  	done
@@ -274,10 +319,10 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..d83561513e054eba2daccd891fa834d6
  	$(_v)for obj in ${OBJS}; do	\
  		 $(ECHO) $(TARGET)/$(CURRENT_KERNEL_CONFIG)/$${obj}; \
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 197834c6ea2c4959072af49010d170c79bfdefba..64cef7d0cd7ae6cd9ec942513ca4f03f9223235a 100644
+index 197834c6ea2c4959072af49010d170c79bfdefba..c637368325bab01c6ee59ec4a5742deb78378b62 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -83,14 +83,60 @@ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
+@@ -83,14 +83,66 @@ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
  iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
  iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
  iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
@@ -327,6 +372,12 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..64cef7d0cd7ae6cd9ec942513ca4f03f
 +iokit/Native/IcelandUsbHost/native_xhci_stubs_26C5035r.s	optional iokitcpp
 +iokit/Native/IcelandUsbHost/native_xhci_addresses_26C5035r.s	optional iokitcpp
 +
++# CH2 item 2: the collection's own IOWatchdog (com.apple.driver.AppleARMWatchdogTimer) with the Gunyah watchdog behind it
++# (icewdt_apple=1, default off)
++iokit/Native/IcelandWatchdog/IcelandWatchdog.cpp	optional iokitcpp
++iokit/Native/IcelandWatchdog/native_wdt_stubs_26C5035r.s	optional iokitcpp
++iokit/Native/IcelandWatchdog/native_wdt_addresses_26C5035r.s	optional iokitcpp
++
 +# iceland audio stage 1: the speakers as macOS's built-in output device (an IOAudio2Device after piano's PianoAudioDevice.cpp,
 +# linked under the collection's own IOAudio2Family at run time), on a null transport (icesnddev=1)
 +iokit/Native/IcelandAudio/IcelandAudioDevice.cpp	optional iokitcpp
@@ -338,7 +389,7 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..64cef7d0cd7ae6cd9ec942513ca4f03f
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
  iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp
  
-@@ -120,8 +166,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -120,8 +172,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
@@ -417,12 +468,16 @@ index d34009a69d0eee26115768c62f48c6b529a97cbb..718b435482c1563f3add5873cf44bc4e
  	$(_v)$(NEWVERS) $@ > /dev/null;
  
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
-index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..44420825377b2956112acbb38c20ee3f4286a90e 100644
+index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..32fa0275ad279dc8612af6e486e5757bca79aa48 100644
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
-@@ -129,8 +129,12 @@ osfmk/arm64/loader_return.c	optional nos_arm_asm
+@@ -128,9 +128,17 @@ osfmk/arm64/generic_arm64_support.c	optional nos_arm_asm
+ osfmk/arm64/loader_return.c	optional nos_arm_asm
  osfmk/arm64/user_exception_trace.c	standard
  osfmk/arm64/gic_v3_irq.c	optional nos_arm_asm
++osfmk/arm64/iceirq.c	standard
++osfmk/arm64/iceirq_tlmm.c	standard
++osfmk/arm64/iceirq_spmi.c	standard
  osfmk/arm64/psci_smp.c	optional nos_arm_asm
 +osfmk/arm64/psci_halt.c	optional nos_arm_asm
 +osfmk/arm64/platform_sleep.c	optional nos_arm_asm
@@ -430,6 +485,7 @@ index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..44420825377b2956112acbb38c20ee3f
  osfmk/arm64/hakios_prof.c	standard
  osfmk/arm64/hakios_cpu_idle.c	standard
 +osfmk/arm64/hakios_memtel.c	standard
++osfmk/arm64/hakios_frametime.c	standard
  
  # ECC Support
  osfmk/kern/ecc_init.c		standard

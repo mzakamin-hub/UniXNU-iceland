@@ -208,7 +208,7 @@ index 92a61810bdb2e45718d9b1a3200bfbc094ae34f7..1c867822b56dbb0c2a6a576f84af1fe0
  	/*
  	 * The panic log begins immediately after the panic header -- debugger synchronization and other functions
 diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
-index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926ebb9ebaf 100644
+index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..e80664e761f7c53d3b0150427659bc3168d87d89 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
 @@ -26,6 +26,7 @@
@@ -219,7 +219,7 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
  #include <pexpert/device_tree.h>
  
  #if defined(CONFIG_XNUPOST)
-@@ -188,13 +189,87 @@ gotit:
+@@ -188,13 +189,97 @@ gotit:
  	return arg_found;
  }
  
@@ -234,7 +234,7 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
 + * patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch:1921-1955, an OS-neutral pexpert/gen/bootargs.c hunk. Our
 + * board's definition is pexpert/arm/pe_builtin_args.c.)
 + */
-+__attribute__((weak)) char PE_builtin_boot_args[] = "";
++__attribute__((weak)) const char PE_builtin_boot_args[] = "";
 +
 +/*
 + * iceland ALL1 (29 Nov 2026): word sets. iceset=<bits> on the command line adds the board's sets (bit 0 = set 1, bit 1 =
@@ -245,24 +245,34 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
 + * TUNABLE) see. Without iceset= on the line nothing here acts. Why: the tablet's line has 970 bytes, and the integration's
 + * words do not fit on it (build/runs/all1/REPORT.md). A board that defines no set gets these empty ones.
 + */
-+__attribute__((weak)) char PE_iceset1_user[] = "";
-+__attribute__((weak)) char PE_iceset1_kern[] = "";
-+__attribute__((weak)) char PE_iceset2_user[] = "";
-+__attribute__((weak)) char PE_iceset2_kern[] = "";
-+__attribute__((weak)) char PE_iceset3_user[] = "";
-+__attribute__((weak)) char PE_iceset3_kern[] = "";
++__attribute__((weak)) const char PE_iceset1_user[] = "";
++__attribute__((weak)) const char PE_iceset1_kern[] = "";
++__attribute__((weak)) const char PE_iceset2_user[] = "";
++__attribute__((weak)) const char PE_iceset2_kern[] = "";
++__attribute__((weak)) const char PE_iceset3_user[] = "";
++__attribute__((weak)) const char PE_iceset3_kern[] = "";
++/* SIZE1 C1 (30 Nov, OD-SZ4): set 4 = bit 3 (iceset=8), the install set: looked up after sets 3, 2, 1, before the built-ins */
++__attribute__((weak)) const char PE_iceset4_user[] = "";
++__attribute__((weak)) const char PE_iceset4_kern[] = "";
++#define ICESETS 4
++/* the line's bit of each set in lookup order, and the set's number */
++static const unsigned int PE_iceset_bit[ICESETS] = { 4, 2, 1, 8 };
++static const unsigned int PE_iceset_num[ICESETS] = { 3, 2, 1, 4 };
 +
-+/* the sets' strings in lookup order: set 3's user and kernel words, then set 2's, then set 1's */
++/* the sets' strings in lookup order: set 3's user and kernel words, then set 2's, then set 1's (SIZE1 R13: const, the
++ * parser only reads them) */
 +static char *
 +PE_iceset_words(unsigned int i)
 +{
 +	switch (i) {
-+	case 0: return PE_iceset3_user;
-+	case 1: return PE_iceset3_kern;
-+	case 2: return PE_iceset2_user;
-+	case 3: return PE_iceset2_kern;
-+	case 4: return PE_iceset1_user;
-+	default: return PE_iceset1_kern;
++	case 0: return (char *)(uintptr_t)PE_iceset3_user;
++	case 1: return (char *)(uintptr_t)PE_iceset3_kern;
++	case 2: return (char *)(uintptr_t)PE_iceset2_user;
++	case 3: return (char *)(uintptr_t)PE_iceset2_kern;
++	case 4: return (char *)(uintptr_t)PE_iceset1_user;
++	case 5: return (char *)(uintptr_t)PE_iceset1_kern;
++	case 6: return (char *)(uintptr_t)PE_iceset4_user;
++	default: return (char *)(uintptr_t)PE_iceset4_kern;
 +	}
 +}
 +
@@ -275,7 +285,7 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
 +	if (!PE_parse_boot_argn_internal(PE_boot_args(), "iceset", &bits, sizeof(bits), FALSE)) {
 +		return 0;
 +	}
-+	return bits & 7;
++	return bits & 15;
 +}
 +
 +static boolean_t
@@ -286,8 +296,8 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
 +	if (bits == 0) {
 +		return FALSE;
 +	}
-+	for (unsigned int i = 0; i < 6; i++) {
-+		if ((bits & (4u >> (i / 2))) != 0 &&
++	for (unsigned int i = 0; i < 2 * ICESETS; i++) {
++		if ((bits & PE_iceset_bit[i / 2]) != 0 &&
 +		    PE_parse_boot_argn_internal(PE_iceset_words(i), arg_string, arg_ptr, max_len, force_string)) {
 +			return TRUE;
 +		}
@@ -304,18 +314,18 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
 -	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
 +	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
 +	       PE_iceset_parse(arg_string, arg_ptr, max_len, FALSE) ||
-+	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
++	       PE_parse_boot_argn_internal((char *)(uintptr_t)PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
  }
  
  boolean_t
-@@ -214,7 +289,127 @@ PE_parse_boot_arg_str(
+@@ -214,7 +299,127 @@ PE_parse_boot_arg_str(
  	char            *arg_ptr,
  	int                     strlen)
  {
 -	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
 +	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
 +	       PE_iceset_parse(arg_string, arg_ptr, strlen, TRUE) ||
-+	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
++	       PE_parse_boot_argn_internal((char *)(uintptr_t)PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
 +}
 +
 +/*
@@ -379,10 +389,10 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
 +	    (unsigned long)strlen(PE_builtin_boot_args), PE_builtin_boot_args, at != 0 ? also : "none");
 +	/* ALL1: the sets the line asks for (iceset=), one line each, after the built-ins' */
 +	if (PE_iceset_bits() != 0) {
-+		for (unsigned int i = 0; i < 6; i += 2) {
-+			if ((PE_iceset_bits() & (4u >> (i / 2))) != 0) {
++		for (unsigned int i = 0; i < 2 * ICESETS; i += 2) {
++			if ((PE_iceset_bits() & PE_iceset_bit[i / 2]) != 0) {
 +				printf("boot-args: iceset: set %u (the line wins): user + kernel: %s | %s\n",
-+				    3 - i / 2, PE_iceset_words(i), PE_iceset_words(i + 1));
++				    PE_iceset_num[i / 2], PE_iceset_words(i), PE_iceset_words(i + 1));
 +			}
 +		}
 +	}
@@ -398,10 +408,10 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
 +	unsigned int bits = PE_iceset_bits(), left = 0;
 +	size_t at = strlen(buf);
 +
-+	for (unsigned int i = 0; i < 6; i += 2) {
++	for (unsigned int i = 0; i < 2 * ICESETS; i += 2) {
 +		const char *w = PE_iceset_words(i);
 +
-+		if ((bits & (4u >> (i / 2))) == 0) {
++		if ((bits & PE_iceset_bit[i / 2]) == 0) {
 +			continue;
 +		}
 +		while (*w) {
@@ -437,7 +447,7 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
  }
  
  #if defined(CONFIG_XNUPOST)
-@@ -504,6 +699,36 @@ PE_imgsrc_mount_supported()
+@@ -504,6 +709,36 @@ PE_imgsrc_mount_supported()
  	return TRUE;
  }
  
@@ -474,7 +484,7 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..581dabc729485ea5bc1e8d0696af2926
  boolean_t
  PE_get_default(
  	const char      *property_name,
-@@ -522,7 +747,7 @@ PE_get_default(
+@@ -522,7 +757,7 @@ PE_get_default(
  		 * We have a /defaults node, look for the named property.
  		 */
  		if (kSuccess != SecureDTGetProperty(dte, property_name, &property_data, &property_size)) {
@@ -502,19 +512,20 @@ index 70fd0899da878d0432fabe325c5f53f921f4157d..51d19735a5f553998336d75083f62b27
  #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
  #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
 diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
-index 7a83427e13ba1d924e942bb889eba46f75d8871f..0aab4c7b0fb4619f2839f8409323911f5317203e 100644
+index 7a83427e13ba1d924e942bb889eba46f75d8871f..b5f139f060c12b04b4baa1accf9c7141b9740ab4 100644
 --- a/pexpert/pexpert/pexpert.h
 +++ b/pexpert/pexpert/pexpert.h
-@@ -360,6 +360,15 @@ extern boolean_t PE_parse_boot_arg_str(
+@@ -360,6 +360,16 @@ extern boolean_t PE_parse_boot_arg_str(
  	char *      arg_ptr,
  	int         size);
  
 +#if XNU_KERNEL_PRIVATE
 +/* The board's built-in boot arguments (pexpert/gen/bootargs.c; iceland: pexpert/arm/pe_builtin_args.c). */
-+extern char PE_builtin_boot_args[];
++extern const char PE_builtin_boot_args[];
 +extern void PE_builtin_boot_args_report(void);
 +/* ALL1: the word sets iceset=<bits> asks for (pexpert/gen/bootargs.c; iceland: pexpert/arm/pe_builtin_args.c) */
-+extern char PE_iceset1_user[], PE_iceset1_kern[], PE_iceset2_user[], PE_iceset2_kern[], PE_iceset3_user[], PE_iceset3_kern[];
++extern const char PE_iceset1_user[], PE_iceset1_kern[], PE_iceset2_user[], PE_iceset2_kern[], PE_iceset3_user[], PE_iceset3_kern[];
++extern const char PE_iceset4_user[], PE_iceset4_kern[];   /* SIZE1 C1: the install set (iceset=8) */
 +extern unsigned int PE_iceset_bootargs_append(char *buf, unsigned int size);
 +#endif /* XNU_KERNEL_PRIVATE */
 +

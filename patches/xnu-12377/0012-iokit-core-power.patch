@@ -819,7 +819,7 @@ index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..630eeaebce38299da43fce49f67b9152
  	panic("Halt/Restart Timed Out");
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index 53f7ca366bf51b3f97684167b3cf050b74072443..e9512c1ad6ca0a260a0171a4508d9400ffa6c775 100644
+index 53f7ca366bf51b3f97684167b3cf050b74072443..cef2303f839f8fda5ae7c096fc2db73a762a9e26 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -159,6 +159,7 @@ const OSSymbol *                gIOUserClassKey;
@@ -855,6 +855,32 @@ index 53f7ca366bf51b3f97684167b3cf050b74072443..e9512c1ad6ca0a260a0171a4508d9400
  			if (isDext && !OSKext::iokitDaemonAvailable()) {
  				continue;
  			}
+@@ -5817,6 +5836,8 @@ IOService::waitForState( UInt32 mask, UInt32 value,
+ 	}
+ }
+ 
++extern "C" volatile uint32_t iceland_watchdog_published;  /* iokit/Native/IcelandWatchdog (CH2 item 2) */
++
+ IOReturn
+ IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
+ {
+@@ -5961,6 +5982,16 @@ IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
+ 		}
+ 
+ 		dopanic = (kIOWaitQuietPanics & gIOKitDebug) && (options & kIOWaitQuietPanicOnFailure) && !gIOKitWillTerminate;
++		/*
++		 * CH2 item 2 (icewdt_apple=1, iokit/Native/IcelandWatchdog): with our IOWatchdog published, macOS's userspace IOKit
++		 * monitoring waits for the registry with the panic option; in QEMU run ch2son its 60 s ended in this panic
++		 * ("registry root held busy, kernelmanagerd has not checked in"). On this port such a wait never panics: the line
++		 * below still says what was busy, and the caller gets its timeout.
++		 */
++		if (dopanic && iceland_watchdog_published != 0) {
++			dopanic = false;
++			IOLog("icewdt: apple: no panic for this IOKit quiet wait\n");
++		}
+ #if WITH_IOWAITQUIET_EXTENSIONS
+ 		dopanic = (dopanic && (loops >= (timeoutExtensions - 1)));
+ #endif
 diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
 index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567cef0e6c93c 100644
 --- a/iokit/Kernel/IOServicePM.cpp
@@ -1070,6 +1096,35 @@ index 95553a027b490c4a6904c948809b3a5e74da1452..42f6dff2f62e3c5e87a799249e49a3b9
  	assert(gRootNub != NULL);
  	bool ok = gRootNub->startIOServiceMatching();
  	if (__improbable(!ok)) {
+diff --git a/iokit/Kernel/IOTimerEventSource.cpp b/iokit/Kernel/IOTimerEventSource.cpp
+index 0ee1fe90653d0babb85e71c84d35ad8db8160fdf..189424a2d2d727b23a05f882e7b77daa4f9960e2 100644
+--- a/iokit/Kernel/IOTimerEventSource.cpp
++++ b/iokit/Kernel/IOTimerEventSource.cpp
+@@ -101,6 +101,10 @@ do { \
+ // the timeout interval expires.
+ //
+ 
++/* NXA: icecallout=1 (osfmk/kern/boot_callout_probe.h; CrossDarwin test_27 probe, BSD-2-Clause-Patent) */
++extern "C" uint64_t boot_callout_begin(uint64_t, uint64_t, unsigned);
++extern "C" void boot_callout_end(uint64_t);
++
+ __inline__ void
+ IOTimerEventSource::invokeAction(IOEventSource::Action _action, IOTimerEventSource * ts,
+     OSObject * _owner, IOWorkLoop * _workLoop)
+@@ -120,11 +124,13 @@ IOTimerEventSource::invokeAction(IOEventSource::Action _action, IOTimerEventSour
+ 		    VM_KERNEL_ADDRHIDE(_owner));
+ 	}
+ 
++	uint64_t probe = boot_callout_begin((uint64_t)VM_KERNEL_UNSLIDE(address), (uint64_t)_owner, 1);
+ 	if (kActionBlock & flags) {
+ 		((IOTimerEventSource::ActionBlock) actionBlock)(ts);
+ 	} else {
+ 		((IOTimerEventSource::Action)_action)(_owner, ts);
+ 	}
++	boot_callout_end(probe);
+ 
+ #if CONFIG_DTRACE
+ 	DTRACE_TMR3(iotescallout__expire, Action, address, OSObject, _owner, void, _workLoop);
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index 1cd1f538462793530214bd3b4f54d6ec0c0b2283..84cbcd65c7b2c920be7240ec772f8bd6be72a9f9 100644
 --- a/iokit/Kernel/IOUserClient.cpp
@@ -1504,10 +1559,10 @@ index 49b97956c79a688e47502bc091bda36bc88a73c7..7d0367add31244ce86b35bdfd59ae8c5
  #endif
      ")";
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..2d434194a234334ee2f79bec48ac72b6ac9caeac 100644
+index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..694b93529c0c95426f113442fbc890aaad7e2713 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -113,10 +113,39 @@ thread_call_t corefile_open_call = NULL;
+@@ -113,10 +113,43 @@ thread_call_t corefile_open_call = NULL;
  SECURITY_READ_ONLY_LATE(const char*) kdp_corefile_path = kIOCoreDumpPath;
  #endif
  
@@ -1524,6 +1579,8 @@ index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..2d434194a234334ee2f79bec48ac72b6
 +extern "C" void native_iceland_hid_probe(void);
 +/* iceland audio stage 1: the speakers as an IOAudio2Device on a null transport (iokit/Native/IcelandAudio, icesnddev=1) */
 +extern "C" void native_iceland_audio_probe(void);
++/* CH2 item 2: the collection's IOWatchdog with the Gunyah watchdog behind it (iokit/Native/IcelandWatchdog, icewdt_apple=1) */
++extern "C" void iceland_watchdog_probe(void);
 +#endif
 +
  kern_return_t
@@ -1543,11 +1600,13 @@ index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..2d434194a234334ee2f79bec48ac72b6
 +	native_iceland_hid_probe();
 +	/* IOAudio2Family is in the collection for IOAVFamily: the device's worker links under it once launchd runs */
 +	native_iceland_audio_probe();
++	/* the IOWatchdog watchdogd opens, published before launchd starts it (nothing without icewdt=1 icewdt_apple=1) */
++	iceland_watchdog_probe();
 +#endif
  
  #if IOPOLLED_COREFILE
  	corefile_open_call = thread_call_allocate_with_options(IOOpenPolledCoreFile, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-@@ -572,6 +601,69 @@ IOGetBootManifestHash(char *hash_data, size_t *hash_data_size)
+@@ -572,6 +605,69 @@ IOGetBootManifestHash(char *hash_data, size_t *hash_data_size)
  	return result;
  }
  
@@ -1617,7 +1676,7 @@ index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..2d434194a234334ee2f79bec48ac72b6
  /*
   * Set NVRAM to boot into the right flavor of Recovery,
   * optionally passing a UUID of a volume that failed to boot.
-@@ -719,6 +811,39 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -719,6 +815,39 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  		OSSafeReleaseNULL(service);
  	} else {
  		IOLog("!BSD\n");

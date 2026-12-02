@@ -128,6 +128,19 @@ index e596cd6c892c1ca4f0a2c191c9a4cc8428743488..5a52fb865e9cf023ab071ba271869078
 +	}
 +	return data;
 +}
+diff --git a/bsd/dev/redwood_ufshc.c b/bsd/dev/redwood_ufshc.c
+index 54c3b4e0f9044e0d3542ac617260106e4dc1825c..9aedd9b9e199d7ace32dcd7a41dc7c6428109c08 100644
+--- a/bsd/dev/redwood_ufshc.c
++++ b/bsd/dev/redwood_ufshc.c
+@@ -190,7 +190,7 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_most_in_flight, CTLFLAG_RD | CTL
+  */
+ extern void loader_log_putc(char c);
+ #define KEPT_LINES          64
+-static char hc_kept[KEPT_LINES][208];
++static char hc_kept[KEPT_LINES][208] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
+ static uint32_t hc_kept_count;
+ 
+ static void
 diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
 index 4c4b204045452095de443da7f2f9409cf1f59275..5602380a5ef9c734bc742cc7c694ab760ba8ec16 100644
 --- a/bsd/kern/decmpfs.c

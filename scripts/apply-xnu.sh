@@ -5,16 +5,14 @@
 #   1. Apple's xnu-12377.121.6 (apple-oss-distributions/xnu, tag xnu-12377.121.6)
 #   2. the hakios-arm64e-dada kernel patch at 85896d8 (superboyyy/hakios-arm64e-dada, APSL-2.0)
 #   3. drivers/xnu/ of this repository copied in (new files only)
-#   4. patches/xnu-12377/series (the install-6.9 kernel, tested on hardware)
-#   5. optionally patches/xnu-12377-next/series (next-kernel lanes, UNTESTED ON HARDWARE)
+#   4. patches/xnu-12377/series (the install-7.2 kernel, kit2-dpa3 83ad67cd, tested on hardware)
 #
-# usage: scripts/apply-xnu.sh OUT_DIR [--next]
+# usage: scripts/apply-xnu.sh OUT_DIR
 # The generated address and stub files of the native drivers (iokit/Native/*/native_*_{addresses,stubs}_26C5035r.s)
 # are not in this repository: they are made from your own macOS 27.3 (26C5035r) kernel collection by each driver's
 # gen_abi.py / gen_bindings.py (see docs/building.md).
 set -eu
-OUT=${1:?usage: apply-xnu.sh OUT_DIR [--next]}
-NEXT=${2:-}
+OUT=${1:?usage: apply-xnu.sh OUT_DIR}
 HERE=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 XNU_URL=https://github.com/apple-oss-distributions/xnu.git
 XNU_TAG=xnu-12377.121.6
@@ -38,8 +36,4 @@ apply_series() {
   done
 }
 apply_series "$HERE/patches/xnu-12377"
-if [ "$NEXT" = "--next" ]; then
-  echo "applying the next-kernel lanes (UNTESTED ON HARDWARE)"
-  apply_series "$HERE/patches/xnu-12377-next"
-fi
 echo "done: $OUT"

@@ -1,3 +1,324 @@
+diff --git a/bsd/dev/redwood_guard.c b/bsd/dev/redwood_guard.c
+deleted file mode 100644
+index ebcb79dc7a1152669181bc3112c852184ced5459..0000000000000000000000000000000000000000
+--- a/bsd/dev/redwood_guard.c
++++ /dev/null
+@@ -1,315 +0,0 @@
+-/*
+- * The speakers' guard: what the samples go through on their way to the phone's two amplifiers
+- * (bsd/dev/redwood_sound.c's feeder), in place of the protection Android has in the audio DSP.
+- *
+- * Under Android the DSP runs Awinic's algorithm (SKTune, "aw882xx_rx_switch") with each
+- * speaker's calibration: it keeps the cone's excursion and the voice coil's temperature in
+- * bounds, measuring both through the amplifiers' current and voltage feedback. None of that runs
+- * here, and nothing here knows the speakers' parameters (Android's files that can be read have
+- * none: the amplifiers' register profile, the battery tables of its "monitor", and in the device
+- * tree a range of 4 to 9 ohms for the calibrated resistance). So the guard holds what reaches the
+- * speakers to levels that are safe for small phone speakers whatever they are exactly, measured
+- * the only way there is without feedback -- from the samples and the amplifiers' level -- and
+- * kept well under what the speakers can take at Android's level:
+- *
+- *   high-pass  a second-order Butterworth filter at 200 Hz: a phone's speaker gives out next to
+- *              nothing below its resonance (several hundred Hz), and what it is given there only
+- *              moves the cone further and heats the coil
+- *   power      the power that would reach a speaker, averaged three ways -- over 0.2 s (the
+- *              cone and coil at once), 3 s (the voice coil's warming) and 60 s (the magnet and
+- *              the frame) -- and the level turned down so that none of the three averages goes
+- *              over its limit: 3, 6 and 9 dB under the power of a full-scale sine at Android's
+- *              level. Sound of ordinary loudness never comes near them; a sustained full-scale
+- *              tone is turned down at once to the first, after seconds to the second and over a
+- *              minute to the third, and the level comes back up as the averages fall, as a
+- *              speaker cools. The averages go on falling while the amplifiers are off.
+- *   peaks      no sample above 3 dB under full scale at Android's level: a limiter that turns
+- *              the level down at the sample that would go over (so none does) and lets it come
+- *              back with a time constant of 43 ms
+- *   monitor    a further reduction that the amplifiers' watch asks for (redwood_speaker.c:
+- *              Android's table for a cold amplifier, and a low battery)
+- *
+- * Before all that, a gain (sound_gain, at most 12 dB): iOS's own processing for the iPhone X's
+- * speaker keeps even a full-scale tone at its top volume 12.6 to 14.3 dB under full scale, so
+- * without it iOS at the top would stay that much under Android at the top. What it lifts over
+- * full scale is held to full scale by the peak limiter (or to its lower limit), never clipped.
+- *
+- * All the limits are in terms of the speakers: a signal at full scale with the amplifiers at
+- * Android's level (the loudest they are ever set to) is 0 dB. With the amplifiers turned down
+- * (sound_below) the same samples are that much quieter at the speakers, and the guard holds them
+- * back only that much later. Everything is integer arithmetic (the kernel's threads do no
+- * floating point); fractions are in Q30 unless said otherwise.
+- *
+- * One caller at a time (the feeder); redwood_guard_attenuation() and redwood_guard_monitor() may
+- * be called from another thread.
+- */
+-#include <stdbool.h>
+-#include <stdint.h>
+-#include <sys/redwood_audio.h>
+-
+-#define ONE                     (1ll << 30)
+-#define FULL_SCALE              32768
+-
+-/* The limits, in eighths of a dB under full scale at Android's level (powers: under a full-scale square wave's) */
+-#define PEAK_LIMIT              (3 * 8)
+-#define RMS_LIMIT               (6 * 8)         /* a full-scale sine is 3 dB under a square wave: these are 3, 6, 9 dB under it */
+-#define FAST_LIMIT              (9 * 8)
+-#define SLOW_LIMIT              (12 * 8)
+-/* ... and the averages' time constants, in frames (48 kHz) */
+-#define RMS_FRAMES              9600            /* 0.2 s */
+-#define FAST_FRAMES             144000          /* 3 s */
+-#define SLOW_FRAMES             2880000         /* 60 s */
+-#define RELEASE_SHIFT           11              /* the peak limiter lets go with a time constant of 2048 frames, 43 ms */
+-#define MAX_FRAMES              1024            /* the most frames processed at once (the feeder's period: 960) */
+-
+-/* 10^(-n/160), n = 0..47, in Q30: an attenuation of n eighths of a dB, as a factor of amplitude */
+-static const uint32_t eighths[48] = {
+-	1073741824, 1058400094, 1043277569, 1028371116, 1013677647, 999194121, 984917536, 970844937, 956973408, 943300077,
+-	929822112, 916536722, 903441154, 890532697, 877808678, 865266461, 852903448, 840717079, 828704830, 816864213,
+-	805192776, 793688102, 782347808, 771169545, 760150998, 749289885, 738583957, 728030996, 717628817, 707375265,
+-	697268218, 687305580, 677485290, 667805313, 658263644, 648858308, 639587356, 630448869, 621440953, 612561743,
+-	603809400, 595182112, 586678091, 578295576, 570032831, 561888146, 553859832, 545946228,
+-};
+-#define SIX_DB                  538145694       /* 10^(-6/20) in Q30 */
+-
+-/* the high-pass filter, 200 Hz at 48 kHz, Q = 1/sqrt(2): b0, b1, b2, a1, a2 in Q30 (RBJ's cookbook) */
+-static const int64_t hpf_b0 = 1054047540, hpf_b1 = -2108095079, hpf_b2 = 1054047540;
+-static const int64_t hpf_a1 = -2107733822, hpf_a2 = 1034714513;
+-
+-static struct {
+-	bool hpf;
+-	uint64_t gain;                          /* the gain before everything, Q30 (1 to 4) */
+-	volatile uint32_t attenuation;          /* the amplifiers' level under Android's, eighths of a dB; REDWOOD_GUARD_SILENT: off */
+-	volatile uint32_t monitor;              /* the monitor's reduction, eighths of a dB */
+-	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample */
+-	uint64_t rms[2], fast[2], slow[2];      /* average powers at each speaker, Q30 of a full-scale square wave at Android's level */
+-	uint64_t level;                         /* the power guard's and the monitor's gain at the end of the last block */
+-	uint64_t envelope;                      /* the peak limiter's, 1/65536 of a sample */
+-	struct redwood_guard_report report;
+-} guard = { .hpf = true, .attenuation = REDWOOD_GUARD_SILENT, .gain = ONE, .level = ONE, .report = { .least_gain = ONE, .least_peak_gain = 65536 } };
+-
+-static int32_t work[2 * MAX_FRAMES];
+-
+-/* 10^(-n/160) in Q30: n eighths of a dB under, as a factor of amplitude */
+-static uint64_t
+-amplitude(uint32_t n)
+-{
+-	uint64_t value = eighths[n % 48];
+-
+-	for (uint32_t i = 0; i < n / 48 && value != 0; i++) {
+-		value = value * SIX_DB >> 30;
+-	}
+-	return value;
+-}
+-
+-static uint64_t
+-isqrt(uint64_t value)
+-{
+-	uint64_t root = 0, bit = 1ull << 62;
+-
+-	while (bit > value) {
+-		bit >>= 2;
+-	}
+-	while (bit != 0) {
+-		if (value >= root + bit) {
+-			value -= root + bit;
+-			root = (root >> 1) + bit;
+-		} else {
+-			root >>= 1;
+-		}
+-		bit >>= 2;
+-	}
+-	return root;
+-}
+-
+-/* how much of `limit' a power is, as the square of the gain that would bring it down to it (Q30, at most 1) */
+-static uint64_t
+-headroom(uint64_t power, uint64_t limit)
+-{
+-	if (power <= limit) {
+-		return ONE;
+-	}
+-	return (limit << 30) / power;
+-}
+-
+-void
+-redwood_guard_configure(bool hpf, uint32_t gain)
+-{
+-	guard.hpf = hpf;
+-	/* 10^(gain/160): one over the attenuation by as much */
+-	guard.gain = (1ull << 60) / amplitude(gain > REDWOOD_GUARD_MAX_GAIN ? REDWOOD_GUARD_MAX_GAIN : gain);
+-}
+-
+-void
+-redwood_guard_attenuation(uint32_t below)
+-{
+-	guard.attenuation = below;
+-}
+-
+-void
+-redwood_guard_monitor(uint32_t below)
+-{
+-	guard.monitor = below;
+-}
+-
+-static void
+-block(int16_t *frames, uint32_t count)
+-{
+-	uint32_t attenuation = guard.attenuation;
+-	struct redwood_guard_report *r = &guard.report;
+-	uint64_t to_speaker = attenuation == REDWOOD_GUARD_SILENT ? 0 : amplitude(2 * attenuation);
+-	uint64_t sum[2] = { 0, 0 }, g2 = ONE, g, start = guard.level, ceiling;
+-	uint32_t binding = 0;
+-
+-	/* the high-pass filter, and what comes out of it: its power, per channel */
+-	for (uint32_t i = 0; i < 2 * count; i++) {
+-		unsigned c = i & 1;
+-		int64_t x = (int64_t)frames[i] * (int64_t)guard.gain >> 22, y;    /* (the gain, and 1/256 of a sample) */
+-		uint32_t level = frames[i] < 0 ? (uint32_t)-frames[i] : (uint32_t)frames[i];
+-
+-		if (level > r->peak_in) {
+-			r->peak_in = level;
+-		}
+-		if (guard.hpf) {
+-			y = (hpf_b0 * x + hpf_b1 * guard.x1[c] + hpf_b2 * guard.x2[c] - hpf_a1 * guard.y1[c] - hpf_a2 * guard.y2[c]) >> 30;
+-			guard.x2[c] = guard.x1[c];
+-			guard.x1[c] = x;
+-			guard.y2[c] = guard.y1[c];
+-			guard.y1[c] = y;
+-		} else {
+-			y = x;
+-		}
+-		work[i] = (int32_t)((y + 128) >> 8);
+-		sum[c] += (uint64_t)((int64_t)work[i] * work[i]);
+-	}
+-
+-	/* the averages at the speakers, and the gain that keeps all three under their limits */
+-	for (unsigned c = 0; c < 2; c++) {
+-		/* the block's power, Q30 of full scale (a square wave at 32768), then as it reaches the speaker */
+-		uint64_t power = (uint64_t)((unsigned __int128)(sum[c] / count) * to_speaker >> 30), h;
+-
+-		guard.rms[c] = (uint64_t)((int64_t)guard.rms[c] + ((int64_t)power - (int64_t)guard.rms[c]) * count / RMS_FRAMES);
+-		guard.fast[c] = (uint64_t)((int64_t)guard.fast[c] + ((int64_t)power - (int64_t)guard.fast[c]) * count / FAST_FRAMES);
+-		guard.slow[c] = (uint64_t)((int64_t)guard.slow[c] + ((int64_t)power - (int64_t)guard.slow[c]) * count / SLOW_FRAMES);
+-		if ((h = headroom(guard.rms[c], amplitude(2 * RMS_LIMIT))) < g2) {
+-			g2 = h;
+-			binding = 1;
+-		}
+-		if ((h = headroom(guard.fast[c], amplitude(2 * FAST_LIMIT))) < g2) {
+-			g2 = h;
+-			binding = 2;
+-		}
+-		if ((h = headroom(guard.slow[c], amplitude(2 * SLOW_LIMIT))) < g2) {
+-			g2 = h;
+-			binding = 3;
+-		}
+-	}
+-	g = isqrt(g2 << 30) * amplitude(guard.monitor) >> 30;
+-	if (g > ONE) {
+-		g = ONE;
+-	}
+-	r->blocks++;
+-	if (binding == 1) {
+-		r->rms_blocks++;
+-	} else if (binding == 2) {
+-		r->fast_blocks++;
+-	} else if (binding == 3) {
+-		r->slow_blocks++;
+-	}
+-	if (g < r->least_gain) {
+-		r->least_gain = g;
+-	}
+-
+-	/* the peaks: no sample over the limit at the speaker (and none over full scale) */
+-	ceiling = FULL_SCALE - 1;
+-	if (attenuation != REDWOOD_GUARD_SILENT && attenuation < PEAK_LIMIT) {
+-		ceiling = (uint64_t)FULL_SCALE * amplitude(PEAK_LIMIT - attenuation) >> 30;
+-	}
+-	for (uint32_t f = 0; f < count; f++) {
+-		/* (the power guard's gain moves from the last block's to this one's across the block) */
+-		uint64_t gain = (uint64_t)((int64_t)start + ((int64_t)g - (int64_t)start) * (int64_t)(f + 1) / (int64_t)count);
+-		int64_t y[2];
+-		uint64_t level, peak_gain = 65536;
+-
+-		for (unsigned c = 0; c < 2; c++) {
+-			y[c] = (int64_t)work[2 * f + c] * (int64_t)gain >> 30;
+-		}
+-		level = (uint64_t)(y[0] < 0 ? -y[0] : y[0]);
+-		if ((uint64_t)(y[1] < 0 ? -y[1] : y[1]) > level) {
+-			level = (uint64_t)(y[1] < 0 ? -y[1] : y[1]);
+-		}
+-		guard.envelope -= guard.envelope >> RELEASE_SHIFT;
+-		if (level << 16 > guard.envelope) {
+-			guard.envelope = level << 16;
+-		}
+-		if (guard.envelope > ceiling << 16) {
+-			peak_gain = (ceiling << 32) / guard.envelope;
+-			r->limited_frames++;
+-			if (peak_gain < r->least_peak_gain) {
+-				r->least_peak_gain = (uint32_t)peak_gain;
+-			}
+-		}
+-		for (unsigned c = 0; c < 2; c++) {
+-			int64_t out = y[c] * (int64_t)peak_gain >> 16;
+-			uint32_t magnitude;
+-
+-			out = out > FULL_SCALE - 1 ? FULL_SCALE - 1 : out < -FULL_SCALE ? -FULL_SCALE : out;
+-			frames[2 * f + c] = (int16_t)out;
+-			magnitude = (uint32_t)(out < 0 ? -out : out);
+-			if (magnitude > r->peak_out) {
+-				r->peak_out = magnitude;
+-			}
+-		}
+-	}
+-	guard.level = g;
+-	r->gain = g;
+-	r->rms = guard.rms[0] > guard.rms[1] ? guard.rms[0] : guard.rms[1];
+-	r->fast = guard.fast[0] > guard.fast[1] ? guard.fast[0] : guard.fast[1];
+-	r->slow = guard.slow[0] > guard.slow[1] ? guard.slow[0] : guard.slow[1];
+-}
+-
+-void
+-redwood_guard_process(int16_t *frames, uint32_t count)
+-{
+-	while (count > 0) {
+-		uint32_t n = count < MAX_FRAMES ? count : MAX_FRAMES;
+-
+-		block(frames, n);
+-		frames += 2 * n;
+-		count -= n;
+-	}
+-}
+-
+-/* What has happened since the last call (and the averages and the gain as they are now). */
+-void
+-redwood_guard_take_report(struct redwood_guard_report *report)
+-{
+-	*report = guard.report;
+-	guard.report = (struct redwood_guard_report){ .least_gain = ONE, .least_peak_gain = 65536 };
+-}
+-
+-/* 10 log10 of a Q30 ratio, in tenths of a dB (for what is said) */
+-int
+-redwood_guard_decibels(uint64_t ratio)
+-{
+-	static const uint16_t fraction[17] = {
+-		0, 5732, 11136, 16248, 21098, 25711, 30109, 34312, 38336, 42196, 45904, 49472, 52911, 56229, 59434, 62534, 65535,
+-	};
+-	int64_t log2;                           /* Q16 */
+-	unsigned top = 63;
+-
+-	if (ratio == 0) {
+-		return -999;
+-	}
+-	while (!(ratio >> top)) {
+-		top--;
+-	}
+-	{
+-		/* the 4 bits under the top one choose a segment, the next 12 where in it */
+-		uint64_t mantissa = top >= 16 ? ratio >> (top - 16) : ratio << (16 - top);
+-		unsigned index = (unsigned)(mantissa >> 12) & 15, within = (unsigned)mantissa & 4095;
+-
+-		log2 = ((int64_t)top - 30) * 65536 + fraction[index] + (int64_t)(fraction[index + 1] - fraction[index]) * within / 4096;
+-	}
+-	return (int)(log2 * 30103 / 65536 / 1000);
+-}
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..9273240f65168c40cce24131ffe9dd9b89df95d2 100644
 --- a/bsd/kern/bsd_init.c
@@ -137,7 +458,7 @@ index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..9273240f65168c40cce24131ffe9dd9b
  bsdinit_task(void)
  {
 diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
-index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..718acb99440169e12a2b40a2b4b09cf608406030 100644
+index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..a2274720be8eab962678bd1b0b25d9038204f427 100644
 --- a/bsd/kern/hvg_sysctl.c
 +++ b/bsd/kern/hvg_sysctl.c
 @@ -27,6 +27,8 @@
@@ -149,7 +470,7 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..718acb99440169e12a2b40a2b4b09cf6
  #include <libkern/libkern.h>
  #include <kern/hvg_hypercall.h>
  #include <stdbool.h>
-@@ -132,6 +134,63 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+@@ -132,6 +134,71 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
  	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
  }
  
@@ -187,17 +508,25 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..718acb99440169e12a2b40a2b4b09cf6
 +	return false;
 +}
 +
++/* the Apple ID umbrella word (SGN: shared with kern.unixnu_fairplay_diag below) */
++static bool
++native_appleid_on(void)
++{
++	uint32_t aid = 0;
++
++	return PE_parse_boot_argn("iceappleid", &aid, sizeof(aid)) && aid == 1;
++}
++
 +static bool
 +native_vmm_hidden(struct sysctl_req *req)
 +{
 +	char list[256];
-+	uint32_t aid = 0;
 +
 +	if (req == NULL || req->p == NULL) {
 +		return false;
 +	}
 +	if (!PE_parse_boot_arg_str("vmm-hide", list, sizeof(list))) {
-+		if (!PE_parse_boot_argn("iceappleid", &aid, sizeof(aid)) || aid != 1) {
++		if (!native_appleid_on()) {
 +			return false;
 +		}
 +		strlcpy(list, "adid,fairplayd,fairplaydeviceidentityd,akd", sizeof(list));
@@ -213,7 +542,7 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..718acb99440169e12a2b40a2b4b09cf6
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,6 +206,31 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+@@ -147,9 +214,67 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
  #endif
  
  	vmm_present = !!vmm_present;
@@ -245,6 +574,52 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..718acb99440169e12a2b40a2b4b09cf6
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
  }
  
++/*
++ * SGN (30 Nov, owner 13b): kern.unixnu_fairplay_diag, after UniXNU-sheng #150 (4da14116, package/BootDiagExport.c:39-64 +
++ * package/FairPlayDiagExport.h, BSD-2-Clause-Patent): one read-only text line of SoftwareAES's counters
++ * (iokit/Native/SoftwareAES/NativeAES.cpp), the vmm-hide hits and the list in force, in sheng's field names; iceland adds
++ * launchd_lifted (kern_exec.c: the Apple ID labels the launchd merge set back to <false/> this boot, -1 = not run). Registered
++ * only with iceappleid=1 (hvg_sysctl_init): without the word the OID does not exist. Counters and process names only.
++ */
++extern volatile uint32_t native_aes_registered, native_aes_fairplay_key_uses, native_aes_nonce_key_uses,
++    native_aes_unsupported_key, native_aes_last_unsupported_selector;
++extern volatile int native_appleid_launchd_lifted;
++
++static int
++sysctl_unixnu_fairplay_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	char hide[256], text[512];
++
++	if (!PE_parse_boot_arg_str("vmm-hide", hide, sizeof(hide))) {
++		strlcpy(hide, native_appleid_on() ? "adid,fairplayd,fairplaydeviceidentityd,akd" : "none", sizeof(hide));
++	}
++	hide[sizeof(hide) - 1] = '\0';
++	int n = snprintf(text, sizeof(text), "aes_registered=%u vmm_hide_hits=%u fairplay_0x899_uses=%u nonce_0x8a4_uses=%u "
++	    "unsupported_uses=%u last_unsupported_selector=0x%x launchd_lifted=%d vmm_hide=%s\n", native_aes_registered,
++	    native_vmm_hide_hits, native_aes_fairplay_key_uses, native_aes_nonce_key_uses, native_aes_unsupported_key,
++	    native_aes_last_unsupported_selector, native_appleid_launchd_lifted, hide[0] ? hide : "none");
++	return SYSCTL_OUT(req, text, n < (int)sizeof(text) ? (size_t)n + 1 : sizeof(text));
++}
++
++static SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_NOAUTO | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_unixnu_fairplay_diag, "A",
++    "SoftwareAES selector counters and vmm-hide telemetry (iceappleid=1)");
++
+ static SYSCTL_NODE(_kern, OID_AUTO, hvg,
+     CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, 0,
+     "hypervisor guest");
+@@ -207,6 +332,9 @@ hvg_sysctl_init(void)
+ 			sysctl_register_oid_early(hvg_sysctl[i].oid);
+ 		}
+ 	}
++	if (native_appleid_on()) {      /* SGN: kern.unixnu_fairplay_diag only with iceappleid=1 */
++		sysctl_register_oid_early(&sysctl__kern_unixnu_fairplay_diag);
++	}
+ }
+ 
+ STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, hvg_sysctl_init);
 diff --git a/bsd/kern/kern_aio.c b/bsd/kern/kern_aio.c
 index 91b250178e312f3a0fff94c62de3bd8e8454a3a3..9e14341b234178ecd3e644339f606054c8b1b5d1 100644
 --- a/bsd/kern/kern_aio.c
@@ -333,10 +708,64 @@ index fac307fcbc80bd6b6e5fc34d61aa172db10e21c5..8adfaf2e0b57b200177154c14147bc00
  	proc_fdunlock(p);
  
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
-index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..2503548f8582c198d0cc4bcc8bee87713419ccda 100644
+index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..4ea68d61e84239a6a338da6ec7c4d306be422a5e 100644
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
-@@ -8912,22 +8912,25 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+@@ -2413,6 +2413,33 @@ out:
+ 	return error;
+ }
+ 
++/*
++ * STAB3 (EL-S4, after elden e46c7d4 xnu-patches/elden-24b156-workloop-discover-only.patch, BSD-2-Clause-Patent: facts),
++ * icewl_0x200=1 (read only, default 0): elden reports that Darwin 27's libdispatch sends NOTE_WL_DISCOVER_OWNER_ONLY (0x200)
++ * with NOTE_WL_SYNC_WAKE for nested dispatch_sync owner discovery; our mask is 0x1f0 (sys/event_private.h:272), so such a
++ * kevent is taken as a plain SYNC_WAKE. Whether macOS 27.3 sends it is not known: this counts the workloop attaches /
++ * touches whose fflags carry 0x200 (a line at the first one and at most every 60 s). A count > 0 decides icewl_discover.
++ */
++static TUNABLE(uint32_t, icewl_0x200, "icewl_0x200", 0);
++static uint32_t icewl_hits[2], icewl_all;
++static uint64_t icewl_next;
++
++static void __attribute__((noinline))
++icewl_0x200_count(unsigned where, uint32_t fflags)
++{
++	uint64_t now = mach_absolute_time(), next = os_atomic_load(&icewl_next, relaxed), period;
++	uint32_t all = os_atomic_inc(&icewl_all, relaxed), hit = 0;
++
++	if (fflags & 0x200) {
++		hit = os_atomic_inc(&icewl_hits[where], relaxed);
++	}
++	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &period);
++	if (hit == 1 || (now >= next && os_atomic_cmpxchg(&icewl_next, next, now + period, relaxed))) {
++		printf("icewl_0x200: %u attach / %u touch of %u workloop kevents have 0x200\n",
++		    icewl_hits[0], icewl_hits[1], all);
++	}
++}
++
+ static int
+ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ {
+@@ -2425,6 +2452,9 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 		error = ENOTSUP;
+ 		goto out;
+ 	}
++	if (__improbable(icewl_0x200 != 0)) {
++		icewl_0x200_count(0, kn->kn_sfflags);   /* STAB3 (EL-S4) */
++	}
+ 
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+@@ -2714,6 +2744,9 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+ 	thread_qos_t qos_index = THREAD_QOS_UNSPECIFIED;
+ 	int result = 0;
+ 
++	if (__improbable(icewl_0x200 != 0)) {
++		icewl_0x200_count(1, kev->fflags);      /* STAB3 (EL-S4) */
++	}
+ 	int error = filt_wlvalidate_kev_flags(kn, kev, &qos_index);
+ 	if (error) {
+ 		goto out;
+@@ -8912,22 +8945,25 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
  	}
  #endif /* SKYWALK && XNU_TARGET_OS_OSX */
  
@@ -372,7 +801,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..2503548f8582c198d0cc4bcc8bee8771
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd15482250e835212 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e108141778c249 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -805,7 +1234,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,92 +8636,2326 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,92 +8636,2355 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
@@ -2704,8 +3133,22 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
 + * fairplayd.A2: 25 merged, 24 more than mode 2 ever disabled); launchd-disable=4 is the way back: mode 1
 + * plus every curated label (and the bogus key) found <true/> set to <false/>. The override database keeps what a
 + * merge wrote across boots, so going from 3 back to 2 needs one boot with 4. No new static storage.
++ *
++ * SGN (30 Nov, owner 13b), iceappleid=1: the Apple ID route needs adid (Anisette / ADI provisioning), fairplayd.A2 and
++ * identityservicesd running (UniXNU-sheng #150's sign-in run on 26C5035r had all three). The curated list names all three.
++ * Mode 2 never disables them (the pointer bug above: only the tail is merged), mode 3 disables com.apple.adid and the override
++ * database keeps it across boots, mode 1 has none of them. So with iceappleid=1, in every mode 1..4, these three labels are
++ * never merged and each one found <true/> is set back to <false/> (native_launchd_lift); a label that is not in the file is
++ * left out (nothing is added). Line "owner Data: launchd-disable: iceappleid=1: ...". Without the word nothing changes.
 + */
 +volatile int native_owner_launchd_disable_status = -1;
++volatile int native_appleid_launchd_lifted = -1;       /* SGN: labels set back to <false/> this boot; -1 = the lift did not run */
++static bool
++native_appleid_label(const char *label)
++{
++	return strcmp(label, "com.apple.adid") == 0 || strcmp(label, "com.apple.fairplayd.A2") == 0 ||
++	       strcmp(label, "com.apple.identityservicesd") == 0;
++}
 +/* the kernel has no strstr: the first NEEDLE in HAYSTACK, or NULL */
 +static char *
 +native_launchd_strstr(const char *haystack, const char *needle)
@@ -2828,9 +3271,11 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
 +	char *old = kalloc_data(cap, Z_WAITOK | Z_ZERO), *out = kalloc_data(room, Z_WAITOK | Z_ZERO);
 +	char *add = kalloc_data(add_room, Z_WAITOK | Z_ZERO), *added = kalloc_data(list_room, Z_WAITOK | Z_ZERO),
 +	     *flipped = kalloc_data(list_room, Z_WAITOK | Z_ZERO), *kept = kalloc_data(list_room, Z_WAITOK | Z_ZERO);
-+	unsigned curated_seen = 0, crash_lifted = 0;
++	unsigned curated_seen = 0, crash_lifted = 0, appleid_lifted = 0;
 +	const bool crash_on = native_crash_reports_on();      /* gains2: icecrash=1 */
-+	char crash_names[128] = "";
++	uint32_t appleid_word = 0;
++	const bool appleid = PE_parse_boot_argn("iceappleid", &appleid_word, sizeof(appleid_word)) && appleid_word == 1;   /* SGN */
++	char crash_names[128] = "", appleid_names[96] = "";
 +	const char *how = "a new file";
 +	int error = (old && out && add && added && flipped && kept) ? 0 : ENOMEM;
 +	size_t old_length = 0;
@@ -2887,7 +3332,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
 +				char one[64];
 +
 +				snprintf(one, sizeof(one), "%.*s", (int)(length < 64 ? length : 0), n);
-+				if (length != 0 && length < 64 && crash_on && length >= 21 &&
++				if (appleid && native_appleid_label(one)) {
++					/* SGN: iceappleid=1: never merged; lifted below in every mode */
++				} else if (length != 0 && length < 64 && crash_on && length >= 21 &&
 +				    strncmp(n, "com.apple.ReportCrash", 21) == 0) {
 +					/* gains2: icecrash=1 lifts the crash reporter's label (ReportCrashService) for this boot */
 +					crash_lifted += native_launchd_lift(out, room, one, crash_names, sizeof(crash_names)) > 0;
@@ -2916,6 +3363,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
 +				curated_seen += native_launchd_lift(out, room, "com.apple.ReportCrashService,com.apple.diagnosticservicesd",
 +				    flipped, list_room) > 0;
 +			}
++		}
++		/* SGN, iceappleid=1 (any mode): the Apple ID daemons found disabled go back to <false/> */
++		if (appleid) {
++			appleid_lifted = (native_launchd_lift(out, room, "com.apple.adid", appleid_names, sizeof(appleid_names)) > 0) +
++			    (native_launchd_lift(out, room, "com.apple.fairplayd.A2", appleid_names, sizeof(appleid_names)) > 0) +
++			    (native_launchd_lift(out, room, "com.apple.identityservicesd", appleid_names, sizeof(appleid_names)) > 0);
 +		}
 +		if (add[0]) {
 +			char *last = NULL;
@@ -2966,6 +3419,11 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
 +	if (crash_on) {
 +		printf("owner Data: launchd-disable: icecrash=1: the crash reporter's labels left enabled, %u set back to <false/> "
 +		    "[%s]; deny-exec skips ReportCrash*\n", crash_lifted, crash_names);
++	}
++	if (appleid) {
++		native_appleid_launchd_lifted = (int)appleid_lifted;
++		printf("owner Data: launchd-disable: iceappleid=1: adid, fairplayd.A2, identityservicesd kept enabled, %u set back "
++		    "to <false/> [%s]; status %d\n", appleid_lifted, appleid_names, error);
 +	}
 +out:
 +	if (old) {
@@ -3207,7 +3665,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
  static const char * init_programs[] = {
  #if DEBUG
  	"/usr/appleinternal/sbin/launchd.debug",
-@@ -8435,6 +11011,20 @@ load_init_program(proc_t p)
+@@ -8435,6 +11040,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -3228,7 +3686,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +11039,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +11068,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -3237,7 +3695,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +11050,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +11079,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -3246,7 +3704,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +11063,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +11092,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -3255,7 +3713,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..5411e7745eb7e3ea1ecf30cfd1548225
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +11411,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +11440,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  
@@ -3360,7 +3818,7 @@ index 9272977f0dd9e9defbc052c9d4d594bae98c5960..a3cfb624484eda8cd78274cbe723a429
  	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
  	    pid, exitval, 0, 0, 0);
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..c79f9c60ecaed73fb23a0a63454e32fef4f8f372 100644
+index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1bc3b1ae06 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
 @@ -72,6 +72,7 @@
@@ -3486,7 +3944,30 @@ index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..c79f9c60ecaed73fb23a0a63454e32fe
  #if CONFIG_JETSAM
  bool
  memorystatus_disable_swap(void)
-@@ -5163,12 +5258,19 @@ memorystatus_on_ledger_footprint_exceeded(boolean_t warning, boolean_t memlimit_
+@@ -4078,10 +4173,21 @@ memorystatus_thread_wake()
+ 	int thr_id = 0;
+ 	int active_thr = atomic_load(&active_jetsam_threads);
+ 
++	/*
++	 * STAB3 (EL-S2, pure fix; after elden e46c7d4 xnu-patches/elden-24b156-jetsam-wake-guard.patch, BSD-2-Clause-Patent): a
++	 * page-shortage wake from vm_page_grab_slow inside memorystatus_init can come before jetsam_threads is allocated or a
++	 * jetsam thread exists (vermeer, same 12377 kernel: a data abort at far 0x8 after the root mount). Waking a thread that
++	 * does not exist yet is a no-op.
++	 */
++	if (jetsam_threads == NULL) {
++		return;
++	}
+ 	/* Wakeup all the jetsam threads */
+ 	for (thr_id = 0; thr_id < active_thr; thr_id++) {
+ 		jetsam_state_t jetsam_thread = &jetsam_threads[thr_id];
+-		sched_cond_signal(&(jetsam_thread->jt_wakeup_cond), jetsam_thread->thread);
++		if (jetsam_thread->thread != THREAD_NULL) {
++			sched_cond_signal(&(jetsam_thread->jt_wakeup_cond), jetsam_thread->thread);
++		}
+ 	}
+ }
+ 
+@@ -5163,12 +5269,19 @@ memorystatus_on_ledger_footprint_exceeded(boolean_t warning, boolean_t memlimit_
  			memorystatus_log_error("task_exceeded_footprint: failed to kill the current task (exiting?).\n");
  		}
  	} else {
@@ -3592,7 +4073,7 @@ index d3d99936e8335389fba4f29b4925306ae99070b9..32d27c9244b020959c8ef16826038d56
  		    docow, prot, maxprot,
  		    (flags & MAP_SHARED) ?
 diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
-index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..6bdf2443c9b80fd0807b42c35388f006abb8af9d 100644
+index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..298c69aa6da924a6d18b379c16476e9453286e6a 100644
 --- a/bsd/kern/kern_newsysctl.c
 +++ b/bsd/kern/kern_newsysctl.c
 @@ -1732,6 +1732,35 @@ can_write_legacy_experiment_factors(__unused struct sysctl_req *req)
@@ -3646,6 +4127,61 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..6bdf2443c9b80fd0807b42c35388f006
  	/*
  	 * Reference the OID and drop the geometry lock; this prevents the
  	 * OID from being deleted out from under the handler call, but does
+@@ -2178,6 +2215,31 @@ sys_sysctlbyname(proc_t p, struct sysctlbyname_args *uap, __unused int32_t *retv
+ 	return error;
+ }
+ 
++/*
++ * STAB3 (EL-S3, after elden e46c7d4 xnu-patches/elden-24b156-sysctl-eagain-cap.patch, BSD-2-Clause-Patent),
++ * icesysctl_eagain (default 0): the retry loop below has no bound, so a handler that keeps answering EAGAIN holds its
++ * thread in the kernel for good (the image4 nonce sysctls exist on macOS and nothing backs them here). =1 log only: a loop
++ * that reaches 8 retries (1 for security.mac.image4.nonce.*) is named (the first 16); =2 also ends it there, the nonce
++ * with ENOTSUP, the rest with EAGAIN.
++ */
++static TUNABLE(uint32_t, icesysctl_eagain, "icesysctl_eagain", 0);
++
++static int __attribute__((noinline))
++sysctl_eagain_note(const char *name, unsigned int n)
++{
++	static uint32_t lines;
++	const bool img4 = name != NULL && strncmp(name, "security.mac.image4.nonce.", 26) == 0;
++
++	if (n != (img4 ? 1u : 8u)) {
++		return 0;
++	}
++	if (os_atomic_inc(&lines, relaxed) <= 16) {
++		printf("icesysctl: EAGAIN %u times from '%s'%s\n", n, name != NULL && name[0] ? name : "(by number)",
++		    icesysctl_eagain == 2 ? ": loop ended" : " (log only)");
++	}
++	return icesysctl_eagain != 2 ? 0 : img4 ? ENOTSUP : EAGAIN;
++}
++
+ /*
+  * This is used from various compatibility syscalls too.  That's why name
+  * must be in kernel space.
+@@ -2188,8 +2250,9 @@ userland_sysctl(boolean_t string_is_canonical,
+     int *name, u_int namelen, struct sysctl_req *req,
+     size_t *retval)
+ {
+-	int error = 0;
++	int error = 0, stop;
+ 	struct sysctl_req req2;
++	unsigned int eagain = 0;
+ 
+ 	do {
+ 		/* if EAGAIN, reset output cursor */
+@@ -2199,6 +2262,11 @@ userland_sysctl(boolean_t string_is_canonical,
+ 		}
+ 
+ 		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
++		if (__improbable(error == EAGAIN && icesysctl_eagain != 0) &&
++		    (stop = sysctl_eagain_note(namestring, ++eagain)) != 0) {
++			error = stop;
++			break;          /* STAB3 (EL-S3): icesysctl_eagain=2 */
++		}
+ 	} while (error == EAGAIN);
+ 
+ 	if (error && error != ENOMEM) {
 diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
 index dfb3a45064614be24b7fed96d0a05e0dbdb36d41..4d8b2522f7324c8e74cf6d9e5da7f46c2df7106e 100644
 --- a/bsd/kern/kern_proc.c
@@ -4149,10 +4685,10 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..312a1b73ca62fe4151a84f7056582b77
  	fp_set_data(wf, wpipe);
  
 diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
-index 85e34caf9f62fafe8aa6388a8d793a8e29f77e92..e222049ac0a0625e0dcb79f9162a07aae1babb93 100644
+index 85e34caf9f62fafe8aa6388a8d793a8e29f77e92..425b30a0d14d932a8859f75aa37500ff68ca702e 100644
 --- a/bsd/kern/sys_work_interval.c
 +++ b/bsd/kern/sys_work_interval.c
-@@ -35,11 +35,63 @@
+@@ -35,11 +35,119 @@
  #include <kern/thread.h>
  #include <kern/task.h>
  #include <kern/work_interval.h>
@@ -4175,6 +4711,8 @@ index 85e34caf9f62fafe8aa6388a8d793a8e29f77e92..e222049ac0a0625e0dcb79f9162a07aa
 + * grants the same privilege to every process on iPadOS for the same reason (SpringBoard died of the refusal).
 + */
 +static TUNABLE(uint32_t, work_interval_any, "icewi_any", 0);
++/* ELD1 step 2: icewi_ops=<bits> (default 0), the private operations 6 / 7 / 8 answered (see their case below) */
++static TUNABLE(uint32_t, work_interval_ops, "icewi_ops", 0);
 +static uint32_t work_interval_any_said;
 +
 +/*
@@ -4189,10 +4727,64 @@ index 85e34caf9f62fafe8aa6388a8d793a8e29f77e92..e222049ac0a0625e0dcb79f9162a07aa
 +	static int on = -1;
 +	static uint32_t creates, failures;
 +	int error = work_interval_ctl_inner(p, uap, retval);
++	/*
++	 * ELD1 (30 Nov): the work-interval calls counted, always (atomics, no log here): creates ok / failed, notifies ok /
++	 * failed (a failed notify never reaches machine_work_interval_notify: the thread has not adopted the interval or is
++	 * not in its creating task), joins ok, other operations. bsd/dev/hakios_iceland_cpu.c's "icecpu: eld:" line shows
++	 * them, so a zero icecpu_wi count says whether nobody notified or the notifies were refused.
++	 */
++	extern volatile uint32_t hakios_wi_diag[6];
++	const uint32_t op = uap->operation;
++	const unsigned k = op == WORK_INTERVAL_OPERATION_CREATE || op == WORK_INTERVAL_OPERATION_CREATE2 ? (error ? 1 : 0) :
++	    op == WORK_INTERVAL_OPERATION_NOTIFY ? (error ? 3 : 2) : op == WORK_INTERVAL_OPERATION_JOIN && !error ? 4 : 5;
++
++	__atomic_fetch_add(&hakios_wi_diag[k], 1, __ATOMIC_RELAXED);
 +
 +	if (on < 0) {
 +		int v = 0;
-+		on = PE_parse_boot_argn("icewilog", &v, sizeof(v)) && v != 0;
++		on = PE_parse_boot_argn("icewilog", &v, sizeof(v)) && v != 0 ? v : 0;
++	}
++	/*
++	 * ELD1 step 1, icewilog=2 (read only): the private operations 6 / 7 / 8 (refused below with ENOTSUP, not in the open
++	 * source) -- for the first 20 calls of each process (16 processes at most): the operation, the result, the argument's
++	 * length, the id the caller passed, the calling thread's work-interval type (create flags' type), mach time now, and
++	 * the argument's first 8 64-bit words (copyin of at most 64 bytes), to decode whether they carry start / deadline /
++	 * finish times.
++	 */
++	if (on >= 2 && op >= 6 && op <= 8) {
++		static struct {
++			int pid;
++			uint32_t n[3];          /* ELD1 step 2: per operation 6 / 7 / 8, 20 lines each */
++		} seen[16];
++		const int pid = proc_selfpid();
++		bool say = false;
++
++		for (unsigned i = 0; i < 16; i++) {
++			if (seen[i].pid == pid || seen[i].pid == 0) {
++				if (__atomic_load_n(&seen[i].pid, __ATOMIC_RELAXED) == 0) {
++					int z = 0;
++					(void)__atomic_compare_exchange_n(&seen[i].pid, &z, pid, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++				}
++				if (seen[i].pid == pid) {
++					say = __atomic_fetch_add(&seen[i].n[op - 6], 1, __ATOMIC_RELAXED) < 20;
++					break;
++				}
++			}
++		}
++		if (say) {
++			uint64_t w[12] = { 0 };
++			char name[MAXCOMLEN + 1];
++			const size_t len = uap->arg != 0 ? MIN((size_t)uap->len, sizeof(w)) : 0;
++
++			if (len != 0) {
++				(void)copyin(uap->arg, w, len);
++			}
++			proc_selfname(name, sizeof(name));
++			printf("icewi2: %s[%d] op %u -> %d len %u id %#llx type %#x now %#llx: %#llx %#llx %#llx %#llx %#llx %#llx %#llx "
++			    "%#llx %#llx %#llx %#llx %#llx\n", name, pid, op, error, (unsigned)uap->len,
++			    (unsigned long long)uap->work_interval_id, kern_work_interval_type_of_thread(current_thread()),
++			    mach_absolute_time(), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
++		}
 +	}
 +	if (on) {
 +		char name[MAXCOMLEN + 1];
@@ -4217,7 +4809,7 @@ index 85e34caf9f62fafe8aa6388a8d793a8e29f77e92..e222049ac0a0625e0dcb79f9162a07aa
      __unused int32_t *retval)
  {
  	uint32_t        operation = uap->operation;
-@@ -69,7 +121,19 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+@@ -69,7 +177,19 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
  		}
  
  		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
@@ -4238,6 +4830,51 @@ index 85e34caf9f62fafe8aa6388a8d793a8e29f77e92..e222049ac0a0625e0dcb79f9162a07aa
  		}
  
  		create_args = (struct kern_work_interval_create_args) {
+@@ -279,6 +399,44 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 		if (kern_work_interval_type_of_thread(current_thread()) == WORK_INTERVAL_TYPE_COREAUDIO) {
+ 			return 0;
+ 		}
++		/*
++		 * ELD1 step 2, boot-arg icewi_ops=<bits> (default 0: ENOTSUP as before). Bit 0x1: for a render-server, CA-client,
++		 * HID-delivery or frame-compositor thread, the call is answered as the open WORK_INTERVAL_OPERATION_NOTIFY is --
++		 * kern_work_interval_notify (its adopted-thread and creating-task checks) and so machine_work_interval_notify, the
++		 * perfcontrol hook icecpu_wi registers (osfmk/arm64/hakios_cpu_idle.c) -- with the times of the 96-byte argument
++		 * as the eldwi2 QEMU bar decoded it (kit2-eld1-wi 384e723: WindowServer op 6, len 96): word 0 = the id (must equal
++		 * the call's), word 2 = start, word 3 = finish (0 at a start), word 4 = deadline (start + 8.333 ms at 120 Hz),
++		 * word 5 = flags, word 6 = the create flags. Bit 0x2: the finish is passed on (the overrun ceiling: finish >
++		 * deadline); without it finish is 0, until a run shows operations 7 / 8 carrying it in word 3. A mismatch or a
++		 * short argument stays ENOTSUP. hakios_wi_ops counts the calls answered per operation.
++		 */
++		if ((work_interval_ops & 1) != 0 && uap->arg != USER_ADDR_NULL && uap->len >= 7 * sizeof(uint64_t)) {
++			const uint32_t type = kern_work_interval_type_of_thread(current_thread());
++			uint64_t w[7];
++
++			if (type != WORK_INTERVAL_TYPE_CA_RENDER_SERVER && type != WORK_INTERVAL_TYPE_CA_CLIENT &&
++			    type != WORK_INTERVAL_TYPE_HID_DELIVERY && type != WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++				return ENOTSUP;
++			}
++			if (copyin(uap->arg, w, sizeof(w)) != 0 || w[0] != uap->work_interval_id || uap->work_interval_id == 0) {
++				return ENOTSUP;
++			}
++			struct kern_work_interval_args ops_args = {
++				.work_interval_id   = uap->work_interval_id,
++				.start              = w[2],
++				.finish             = (work_interval_ops & 2) != 0 ? w[3] : 0,
++				.deadline           = w[4],
++				.next_start         = 0,
++				.notify_flags       = (uint32_t)w[5],
++				.create_flags       = (uint32_t)w[6],
++			};
++			if (kern_work_interval_notify(current_thread(), &ops_args) != KERN_SUCCESS) {
++				return EINVAL;
++			}
++			extern volatile uint32_t hakios_wi_ops[3];
++			__atomic_fetch_add(&hakios_wi_ops[operation - 6], 1, __ATOMIC_RELAXED);
++			return 0;
++		}
+ 		return ENOTSUP;
+ 
+ 	default:
 diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
 index c08a74c6db77561e0c6f37b82f3efea71c87b673..50c319433c0aa6b04e71f325dae72b69bff6a83a 100644
 --- a/bsd/kern/syscalls.master
@@ -5783,6 +6420,27 @@ index 0bbd8118ac78b1f2cfcecf24fb96521641c76c57..b8a6596a6974d1665c5999ee94fd921b
  
  /*!
   *  @function    proc_pidbackgrounded
+diff --git a/bsd/sys/redwood_input.h b/bsd/sys/redwood_input.h
+index 56ccf93ea3f82d6fc5adb6af492a071096b72cca..99674e3c8e2b1b60aa7079f297dbee1fec4911ce 100644
+--- a/bsd/sys/redwood_input.h
++++ b/bsd/sys/redwood_input.h
+@@ -41,8 +41,6 @@ void redwood_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+ void redwood_input_init(void);
+ void redwood_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+ void redwood_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+-void hakios_dada_touch_init(void);    /* boot-arg dadatouch=1: the Xiaomi 15's Synaptics touch screen */
+-void hakios_dada_gpu_init(void);      /* boot-arg dadagpu=N: steps of the Xiaomi 15's Adreno 830 bring-up */
+ void redwood_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+ void redwood_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void redwood_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+@@ -79,7 +77,6 @@ void redwood_adreno_quiesce(void);      /* on the way back to the loader: the GP
+ void redwood_adreno_stop(void);         /* before that, where the ending is no panic's: the GPU given back in order */
+ void redwood_adreno_minute(void);       /* once a minute: a line about how warm the GPU is, if it is in use */
+ void redwood_wifi_init(void);           /* boot-arg wifi=1: the phone's Wi-Fi; wifi_step=N: the first N steps of it */
+-void redwood_adsp_init(void);           /* boot-arg adsp=1: the phone's audio DSP started and linked; adsp_step=N: the first N steps */
+ void redwood_wifi_stop(void);           /* where a run ends in order: the Wi-Fi DSP, if it was started, shut down */
+ int redwood_wifi_say(const char *format, ...) __printflike(1, 2);      /* a line of the Wi-Fi steps' log */
+ int redwood_wifi_tell(const char *format, ...) __printflike(1, 2);     /* ... one that is said even with wifi=1 */
 diff --git a/bsd/sys/ubc.h b/bsd/sys/ubc.h
 index ea7199e1cc9c04bc2c726accf37f833989e25133..8d75d1c4d7a3053869279cbbb0d0059cf0a78233 100644
 --- a/bsd/sys/ubc.h

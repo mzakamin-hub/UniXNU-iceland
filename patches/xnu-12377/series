@@ -1,4 +1,5 @@
 # Applied in this order to xnu-12377.121.6 + hakios-arm64e-dada 85896d8 kernel patch, after drivers/xnu/ is copied in.
+# Source: kit2-dpa3 83ad67cd (the install-7.2 kernel, 2 Dec 2026).
 0001-build-config.patch
 0002-wifi-network.patch
 0003-gpu.patch
