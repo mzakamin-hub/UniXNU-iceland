@@ -74,7 +74,7 @@ static struct top_seen {
 	uint64_t total;
 	uint8_t over;                   /* 26ap1: windows in a row above icecpu_tame_pct */
 	uint8_t held;                   /* 26ap1: held to icecpu_tame_hold % */
-} top_prev[TOP_MAX], top_now[TOP_MAX];
+} top_prev[TOP_MAX] __attribute__((section("__BOOTDATA,__icekeep"))), top_now[TOP_MAX] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
 
 /*
  * 26ap1, boot-arg icecpu_tame=1 (needs icecpu_top=N): a process above icecpu_tame_pct % of one CPU (default 35) for
@@ -358,6 +358,50 @@ extern volatile uint64_t hakios_ui_touch_at;   /* 20u: a finger last down (bsd/d
  * floor line counts "by keys alone".
  */
 volatile uint64_t hakios_ui_hid_at;
+/* ELD1: a finger-down frame handed to macOS, the gesture player's too (IcelandHidProbe.cpp iceland_hid_touch) */
+volatile uint64_t hakios_ui_htouch_at;
+
+/*
+ * WS1 (01 Dec), boot-arg iceramp=1 (default 0: nothing changes; the governor sleeps its 20 ms with delay_for_interval as
+ * before): a faster ramp at the start of each animation. fps1a (runs/ws1/REPORT.md): every late frame was WindowServer's
+ * (category a), frames spanning 2+ refreshes when the swap came after the deadline; the governors act on a tick (CPU 20 ms,
+ * GPU DCVS 16 ms) and their "drawing" floors follow a SwapEnd / a finger / a key only at the next tick, after an idle spell
+ * in which both sat at their lowest levels (d0 787 / d1 768 MHz, the GPU at 160 MHz on a 2.1 GB/s bus vote). With the word,
+ * the first SwapEnd (NativeLegacyDisplay validateSwap), finger-down frame (IcelandHidProbe iceland_hid_touch: the
+ * digitizer's and the player's) or key report (NativeIcelandHid native_iceland_hid_send) after 50 ms without one wakes both
+ * ticks at once (thread_wakeup; the CPU governor then waits on an event with its 20 ms timeout instead of
+ * delay_for_interval; the GPU's persistent thread already waits on persist_event), and the GPU's ui floor
+ * (icegpu_uifloor) also holds for a played finger (hakios_ui_htouch_at) and a key report (hakios_ui_hid_at), as the CPU's
+ * touch / keyboost floors do (bsd/dev/hakios_iceland_gpu.c dcvs_tick). No new hardware write: the same SCMI level sets and
+ * HFI votes, only sooner. hakios_ui_ramp: bit 0 the word, the rest twice the kicks (one word of __DATA).
+ */
+volatile uint32_t hakios_ui_ramp;
+extern void hakios_iceland_gpu_kick(void);      /* bsd/dev/hakios_iceland_gpu.c: the DCVS tick at once (DCVS on only) */
+extern wait_result_t assert_wait_timeout(event_t event, wait_interrupt_t interruptible, uint32_t interval, uint32_t scale_factor);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+void hakios_ui_kick(uint64_t before);
+void
+hakios_ui_kick(uint64_t before)
+{
+	if ((hakios_ui_ramp & 1) == 0) {
+		return;
+	}
+	const uint64_t now = mach_absolute_time();
+	uint64_t ns = 0;
+
+	if (before != 0 && now > before) {
+		absolutetime_to_nanoseconds(now - before, &ns);
+		if (ns < 50 * NSEC_PER_MSEC) {
+			return;                         /* still the same animation / gesture: the floors already hold */
+		}
+	}
+	__atomic_fetch_add(&hakios_ui_ramp, 2u, __ATOMIC_RELAXED);
+	(void)thread_wakeup_prim((event_t)&hakios_ui_ramp, FALSE, THREAD_AWAKENED);
+	hakios_iceland_tsens_irq_kick();        /* MERGE (kit2-all): PMT1's long rest ends too (icetherm_irq=1 live; else nothing) */
+	hakios_iceland_gpu_kick();
+}
+/* WS1: the governor's level of domain D in MHz now (0: no governor, QEMU), for the frame-time probe's "f:" line */
+uint32_t hakios_iceland_gov_mhz(uint32_t d);
 
 /*
  * 20y, boot-arg icecpu_ddr=1|2: the processors' own vote for DDR (BCM MC0) and the LLCC (SH0). Nothing in this kernel
@@ -558,9 +602,25 @@ static struct {
 	uint32_t khz[LEVELS_MAX];       /* its indicative frequency (protocol >= 4), else the level value itself */
 } dom[DOMAINS_MAX];
 
+/* WS1 (01 Dec): the level the governor last set for domain D, in MHz (0 while it does not run); read only, any context */
+uint32_t
+hakios_iceland_gov_mhz(uint32_t d)
+{
+	if (!gov_running || d >= DOMAINS_MAX) {
+		return 0;
+	}
+	const uint32_t l = gov_level[d];
+
+	return l < LEVELS_MAX ? dom[d].khz[l] / 1000 : 0;
+}
+
 /* ---- the governor (icecpu=5) ---------------------------------------------------------------------------------- */
 
 extern uint64_t hakios_cpu_idle_mach(int cpu);  /* osfmk/arm64/hakios_cpu_idle.c: the scheduler's idle time of a CPU */
+extern uint32_t hakios_pelt_on;                 /* KIT3 G4 (osfmk/arm64/hakios_cpu_idle.c, icecpu_pelt=1) */
+extern uint64_t hakios_pelt_switches;
+extern uint32_t hakios_pelt_sample(unsigned cpu, uint64_t now);
+extern bool hakios_pelt_start(void);
 extern int hakios_cpu_cluster(int cpu);         /* ... its MPIDR Aff2: 0 = cpu0-5 (domain 0), 1 = the prime pair (1) */
 
 /* The CPU temperature sensors, from the Pad's DT (thermal zones cpu-0-N-0/1 on tsens1, cpu-1-N-0/1 on tsens3; reg[0] =
@@ -885,6 +945,84 @@ tstat_hot_line(const char *tag, int32_t hot, unsigned group, const int32_t *t, c
 	say("%s\n", line);
 }
 
+/*
+ * ELD1 (30 Nov, BRIEF-eld1: "follow the elden route"): the CPU / GPU speed and idle words after Thxsry/unixnu-elden e46c7d4
+ * (SM8750 Oryon, Gunyah; xnu-patches/elden-24b156-cpugov*.patch, -r26-, -r31-, -r38c-, -v32-; BSD-2-Clause-Patent; ideas,
+ * written here for this governor and this SoC's tables). Every word is off by default. Each has its own name, and
+ * iceeld=<bits> on a line turns on the ones that are not on it (a name on the line wins, name=0 turns one off), at the
+ * value given: 0x1 icecpu_wi=1, 0x2 icecpu_touch=1500, 0x4 icecpu_floor=768, 0x8 icecpu_fling=1500, 0x10 iceidle_ui=1,
+ * 0x20 icecpu_rest=50, 0x40 icecpu_wait=2000, 0x80 icecpu_storm=1, 0x100 icecpu_lmh=1, 0x200 icecpu_turbo=1; GPU
+ * (bsd/dev/hakios_iceland_gpu.c): 0x400 icegpu_dcvs8=1, 0x800 icegpu_touch=1050, 0x1000 icegpu_wake=1, 0x2000
+ * icegpu_ifpc=3. OFF (absent from the line and the set) is the value OFF passes.
+ */
+uint32_t hakios_eld_word(const char *name, uint32_t bit, uint32_t on, uint32_t off);
+uint32_t
+hakios_eld_word(const char *name, uint32_t bit, uint32_t on, uint32_t off)
+{
+	uint32_t v = 0, mask = 0;
+
+	if (PE_parse_boot_argn(name, &v, sizeof(v))) {
+		return v;
+	}
+	return PE_parse_boot_argn("iceeld", &mask, sizeof(mask)) && (mask & bit) != 0 ? on : off;
+}
+extern void hakios_eld_wi_start(void);                  /* osfmk/arm64/hakios_cpu_idle.c: the work-interval callout */
+extern volatile uint64_t hakios_wi_ui_until, hakios_wi_ovr_until, hakios_idle_ui_until;
+extern volatile uint32_t hakios_wi_seen[3];
+extern volatile uint32_t hakios_wi_diag[6];             /* bsd/kern/sys_work_interval.c: the syscall's own counts */
+extern uint32_t hakios_iceidle_ui_on;
+extern uint32_t hakios_iceland_backlight_level(void);   /* bsd/dev/hakios_iceland_backlight.c: 0 = the panel dark */
+
+/*
+ * ELD1: the counts line (every 10 s with the governor, every 30 s without it): UI work-interval notifies / UI intervals /
+ * overruns, rest ticks, LMh looks below our vote / looks for d0 and d1, d1's granted MHz, turbo (0 untried, 1 kept, -1 off);
+ * then the work_interval_ctl syscall's counts (sys_work_interval.c): creates ok / failed, notifies ok / failed, joins ok,
+ * other operations -- "wi 0" with "wic ... 0/0 ..." means nobody notified, with notifies failed that they were refused
+ */
+#define ELD_LINE        "eld: wi %u/%u/%u rest %u lmh %u/%u %u/%u %u turbo %d wic %u/%u %u/%u %u %u ops %u/%u/%u\n"
+#define ELD_WIC         hakios_wi_diag[0], hakios_wi_diag[1], hakios_wi_diag[2], hakios_wi_diag[3], hakios_wi_diag[4], \
+	                hakios_wi_diag[5], hakios_wi_ops[0], hakios_wi_ops[1], hakios_wi_ops[2]
+extern volatile uint32_t hakios_wi_ops[3];              /* step 2 (icewi_ops): private operations 6 / 7 / 8 answered */
+
+/* ELD1: the lowest level of d at or above khz (the top when none is), the highest at or under khz (0 when none is) */
+static uint32_t
+eld_at_least(uint32_t d, uint32_t khz)
+{
+	uint32_t l = 0;
+
+	while (l + 1 < dom[d].levels && dom[d].khz[l] < khz) {
+		l++;
+	}
+	return l;
+}
+
+static uint32_t
+eld_at_most(uint32_t d, uint32_t khz)
+{
+	uint32_t l = 0;
+
+	for (uint32_t k = 0; k < dom[d].levels; k++) {
+		if (dom[d].khz[k] <= khz) {
+			l = k;
+		}
+	}
+	return l;
+}
+
+/* ELD1, icecpu_wi=1 without the governor (no SCMI: QEMU): the callout registered all the same and its counts every 30 s */
+static void
+eld_alone(void)
+{
+	if (hakios_eld_word("icecpu_wi", 0x1, 1, 0) == 0) {
+		return;
+	}
+	hakios_eld_wi_start();
+	for (;;) {
+		delay_for_interval(30000, NSEC_PER_MSEC);
+		say(ELD_LINE, hakios_wi_seen[0], hakios_wi_seen[1], hakios_wi_seen[2], 0u, 0u, 0u, 0u, 0u, 0u, 0, ELD_WIC);
+	}
+}
+
 static void
 governor(uint32_t domains)
 {
@@ -935,6 +1073,17 @@ governor(uint32_t domains)
 		uint32_t group, lv[DOMAINS_MAX], lim[DOMAINS_MAX];
 		uint64_t busy[DOMAINS_MAX];
 	} tstat_ring[TRACE_PRE + 1];
+	/* ELD1 (the block above hakios_eld_word): the elden-route words, all 0 = off */
+	uint32_t wi_on, fling_ms, floor_mhz, idle_ui, rest_ms, storm, lmh, turbo, rests = 0, ready1 = 0;
+	uint32_t floor_lv[DOMAINS_MAX] = { 0 }, storm_lv[DOMAINS_MAX] = { 0 }, lmh_n[DOMAINS_MAX] = { 0 };
+	uint32_t lmh_low[DOMAINS_MAX] = { 0 }, lmh_khz = 0;
+	int turbo_ok = 0;                               /* 0 not tried yet, 1 the firmware granted it, -1 it did not */
+	uint64_t touch_win = 0, fling_win = 0, sec_abs = 0, storm_until = 0, storm_t0 = 0, lmh_at = 0, eld_at = 0;
+	bool rest_now = false;
+	/* PMT1 icetherm_irq=1 (the block at icecpu_rest's parse): the long rest on the TSENS threshold interrupts */
+	bool therm_irq = false, therm_rest = false;
+	uint32_t therm_rests = 0, therm_kicks = 0;
+	uint64_t therm_at = 0;
 
 	for (uint32_t d = 0; d < domains; d++) {
 		if (fc_chan[d] != fc_known_chan[d] || fc_db[d] != fc_known_db[d] || fc_db_set[d] != 0xf || !dom[d].levels) {
@@ -1055,12 +1204,102 @@ governor(uint32_t domains)
 			uifloor[1] = 26;
 		}
 	}
-	(void)PE_parse_boot_argn("icecpu_touch", &touch_floor, sizeof(touch_floor));
+	/*
+	 * ELD1, EL-C1 (elden r38c: touch_until 1500 ms; r31: flip 200 ms, Prime pre-warmed to 2842 MHz before unpark, 768 MHz
+	 * screen-on NCC0 floor): icecpu_touch=1 is the 20u rule as before (the ui floor while a finger was down in the last
+	 * 200 / hold1 ms); icecpu_touch=N > 1 holds it N ms (at most 5000) after the last finger-down frame -- the touch boost,
+	 * and with it the fling: the finger's last frame is the lift. The flip boost is the SwapEnd ui floor this file already
+	 * has (200 ms, icecpu_floor0=20 built in; domain 1 500 ms with icesched=1). icecpu_fling=N: domain 1 not under its
+	 * "ready" level (the lowest at or above 2841.6 MHz, elden's pre-warm) from a finger-down until N ms after the lift --
+	 * our prime pair is never parked, so "before unpark" is this floor arriving with the first touch frame.
+	 * icecpu_floor=MHz: while the panel is lit (hakios_iceland_backlight_level() != 0) no domain under its lowest level at
+	 * or above MHz (elden's 768 MHz static floor against "384 MHz thread_lock spikes"; domain 1's lowest level is 768
+	 * already). iceidle_ui=1: no core retention while any of these windows (or a UI work interval's) is open
+	 * (osfmk/arm64/hakios_cpu_idle.c). Every floor stays under the tick's ceiling (lim).
+	 */
+	touch_floor = hakios_eld_word("icecpu_touch", 0x2, 1500, 0);
+	touch_floor = touch_floor > 5000 ? 5000 : touch_floor;
+	nanoseconds_to_absolutetime((uint64_t)touch_floor * NSEC_PER_MSEC, &touch_win);
+	fling_ms = hakios_eld_word("icecpu_fling", 0x8, 1500, 0);
+	fling_ms = fling_ms > 5000 ? 5000 : fling_ms;
+	nanoseconds_to_absolutetime((uint64_t)fling_ms * NSEC_PER_MSEC, &fling_win);
+	floor_mhz = hakios_eld_word("icecpu_floor", 0x4, 768, 0);
+	idle_ui = hakios_eld_word("iceidle_ui", 0x10, 1, 0);
+	/*
+	 * ELD1, D-6 (elden r26 / r31): icecpu_wi=1 registers the work-interval callout (hakios_cpu_idle.c eld_wi_notify):
+	 * a UI interval's window holds the ui floor as a SwapEnd does; an overrun puts both domains at their ceiling 32 ms.
+	 * D-1 (elden r31: 50 ms static tick): icecpu_rest=N (20..200 ms): the loop sleeps N ms instead of 20 while the screen
+	 * is static -- no SwapEnd, touch, key or UI interval in the last second and every domain's busiest core under 10 %.
+	 * The 100 ms check and the 2 s line then come every 5 / 100 ticks of N ms. Boot cap (elden v32: 2227 / 2246 MHz until
+	 * the first touch or +75 s): icecpu_storm=1 caps domain 0 at the highest level at or under 2227.2 MHz and domain 1 at
+	 * or under 2246.4 MHz until the first finger-down frame (real or played) after the governor's start, or 75 s after
+	 * that start (elden: start_ms + 75 s). Touch rules read that frame stamp too (hakios_ui_htouch_at). (The name: icecpu_bootcap
+	 * is w5-thermal's sticky 88 C ceiling, a different rule.)
+	 * D-12 (sheng package/CpuFreqProbe.cpp:33-40, :287-301, BSD-2-Clause-Patent): icecpu_lmh=1 asks LEVEL_GET of both
+	 * domains every 2 s over pdp_tx (this thread is the only SCMI user: no overlap with scmi()'s other calls) and counts
+	 * the looks where the firmware runs a domain below our vote. Read only; off by default all the same -- the message
+	 * channel was never used at run time beside the fast channels, and the first run says whether it may default on.
+	 * D-9 (elden: 4090 / 4320 MHz below 68 C): icecpu_turbo=1 (needs icecpu_lmh, turned on with it) lets domain 1 above its
+	 * sustained level (4512 / 4608 MHz) while its busiest core is over 90 % and its cores are under 70.0 C and no other
+	 * ceiling is lower; the first LEVEL_GET at a boost level decides: granted -> kept, not granted -> never again this run.
+	 * 70 C: 5 C under icecpu_ceil's 75 C start (icethermal=2), ours peaked at 83-87 C in every gesture run and Linux saw
+	 * 105 C in ~4 s at 4.4 GHz, so the boost only rides a cool burst.
+	 */
+	wi_on = hakios_eld_word("icecpu_wi", 0x1, 1, 0);
+	rest_ms = hakios_eld_word("icecpu_rest", 0x20, 50, 0);
+	rest_ms = rest_ms != 0 && rest_ms < 20 ? 20 : rest_ms > 200 ? 200 : rest_ms;
+	/*
+	 * PMT1 (01 Dec), icetherm_irq=1 (default 0: the ticks as before; bsd/dev/hakios_iceland_tsens.c, the "PMT1" block, after
+	 * piano's PianoThermalIrq.cpp, BSD-2-Clause-Patent): IRQ-PLAN P9. The quiet rule of icecpu_rest below (no SwapEnd, touch,
+	 * key or UI interval for a second, every domain's busiest core under 10 %, no boot cap / storm / boost) is computed with or
+	 * without icecpu_rest; while it holds and the TSENS windows are armed with nothing near the top (_step), the tick is the
+	 * long rest (_wait, icetherm_irq_rest = 200 ms) that a threshold crossed or a key ends at once; every such tick reads the
+	 * temperatures (the 100 ms check's rule on each one), so the thermal level, the LMh looks (every 2 s by time) and the
+	 * caps still see them. Any guard of the tsens side (a storm, a miss): its OFF line, and the ticks as before.
+	 */
+	therm_irq = hakios_iceland_tsens_irq_wanted();
+	storm = hakios_eld_word("icecpu_storm", 0x80, 1, 0);
+	turbo = hakios_eld_word("icecpu_turbo", 0x200, 1, 0);
+	lmh = turbo != 0 ? 1 : hakios_eld_word("icecpu_lmh", 0x100, 1, 0);
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &sec_abs);
+	for (uint32_t d = 0; d < domains; d++) {
+		floor_lv[d] = floor_mhz != 0 ? eld_at_least(d, floor_mhz * 1000) : 0;
+		storm_lv[d] = eld_at_most(d, d == 0 ? 2227200 : 2246400);
+	}
+	ready1 = domains > 1 ? eld_at_least(1, 2841600) : 0;
+	if (storm != 0) {
+		storm_t0 = mach_absolute_time();
+		nanoseconds_to_absolutetime(75 * NSEC_PER_SEC, &storm_until);
+		storm_until += storm_t0;                /* (elden: the governor's start + 75 s) */
+	}
+	if (wi_on != 0) {
+		hakios_eld_wi_start();
+	}
+	hakios_iceidle_ui_on = idle_ui != 0;
+	if (wi_on | touch_floor | fling_ms | floor_mhz | idle_ui | rest_ms | storm | lmh) {
+		say("eld: wi %u touch %u fling %u/%u floor %u/%u/%u idle %u rest %u storm %u/%u/%u lmh %u turbo %u\n", wi_on, touch_floor,
+		    fling_ms, dom[1].khz[ready1] / 1000, floor_mhz, floor_lv[0], floor_lv[1], idle_ui, rest_ms, storm, storm_lv[0],
+		    storm_lv[1], lmh, turbo);
+	}
+	if (therm_irq) {
+		say("governor: icetherm_irq=1: on a quiet screen the tick rests on the TSENS threshold interrupts (\"icetsens: irq:\"), "
+		    "a threshold crossed or a key ends the rest; each such tick reads the temperatures\n");
+	}
 	if (PE_parse_boot_argn("icecpu_keyboost", &keyboost_ms, sizeof(keyboost_ms)) && keyboost_ms != 0) {
 		keyboost_ms = keyboost_ms == 1 ? 1000 : keyboost_ms > 5000 ? 5000 : keyboost_ms;      /* K2 E-9 */
 		nanoseconds_to_absolutetime((uint64_t)keyboost_ms * NSEC_PER_MSEC, &key_window);
 		say("keyboost: a key or pointer report holds the ui floor levels %u / %u for %u ms (icecpu_keyboost)\n",
 		    uifloor[0], uifloor[1], keyboost_ms);
+	}
+	{
+		uint32_t ramp = 0;       /* WS1 iceramp=1 (the block at hakios_ui_kick) */
+
+		if (PE_parse_boot_argn("iceramp", &ramp, sizeof(ramp)) && ramp != 0) {
+			__atomic_fetch_or(&hakios_ui_ramp, 1u, __ATOMIC_RELEASE);
+			say("ramp: iceramp=1: the first SwapEnd, finger or key after 50 ms without one runs this tick and the GPU's "
+			    "DCVS tick at once (ui floors %u / %u; the GPU's ui floor holds for keys and played fingers too)\n",
+			    uifloor[0], uifloor[1]);
+		}
 	}
 	(void)PE_parse_boot_argn("icecpu_ddr", &ddr_mode, sizeof(ddr_mode));
 	yield = hakios_iceland_thermal_arg("ice_floor_yield", 1);
@@ -1235,6 +1474,10 @@ governor(uint32_t domains)
 	last_t = mach_absolute_time();
 	say("governor: started (domains at level 0, caps %u/%u, every 20 ms; thermal %u/%u/%u tenths C, one level up a second)\n",
 	    cap[0], domains > 1 ? cap[1] : 0, cool_deci, hot_deci, too_hot_deci);
+	if (hakios_pelt_start()) {      /* KIT3 G4 */
+		say("icecpu_pelt=1: per-thread utilisation (32 ms half-life) from the context-switch callout; each cluster's demand is "
+		    "the larger of its busiest core's window and its threads' utilisation\n");
+	}
 	if (trips != 0) {
 		say("trips: icecpu_trips=1: the 100 ms check as always, and every 20 ms: one more level down while rising above %u.%u C, "
 		    "two from 105 C, at most level top-14 from 112 C, the lowest from 114 C or above %u.%u C; with the clusters' cache "
@@ -1242,8 +1485,24 @@ governor(uint32_t domains)
 	}
 	for (;;) {
 		uint64_t now, span, busiest[DOMAINS_MAX] = { 0 };
+		const bool long_tick = therm_rest;      /* PMT1: this tick is the long rest */
 
-		delay_for_interval(20, NSEC_PER_MSEC);
+		/*
+		 * MERGE (kit2-all): PMT1's long rest first (taken only on a quiet screen), else WS1's ramp wait, else the old
+		 * delay. With both words on, hakios_ui_kick also ends the long rest (hakios_iceland_tsens_irq_kick), so an
+		 * animation's first SwapEnd / finger / key wakes the governor at once from either wait.
+		 */
+		if (long_tick) {
+			therm_kicks += hakios_iceland_tsens_irq_wait();         /* PMT1 icetherm_irq: a threshold crossed ends it */
+			therm_rests++;
+		} else if (hakios_ui_ramp & 1) {
+			/* WS1 iceramp=1: the same tick, and hakios_ui_kick's wakeup ends it early */
+			(void)assert_wait_timeout((event_t)&hakios_ui_ramp, THREAD_UNINT, rest_now ? rest_ms : 20, NSEC_PER_MSEC);
+			(void)thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			delay_for_interval(rest_now ? rest_ms : 20, NSEC_PER_MSEC);      /* ELD1 icecpu_rest: the static screen's tick */
+		}
+		rests += rest_now;
 		now = mach_absolute_time();
 		span = now - last_t;
 		last_t = now;
@@ -1259,6 +1518,43 @@ governor(uint32_t domains)
 				busiest[cl] = busy;
 			}
 		}
+		if (__atomic_load_n(&hakios_pelt_on, __ATOMIC_ACQUIRE)) {
+			/* KIT3 G4, icecpu_pelt=1 (hakios_iceland_amp.c): a cluster's demand is also its threads' utilisation */
+			static uint32_t pelt_raised[DOMAINS_MAX], pelt_ticks, pelt_top[DOMAINS_MAX], pelt_lines;
+			static uint64_t pelt_said;
+
+			for (int c = 0; c < cpus && c < 8; c++) {
+				const int cl = hakios_cpu_cluster(c);
+				const uint32_t u = hakios_pelt_sample((unsigned)c, now);
+
+				if (cl >= 0 && (uint32_t)cl < domains) {
+					pelt_top[cl] = u > pelt_top[cl] ? u : pelt_top[cl];
+					if (u > busiest[cl]) {
+						busiest[cl] = u;
+						pelt_raised[cl]++;
+					}
+				}
+			}
+			uint64_t pelt_ns = 0;
+
+			pelt_ticks++;
+			if (pelt_said != 0) {
+				absolutetime_to_nanoseconds(now - pelt_said, &pelt_ns);
+			}
+			if (pelt_said == 0) {
+				pelt_said = now;
+			} else if (pelt_ns >= (pelt_lines < 3 ? 10ull : 60ull) * NSEC_PER_SEC) {
+				say("pelt: %u ticks, %llu switches; raised d0 %u d1 %u; top util d0 %u.%u%% d1 %u.%u%%\n", pelt_ticks,
+				    (unsigned long long)__atomic_load_n(&hakios_pelt_switches, __ATOMIC_RELAXED), pelt_raised[0],
+				    domains > 1 ? pelt_raised[1] : 0, pelt_top[0] / 10, pelt_top[0] % 10, domains > 1 ? pelt_top[1] / 10 : 0,
+				    domains > 1 ? pelt_top[1] % 10 : 0);
+				pelt_lines++;
+				pelt_said = now;
+				pelt_ticks = 0;
+				bzero(pelt_raised, sizeof(pelt_raised));
+				bzero(pelt_top, sizeof(pelt_top));
+			}
+		}
 		tick++;
 		if (ddr_mode != 0) {                    /* 20y: the processors' own DDR / LLCC vote */
 			bool ui = (hakios_ui_swap_at != 0 && now - hakios_ui_swap_at < ui_window) ||
@@ -1266,7 +1562,7 @@ governor(uint32_t domains)
 
 			ddr_tick(ui, ddr_mode);
 		}
-		const bool base = tick % 5 == 0;        /* the default's 100 ms check */
+		const bool base = tick % 5 == 0 || long_tick;   /* the default's 100 ms check (PMT1: every long rest's tick too) */
 		const bool booting = bootcap_until != 0 && now < bootcap_until;        /* w5-thermal: icecpu_bootcap=S */
 		if (trips != 0 || ceil_on != 0 || booting || base) {  /* temperatures: every 100 ms (trips / ceil / bootcap: every 20 ms) */
 			for (uint32_t d = 0; d < domains; d++) {
@@ -1510,6 +1806,29 @@ governor(uint32_t domains)
 			}
 		}
 		const uint32_t pressure = yield != 0 ? hakios_iceland_pressure() : 0;   /* w4-perf: ice_floor_yield=1 */
+		/* ELD1 (the block at its words' parse): this tick's UI windows, the lit panel, the boot cap */
+		const uint64_t touch_at = hakios_ui_touch_at > hakios_ui_htouch_at ? hakios_ui_touch_at : hakios_ui_htouch_at;
+		const bool wi_ui = wi_on != 0 && now < hakios_wi_ui_until;
+		const bool wi_ovr = wi_on != 0 && now < hakios_wi_ovr_until;
+		const bool lit = floor_mhz != 0 && hakios_iceland_backlight_level() != 0;
+		const bool fling = fling_ms != 0 && touch_at != 0 && now - touch_at < fling_win;
+		if (storm_until != 0 && (now >= storm_until || touch_at > storm_t0)) {
+			storm_until = 0;
+			say("eld: storm over %u\n", touch_at > storm_t0);      /* (1: a touch, 0: the 75 s) */
+		}
+		if (idle_ui != 0) {
+			uint64_t end = hakios_ui_swap_at != 0 ? hakios_ui_swap_at + ui_window : 0;
+
+			if (touch_at != 0 && touch_at + (touch_floor > 1 ? touch_win : ui_window) > end) {
+				end = touch_at + (touch_floor > 1 ? touch_win : ui_window);
+			}
+			if (fling && touch_at + fling_win > end) {
+				end = touch_at + fling_win;
+			}
+			if (end > hakios_idle_ui_until) {
+				hakios_idle_ui_until = end;     /* (the callout raises it too; a lost race costs one tick's window) */
+			}
+		}
 		for (uint32_t d = 0; d < domains; d++) {
 			uint64_t khz = dom[d].khz[cur[d]], want = khz * busiest[d] * head / 100000;
 			uint32_t next = 0, lim;
@@ -1532,6 +1851,14 @@ governor(uint32_t domains)
 			if (booting && sticky[d] < lim) {
 				lim = sticky[d];                /* icecpu_bootcap: the sticky boot ceiling */
 			}
+			if (storm_until != 0 && storm_lv[d] < lim) {
+				lim = storm_lv[d];              /* ELD1 icecpu_storm: the boot cap until the first touch */
+			}
+			/* ELD1 icecpu_turbo: the boost levels, only from the sustained ceiling, cool, loaded, never refused before */
+			if (turbo != 0 && turbo_ok >= 0 && d == 1 && lim == dom[d].top_sustained && dom[d].levels > lim + 1 &&
+			    !shutdown_latched && busiest[d] > 900 && temp_now_deci[d] > -1000 && temp_now_deci[d] < 700) {
+				lim = dom[d].levels - 1;
+			}
 			limits[d] = lim;                        /* w5-thermal: icecpu_tstat=1's line shows it */
 			if (busiest[d] > 900 && want < 2 * khz) {
 				want = 2 * khz;                 /* nearly always busy: at least twice the clock at once */
@@ -1542,8 +1869,9 @@ governor(uint32_t domains)
 			/* 20q: the screen is being drawn: not below the ui floor (under the thermal cap); 20u (icecpu_touch=1): also
 			 * while a finger is down or was in the last 200 ms -- before the first frame of a gesture is swapped */
 			const uint64_t win = d == 1 ? ui_window1 : ui_window;  /* r6g: domain 1 held longer (icecpu_hold1) */
-			bool drawing = hakios_ui_swap_at != 0 && now - hakios_ui_swap_at < win;
-			bool touching = touch_floor && hakios_ui_touch_at != 0 && now - hakios_ui_touch_at < win;
+			/* ELD1: a UI work interval's window counts as drawing; icecpu_touch=N > 1 holds the touch N ms */
+			bool drawing = (hakios_ui_swap_at != 0 && now - hakios_ui_swap_at < win) || wi_ui;
+			bool touching = touch_floor && touch_at != 0 && now - touch_at < (touch_floor > 1 ? touch_win : win);
 			/* K2 E-9, icecpu_keyboost: a key / pointer report in the last keyboost_ms */
 			bool keying = key_window != 0 && hakios_ui_hid_at != 0 && now - hakios_ui_hid_at < key_window;
 
@@ -1573,8 +1901,15 @@ governor(uint32_t domains)
 					}
 				}
 			}
-			if (boost_until != 0 && now < boost_until) {
-				next = lim;                     /* icecpu_boost: the ceiling sets the level, not the load */
+			/* ELD1: the lit-panel floor (icecpu_floor) and the prime pair's ready level through a touch + fling */
+			if (lit && next < floor_lv[d]) {
+				next = floor_lv[d] < lim ? floor_lv[d] : lim;
+			}
+			if (fling && d == 1 && next < ready1) {
+				next = ready1 < lim ? ready1 : lim;
+			}
+			if ((boost_until != 0 && now < boost_until) || wi_ovr) {
+				next = lim;                     /* icecpu_boost / ELD1 an overrun: the ceiling sets the level */
 			}
 			if (next > lim) {
 				next = lim;
@@ -1593,7 +1928,7 @@ governor(uint32_t domains)
 					say("rise: %u steps limited so far\n", rise_limited);
 				}
 			}
-			if (next < cur[d] && cur[d] > lim && (ceil_on != 0 || gears != 0 || booting)) {
+			if (next < cur[d] && cur[d] > lim && (ceil_on != 0 || gears != 0 || booting || storm_until != 0 || turbo != 0)) {
 				quiet[d] = 0;                   /* w5-thermal: a ceiling that fell below the level now is obeyed at once */
 			} else if (next < cur[d] && ++quiet[d] < 4) {
 				next = cur[d];                  /* down only when four windows in a row want less */
@@ -1681,6 +2016,60 @@ governor(uint32_t domains)
 			boost_until = 0;
 			say("boost: over at %u s (d0 level %u, cap %u); by load from here\n", boost_s, cur[0], cap[0]);
 		}
+		/*
+		 * ELD1 icecpu_lmh: every 2 s LEVEL_GET (msg 8) of each domain over pdp_tx; a level under the one this governor set
+		 * is a window the firmware (LMh / its limits) granted less. icecpu_turbo's first look at a boost level decides it.
+		 */
+		if (lmh != 0 && now - lmh_at >= 2 * sec_abs) {
+			lmh_at = now;
+			for (uint32_t d = 0; d < domains; d++) {
+				uint32_t in1 = d, o[4], no = 0, got = ~0u;
+
+				if (scmi(SCMI_PERF, 8, &in1, 1, o, 4, &no) == 0 && no > 1 && o[0] == 0) {
+					for (uint32_t l = 0; l < dom[d].levels; l++) {
+						got = dom[d].level[l] == o[1] ? l : got;
+					}
+				}
+				if (got == ~0u) {
+					continue;               /* (no answer or an unknown level: not counted) */
+				}
+				lmh_n[d]++;
+				lmh_low[d] += got < cur[d];
+				if (d == 1) {
+					lmh_khz = dom[1].khz[got];
+					if (turbo != 0 && turbo_ok == 0 && cur[1] > dom[1].top_sustained) {
+						turbo_ok = got >= cur[1] ? 1 : -1;
+						say("eld: turbo %u/%u %d\n", got, cur[1], turbo_ok);     /* granted / asked, 1 kept, -1 off */
+					}
+				}
+			}
+		}
+		if ((wi_on | lmh | rest_ms | storm) && now - eld_at >= 10 * sec_abs) {
+			eld_at = now;
+			say(ELD_LINE, hakios_wi_seen[0], hakios_wi_seen[1], hakios_wi_seen[2], rests, lmh_low[0], lmh_n[0], lmh_low[1],
+			    lmh_n[1], lmh_khz / 1000, turbo_ok, ELD_WIC);
+		}
+		/* ELD1 icecpu_rest: the next tick is a rest tick on a static screen (see the block at its words' parse) */
+		if (rest_ms != 0 || therm_irq) {
+			const uint64_t ui_last = hakios_ui_swap_at > touch_at ? hakios_ui_swap_at : touch_at;
+			const bool quiet = !booting && storm_until == 0 && (boost_until == 0 || now >= boost_until) && !wi_ui &&
+			    now - ui_last >= sec_abs && now - hakios_ui_hid_at >= sec_abs && busiest[0] < 100 &&
+			    (domains < 2 || busiest[1] < 100);
+
+			rest_now = rest_ms != 0 && quiet;
+			/* PMT1 icetherm_irq=1: the long rest while quiet and the TSENS windows are armed, nothing near the top */
+			therm_rest = therm_irq && hakios_iceland_tsens_irq_step(quiet);
+		}
+		if (therm_irq && now - therm_at >= 10 * sec_abs) {
+			const int32_t t0 = temp_now_deci[0], t1 = domains > 1 ? temp_now_deci[1] : -1000;
+			char a[16], b[16];
+
+			therm_at = now;
+			say("governor: therm: 10 s: %u long rests, %u ended by a threshold or a key; now %s; d0 %s C d1 %s C\n",
+			    therm_rests, therm_kicks, therm_rest ? "resting" : "ticking", deci_str(a, sizeof(a), t0),
+			    deci_str(b, sizeof(b), t1));
+			therm_rests = therm_kicks = 0;
+		}
 		own_ticks += mach_absolute_time() - work_at;     /* this thread's own work in the window */
 		own_windows++;
 		if (own_windows == 500) {               /* once, after 10 s */
@@ -1722,7 +2111,16 @@ icecpu_thread(void *arg, wait_result_t w __unused)
 	uint32_t stage = (uint32_t)(uintptr_t)arg, out[32], n = 0, in[2], version, domains;
 	int r;
 
-	delay_for_interval(15000, NSEC_PER_MSEC);
+	/*
+	 * ELD1, D-2 (elden / piano start their governors with the boot): icecpu_wait=<ms> (default 15000, the wait it always
+	 * had; iceeld bit 0x40: 2000; at most 60000) before the first SCMI look. The boot ran ~14 s at the loader's ~1.9 GHz
+	 * on every core before the governor's first vote (runs chgaf / cam3t: kernel line ~99.3 s, governor 106.7-114 s).
+	 */
+	const uint32_t wait = hakios_eld_word("icecpu_wait", 0x40, 2000, 15000);
+
+	if (wait != 0) {
+		delay_for_interval(wait > 60000 ? 60000 : wait, NSEC_PER_MSEC);
+	}
 	mbox = ml_io_map(PDP0_MBOX_TX_PHYS, 0x1000);
 	/* as Linux's mailbox startup: the channels' receive side enabled (0 = tx completion, 1 = rx); clear old status */
 	/*
@@ -1738,6 +2136,7 @@ icecpu_thread(void *arg, wait_result_t w __unused)
 	 */
 	if (pmap_valid_page((ppnum_t)atop_64(PDP_SRAM_PHYS))) {
 		say("%#lx is kernel RAM here: no SCMI, governor OFF\n", PDP_SRAM_PHYS);
+		eld_alone();                    /* ELD1: icecpu_wi's callout even here (QEMU), its counts every 30 s */
 		return;
 	}
 	sram = ml_io_map(PDP_SRAM_PHYS, 0x1000);
@@ -1754,6 +2153,7 @@ icecpu_thread(void *arg, wait_result_t w __unused)
 		 * thermal trips are what protects the SoC then; say so, loudly, instead of running as if a ceiling were set.
 		 */
 		say("governor: OFF: no SCMI answer, so no clock ceiling from this driver; the firmware's own thermal trips apply\n");
+		eld_alone();
 		return;
 	}
 	version = out[1];

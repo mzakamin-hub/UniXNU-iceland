@@ -25,6 +25,9 @@
 // Every register access of ours is one plain ldr / str (inline asm, the Gunyah rule of STATE 0z330).
 // - UH11 (29 Nov 2026): DEVON and the power look follow breezeczz/UniXNU-caihong (BSD-2-Clause-Patent) package/PadUsbDwc3.cpp
 //   ensureHostTreePower :892-924 and its host entry :951-959; written here, no register access added.
+// - USB1 (01 Dec 2026, iceusb_irq=1, default off): INTID 165 handed between the roles (caihong PadUsbDwc3.cpp:525-567 routes the
+//   one line to the active role; here the leave gives it back with gic_v3_spi_detach and the device role's iceirq client takes it);
+//   the I/O interrupters' poll on piano's tier rule (UsbIdle.h), reads only (RTSOFF, DBOFF, IMAN of interrupters 1 and 2).
 #include "OriginalUsbXhciABI.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -44,6 +47,8 @@ kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void 
 void gic_v3_spi_mask(uint32_t intid);
 void gic_v3_spi_unmask(uint32_t intid);
 uint64_t gic_v3_spi_count(uint32_t intid);
+void gic_v3_spi_detach(uint32_t intid);         // USB1: the line given back at the leave (iceusb_irq=1)
+vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 // for hakios_iceland_usbcon.c (the USB thread): 0 started, negative the step that failed (nothing left behind)
 int iceland_xhci_enter(void);
 // QEMU only (iceusbh 0x40 + 0x80, refused on the tablet): the same on qemu-xhci's BAR0 and INTx, 64-bit registers low half first
@@ -104,6 +109,19 @@ constexpr uint32_t kPmLook = 0x2000000, kDevOn = 0x10000000;
 uint32_t gDevIds[8], gDevN, gEp0Slot, gGraceSaid, gDevLast;
 uint64_t gEnterAt;
 void uh11_look(const char *when);
+// USB1 (01 Dec 2026, IRQ-PLAN P11; iceusb_irq=1, bsd/dev/hakios_iceland_usbcon.c's USB1 block): INTID 165 is the device role's
+// too, so the leave gives the line back (gic_v3_spi_detach) and the next entry attaches it again (gRelease); and the I/O
+// interrupters' poll takes piano's tier rule (UniXNU-piano 5ba8df86 package/PianoDwc3/UsbIdle.h: busy while there was activity
+// in the last 200-odd ms, else a slower period; BSD-2-Clause-Patent, ported with attribution): gPollMs (4) while busy, gIdleMs
+// (iceusbh_ipoll_idle, default 20) after 250 ms with no interrupter-0 interrupt, no IMAN.IP on interrupter 1 or 2 and no
+// doorbell write of Apple's; a doorbell write while the poll idles re-arms it at gPollMs at once. Reads only (IMAN, RTSOFF,
+// DBOFF through our own map of the window); every interrupter is still served on every poll exactly as before.
+bool gRelease;
+uint32_t gIdleMs, gSeenIrqs, gPollsIdle, gIpHits, gRearms;
+volatile uint32_t gPollIdle;                    // 1 while the poll sleeps its idle period
+uint64_t gBusyUntil, gHoldAbs, gDbPa;
+vm_offset_t gRegs, gRt;
+void arm_busy();                                // the poll armed at gPollMs (defined with the poll below)
 }  // namespace
 
 // UH10: the three overrides are assembly (their generated names have no parameters: OriginalUsbXhciABI.h, gen_abi.py): a BTI
@@ -158,6 +176,15 @@ iceland_xhci_w32(void *self, uint64_t base, uint32_t offset, uint32_t value, uin
 {
 	const uint64_t a = base + offset;
 	gCalls[which] = gCalls[which] + 1;
+	// USB1: a doorbell rung while the I/O interrupters' poll idles (a transfer or a command queued): the poll back to gPollMs now
+	if (__atomic_load_n(&gPollIdle, __ATOMIC_ACQUIRE) && gDbPa) {
+		const uint64_t pa = kvtophys((vm_offset_t)a);
+		if (pa >= gDbPa && pa < gDbPa + 0x400 && __atomic_exchange_n(&gPollIdle, 0u, __ATOMIC_ACQ_REL)) {
+			gRearms = gRearms + 1;
+			gBusyUntil = mach_absolute_time() + gHoldAbs;
+			arm_busy();
+		}
+	}
 	if (gUhBits && !gVa0 && gTries < 64) {
 		gTries = gTries + 1;
 		const uint64_t core = gBaseSet ? gBaseSet : kCore, pa = kvtophys((vm_offset_t)a);
@@ -319,9 +346,40 @@ poll(thread_call_param_t, thread_call_param_t)
 	IcelandUsbHostNub *self = gActive;
 	if (!self || !self->hasSecondary()) return;
 	gPolls = gPolls + 1;
+	bool busy = false;
+	if (gIdleMs) {                                  // USB1: activity since the last poll (reads only)
+		const uint32_t irqs = gIrqs;
+		const bool ip = gRt && ((ld32(reinterpret_cast<volatile uint32_t *>(gRt + 0x40)) |
+		    ld32(reinterpret_cast<volatile uint32_t *>(gRt + 0x60))) & 1u);     // IMAN.IP of interrupters 1 and 2
+		if (ip) gIpHits = gIpHits + 1;
+		busy = ip || irqs != gSeenIrqs;
+		gSeenIrqs = irqs;
+	}
 	const boolean_t was = ml_set_interrupts_enabled(FALSE);
 	self->secondary();
 	ml_set_interrupts_enabled(was);
+	if (!gIdleMs) {
+		arm_poll();
+		return;
+	}
+	const uint64_t now = mach_absolute_time();
+	if (busy) gBusyUntil = now + gHoldAbs;
+	const bool idle = now >= gBusyUntil;
+	if (idle) gPollsIdle = gPollsIdle + 1;
+	__atomic_store_n(&gPollIdle, idle ? 1u : 0u, __ATOMIC_RELEASE);
+	if (idle) {
+		uint64_t deadline;
+		clock_interval_to_deadline(gIdleMs, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(gPoll, deadline);
+	} else {
+		arm_poll();
+	}
+}
+
+// USB1: from Apple's doorbell write (any context): the poll at gPollMs from now (a pending idle deadline replaced)
+void
+arm_busy()
+{
 	arm_poll();
 }
 }
@@ -564,6 +622,36 @@ iceland_xhci_enter(void)
 	gDevN = gEp0Slot = gGraceSaid = gDevLast = 0;
 	gEnterAt = mach_absolute_time();
 	if (gPollMs > 1000) gPollMs = 1000;
+	// USB1 (iceusb_irq=1): the line given back at the leave; the poll's idle period and its activity hints (reads only)
+	uint32_t ui = 0;
+	PE_parse_boot_argn("iceusb_irq", &ui, sizeof(ui));
+	gRelease = ui != 0;
+	__atomic_store_n(&gPollIdle, 0u, __ATOMIC_RELEASE);
+	gIdleMs = 0;
+	gBusyUntil = 0;
+	gSeenIrqs = gIrqs;
+	gPollsIdle = gIpHits = gRearms = 0;
+	if (gRelease && gPollMs) {
+		gIdleMs = 20;
+		PE_parse_boot_argn("iceusbh_ipoll_idle", &gIdleMs, sizeof(gIdleMs));
+		if (gIdleMs > 1000) gIdleMs = 1000;
+		if (gIdleMs <= gPollMs) gIdleMs = 0;            // no slower period asked: the fixed poll
+		nanoseconds_to_absolutetime(250ull * 1000000ull, &gHoldAbs);
+		const uint64_t core = gBaseSet ? gBaseSet : kCore;
+		const uint32_t size = gSizeSet ? gSizeSet : 0x8000;
+		if (!gRegs) gRegs = ml_io_map((vm_offset_t)core, size);
+		gRt = 0;
+		gDbPa = 0;
+		if (gRegs) {
+			const uint32_t rts = ld32(reinterpret_cast<volatile uint32_t *>(gRegs + 0x18)) & ~0x1fu;
+			const uint32_t dbo = ld32(reinterpret_cast<volatile uint32_t *>(gRegs + 0x14)) & ~3u;
+			if (rts && rts + 0x80 <= size) gRt = gRegs + rts;
+			if (dbo && dbo + 0x400 <= size) gDbPa = core + dbo;
+		}
+		IOLog("iceusbh: ipoll: iceusb_irq=1: the I/O interrupters' poll %u ms, %u ms after 250 ms with no activity; RTSOFF %s, "
+		    "doorbells %s; INTID %u goes back to the device role at the leave\n", gPollMs, gIdleMs, gRt ? "read" : "NOT read",
+		    gDbPa ? "found" : "NOT found", intid());
+	}
 	IcelandUsbHostNub *nub = OSTypeAlloc(IcelandUsbHostNub);
 	IODeviceMemory *range = IODeviceMemory::withRange(gBaseSet ? gBaseSet : kCore, gSizeSet ? gSizeSet : 0x8000);
 	OSArray *ranges = range ? OSArray::withObjects((const OSObject **)&range, 1) : nullptr;
@@ -610,6 +698,12 @@ iceland_xhci_enter(void)
 		if (step <= -5) nub->terminate(kIOServiceSynchronous);
 		nub->release();
 	}
+	__atomic_store_n(&gPollIdle, 0u, __ATOMIC_RELEASE);
+	if (gRelease && gLineAttached) {                // USB1: the device role takes INTID 165 again after this
+		gic_v3_spi_detach(intid());
+		gLineAttached = false;
+		IOLog("iceusbh: apple: INTID %u given back (start failed, iceusb_irq=1)\n", intid());
+	}
 	return step;
 }
 
@@ -631,7 +725,18 @@ iceland_xhci_leave(void)
 	gActive = nullptr;
 	__asm__ volatile ("dmb ish" ::: "memory");
 	gic_v3_spi_mask(intid());
+	__atomic_store_n(&gPollIdle, 0u, __ATOMIC_RELEASE);
 	if (gPoll) thread_call_cancel_wait(gPoll);
+	if (gIdleMs) {
+		IOLog("iceusbh: ipoll: %u polls this boot; this entry %u at the idle %u ms, IMAN.IP seen %u, doorbell wakes %u\n", gPolls,
+		    gPollsIdle, gIdleMs, gIpHits, gRearms);
+	}
+	if (gRelease && gLineAttached) {
+		// USB1 (iceusb_irq=1): no handler of ours runs after this; the device role attaches INTID 165 through iceirq next
+		gic_v3_spi_detach(intid());
+		gLineAttached = false;
+		IOLog("iceusbh: apple: INTID %u given back to the device role (iceusb_irq=1)\n", intid());
+	}
 	if (gUhBits) {
 		IOLog("iceusbh: uh10: Apple wrote PORTSC %u times, %u U3 requests not passed, %u lines not said; write / or / and calls "
 		    "%u %u %u; base %s\n", gPsWrites, gHeld, gUnsaid, gCalls[0], gCalls[1], gCalls[2], gVa0 ? "found" : "NOT FOUND");

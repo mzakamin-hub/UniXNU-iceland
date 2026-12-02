@@ -3,12 +3,14 @@
  * controllers, 55 sensors, read only. For the CPU governor (bsd/dev/hakios_iceland_cpu.c, boot-arg icecpu_trips=1), the
  * GPU's DCVS (bsd/dev/hakios_iceland_gpu.c, icegpu_thermal=1) and macOS's thermal pressure level
  * (iokit/Kernel/HakiosIcelandThermalLevel.cpp, thermal-level=1). The register layout that is read, the boot-args that
- * start the layer and why nothing in it writes a register are in bsd/dev/hakios_iceland_tsens.c.
+ * start the layer and why nothing in it writes a register are in bsd/dev/hakios_iceland_tsens.c (PMT1: except, with
+ * icetherm_irq=1, the up/low interrupt registers, put back as found).
  */
 #ifndef _HAKIOS_ICELAND_TSENS_H_
 #define _HAKIOS_ICELAND_TSENS_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,6 +57,18 @@ int32_t hakios_iceland_tsens_hottest(unsigned *group);
 
 /* a group's short name, the one tsens_zones' line uses: "cpu0" .. "video"; "?" out of range */
 const char *hakios_iceland_tsens_group_name(unsigned group);
+
+/*
+ * PMT1, icetherm_irq=1 (bsd/dev/hakios_iceland_tsens.c, the "PMT1" block): the up/low threshold interrupts behind the CPU
+ * governor's long rest. _wanted: the word is on the line. _step(quiet), from the governor's thread after each tick: true when
+ * the next tick may be the long rest (live, the windows armed, nothing near the top). _wait: that rest (true: ended by a
+ * threshold crossed or a kick). _kick: end it now (any thread). _stop: the run's end, every register back as found.
+ */
+bool hakios_iceland_tsens_irq_wanted(void);
+bool hakios_iceland_tsens_irq_step(bool quiet);
+bool hakios_iceland_tsens_irq_wait(void);
+void hakios_iceland_tsens_irq_kick(void);
+void hakios_iceland_tsens_irq_stop(void);
 
 #ifdef __cplusplus
 }

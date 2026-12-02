@@ -17,6 +17,8 @@
  *   iceusb_steps=M  bring-up parts, default 7: 1 the controller's block reset (GCC_USB30_PRIM_BCR), 2 the M31 eUSB2
  *                   PHY's reset and init, 4 power-up writes (GDSC, branch clocks, TCSR reference) where they read off
  *   iceusb_trace=N  the first N controller events after each bus reset go to the log (default 24)
+ *   iceusb_tiers=1  USB1: the USB thread's wait follows the link (piano's tiers), not 1 / 4 ms forever (default 0)
+ *   iceusb_irq=1    USB1: the core's event interrupt (INTID 165, through iceirq) ends the wait (default 0: polled, as below)
  * Without iceusb= (0): hakios_iceland_usbcon_init() returns at its first test; nothing is mapped, allocated or hooked,
  * and the loader log's tap stays NULL.
  *
@@ -43,7 +45,7 @@
  * bypass route is coherent or not (U-Boot and data-a-live do the same).
  *
  * Never touched: storage, the SMMU (written), the eUSB2 repeater, the QMP USB3/DP PHY, Type-C, the charger, interrupts
- * (the controller is polled, its event interrupt masked).
+ * (the controller is polled, its event interrupt masked; iceusb_irq=1 alone unmasks it: USB1's block, before enter_host).
  *
  * Sources and licences.
  *   The structure follows UniXNU-piano package/PianoDwc3 (Copyright (c) 2026, UniXNU-piano contributors,
@@ -775,7 +777,8 @@ ikdp_start(void)
 	    restricted ? "restricted (KDP took nothing)" : debug_boot_arg == 0 ? "off (no debug=: KDP took nothing)" : "allowed");
 }
 
-static void
+/* the ring to the bulk IN; returns the bytes handed to the controller (USB1: the wait tiers count them as activity) */
+static uint32_t
 pump(void)
 {
 	uint8_t *in = u.dma + IN_OFF;
@@ -783,7 +786,7 @@ pump(void)
 	uint64_t drops;
 
 	if (!u.configured) {
-		return;
+		return 0;
 	}
 	if (ikdp_on) {
 		ikdp_reader.used = 0;            /* K2 D7: the IN buffer is the console's again */
@@ -793,7 +796,7 @@ pump(void)
 		xfer_start(P_OUT, OUT_OFF, OUT_BYTES, T_NORMAL, false);
 	}
 	if (u.ep[P_IN].busy) {
-		return;
+		return 0;
 	}
 	drops = ring_drops;
 	if (drops != drops_told) {
@@ -805,6 +808,7 @@ pump(void)
 		/* a transfer that ends on a packet boundary gets a zero-length packet: the host's read completes now */
 		xfer_start(P_IN, IN_OFF, n, T_NORMAL, n % mps == 0);
 	}
+	return n;
 }
 
 static void
@@ -2502,6 +2506,20 @@ branch_on(vm_offset_t r, bool halt)
  * pipe clock, DP_COM power / reset override / port select / USB3 mode / out of reset, PCS powered), qmp_combo_usb_power_on()
  * (:4432-4517: the tables, PCS out of reset, started, PHYSTATUS low within 10 ms), then the controller's PIPE clock from it.
  */
+/*
+ * DP4 (30 Nov 2026): the QMP PHY is shared with icedp's S2 (bsd/dev/hakios_iceland_dp.c), which powers its DP half for AUX.
+ * It asks hakios_iceland_usbh_ss_held() first and refuses while the USB3 PHY is up; ss_up() refuses while DP holds it
+ * (hakios_iceland_dp_phy, 0 without icedp: then nothing changes here).
+ */
+extern volatile uint32_t hakios_iceland_dp_phy;
+int hakios_iceland_usbh_ss_held(void);
+
+int
+hakios_iceland_usbh_ss_held(void)
+{
+	return h.ss ? 1 : 0;
+}
+
 static bool
 ss_up(void)
 {
@@ -2509,6 +2527,10 @@ ss_up(void)
 	uint32_t v, bad = 0, rev, mux, waited = 0;
 	bool ok;
 
+	if (hakios_iceland_dp_phy) {
+		note("iceusbh: ss: icedp (DP4) holds the QMP PHY's DP half: no USB3 PHY this entry\n");
+		return false;
+	}
 	if (h.qmp == 0) {
 		h.qmp = hmap(QMP_PA, 0x4000);
 		h.gcc5 = hmap(GCC50_PA, 0x1000);
@@ -3069,11 +3091,230 @@ apple_poll(void)
 	}
 }
 
+/*
+ * ---- USB1 (01 Dec 2026; IRQ-PLAN P5): the USB thread's wait follows the link, and the core's interrupt ends it --------------
+ * iceusb_tiers=1  piano's adaptive wait (UniXNU-piano 5ba8df86 package/PianoDwc3/UsbIdle.h: UsbTier, usbTier, periodMs,
+ *                 kPolledPeriods 1 / 20 / 50 / 250 ms, kBusyHoldMs 200, kQuietMs 3000, linkAsleep; the USB thread's pass in
+ *                 PianoDwc3.cpp :2408-2440; SPDX-License-Identifier: BSD-2-Clause-Patent, Copyright the UniXNU-piano authors;
+ *                 ported with attribution, rewritten in this file's C). Per pass: busy (an event, bytes moved to the bulk IN or a
+ *                 kick within 200 ms, EP0 in a data / status stage, a monitor command, or the ring holding bytes with the bulk
+ *                 IN free) 1 ms; port open (configured, DTR on) 20 ms; configured 50 ms; no host (DSTS.USBLNKST 3 suspend /
+ *                 4 disconnected / 5 early suspend, or not configured with no event for 3 s) 250 ms. In the host role (lane E)
+ *                 the pass is 20 ms instead of 4 with Apple's stack and none of UH9 / UH10 / UH11's per-pass looks (TRACE,
+ *                 RESUME, DEVON, PMLOOK), whose 4 ms stays. Without the word the old wait stays exactly (1 ms after a pass that
+ *                 saw events or left bytes in the ring, else 4; 4 in the host role).
+ * iceusb_irq=1    the device role's event interrupt, dwc_usb3 SPI 133 = INTID 165 (kaanapali.dtsi:5020-5031, level high),
+ *                 through iceirq (osfmk/arm64/iceirq.h, API 1) as client "iceusb": piano's piano-usb-irq (PianoDwc3.cpp
+ *                 :2004-2025 coreInterrupt, UsbIdle.h dwc3IrqAction): when GEVNTCOUNT holds events and GEVNTSIZ.INTMASK is
+ *                 clear the handler sets INTMASK (the level line drops) and the waiter is kicked; the thread takes the events
+ *                 and clears INTMASK just before it waits (events that came meanwhile raise the line at once). The waits then
+ *                 only bound the bookkeeping: piano's kIrqPeriods 10 / 20 / 200 / 1000 ms (the word takes the tiers even
+ *                 without iceusb_tiers=1). A wait that timed out with events pending and INTMASK clear feeds iceirq's miss
+ *                 guard; after a storm or a dead line the thread sets INTMASK and uses the polled tiers for the boot (said
+ *                 once). Refused (said, polled tiers for the boot) when DEV_IMOD (0xca00) is not 0 -- interrupt moderation
+ *                 would need GEVNTCOUNT.EHB written after each unmask (Linux gadget.c :2987-2992, :4700-4703, facts only), a
+ *                 write this lane does not make -- or when GEVNTSIZ does not read back as core_init left it (INTMASK | 4 KiB).
+ *                 The first unmask is read back too: anything but the 4 KiB size alone sets INTMASK again and gives up.
+ *                 One line, two roles (caihong PadUsbDwc3.cpp:525-567 routes INTID 165 to the active role's nub; sheng /
+ *                 elden latch the attach, EldenUsbXhciDevice.cpp:238-256, as IcelandXhciHost does): here the device role gives
+ *                 the line back (iceirq_detach, thread context) before the role switch, IcelandXhciHost gives it back at its
+ *                 leave (gic_v3_spi_detach, with this word) and the device role takes it again after core_init(): never both.
+ * Hardware written: DWC3 GEVNTSIZ (INTMASK, bit 31, with the size core_init programs: a register core_init / gadget_stop write
+ * already; set again by gadget_stop, core_init and the quiesce: undone) and the GIC attach of INTID 165 (iceirq's, as every
+ * attach). No QSCRATCH,
+ * PHY, clock, GDSC or PD access here (piano's hazard: a QSCRATCH VBUS write with the clocks off reset its SoC); the handler
+ * touches nothing unless the core reads powered.
+ * Lines: one at the start; every 60 s "iceusb: tiers <uptime> s: <n> s: passes busy .. open .. configured .. no-host .., host
+ * ..; waits irq .. kick .. timeout ..; mode ..."; iceirq's own minute line "iceirq: iceusb: ...".
+ */
+#include "../../osfmk/arm64/iceirq.h"
+
+#define DEV_IMOD0       0xca00                  /* DWC3_DEV_IMOD(0) */
+#define USB1_INTID      165u                    /* dwc_usb3, SPI 133 */
+#define USB1_BUSY_MS    200u                    /* piano kBusyHoldMs */
+#define USB1_QUIET_MS   3000u                   /* piano kQuietMs */
+enum { U1_BUSY, U1_OPEN, U1_CONF, U1_IDLE };
+static const uint16_t usb1_polled[4] = { 1, 20, 50, 250 };      /* piano kPolledPeriods */
+static const uint16_t usb1_irqms[4] = { 10, 20, 200, 1000 };    /* piano kIrqPeriods */
+
+static struct {
+	bool on, want, off, kicked;             /* iceusb_tiers, iceusb_irq, the interrupt given up for the boot */
+	bool checked;                           /* the first unmask read back */
+	iceirq_t *irq;                          /* the device role's client of INTID 165 (NULL: polled) */
+	uint32_t taken;                         /* handler entries that set INTMASK (piano gIrqTaken) */
+	uint32_t imod, attaches;
+	uint64_t act, ev, said;                 /* ms: the last activity, the last event, the last line */
+	uint32_t pass[4], host, w_irq, w_kick, w_to;
+} t1;
+
+/* interrupt context, CPU0, before the EOI (iceirq.h's rules): piano's dwc3IrqAction, then INTMASK set */
+static bool
+usb1_irq(__unused void *ctx)
+{
+	uint32_t size, count;
+
+	if (u.dwc == 0 || !u.powered) {
+		return false;
+	}
+	size = rd(DWC(GEVNTSIZ));
+	count = rd(DWC(GEVNTCOUNT));
+	if ((count & 0xfffc) == 0 || (size & (1u << 31))) {
+		return false;                           /* piano's stray: nothing of ours to deassert (the storm guard counts it) */
+	}
+	wr(DWC(GEVNTSIZ), size | 1u << 31);
+	dsb();
+	os_atomic_inc(&t1.taken, release);
+	return true;
+}
+
+/* the device role takes INTID 165 (thread context; the core initialised, GEVNTSIZ masked as core_init leaves it) */
+static void
+usb1_attach(const char *why)
+{
+	if (!t1.want || t1.off || t1.irq != NULL || h.in_host || !u.powered || u.dwc == 0) {
+		return;
+	}
+	t1.imod = rd(DWC(DEV_IMOD0));
+	t1.attaches++;
+	if (t1.imod != 0 || rd(DWC(GEVNTSIZ)) != (1u << 31 | EV_BYTES)) {
+		t1.off = true;
+		note("iceusb: iceusb_irq=1: REFUSED (%s, #%u): DEV_IMOD %08x, GEVNTSIZ %08x (want 0 and %08x): polled tiers\n", why,
+		    t1.attaches, t1.imod, rd(DWC(GEVNTSIZ)), 1u << 31 | EV_BYTES);
+		return;
+	}
+	t1.irq = iceirq_attach("iceusb", USB1_INTID, ICEIRQ_LEVEL, usb1_irq, NULL);
+	note("iceusb: iceusb_irq=1: the core's interrupt (SPI 133, INTID 165) %s (%s, #%u); DEV_IMOD %08x\n",
+	    t1.irq != NULL ? "attached: events end the wait" : "NOT attached: polled", why, t1.attaches, t1.imod);
+	if (t1.irq == NULL) {
+		t1.off = true;
+	}
+}
+
+/* ... and gives it back before the host role takes the port (thread context; no handler of it runs after this) */
+static void
+usb1_detach(const char *why)
+{
+	if (t1.irq == NULL) {
+		return;
+	}
+	if (u.powered && u.dwc != 0) {
+		wr(DWC(GEVNTSIZ), rd(DWC(GEVNTSIZ)) | 1u << 31);
+		dsb();
+	}
+	iceirq_detach(t1.irq);
+	t1.irq = NULL;
+	note("iceusb: irq: INTID 165 given back (%s)\n", why);
+}
+
+/* the minute line (both roles) */
+static void
+usb1_say(uint64_t now)
+{
+	if (t1.said == 0) {
+		t1.said = now;
+		return;
+	}
+	if (now - t1.said < 60000) {
+		return;
+	}
+	note("iceusb: tiers %llu s: %llu s: passes busy %u open %u configured %u no-host %u, host %u; waits irq %u kick %u timeout %u; "
+	    "mode %s\n", now / 1000, (now - t1.said) / 1000, t1.pass[U1_BUSY], t1.pass[U1_OPEN], t1.pass[U1_CONF], t1.pass[U1_IDLE],
+	    t1.host, t1.w_irq, t1.w_kick, t1.w_to, t1.irq != NULL && !iceirq_polling(t1.irq) ? "irq" : t1.want ? "polled (irq off)" :
+	    "polled");
+	bzero(t1.pass, sizeof(t1.pass));
+	t1.host = t1.w_irq = t1.w_kick = t1.w_to = 0;
+	t1.said = now;
+}
+
+/* the host role's pass period (the USB thread there only looks at the role, Apple's counts and the UH diagnostics) */
+static uint32_t
+usb1_host_ms(void)
+{
+	if (!t1.on && !t1.want) {
+		return 4;
+	}
+	t1.host++;
+	usb1_say(now_us() / 1000);
+	return !h.apple || (h.bits & (ICEUSBH_TRACE | ICEUSBH_RESUME | ICEUSBH_DEVON | ICEUSBH_PMLOOK)) ? 4 : 20;
+}
+
+/* the device role's wait after a pass (piano's tier, then the polled sleep or the interrupt's wait) */
+static void
+usb1_wait(uint32_t events, uint32_t moved)
+{
+	uint64_t now = now_us() / 1000;
+	uint32_t tier, ms, link, taken;
+	bool live, woke;
+
+	if (events != 0) {
+		t1.ev = now;
+	}
+	if (events != 0 || moved != 0 || t1.kicked) {
+		t1.act = now;
+	}
+	t1.kicked = false;
+	link = (rd(DWC(DSTS)) >> 18) & 0xfu;
+	if (u.phase == PH_DATA || u.phase == PH_WAIT_STATUS || u.phase == PH_STATUS || now - t1.act < USB1_BUSY_MS ||
+	    u.mon_cmd != 0 || (u.configured && ring_used() != 0 && !u.ep[P_IN].busy)) {
+		tier = U1_BUSY;
+	} else if (link == 3 || link == 4 || link == 5 || (!u.configured && now - t1.ev >= USB1_QUIET_MS)) {
+		tier = U1_IDLE;
+	} else if (u.configured && (u.line_state & 1)) {
+		tier = U1_OPEN;
+	} else {
+		tier = U1_CONF;
+	}
+	t1.pass[tier]++;
+	usb1_say(now);
+	live = t1.irq != NULL && !iceirq_polling(t1.irq);
+	if (t1.irq != NULL && !live && !t1.off) {
+		t1.off = true;                          /* piano irqOff: INTMASK set, polled from now on (no attach again) */
+		wr(DWC(GEVNTSIZ), rd(DWC(GEVNTSIZ)) | 1u << 31);
+		dsb();
+		note("iceusb: irq: off (iceirq fell back to polling: a storm, or no interrupt with events pending): the polled tiers "
+		    "from now on\n");
+	}
+	ms = live ? usb1_irqms[tier] : usb1_polled[tier];
+	if (!live) {
+		(void)iceirq_wait(NULL, ms, ms >= 20 ? ms / 8 : 0);
+		t1.w_to++;
+		return;
+	}
+	wr(DWC(GEVNTSIZ), EV_BYTES);                    /* INTMASK clear: events already there raise the line at once */
+	dsb();
+	if (!t1.checked) {
+		uint32_t v = rd(DWC(GEVNTSIZ));         /* (bit 31 may be the handler's already) */
+
+		t1.checked = true;
+		if ((v & ~(1u << 31)) != EV_BYTES) {
+			usb1_detach("REFUSED: the unmask read back wrong");    /* INTMASK set again, the line given back */
+			t1.off = true;
+			note("iceusb: iceusb_irq=1: REFUSED: GEVNTSIZ read back %08x after the unmask (want %08x): polled tiers\n", v,
+			    EV_BYTES);
+			(void)iceirq_wait(NULL, usb1_polled[tier], 0);
+			t1.w_to++;
+			return;
+		}
+	}
+	taken = os_atomic_load(&t1.taken, acquire);
+	woke = iceirq_wait(t1.irq, ms, ms >= 20 ? ms / 8 : 0);
+	if (os_atomic_load(&t1.taken, acquire) != taken) {
+		t1.w_irq++;
+	} else if (woke) {
+		t1.w_kick++;
+		t1.kicked = true;
+	} else {
+		t1.w_to++;
+		iceirq_note_pending(t1.irq, (rd(DWC(GEVNTCOUNT)) & 0xfffc) != 0 && !(rd(DWC(GEVNTSIZ)) & (1u << 31)));
+	}
+}
+
 static void
 enter_host(const char *why)
 {
 	int r;
 
+	usb1_detach("the host role takes the port");   /* USB1: INTID 165 is the xHCI's while the host role lasts */
 	h.enters++;
 	note("iceusbh: host in (%s) #%u\n", why, h.enters);
 	if (h.apple) {
@@ -3172,8 +3413,9 @@ leave_host(const char *why)
 	u.ev_pos = 0;
 	if (core_init()) {
 		u.state = S_RUN;
+		usb1_attach("the device role again");  /* USB1: IcelandXhciHost gave INTID 165 back at its leave */
 	}
-	uh9_idle(0);                                    /* UH9 0x400000: the cores' idle as before */
+	uh9_idle(0);                                   /* UH9 0x400000: the cores' idle as before */
 	if (h.apple) {
 		note("iceusbh: host out (%s) after %llu s: %u USB devices (last %04x:%04x), %u irqs; console back\n", why, was ? (h.left - was) / 1000000 : 0, h.st[2], h.st[3] >> 16, h.st[3] & 0xffff, h.st[0]);
 		return;
@@ -3354,6 +3596,16 @@ usb_thread(__unused void *arg, __unused wait_result_t wr_)
 		u.state = S_RUN;
 		note("iceusb: running: waiting for a host (1209:0001, CDC-ACM)\n");
 		ikdp_start();                   /* K2 D7: icekdp_usb=1 only */
+		if (t1.on || t1.want) {
+			/* USB1: piano's tiers (and the interrupt): said once */
+			t1.act = t1.ev = now_us() / 1000;
+			note("iceusb: iceusb_tiers=%u iceusb_irq=%u: the wait follows the link (piano UsbIdle.h): busy %u, port open %u, "
+			    "configured %u, no host %u ms polled; %u / %u / %u / %u ms with the interrupt; host role %u ms\n", t1.on, t1.want,
+			    usb1_polled[U1_BUSY], usb1_polled[U1_OPEN], usb1_polled[U1_CONF], usb1_polled[U1_IDLE], usb1_irqms[U1_BUSY],
+			    usb1_irqms[U1_OPEN], usb1_irqms[U1_CONF], usb1_irqms[U1_IDLE],
+			    !h.apple || (h.bits & (ICEUSBH_TRACE | ICEUSBH_RESUME | ICEUSBH_DEVON | ICEUSBH_PMLOOK)) ? 4 : 20);
+			usb1_attach("the device role");
+		}
 	}
 	os_atomic_store(&in_op, 0, release);
 	if (!up) {
@@ -3368,7 +3620,7 @@ usb_thread(__unused void *arg, __unused wait_result_t wr_)
 		/* NOTREACHED */
 	}
 	while (u.state == S_RUN) {
-		uint32_t n;
+		uint32_t n, moved;
 
 		os_atomic_store(&in_op, 1, release);
 		if (u.state != S_RUN) {
@@ -3380,12 +3632,12 @@ usb_thread(__unused void *arg, __unused wait_result_t wr_)
 		}
 		if (h.in_host) {
 			os_atomic_store(&in_op, 0, release);
-			delay_for_interval(4, NSEC_PER_MSEC);
+			delay_for_interval(usb1_host_ms(), NSEC_PER_MSEC);     /* 4 ms; USB1: 20 with Apple's stack, no UH looks */
 			continue;
 		}
 		n = poll_events();
 		tick();
-		pump();
+		moved = pump();
 		os_atomic_store(&in_op, 0, release);
 		if (u.mon_cmd != 0) {
 			uint8_t c = u.mon_cmd;
@@ -3403,7 +3655,11 @@ usb_thread(__unused void *arg, __unused wait_result_t wr_)
 				note("iceusb: commands: usb (the link's state), help; !<line>: a keyboard command (icehid=1)\n");
 			}
 		}
-		delay_for_interval(n != 0 || ring_used() != 0 ? 1 : 4, NSEC_PER_MSEC);
+		if (t1.on || t1.want) {
+			usb1_wait(n, moved);    /* USB1: piano's tiers, the interrupt's wait with iceusb_irq=1 */
+		} else {
+			delay_for_interval(n != 0 || ring_used() != 0 ? 1 : 4, NSEC_PER_MSEC);
+		}
 	}
 	thread_terminate(current_thread());
 }
@@ -3763,6 +4019,11 @@ hakios_iceland_usbcon_init(void)
 	PE_parse_boot_argn("iceusb_smmu", &u.smmu, sizeof(u.smmu));
 	PE_parse_boot_argn("iceusb_steps", &u.steps, sizeof(u.steps));
 	PE_parse_boot_argn("iceusb_trace", &u.trace, sizeof(u.trace));
+	if (u.level == 1) {
+		/* USB1: piano's wait tiers and the core's interrupt (both off by default) */
+		t1.on = iceirq_wanted("iceusb_tiers");
+		t1.want = iceirq_wanted("iceusb_irq");
+	}
 	u.line_coding[1] = 0xc2;                        /* 115200 8N1, only reported */
 	u.line_coding[2] = 0x01;
 	u.line_coding[6] = 8;

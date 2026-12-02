@@ -44,6 +44,7 @@ bool native_iceland_hid_is_sensor(IOService *device);
 IOReturn native_iceland_hid_send(IOService *device, const uint8_t *bytes, uint32_t length);
 void native_iceland_hid_led_observed(uint32_t leds, uint32_t bytes);   // IcelandHidProbe.cpp
 extern volatile uint64_t hakios_ui_hid_at;     // K2 E-9: bsd/dev/hakios_iceland_cpu.c (icecpu_keyboost)
+void hakios_ui_kick(uint64_t before);          // WS1: bsd/dev/hakios_iceland_cpu.c (iceramp=1; nothing without it)
 }
 
 // One class, two devices (input step 3): the keyboard, and with fPointer the touch screen's absolute pointer (piano has a
@@ -165,7 +166,9 @@ native_iceland_hid_send(IOService *device, const uint8_t *bytes, uint32_t length
 	if (!hid->fTouch && !hid->fSensor && !hid->fPointer) {
 		// K2 E-9: a keyboard report (side keys, the USB console's keyboard lines) for icecpu_keyboost
 		// (bsd/dev/hakios_iceland_cpu.c); the pointer is the touch screen's, which the touch floor already has
+		const uint64_t before = hakios_ui_hid_at;
 		hakios_ui_hid_at = mach_absolute_time();
+		hakios_ui_kick(before);         // WS1 iceramp=1: the first key after a quiet spell ticks both governors at once
 	}
 	IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
 	const IOReturn result = report ? hid->handleReport(report) : kIOReturnNoMemory;

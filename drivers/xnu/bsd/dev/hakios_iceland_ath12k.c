@@ -338,6 +338,33 @@ hakios_iceland_wifi_scanprio(uint32_t prio)
 	return 1;
 }
 
+/*
+ * PWR EL-P1 (30 Nov 2026), boot-arg icewifi_ps (default 0: station power save stays off, as before: Linux v7.0.14's
+ * ath12k_mac_vdev_create sends STA_POWERSAVE_MODE disabled (mac.c:10432) and our station layer never raised
+ * BSS_CHANGED_PS). The driver object (hakios pwr-wifi tools/ath12k-pwr.py) asks here after each association, once the
+ * station is authorized: 0 = nothing; N = hw->conf.dynamic_ps_timeout N ms + vif->cfg.ps + BSS_CHANGED_PS, so ath12k's own
+ * ath12k_mac_vif_setup_ps (mac.c:4437, from bss_info_changed :5034; QCC2072 supports_sta_ps) sends STA_PS_PARAM
+ * INACTIVITY_TIME N ms, then STA_POWERSAVE_MODE 1. icewifi_ps=1 = 100 ms (elden f190ba8's dynamic PS timeout, facts only);
+ * 2..1000 = that many ms. Sheng: none (WifiNet.cpp answers power save 0). One line per association it acts on.
+ */
+static uint32_t ice_wifips = 0xffffffffu;
+int hakios_iceland_wifi_ps(void);
+
+int
+hakios_iceland_wifi_ps(void)
+{
+	if (ice_wifips == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_ps", &v, sizeof(v));
+		ice_wifips = v == 1 ? 100 : v <= 1000 ? v : 0;
+	}
+	if (ice_wifips != 0) {
+		printf("icepcie: ath12k: icewifi_ps: power save on, %u ms\n", ice_wifips);
+	}
+	return (int)ice_wifips;
+}
+
 #if defined(XNU_TARGET_OS_OSX)
 /* macOS (bsd/dev/hakios_iceland_pcie.c): the bring-up before the driver, and the run's end, which stops the loop */
 extern bool hakios_iceland_pcie_up(void);
@@ -403,6 +430,10 @@ hakios_iceland_omni(int bit)
 	return (ice_omni & (uint32_t)bit) != 0;
 }
 
+#if defined(XNU_TARGET_OS_OSX)
+static bool wifi1_live(void);           /* WIFI1 (below): icewifi_irq=1's interrupt is live */
+#endif
+
 unsigned int
 hakios_iceland_poll_ms(void)
 {
@@ -413,6 +444,16 @@ hakios_iceland_poll_ms(void)
 		ice_poll = hakios_iceland_omni(8) ? (p > 100 ? 100 : p) : 0;
 		printf("icepcie: ath12k: 46cn4a DP ext groups polled every %u ms (0 = every round); CE / MHI every round\n", ice_poll);
 	}
+#if defined(XNU_TARGET_OS_OSX)
+	/*
+	 * WIFI1: while the pump sleeps on the iMSI, every round it makes follows a wake (an MSI, en0's kick, the backstop) or
+	 * work, so the DP groups (the RX rings' vectors) are offered a look every round, as the CE / MHI ones are: an RX MSI
+	 * must not wake a round that skips the RX handlers. Back to dadawifi_poll once the interrupt falls back to polling.
+	 */
+	if (wifi1_live()) {
+		return 0;
+	}
+#endif
 	return ice_poll;
 }
 
@@ -1058,6 +1099,14 @@ lx_dma_sync(uint64_t bus __unused, size_t n __unused, int dir __unused)
  *        ctl1 the threshold; then the four enables root port then endpoint (final rp 0x4099460f, ep 0x4099000f).
  *   0x20 LnkCtl Hardware Autonomous Width Disable (bit 9) cleared on both ends if set, and both LnkSta logged every 5 s
  *        for 60 s from link-up (does the link narrow to x1 as on Fedora?).
+ *   0x40 (PWR EL-P2, 30 Nov) ASPM L1 ONLY, never L0s (LnkCtl bits 1:0 = 2), at the same point as 0x08 and instead of it:
+ *        the root port first, then the driver's own endpoint write with L0s cleared and L1 set. Refused unless both
+ *        LnkCap say L1 (bit 11). Then PARF_PM_CTRL (+0x20) bit 5 REQ_NOT_ENTR_L1: harvest.c's bring-up clears it at
+ *        link-up (pcie_d2 step d); here it is read and cleared again only if set. Every 60 s a read-only line: PARF's L1 /
+ *        L0s entry counters (+0xc0c / +0xc10) and the LTSSM (+0x1b0 bits 5:0; 0x14 = L1 idle), read on the root side so
+ *        the endpoint is not woken. Facts: Linux pcie-qcom.c (cfg_1_9_0 no_l0s; PARF_PM_CTRL / REQ_NOT_ENTR_L1 cleared at
+ *        init; PARF_DEBUG_CNT_PM_LINKST_IN_L1 0xc0c), elden f190ba8 (L1 only, root port first; GPL: facts only). Sheng:
+ *        none (WifiProbe.cpp keeps ASPM off during the load).
  * Every write is logged with the value before and its read-back, and both ends' state before / after. No undo: the
  * loader's reset at ~300 s and Fedora's enumeration rewrite all of it.
  */
@@ -1070,6 +1119,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 #define ICE_LTR_FEDORA  0x00000000u     /* Fedora's endpoint LTR cap +4 (max snoop 0 ns, max no-snoop 0 ns) */
 static uint32_t ice_pcie;
 static vm_offset_t ice_rp;
+static vm_offset_t ice_parf;            /* PWR EL-P2 (0x40): PARF's first page, mapped at link-up */
 static uint32_t ice_xe, ice_xr, ice_l1e, ice_l1r, ice_ltre, ice_lnk_writes;
 
 static inline uint32_t
@@ -1177,12 +1227,15 @@ ice_pcie_linkup(void)
 	ice_pcie = 0x27;        /* macOS: the default is the last scan-reaching run's dadawifi_pcie=39 (runs/p4-1) */
 #endif
 	(void)PE_parse_boot_argn("dadawifi_pcie", &ice_pcie, sizeof(ice_pcie));
-	ice_pcie &= 0x3fu;
+	ice_pcie &= 0x7fu;              /* PWR: 0x40 L1 only */
 	if (ice_pcie == 0) {
 		printf("icepcie: ath12k: 46cn3p dadawifi_pcie 0: PCIe link settings as before (nothing written)\n");
 		return true;
 	}
 	rp = ice_rp = ml_io_map_unmappable(ICE_RP_DBI_PA, 0x2000, VM_WIMG_IO);
+	if (ice_pcie & 0x40) {
+		ice_parf = ml_io_map_unmappable(0x01c00000u, 0x1000, VM_WIMG_IO);   /* PWR EL-P2: DT parf, its first page */
+	}
 	ice_xe = ice_cap(ep, 0x10);
 	ice_l1e = ice_extcap(ep, 0x1e);
 	ice_ltre = ice_extcap(ep, 0x18);
@@ -1438,6 +1491,30 @@ ice_probe_start(void)
 	}
 }
 
+/*
+ * PWR EL-P2 (dadawifi_pcie 0x40): PARF (DT parf 0x01c00000, its first page) on the root side: PM_CTRL bit 5 cleared only if
+ * set (with read-back), then one read-only line: the L1 / L0s entry counters, the LTSSM, PM_CTRL. Called at hif start and
+ * every 60 s from the driver loop.
+ */
+static uint32_t ice_parf_l1n;
+
+static void
+ice_parf_l1(void)
+{
+	uint32_t l1;
+
+	if (ice_parf == 0) {
+		return;         /* (mapped at link-up, in ice_pcie_linkup's thread context) */
+	}
+	if (ice_rd(ice_parf, 0x20) & 0x20u) {
+		ice_wr(ice_parf, "parf", "PM_CTRL (REQ_NOT_ENTR_L1 off)", 0x20, ice_rd(ice_parf, 0x20) & ~0x20u);
+	}
+	l1 = ice_rd(ice_parf, 0xc0c);
+	printf("icepcie: ath12k: pwr: L1 %u (+%u) L0s %u ltssm %02x pm %02x\n", l1, l1 - ice_parf_l1n, ice_rd(ice_parf, 0xc10),
+	    ice_rd(ice_parf, 0x1b0) & 0x3f, ice_rd(ice_parf, 0x20) & 0xff);
+	ice_parf_l1n = l1;
+}
+
 /* 0x08: the driver's 2nd LnkCtl write is ath12k_pci_aspm_restore (ath12k_pci_start = hif start, before the HTC
  * connects); the root port gets ASPM L0s + L1 first, then the driver's own endpoint write carries the two bits */
 static uint32_t
@@ -1455,6 +1532,17 @@ ice_pcie_hifstart(uint32_t v)
 		return v;
 	}
 	ice_pcie_state("at hif start (before the driver's ASPM restore)");
+	if (ice_pcie & 0x40) {
+		/* PWR EL-P2: L1 only, root port first; both ends must support L1 (LnkCap bit 11) */
+		if (!((ice_rd(ice_rp, ice_xr + 0xc) & ice_rd(iceland_ath12k_conf, ice_xe + 0xc)) & 1u << 11)) {
+			printf("icepcie: ath12k: pwr: 0x40 refused (LnkCap: no L1)\n");
+			return v;
+		}
+		a = ice_rd(ice_rp, ice_xr + 0x10) & 0xffff;
+		ice_wr(ice_rp, "root port", "LnkCtl (ASPM L1 only)", ice_xr + 0x10, (a & ~3u) | 2u);
+		ice_parf_l1();
+		return (v & ~3u) | 2u;
+	}
 	if (!(ice_pcie & 8)) {
 		return v;
 	}
@@ -2242,10 +2330,15 @@ w2_rx(const uint8_t *e, size_t len)
 extern int hakios_iceland_wifimenu_poll(void);
 extern int hakios_iceland_wifimenu_holds(void);
 extern void hakios_iceland_wifimenu_event(int kind, int value);
+extern void hakios_iceland_wifimenu_close(void);        /* WIFI1: before nw_wifi_stop() */
+static volatile int w2_closing;         /* WIFI1: the driver's loop has ended: its stop's callbacks ask nothing of the station */
 
 static void
 w2_connect_done(int result)
 {
+	if (w2_closing) {
+		return;
+	}
 	hakios_iceland_wifimenu_event(1, result);
 	w2.connect_result = result;
 	printf("icepcie: ath12k: 46cn3a W2 join result %d (%s) at %llu ms\n", result,
@@ -2280,6 +2373,9 @@ w2_connect_done(int result)
 static void
 w2_link_lost(int reason)
 {
+	if (w2_closing) {
+		return;
+	}
 	hakios_iceland_wifimenu_event(2, reason);
 	printf("icepcie: ath12k: 46cn3a W2 link lost (reason %d) at %llu ms\n", reason, lx_now_ms());
 	w2.connected = 0;
@@ -2644,6 +2740,65 @@ static int w1_event;
 
 #if defined(XNU_TARGET_OS_OSX)
 extern bool hakios_iceland_net_linked(void);   /* hakios_iceland_net.c */
+
+/*
+ * ---- WIFI1 (01 Dec 2026, IRQ-PLAN P3), boot-arg icewifi_irq=1 (default 0: the pump exactly as before) ----
+ * The pump sleeps until the chip raises an MSI instead of waking every millisecond. The endpoint's MSIs (16 vectors here,
+ * data 0..15: "MSI vectors: 16", "msi base data is 0"; Linux ath12k's MHI / CE / WAKE / DP users, all in DesignWare
+ * controller 0's group) already go to the sink; hakios_iceland_pcie.c points PCIe0's own receiver (iMSI) at that sink, so
+ * each MSI sets a status bit and raises PCIe0's msi0 line, SPI 141 = INTID 173 (level), taken here through the kernel's
+ * iceirq (osfmk/arm64/iceirq.h, kit2-irqa, ICEIRQ_API_VERSION 1; its model loop and rules). The way is sheng's (UniXNU-sheng
+ * main 9a69dc2 package/WifiProbe.cpp msiIrq / msiWait and its loop, BSD-2-Clause-Patent, ported with attribution): the
+ * handler clears the status and wakes the thread; a frame en0 queues wakes it too (hakios_iceland_wifi_kick).
+ * Our runtime (Ath12kWifi f6bf561f lx_rt.c lx_pump) offers its interrupt handlers a look only when the millisecond changed
+ * since its last round, and the DP groups only every dadawifi_poll ms: so a wake is followed by WIFI1_TAIL more 1 ms rounds,
+ * and hakios_iceland_poll_ms() answers 0 (the DP groups every round) while the interrupt is live. The longest sleep is
+ * WIFI1_BACKSTOP ms (the runtime's timers; an MSI vector that never comes). iceirq's guards: a storm (the line up with
+ * nothing to clear) masks it and the pump polls again; three timed-out sleeps in a row with a status bit pending (an
+ * interrupt that is not delivered) mark it dead and the pump polls for good: in both cases w1_wait, the old loop. And a
+ * silent guard here: a minute without one MSI while frames moved right after a backstop 3 times or more (MSIs that never
+ * reach the receiver) also puts the old loop back for good.
+ * Teardown (the run's end): wifi1_stop first (the line masked and given back, the receiver as found), then the driver's
+ * stop; the chip's MSIs go to the sink in RAM again, which is never freed (the lowdma window).
+ * Lines: one at the start, "icepcie: ath12k: icewifi_irq: ..." every 60 s, iceirq's own "iceirq: icewifi: ..." minute line.
+ */
+typedef struct iceirq iceirq_t;     /* osfmk/arm64/iceirq.h is not an exported header: the calls this file makes */
+extern iceirq_t *iceirq_attach(const char *name, uint32_t intid, uint32_t flags, bool (*handler)(void *ctx), void *ctx);
+extern void iceirq_detach(iceirq_t *irq);
+extern void iceirq_mask(iceirq_t *irq);
+extern bool iceirq_wait(iceirq_t *irq, uint32_t timeout_ms, uint32_t leeway_ms);
+extern void iceirq_kick(iceirq_t *irq);
+extern bool iceirq_polling(iceirq_t *irq);
+extern void iceirq_note_pending(iceirq_t *irq, bool pending_at_timeout);
+extern bool iceirq_wanted(const char *word);
+#define WIFI1_ICEIRQ_LEVEL      0x01u   /* iceirq.h ICEIRQ_LEVEL */
+extern int hakios_iceland_pcie_imsi_on(uint32_t bits);
+extern uint32_t hakios_iceland_pcie_imsi_take(void);
+extern void hakios_iceland_pcie_imsi_unmask(void);
+extern uint32_t hakios_iceland_pcie_imsi_pending(void);
+extern void hakios_iceland_pcie_imsi_off(const char *why);
+
+#define WIFI1_INTID     173u    /* PCIe0 msi0, SPI 141 */
+#define WIFI1_BACKSTOP  50u     /* ms */
+#define WIFI1_TAIL      2u      /* ms of 1 ms rounds after a wake by the interrupt or en0, or after work */
+
+static struct {
+	iceirq_t *volatile irq;         /* NULL: no interrupt (the word off, refused, or given back at the run's end) */
+	volatile uint32_t seen;         /* the status bits the handler took since the last line */
+	volatile uint32_t msis;         /* the handler's takes since the last line */
+	bool started, after_timeout;
+	bool gave_up;                   /* a minute without one MSI while frames came after backstops: the old loop for good */
+	uint64_t busy_ms, said_ms;
+	uint32_t sleeps, woken, timeouts, late_work, tails, txkicks;
+} wf1;
+
+static bool
+wifi1_live(void)
+{
+	iceirq_t *irq = wf1.irq;
+
+	return irq != NULL && !wf1.gave_up && !iceirq_polling(irq);
+}
 #endif
 
 void hakios_iceland_wifi_kick(void);
@@ -2653,6 +2808,16 @@ hakios_iceland_wifi_kick(void)
 	if (w1.on == 1) {
 		thread_wakeup((event_t)&w1_event);
 	}
+#if defined(XNU_TARGET_OS_OSX)
+	{
+		iceirq_t *irq = wf1.irq;        /* (iceirq never frees a client: a kick that races the teardown is harmless) */
+
+		if (irq != NULL) {
+			wf1.txkicks++;
+			iceirq_kick(irq);       /* WIFI1: en0's frame goes now, not at the next MSI or the backstop */
+		}
+	}
+#endif
 }
 
 #if defined(XNU_TARGET_OS_OSX)
@@ -2695,6 +2860,161 @@ w1_wait(void)
 		printf("icepcie: ath12k: icewifi_idle=1: waits 1 ms %u, 4 ms %u, 16 ms %u; woken by en0 %u\n", w1.waits[0], w1.waits[1],
 		    w1.waits[2], w1.kicks);
 	}
+}
+
+/* WIFI1: iceirq's primary handler (interrupt context, CPU0): ours when the receiver had a status bit of the endpoint's */
+static bool
+wifi1_primary(__unused void *ctx)
+{
+	const uint32_t st = hakios_iceland_pcie_imsi_take();    /* masked at the receiver, the bits cleared: the line drops */
+
+	if (st == 0) {
+		return false;
+	}
+	__sync_fetch_and_or(&wf1.seen, st);
+	__sync_fetch_and_add(&wf1.msis, 1u);
+	return true;
+}
+
+/* WIFI1: the line every 60 s (and once at the end): the pump's sleeps and what ended them */
+static void
+wifi1_said(uint64_t now, const char *last)
+{
+	iceirq_t *irq = wf1.irq;
+
+	uint32_t msis;
+
+	if (!wf1.started || (last == NULL && now - wf1.said_ms < 60000)) {
+		return;
+	}
+	msis = __sync_fetch_and_and(&wf1.msis, 0u);
+	printf("icepcie: ath12k: icewifi_irq: %llu s%s%s: MSIs %u, sleeps %u (ended by an MSI or en0 %u, by the %u ms backstop %u; "
+	    "frames moved right after a backstop %u), 1 ms rounds after a wake %u, en0 kicks %u, iMSI bits seen %#x, mode %s\n",
+	    (now - wf1.said_ms) / 1000, last != NULL ? ", " : "", last != NULL ? last : "", msis, wf1.sleeps, wf1.woken,
+	    WIFI1_BACKSTOP, wf1.timeouts, wf1.late_work, wf1.tails, wf1.txkicks, __sync_fetch_and_and(&wf1.seen, 0u),
+	    last != NULL ? "off (given back)" : irq == NULL ? "off" : wf1.gave_up ? "poll (no MSI)" : iceirq_polling(irq) ? "poll" :
+	    "irq");
+	/*
+	 * The silent guard (iceirq's miss guard sees only a status bit that did not interrupt; this one an MSI that never
+	 * comes, e.g. a receiver that does not take the sink's writes): a whole period without one MSI while frames came right
+	 * after a backstop three times or more: the old loop for good, the line masked.
+	 */
+	if (last == NULL && irq != NULL && !wf1.gave_up && msis == 0 && wf1.late_work >= 3) {
+		wf1.gave_up = true;
+		iceirq_mask(irq);
+		printf("icepcie: ath12k: icewifi_irq: no MSI in %llu s while frames moved right after %u backstops: the pump polls "
+		    "(the old loop) for good\n", (now - wf1.said_ms) / 1000, wf1.late_work);
+	}
+	wf1.said_ms = now;
+	wf1.sleeps = wf1.woken = wf1.timeouts = wf1.late_work = wf1.tails = wf1.txkicks = 0;
+}
+
+/*
+ * WIFI1: after nw_wifi_start(): the endpoint's MSI capability as the driver programmed it (Ath12kWifi nw_pci.c
+ * pci_alloc_irq_vectors: the sink's address, base data, Multiple Message Enable), its vectors' status bits, the receiver,
+ * the line. Anything unexpected: the pump keeps polling (said once).
+ */
+static void
+wifi1_start(uint16_t cap)
+{
+	uint32_t ctl, lo, hi, data, n, bits;
+	bool is64;
+	iceirq_t *irq;
+
+	if (!iceirq_wanted("icewifi_irq")) {
+		return;
+	}
+	if (cap == 0 || iceland_ath12k_conf == 0) {
+		printf("icepcie: ath12k: icewifi_irq=1: no MSI capability: the pump polls\n");
+		return;
+	}
+	ctl = *(volatile uint32_t *)(iceland_ath12k_conf + cap);
+	is64 = (ctl >> 23) & 1;
+	lo = *(volatile uint32_t *)(iceland_ath12k_conf + cap + 4);
+	hi = is64 ? *(volatile uint32_t *)(iceland_ath12k_conf + cap + 8) : 0;
+	data = *(volatile uint32_t *)(iceland_ath12k_conf + cap + (is64 ? 12 : 8)) & 0xffffu;
+	n = 1u << ((ctl >> 20) & 7);
+	printf("icepcie: ath12k: icewifi_irq=1: the endpoint's MSI: control %04x (enabled %u, 64-bit %u, %u vectors), address "
+	    "%08x_%08x, data %#x (the sink %#llx)\n", ctl >> 16, (ctl >> 16) & 1, (unsigned)is64, n, hi, lo, data, iceland_ath12k_msi);
+	if (!((ctl >> 16) & 1) || ctl == 0xffffffffu || n > 32 || data + n > 32 || lo != (uint32_t)iceland_ath12k_msi ||
+	    hi != (uint32_t)(iceland_ath12k_msi >> 32)) {
+		printf("icepcie: ath12k: icewifi_irq=1: the MSI is not the sink's or not in controller 0's group: the pump polls\n");
+		return;
+	}
+	bits = (n == 32 ? 0xffffffffu : (1u << n) - 1) << data;
+	if (hakios_iceland_pcie_imsi_on(bits) != 0) {
+		printf("icepcie: ath12k: icewifi_irq=1: the receiver was not set up: the pump polls\n");
+		return;
+	}
+	irq = iceirq_attach("icewifi", WIFI1_INTID, WIFI1_ICEIRQ_LEVEL, wifi1_primary, NULL);
+	if (irq == NULL) {
+		hakios_iceland_pcie_imsi_off("the line was refused");
+		printf("icepcie: ath12k: icewifi_irq=1: INTID %u refused: the receiver as found, the pump polls\n", WIFI1_INTID);
+		return;
+	}
+	wf1.busy_ms = wf1.said_ms = lx_now_ms();
+	wf1.started = true;
+	wf1.irq = irq;
+	printf("icepcie: ath12k: icewifi_irq=1: live: iMSI bits %#x on INTID %u; the pump sleeps until an MSI, a frame from en0 or "
+	    "%u ms; %u ms of 1 ms rounds after each wake; DP groups every round\n", bits, WIFI1_INTID, WIFI1_BACKSTOP, WIFI1_TAIL);
+}
+
+/* WIFI1: the run's end, before anything of the driver stops: the line masked and given back, then the receiver as found */
+static void
+wifi1_stop(const char *why)
+{
+	iceirq_t *irq = wf1.irq;
+
+	if (irq == NULL) {
+		return;
+	}
+	wf1.irq = NULL;                 /* the pump and en0's kick stop using it */
+	iceirq_mask(irq);
+	iceirq_detach(irq);             /* the handler is not called any more once this returns */
+	hakios_iceland_pcie_imsi_off(why);
+	wifi1_said(lx_now_ms(), why);
+}
+
+/* WIFI1: the pump had nothing to do. icewifi_irq off, refused or fallen back: w1_wait, the old loop exactly */
+static void
+wifi1_wait(void)
+{
+	iceirq_t *irq = wf1.irq;
+	uint64_t now;
+
+	wf1.after_timeout = false;
+	now = lx_now_ms();
+	wifi1_said(now, NULL);          /* (nothing before icewifi_irq=1 went live) */
+	if (irq == NULL || wf1.gave_up || iceirq_polling(irq)) {
+		w1_wait();
+		return;
+	}
+	if (now - wf1.busy_ms < WIFI1_TAIL) {
+		wf1.tails++;
+		IOSleep(1);             /* the runtime's handlers get their look at the next millisecond */
+		return;
+	}
+	hakios_iceland_pcie_imsi_unmask();
+	wf1.sleeps++;
+	if (iceirq_wait(irq, WIFI1_BACKSTOP, WIFI1_BACKSTOP / 8)) {
+		wf1.woken++;
+		wf1.busy_ms = lx_now_ms();
+	} else {
+		wf1.timeouts++;
+		wf1.after_timeout = true;
+		iceirq_note_pending(irq, hakios_iceland_pcie_imsi_pending() != 0);      /* iceirq's miss guard */
+	}
+}
+
+/* WIFI1: the pump moved frames */
+static void
+wifi1_moved(void)
+{
+	if (wf1.after_timeout) {
+		wf1.late_work++;        /* work no MSI announced (the evidence for an MSI vector that never comes) */
+		wf1.after_timeout = false;
+	}
+	wf1.busy_ms = lx_now_ms();
 }
 #endif
 
@@ -2777,6 +3097,9 @@ iceland_ath12k_driver(void)
 		return;
 	}
 	w2_stage(1);
+#if defined(XNU_TARGET_OS_OSX)
+	wifi1_start(board.msi_cap);             /* WIFI1: icewifi_irq=1, the iMSI on INTID 173 (default off: nothing) */
+#endif
 	for (;;) {
 #if defined(XNU_TARGET_OS_OSX)
 		if (hakios_iceland_pcie_stopping()) {   /* the run's end (reset-after): stop cleanly, then the PCIe undo */
@@ -2800,11 +3123,16 @@ iceland_ath12k_driver(void)
 			uint64_t t = lx_now_ms();
 
 			if (t - om_last >= 10000) {     /* 46cn4a: the counters every 10 s */
+				static uint32_t pwr_tick;
+
 				om_last = t;
 				if (hakios_iceland_omni(1)) {
 					om_summary();
 				}
 				om_dma_stats();         /* 46cn4e */
+				if (ice_parf != 0 && (ice_pcie & 0x40) && ++pwr_tick % 6 == 0) {
+					ice_parf_l1();  /* PWR EL-P2: the L1 counters every 60 s (0x40 only) */
+				}
 			}
 			{
 				static int map120, mapout;
@@ -2829,14 +3157,31 @@ iceland_ath12k_driver(void)
 		}
 		if (!moved) {
 #if defined(XNU_TARGET_OS_OSX)
-			w1_wait();              /* CHK W1: icewifi_idle=1, else IOSleep(1) as before */
+			wifi1_wait();           /* WIFI1: icewifi_irq=1 sleeps on the iMSI; else CHK W1's w1_wait as before */
 #else
 			IOSleep(1);
 #endif
 		} else {
 			w1.quiet_since = 0;
+#if defined(XNU_TARGET_OS_OSX)
+			wifi1_moved();
+#endif
 		}
 	}
+	/*
+	 * WIFI1, the run's end (the end-of-run kernel data abort of dp4c, dp4s2, nxar40, nxb2, nxb1b, gpu3, chgms, stabr, rst1o:
+	 * all in nw_wifi_status_get + 0xb4, a load of g_hw->wiphy->bands[0] at FAR 0x108 after nw_wifi_stop()'s driver exit
+	 * freed the hw; by every reading of the code, airportd's Apple80211 request through the Wi-Fi menu, on its own thread):
+	 * first the iMSI (no interrupt from here on; the chip's MSIs go to the sink in RAM, which is never freed), then the
+	 * station's callbacks quiet and the Wi-Fi menu closed (a request inside the station finishes, later ones are refused),
+	 * then en0 (its link down, a send in flight finished), then the driver's own Linux order (WLAN mode OFF, MHI power down,
+	 * the IRQs and DMA freed), then the PCIe undo.
+	 */
+#if defined(XNU_TARGET_OS_OSX)
+	wifi1_stop("the run's end");
+#endif
+	w2_closing = 1;
+	hakios_iceland_wifimenu_close();
 	if (!w2.summary_done) {
 		w2.summary_done = 1;
 		w2_summary("at 285 s");

@@ -24,7 +24,8 @@
  *
  * READS, and only under iceskin=2 one write: the observer channels are read through their command words; the arming pass
  * of iceskin=2 (below, the owner's yes) writes twelve staging bytes, two clear registers and the trigger of SID 0's SDAM
- * page 0x090 and nothing else -- no other register of it, no other page, no other peripheral. Otherwise no PMIC write.
+ * page 0x090 and nothing else -- no other register of it, no other page, no other peripheral. Otherwise no PMIC write,
+ * except under icebtn_irq=1 (PMT1): the interrupt registers 0x11..0x16 of the PON and of gpio6, our bits only (below).
  *
  *   icebuttons=1  map the arbiter, read its version and bus 0's apid range
  *   icebuttons=2  ... and find the two peripherals' channels
@@ -32,6 +33,8 @@
  *   icebuttons=4  ... and how the inputs are set up, what they say now
  *   icebuttons=5  ... and watch them every 16 ms, posting REDWOOD_BUTTON_LOCK / _VOLUME_UP / _VOLUME_DOWN; on macOS each
  *                 change also goes to the HID keyboard (icehid=1): volume up and down as consumer keys
+ *   icebtn_irq=1  (PMT1, with icebuttons=5; default 0) the looks are made on the PMIC's interrupt instead of every 16 ms;
+ *                 the block "PMT1" above icebuttons_thread says how, and which PMIC registers it writes
  *   icebuttons_debounce=N  (w3-keys) a change is believed after N looks in a row that agree (2..8; default 3 = 48 ms).
  *                 Three, not the two of before: on the same SoC a USB unplug disturbs PMK's PON real-time status for two
  *                 polls, which two looks take for a power press (u0er/unixnu-xiaomi17u 009ae8a, xnu/patches/0479: a fact
@@ -63,6 +66,8 @@
 #include <sys/errno.h>
 #include <sys/redwood_input.h>
 #include <sys/systm.h>
+
+#include "hakios_iceland_tsens.h"     /* PMT1: hakios_iceland_tsens_irq_kick (a key ends the governor's long rest) */
 
 #define say(...) printf("icebuttons: " __VA_ARGS__)
 #define say_skin(...) printf("iceskin: " __VA_ARGS__)
@@ -412,6 +417,7 @@ look(struct button *b, bool pressed)
 		say("%s released at %llu.%03llu s, after %llu ms\n", b->name, up / NSEC_PER_SEC, up / NSEC_PER_MSEC % 1000,
 		    held / NSEC_PER_MSEC);
 	}
+	hakios_iceland_tsens_irq_kick();        /* PMT1: a key ends the CPU governor's long rest (icetherm_irq=1; else nothing) */
 	redwood_touch_post(pressed ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP, b->record, 0, 0);
 #if defined(XNU_TARGET_OS_OSX)
 	/* volume up / down: consumer usages 0xE9 / 0xEA; power is left out there unless icehid_power=1 (or 2..4: shortcuts) */
@@ -495,6 +501,313 @@ poll_once(void)
 	}
 }
 
+/*
+ * ---- PMT1 (01 Dec): icebtn_irq=1, the keys on the PMIC's interrupt -----------------------------------------------------
+ * IRQ-PLAN P10 (build/survey/surv3-2026-12-01): icebuttons=5 looks at the three inputs every 16 ms (62 wakes a second, two
+ * SPMI reads each). With icebtn_irq=1 (and icebuttons=5; default 0: the 16 ms poll exactly as before) the thread sleeps until
+ * the PMIC says an input changed, looks every 16 ms only while a key is down, settling or its release is kept back
+ * (icebuttons_hold), and looks once every icebtn_irq_backstop ms (default 1000, 250..10000) otherwise.
+ *
+ * Sheng's way: UniXNU/UniXNU-sheng c8f92b2 (research/refs/unixnu-sheng-2026-11-23-tip) package/ButtonProbe.cpp:74-93
+ * (armPeripheral: SET_TYPE, POLARITY_HIGH, POLARITY_LOW, LATCHED_CLR, EN_SET of the key bits = both edges), :95-133 (the
+ * arbiter walk in the handler, the thread woken), :175-178 / :187-213 (the attach of the summary line, the thread that reads
+ * the levels and blocks until the next interrupt); elden's, Thxsry/unixnu-elden 373d3ce drivers/buttons/
+ * EldenButtonsProbe.cpp:245-259 (the PON's arbiter channel ACC_ENABLE 0 and IRQ_CLEAR before INTID 778 is taken: here the
+ * dispatcher's attach). Both SPDX-License-Identifier: BSD-2-Clause-Patent, Copyright their authors; ported with attribution, written
+ * here on this kernel's SPMI dispatcher (osfmk/arm64/iceirq_spmi.c, IRQA I5: INTID 778 = PDC pin 1 -> SPI 746, the arbiter
+ * MMIO only in interrupt context). Differences, by the contract of iceirq.h: no SPMI transaction in the handler (sheng writes
+ * LATCHED_CLR there); this thread clears the latch of the bits the arbiter reported, then reads the levels, then waits.
+ * Our values (not sheng's SM8550 ones, whose RESIN is volume down): the PON, PPID 0x013 (APID 465 on this tablet,
+ * w2-login-2 15 Nov), bits 7 KPDPWR_N = power and 6 RESIN_N = volume up (pmk8850.dtsi pon pwrkey / resin;
+ * kaanapali-oneplus-iceland.dts &pon_resin KEY_VOLUMEUP); volume down = PMH0101 gpio6, PPID 0x18d (APID 505), its one
+ * interrupt bit 0; the v8 arbiter's per-APID write channel (0x0c900000 + 0x200 * APID: WDATA0 +0x10, CMD +0x00 = reg << 4,
+ * IcelandSleep.cpp ponWrite's form). The interrupt registers (IcelandSleep.cpp:16-19, spmi-pmic-arb.c facts): 0x10 RT_STS,
+ * 0x11 SET_TYPE, 0x12 POLARITY_HIGH, 0x13 POLARITY_LOW, 0x14 LATCHED_CLR, 0x15 EN_SET (reads: enabled), 0x16 EN_CLR,
+ * 0x18 LATCHED_STS.
+ *
+ * PMIC WRITES (a new hardware-write kind: logged, minimal, read back, undone): of these two peripherals only, of 0x11..0x16
+ * only, of our bits only (PON 0xc0, gpio6 0x01): SET_TYPE / POLARITY_HIGH / POLARITY_LOW |= bits, LATCHED_CLR = bits, EN_SET =
+ * bits; then 0x11..0x15 read back: anything but our bits set on what was found refuses (all put back, the 16 ms poll). At each
+ * interrupt LATCHED_CLR of the bits reported; at a backstop look LATCHED_STS is read and a stale latch cleared. Undone at the
+ * run's end (hakios_iceland_buttons_stop from reset-after) or a fallback: EN_CLR of the bits that were not enabled, the three
+ * bytes as found, LATCHED_CLR, the arbiter children masked. Never PD or charger registers, never another peripheral.
+ * Guards: iceirq's (storm on INTID 778; the waiter's miss guard: a backstop look that finds a level the interrupt did not
+ * announce, three in a row). Either: the bits put back and the 16 ms poll for the rest of the boot.
+ * Lines "icebuttons: irq: ..." and iceirq's own ("iceirq: spmi: ...", the minute lines of icebtn-pon, icebtn-voldn, icebtn).
+ */
+#define INT_SET_TYPE            0x11
+#define INT_POL_HIGH            0x12
+#define INT_POL_LOW             0x13
+#define INT_LATCHED_CLR         0x14
+#define INT_EN_SET              0x15
+#define INT_EN_CLR              0x16
+#define INT_LATCHED_STS         0x18
+
+/* osfmk/arm64/iceirq.h (ICEIRQ_API_VERSION 1), declared here: the header is not exported to bsd/ */
+typedef struct iceirq iceirq_t;
+typedef bool (*iceirq_handler_t)(void *ctx);
+extern iceirq_t *iceirq_spmi_attach(const char *name, uint32_t bus, uint32_t sid, uint32_t periph, iceirq_handler_t handler,
+    void *ctx);
+extern uint32_t iceirq_spmi_status(iceirq_t *periph);
+extern uint32_t iceirq_spmi_apid(iceirq_t *periph);
+extern iceirq_t *iceirq_child(iceirq_t *parent, const char *name, void (*mask)(void *ctx, bool masked), void *ctx);
+extern void iceirq_mask(iceirq_t *irq);
+extern void iceirq_unmask(iceirq_t *irq);
+extern bool iceirq_wait(iceirq_t *irq, uint32_t timeout_ms, uint32_t leeway_ms);
+extern void iceirq_kick(iceirq_t *irq);
+extern bool iceirq_polling(iceirq_t *irq);
+extern void iceirq_note_pending(iceirq_t *irq, bool pending_at_timeout);
+extern bool iceirq_wanted(const char *word);
+
+static uint32_t chnl_done(vm_offset_t status_reg);
+
+static struct btn_src {
+	struct peripheral *p;
+	const char *what, *irq_name;
+	iceirq_t *irq;
+	vm_offset_t chnl;                       /* its write channel, mapped at the first write */
+	uint8_t bits;                           /* ours */
+	uint8_t type, high, low, en;            /* 0x11, 0x12, 0x13, 0x15 as found */
+	bool armed;
+} btn_src[2] = {
+	{ .p = &pon, .what = "PON", .irq_name = "icebtn-pon", .bits = PON_KPDPWR | PON_RESIN },
+	{ .p = &pin, .what = "gpio6", .irq_name = "icebtn-voldn", .bits = GPIO_LEVEL },
+};
+static iceirq_t *btn_wait;                      /* the thread's waiter: a child of icebtn-pon, kicked by both handlers */
+static uint32_t btn_on, btn_ended, btn_backstop_ms = 1000;
+static uint32_t btn_wakes, btn_looks, btn_stale, btn_writes;
+
+/* one byte to an interrupt register of ours, through the APID's write channel; true only on status exactly 1 */
+static bool
+btn_write(struct btn_src *b, uint8_t reg, uint8_t val)
+{
+	uint32_t status;
+
+	if (reg < INT_SET_TYPE || reg > INT_EN_CLR || !b->p->found || b->p->owner != ARB_EE) {
+		say("irq: %s reg %#x <- %02x REFUSED: not an interrupt register of an APID our ee 0 writes\n", b->what, reg, val);
+		return false;
+	}
+	if (b->chnl == 0) {
+		vm_offset_t phys = ARB_CHNLS_PHYS + 0x200UL * b->p->apid, page = phys & ~(vm_offset_t)PAGE_MASK;
+		vm_offset_t v = ml_io_map(page, PAGE_SIZE);
+
+		if (v == 0) {
+			say("irq: %s: its write channel is not mapped: no write\n", b->what);
+			return false;
+		}
+		b->chnl = v + (phys - page);
+	}
+	btn_writes++;
+	redwood_spmi_lock();
+	wr(b->chnl + 0x10, val);                                        /* WDATA0 */
+	wr(b->chnl + 0x00, (uint32_t)reg << 4);                         /* EXT_WRITEL, one byte */
+	status = chnl_done(b->chnl + 0x08);
+	redwood_spmi_unlock();
+	if (status != STATUS_DONE) {
+		say("irq: %s reg %#x <- %02x: status %#x\n", b->what, reg, val, status);
+	}
+	return status == STATUS_DONE;
+}
+
+/* the interrupt registers back as found (EN_CLR only of the bits that were not enabled), latched cleared, read back */
+static void
+btn_disarm(struct btn_src *b, const char *when)
+{
+	uint8_t rb[5] = { 0 };
+	const char *problem;
+	bool ok;
+
+	if (!b->armed) {
+		return;
+	}
+	b->armed = false;
+	ok = ((b->bits & ~b->en) == 0 || btn_write(b, INT_EN_CLR, b->bits & ~b->en)) && btn_write(b, INT_SET_TYPE, b->type) &&
+	    btn_write(b, INT_POL_HIGH, b->high) && btn_write(b, INT_POL_LOW, b->low) && btn_write(b, INT_LATCHED_CLR, b->bits);
+	problem = !ok ? "a write did not complete" : spmi_read(b->p, INT_SET_TYPE, rb, 5, NULL);
+	if (problem == NULL && (rb[0] != b->type || rb[1] != b->high || rb[2] != b->low || rb[4] != b->en)) {
+		problem = "THE READ-BACK DIFFERS";
+	}
+	say("irq: %s: %s: interrupt registers back as found (SET_TYPE %#x, POL_HIGH %#x, POL_LOW %#x, EN_SET %#x): %s "
+	    "(read %#x %#x %#x %#x)\n", b->what, when, b->type, b->high, b->low, b->en, problem != NULL ? problem : "read back",
+	    rb[0], rb[1], rb[2], rb[4]);
+}
+
+/* sheng's armPeripheral with our bits: both edges, the latch cleared, enabled; every byte read back */
+static bool
+btn_arm(struct btn_src *b)
+{
+	uint8_t r[5], rb[5] = { 0 };
+	const uint8_t bits = b->bits;
+	const char *problem = spmi_read(b->p, INT_SET_TYPE, r, 5, NULL);        /* 0x11..0x15 */
+	bool ok;
+
+	if (problem != NULL) {
+		say("irq: %s: reading its interrupt registers: %s: refused\n", b->what, problem);
+		return false;
+	}
+	b->type = r[0];
+	b->high = r[1];
+	b->low = r[2];
+	b->en = r[4];
+	b->armed = true;                        /* (from here a refusal puts the bytes back) */
+	ok = btn_write(b, INT_SET_TYPE, b->type | bits) && btn_write(b, INT_POL_HIGH, b->high | bits) &&
+	    btn_write(b, INT_POL_LOW, b->low | bits) && btn_write(b, INT_LATCHED_CLR, bits) && btn_write(b, INT_EN_SET, bits);
+	problem = !ok ? "a write did not complete" : spmi_read(b->p, INT_SET_TYPE, rb, 5, NULL);
+	if (problem == NULL && (rb[0] != (b->type | bits) || rb[1] != (b->high | bits) || rb[2] != (b->low | bits) ||
+	    rb[4] != (b->en | bits))) {
+		problem = "the read-back differs";
+	}
+	say("irq: %s (PPID %#x, APID %u): SET_TYPE %#x -> %#x, POL_HIGH %#x -> %#x, POL_LOW %#x -> %#x, EN_SET %#x -> %#x "
+	    "(bits %#x, both edges): %s%s\n", b->what, b->p->ppid, b->p->apid, b->type, rb[0], b->high, rb[1], b->low, rb[2],
+	    b->en, rb[4], bits, problem != NULL ? "REFUSED, put back: " : "read back", problem != NULL ? problem : "");
+	if (problem != NULL) {
+		btn_disarm(b, "refused");
+		return false;
+	}
+	return true;
+}
+
+/* both peripherals' handler (interrupt context, after the dispatcher cleared the arbiter's status): the thread is woken */
+static bool
+btn_isr(__unused void *ctx)
+{
+	iceirq_kick(btn_wait);
+	return true;
+}
+
+/* the run's end, a fallback or a refusal: the arbiter children masked, the PMIC bytes as found (once) */
+static void
+btn_irq_end(const char *when)
+{
+	if (__atomic_exchange_n(&btn_ended, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		iceirq_mask(btn_src[i].irq);    /* (NULL: nothing) */
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		btn_disarm(&btn_src[i], when);
+	}
+	say("irq: %s: the arbiter children masked; %u PMIC writes in all (the interrupt registers of the PON and gpio6 only); "
+	    "the 16 ms poll from here\n", when, btn_writes);
+}
+
+/* step 5 with icebtn_irq=1: the two APIDs through the dispatcher, the waiter, the PMIC armed, then the children unmasked */
+static bool
+btn_irq_setup(void)
+{
+	(void)PE_parse_boot_argn("icebtn_irq_backstop", &btn_backstop_ms, sizeof(btn_backstop_ms));
+	btn_backstop_ms = btn_backstop_ms < 250 ? 250 : btn_backstop_ms > 10000 ? 10000 : btn_backstop_ms;
+	if (!power.usable || !volume_down.usable) {
+		say("irq: icebtn_irq=1: the PON and gpio6 are not both readable: the 16 ms poll\n");
+		return false;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		struct btn_src *b = &btn_src[i];
+
+		if (b->p->owner != ARB_EE) {
+			say("irq: %s: its APID %u is written by ee %u, not ours: refused, the 16 ms poll\n", b->what, b->p->apid,
+			    b->p->owner);
+			goto refused;
+		}
+		b->irq = iceirq_spmi_attach(b->irq_name, 0, b->p->ppid >> 8, b->p->ppid & 0xff, btn_isr, NULL);
+		if (b->irq == NULL || iceirq_spmi_apid(b->irq) != b->p->apid) {
+			say("irq: %s: the SPMI dispatcher %s: refused, the 16 ms poll\n", b->what, b->irq == NULL ?
+			    "refused it" : "chose another APID");
+			goto refused;
+		}
+	}
+	btn_wait = iceirq_child(btn_src[0].irq, "icebtn", NULL, NULL);
+	if (btn_wait == NULL) {
+		say("irq: no waiter: refused, the 16 ms poll\n");
+		goto refused;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (!btn_arm(&btn_src[i])) {
+			goto refused;
+		}
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		(void)iceirq_spmi_status(btn_src[i].irq);       /* (anything gathered while masked is old) */
+		iceirq_unmask(btn_src[i].irq);                  /* ACC_ENABLE 1; the first one also PDC pin 1 */
+	}
+	btn_on = 1;
+	say("irq: icebtn_irq=1: power and volume up (PON bits 0xc0, APID %u) and volume down (gpio6 bit 0x1, APID %u) on the "
+	    "PMIC interrupt, both edges, INTID 778 through iceirq's SPMI dispatcher (waiter icebtn); 16 ms looks only while a "
+	    "key is down or settling, a backstop look every %u ms otherwise\n", pon.apid, pin.apid, btn_backstop_ms);
+	return true;
+refused:
+	btn_irq_end("refused");
+	return false;
+}
+
+/* every usable key released and settled, no release kept back: the thread may wait for the interrupt */
+static bool
+btn_settled(void)
+{
+	const struct button *keys[3] = { &power, &volume_up, &volume_down };
+
+	for (unsigned i = 0; i < 3; i++) {
+		const struct button *b = keys[i];
+
+		if (b->usable && (b->same < debounce_looks || b->last || b->down || b->hold_until != 0)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* before the looks: the latch of each bit the arbiter reported cleared (so the next edge interrupts again) */
+static void
+btn_ack(void)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		struct btn_src *b = &btn_src[i];
+		const uint32_t st = iceirq_spmi_status(b->irq) & b->bits;
+
+		if (st != 0) {
+			(void)btn_write(b, INT_LATCHED_CLR, (uint8_t)st);
+		}
+	}
+}
+
+/*
+ * A backstop look (the wait timed out): a latch left set (a status the sleep path or a lost interrupt took) is cleared, and
+ * true when a level differs from the last look, i.e. a change the interrupt did not announce (for the miss guard).
+ */
+static bool
+btn_backstop(void)
+{
+	uint8_t s = 0;
+	bool moved = false;
+
+	for (unsigned i = 0; i < 2; i++) {
+		struct btn_src *b = &btn_src[i];
+
+		if (spmi_read(b->p, INT_LATCHED_STS, &s, 1, NULL) == NULL && (s & b->bits) != 0) {
+			btn_stale++;
+			(void)btn_write(b, INT_LATCHED_CLR, s & b->bits);
+		}
+	}
+	if (spmi_read(&pon, 0x10, &s, 1, NULL) == NULL) {
+		moved |= (bool)(s & PON_KPDPWR) != power.last || (bool)(s & PON_RESIN) != volume_up.last;
+	}
+	if (spmi_read(&pin, 0x10, &s, 1, NULL) == NULL) {
+		moved |= !(s & GPIO_LEVEL) != volume_down.last;
+	}
+	return moved;
+}
+
+/* the run's end (osfmk/arm64/psci_halt.c reset-after, thread context): the PMIC's interrupt bytes as found */
+void hakios_iceland_buttons_stop(void);
+void
+hakios_iceland_buttons_stop(void)
+{
+	if (btn_on != 0) {
+		btn_irq_end("the run's end");
+	}
+}
+
 static void
 summary(void)
 {
@@ -504,6 +817,10 @@ summary(void)
 	if (power.flips + volume_up.flips + volume_down.flips != 0) {
 		say("raw changes: power %u, volume up %u, volume down %u (two a clean press; more is bounce filtered by %u looks)\n",
 		    power.flips, volume_up.flips, volume_down.flips, debounce_looks);
+	}
+	if (btn_on != 0) {
+		say("irq: so far %u wakes by the interrupt, %u backstop looks (%u stale latches cleared), %u PMIC writes; mode %s\n",
+		    btn_wakes, btn_looks, btn_stale, btn_writes, btn_ended ? "poll (ended)" : iceirq_polling(btn_wait) ? "poll" : "irq");
 	}
 }
 
@@ -555,16 +872,50 @@ icebuttons_thread(void *parameter, __unused wait_result_t result)
 		summary();
 		return;
 	}
-	say("step 5: watching%s%s%s every %u ms (power = the lock button)\n", power.usable ? " power" : "",
-	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
-	for (unsigned tick = 1;; tick++) {
+	/* PMT1: icebtn_irq=1 (the block above btn_write): the looks on the PMIC's interrupt; refused or off: the 16 ms poll */
+	const bool irq = iceirq_wanted("icebtn_irq") && btn_irq_setup();
+	uint64_t start = mach_absolute_time(), next_summary, minute;
+	bool said_fall = false;
+
+	say("step 5: watching%s%s%s every %u ms%s (power = the lock button)\n", power.usable ? " power" : "",
+	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS,
+	    irq ? " while a key moves, else on the PMIC interrupt (icebtn_irq=1)" : "");
+	/* the summary 10 s in, then every minute (it counted 16 ms ticks before PMT1: the same times) */
+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &next_summary);
+	next_summary += start;
+	for (;;) {
+		const bool waiting = irq && __atomic_load_n(&btn_ended, __ATOMIC_ACQUIRE) == 0;
+
+		if (waiting) {
+			btn_ack();              /* the latch cleared first, then the levels read (iceirq.h's order) */
+		}
 		poll_once();
-		if (tick % (60 * 1000 / POLL_MS) == 0 || tick == 10 * 1000 / POLL_MS) {
+		if (mach_absolute_time() >= next_summary) {
 			summary();
+			next_summary = next_summary - start < minute ? start + minute : next_summary + minute;
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
 			say("more than half of %llu reads failed: giving up\n", bus.reads);
+			if (irq) {
+				btn_irq_end("giving up");
+			}
 			return;
+		}
+		if (waiting && iceirq_polling(btn_wait)) {
+			if (!said_fall) {
+				said_fall = true;
+				say("irq: the interrupt fell back (a storm on INTID 778 or missed changes): the bits put back\n");
+			}
+			btn_irq_end("the fallback");
+		} else if (waiting && btn_settled()) {
+			if (iceirq_wait(btn_wait, btn_backstop_ms, btn_backstop_ms / 8)) {
+				btn_wakes++;
+			} else {
+				btn_looks++;
+				iceirq_note_pending(btn_wait, btn_backstop());
+			}
+			continue;
 		}
 		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
 	}

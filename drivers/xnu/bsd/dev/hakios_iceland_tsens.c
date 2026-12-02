@@ -40,6 +40,9 @@
  *               ice_floor_yield, thermal-level; 2 = those and the CPU governor's icecpu_tstat, icecpu_ceil and
  *               icecpu_gears. A consumer's own boot-arg still wins (name=0 turns it off); this file starts for the
  *               bundle as it does for any of the four.
+ *   icetherm_irq=1  (PMT1, default 0) the up/low threshold interrupts behind the CPU governor's long rest: the one part
+ *               of this file that writes registers (the "PMT1" block at the end says which, and how they go back). Without
+ *               it, this file stays read only.
  * On QEMU (the firmware's PSCI over HVC, psci_smp_hvc) the Pad's addresses do not exist: nothing is mapped and nothing
  * is read, one line says so. Lines go to the kernel log, prefixed "icetsens:".
  */
@@ -107,6 +110,8 @@ static const struct {
 
 static vm_offset_t tsens_tm[TSENS_CONTROLLERS];
 static volatile uint32_t tsens_ready;   /* set last, after every page is mapped: the readers below take it first */
+static bool therm_wanted(void);         /* PMT1 (icetherm_irq=1): the block at the end of this file */
+static void therm_start(void);
 
 /* the groups' short names, as the thermal-zones' zones name them (tsens_zones' line and the governor's hot trace) */
 static const char *tsens_names[ICETSENS_GROUPS] = {
@@ -239,8 +244,12 @@ tsens_thread(void *arg, wait_result_t w __unused)
 	gpu = hakios_iceland_thermal_arg("icegpu_thermal", 1);
 	level = hakios_iceland_thermal_arg("thermal-level", 1);
 	__atomic_store_n(&tsens_ready, 1, __ATOMIC_RELEASE);
-	say("mapped: 7 controllers, 55 sensors; read only, no register is written (icetsens=%u icecpu_trips=%u icegpu_thermal=%u "
-	    "thermal-level=%u)\n", n, trips, gpu, level);
+	say("mapped: 7 controllers, 55 sensors; %s (icetsens=%u icecpu_trips=%u icegpu_thermal=%u thermal-level=%u)\n",
+	    therm_wanted() ? "icetherm_irq=1: the up/low interrupt registers are written (the irq lines say which)" :
+	    "read only, no register is written", n, trips, gpu, level);
+	if (therm_wanted()) {
+		therm_start();                  /* PMT1: the proof on each controller, then live (or off for the boot) */
+	}
 	if (n == 0) {
 		return;                         /* (the other three only read the groups) */
 	}
@@ -374,7 +383,7 @@ hakios_iceland_tsens_init(void)
 	trips = hakios_iceland_thermal_arg("icecpu_trips", 1);
 	gpu = hakios_iceland_thermal_arg("icegpu_thermal", 1);
 	level = hakios_iceland_thermal_arg("thermal-level", 1);
-	if (n == 0 && trips == 0 && gpu == 0 && level == 0 && shed == 0 &&
+	if (n == 0 && trips == 0 && gpu == 0 && level == 0 && shed == 0 && !therm_wanted() &&
 	    hakios_iceland_thermal_arg("icecpu_tstat", 2) == 0 && hakios_iceland_thermal_arg("icecpu_ceil", 2) == 0) {
 		return;                         /* nothing asked: no thread, no mapping, no read */
 	}
@@ -454,4 +463,758 @@ const char *
 hakios_iceland_tsens_group_name(unsigned group)
 {
 	return group < ICETSENS_GROUPS ? tsens_names[group] : "?";
+}
+
+/*
+ * ---- PMT1 (01 Dec): icetherm_irq=1, the up/low threshold interrupts behind the CPU governor's long rest -------------------
+ * IRQ-PLAN P9 (build/survey/surv3-2026-12-01): the governor (bsd/dev/hakios_iceland_cpu.c) wakes every 20 ms, every 50 ms on
+ * a static screen (icecpu_rest), and reads the temperatures on each tick (icecpu_trips) whatever they are. With
+ * icetherm_irq=1 (default 0: nothing of this block runs and no register is written) the TSENS up/low interrupts watch the
+ * temperatures while the system is quiet: the governor rests longer on a static screen (icetherm_irq_rest, 200 ms) while
+ * nothing is near a threshold, and a threshold crossed ends its rest at once.
+ *
+ * Piano's way: lenzhang/UniXNU-xiaomipad8pro ("piano") 5ba8df86 package/PianoThermal/PianoThermalIrq.cpp:76-155 and
+ * TsensIrq.h (the handler that masks what is up and pulses its clear; the proof on each controller before the path is relied
+ * on; the fallback that puts every register back and polls as before). Copyright (c) 2026, Leo Zhang;
+ * SPDX-License-Identifier: BSD-2-Clause-Patent (package/PianoThermal/LICENSE); ported with attribution, written here in this
+ * file's C on iceirq (osfmk/arm64/iceirq.c, IRQA I7). Two changes for
+ * this governor: (1) the window is around each sensor's own reading (lower = reading - W, upper = reading + W, never above
+ * U), armed only while the governor rests and masked when it ticks (a busy SoC moves 20 C a second: the 20 ms tick is the
+ * watch then, not a stream of interrupts); piano keeps fixed 70 / 85 C windows; (2) the rest is the governor's long tick,
+ * not piano's 5 s base poll (ours also picks the clocks).
+ *
+ * Facts (the owner's mainline DT, aoss b8ff7111 kaanapali.dtsi:5122-5205, GPL: facts only): seven controllers; "uplow" =
+ * tsens0-3 GIC SPI 771-774 (INTID 803-806), tsens4-6 SPI 543-545 (INTID 575-577), level high; "critical" (SPI 484-487, 461,
+ * 462, 474) never attached, the critical thresholds and masks never written. The registers (tsens-v2 as piano's Tsens.h
+ * :23-35, :81-95 states them): TM_INT_EN 0x04 ([2:0] the v2 enables, 7 as Linux writes), UPPER_LOWER_INT_STATUS 0x08, _CLEAR
+ * 0x0c (1 then 0), _MASK 0x10 (sensor n's lower at bit n, upper at bit 16 + n; 1 = masked), sensor n's threshold word 0x20 +
+ * 4n (lower [11:0], upper [23:12], signed tenths), its status 0xa0 + 4n ([17] lower violated, [18] upper violated, [21]
+ * valid). As found on this tablet (runs/w4-perf-1-read 16 Nov, icetsens=5): INT_EN 0, every mask 0xffffffff, every
+ * threshold -204.8 / 204.7 C.
+ *
+ * WRITES (a new hardware-write kind: logged, minimal, read back, undone): of a controller with a valid sensor only TM_INT_EN
+ * (found | 7, only when not already; read back), the MASK bits of its own sensors (the others as found), UPPER_LOWER_INT_CLEAR
+ * (its own bits, 1 then 0) and its sensors' threshold words (the bits above 23 as found; read back at the proof). All put back
+ * as found, the lines given back, by the fallback and at the run's end (hakios_iceland_tsens_irq_stop, from reset-after).
+ *
+ * The start (this file's thread, 2 s in): per controller, its sensors masked and cleared, its line attached through iceirq
+ * (level, CPU0), then piano's proof on its hottest sensor: the upper threshold 5 C under the reading must interrupt within
+ * 250 ms, then the lower one 5 C above it. Any failure (a read-back, a refused line, a storm, no interrupt): OFF for the
+ * boot. Then live, every interrupt masked until the governor rests. The governor's thread then calls
+ * hakios_iceland_tsens_irq_step(quiet) after each tick (the handler's events taken; the windows armed around the readings
+ * while quiet and far from U, masked otherwise) and hakios_iceland_tsens_irq_wait() as its rest (iceirq_wait on "icetherm", a
+ * child of the first line that every line's handler kicks). Guards: iceirq's storm guard per line; the waiter's miss guard (a
+ * rest ended by its timeout with an armed sensor 2 C past its window and its interrupt unmasked, 3 in a row); more than 40
+ * threshold events in 10 s. Each: OFF for the boot, said once.
+ * Words: icetherm_irq=1; icetherm_irq_up=D (tenths, 500..950, default 700: no upper threshold above it, and the long rest
+ * only while every valid sensor is under U - W, and after that was not so, under U - W - 2 C); icetherm_irq_win=D (tenths,
+ * 20..150, default 50); icetherm_irq_rest=ms (100..2000, default 200).
+ * Lines "icetsens: irq: ..." (the start, each proof, live, the first 16 threshold events then every 100th, one a minute, OFF)
+ * and iceirq's own (each attach, the minute lines of icetsens0..6 and icetherm).
+ */
+#include <kern/kalloc.h>
+
+/* osfmk/arm64/iceirq.h (ICEIRQ_API_VERSION 1), declared here: the header is not exported to bsd/ */
+typedef struct iceirq iceirq_t;
+typedef bool (*iceirq_handler_t)(void *ctx);
+#define ICEIRQ_LEVEL            0x01u
+extern iceirq_t *iceirq_attach(const char *name, uint32_t intid, uint32_t flags, iceirq_handler_t handler, void *ctx);
+extern void iceirq_detach(iceirq_t *irq);
+extern bool iceirq_wait(iceirq_t *irq, uint32_t timeout_ms, uint32_t leeway_ms);
+extern void iceirq_kick(iceirq_t *irq);
+extern bool iceirq_polling(iceirq_t *irq);
+extern void iceirq_note_pending(iceirq_t *irq, bool pending_at_timeout);
+extern bool iceirq_wanted(const char *word);
+extern iceirq_t *iceirq_child(iceirq_t *parent, const char *name, void (*mask)(void *ctx, bool masked), void *ctx);
+extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+
+#define TM_UPLOW_STATUS         0x08u
+#define TM_UPLOW_CLEAR          0x0cu
+#define ST_LOWER                (1u << 17)
+#define ST_UPPER                (1u << 18)
+#define ST_VALID                (1u << 21)
+#define THERM_SENSORS           12u             /* the most of one controller (tsens1, tsens5) */
+#define THERM_TRIP_MIN          (-400)          /* tsens-v2's trip range, tenths of a degree */
+#define THERM_TRIP_MAX          1200
+#define THERM_PROOF_MS          250u            /* piano kCheckMs */
+#define THERM_PROOF_DECI        50              /* piano kCheckOffsetDeci */
+#define THERM_MISS_DECI         20              /* piano missMarginDeci */
+#define THERM_STORM_EVENTS      40u             /* piano stormLimit ... */
+#define THERM_STORM_S           10u             /* ... in stormWindowMs */
+#define THERM_HYST_DECI         20
+#define THERM_LOGGED            16u             /* piano logEvents */
+
+static const uint16_t therm_spi[TSENS_CONTROLLERS] = { 771, 772, 773, 774, 543, 544, 545 };     /* kaanapali.dtsi "uplow" */
+
+struct therm_ctl {
+	iceirq_t *line;
+	volatile uint32_t events;               /* the bits the handler masked, taken by the governor's step */
+	uint32_t found_mask, found_inten;
+	uint32_t found_word[THERM_SENSORS];
+	int16_t lo[THERM_SENSORS], hi[THERM_SENSORS];   /* the window armed now, tenths */
+	uint16_t usable, armed, written;        /* valid at the start; unmasked now; threshold words written */
+	bool used, attached, inten_set;
+	char name[12];
+};
+
+/* everything but the four words below lives in the heap (allocated at the start, never freed): not __DATA */
+static struct therm_state {
+	struct therm_ctl ctl[TSENS_CONTROLLERS];
+	int32_t up, win;
+	uint32_t rest_ms, storm_n;
+	bool near, armed_any;
+	uint64_t events, uppers, lowers, arms, rests, kicked, rest_ns, logged, storm_at, minute_at;
+	uint64_t m_events, m_rests, m_kicked, m_rest_ns, m_arms;        /* at the last minute line */
+} *therm;
+static volatile uint32_t therm_phase;   /* 0 off, 1 starting, 2 live, 3 off for the boot */
+static uint32_t therm_lock;             /* the mask lock: the handler (CPU0, interrupts off) and the threads (interrupts off) */
+static iceirq_t *therm_waiter;          /* the governor's rest ("icetherm"): every line's handler kicks it */
+
+static bool
+therm_wanted(void)
+{
+	return iceirq_wanted("icetherm_irq");
+}
+
+/* one plain 32-bit ldr / str each (Gunyah's no-syndrome rule, as iceirq_spmi.c) */
+static inline uint32_t
+therm_rd(vm_offset_t a)
+{
+	uint32_t v;
+
+	__asm__ volatile ("ldr %w0, [%1]" : "=r" (v) : "r" (a) : "memory");
+	return v;
+}
+
+static inline void
+therm_wr(vm_offset_t a, uint32_t v)
+{
+	__asm__ volatile ("str %w0, [%1]" : : "r" (v), "r" (a) : "memory");
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* a controller's own up/low bits (n sensors), and sensor s's two */
+static inline uint32_t
+therm_ours(uint32_t n)
+{
+	const uint32_t low = (1u << n) - 1;
+
+	return low | low << 16;
+}
+
+static inline uint32_t
+therm_sbits(uint32_t sensors)
+{
+	return sensors | sensors << 16;
+}
+
+static void
+therm_spin(void)
+{
+	uint32_t expected = 0;
+
+	while (!__atomic_compare_exchange_n(&therm_lock, &expected, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+		expected = 0;
+	}
+}
+
+static void
+therm_unspin(void)
+{
+	__atomic_store_n(&therm_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static boolean_t
+therm_take(void)
+{
+	const boolean_t was = ml_set_interrupts_enabled(FALSE);
+
+	therm_spin();
+	return was;
+}
+
+static void
+therm_give(boolean_t was)
+{
+	therm_unspin();
+	(void)ml_set_interrupts_enabled(was);
+}
+
+static void
+therm_pulse(vm_offset_t tm, uint32_t bits)
+{
+	therm_wr(tm + TM_UPLOW_CLEAR, bits);
+	therm_wr(tm + TM_UPLOW_CLEAR, 0);
+}
+
+static int32_t
+therm_clamp(int32_t d)
+{
+	return d < THERM_TRIP_MIN ? THERM_TRIP_MIN : d > THERM_TRIP_MAX ? THERM_TRIP_MAX : d;
+}
+
+/* a threshold word with the window [lo, hi] (clamped), the bits above the two fields as found */
+static uint32_t
+therm_word(uint32_t found, int32_t lo, int32_t hi)
+{
+	return (found & ~0xffffffu) | ((uint32_t)therm_clamp(lo) & 0xfffu) | ((uint32_t)therm_clamp(hi) & 0xfffu) << 12;
+}
+
+/* sensor s of controller c in tenths of a degree; -1000 without its valid bit */
+static int32_t
+therm_deci(unsigned c, unsigned s)
+{
+	const uint32_t v = therm_rd(tsens_tm[c] + TM_STATUS + 4 * s);
+
+	return (v & ST_VALID) ? tsens_deci(v) : -1000;
+}
+
+/*
+ * A controller's uplow line (primary interrupt context, CPU0; TsensIrq.h service()): every interrupt of ours that is up and
+ * unmasked (its threshold violated in the sensor's status, or latched) is masked and its clear pulsed, which drops the level
+ * line; a latched status of an interrupt already masked is cleared too. Nothing of ours up: false (iceirq counts it empty).
+ */
+static bool
+therm_isr(void *ctx)
+{
+	struct therm_ctl *k = ctx;
+	const unsigned c = (unsigned)(k - therm->ctl);
+	const vm_offset_t tm = tsens_tm[c];
+	const uint32_t n = ice_tsens[c].count, ours = therm_ours(n);
+	uint32_t mask, latched, violated, pending, clear;
+
+	therm_spin();
+	mask = therm_rd(tm + TM_UPPER_LOWER_MASK);
+	latched = therm_rd(tm + TM_UPLOW_STATUS) & ours;
+	violated = latched;
+	for (uint32_t s = 0; s < n; s++) {
+		const uint32_t st = therm_rd(tm + TM_STATUS + 4 * s);
+
+		violated |= ((st & ST_LOWER) ? 1u << s : 0u) | ((st & ST_UPPER) ? 1u << (16 + s) : 0u);
+	}
+	pending = violated & ~mask & ours;
+	clear = pending | (latched & mask);
+	if (pending != 0) {
+		therm_wr(tm + TM_UPPER_LOWER_MASK, mask | pending);
+	}
+	if (clear != 0) {
+		therm_pulse(tm, clear);
+	}
+	therm_unspin();
+	if (pending != 0) {
+		__atomic_fetch_or(&k->events, pending, __ATOMIC_RELEASE);
+		iceirq_kick(therm_waiter);      /* (NULL during the proofs: the line's own waiter is kicked by iceirq) */
+	}
+	return pending != 0;
+}
+
+/*
+ * OFF for the boot (a refusal, a guard, the run's end): every up/low interrupt masked and cleared, the threshold words and
+ * TM_INT_EN as found, the lines given back, then the masks as found. Thread context; the first caller does it, once.
+ */
+static void
+therm_off(const char *why)
+{
+	struct therm_state *t = therm;
+	uint32_t was_phase, lines = 0;
+	boolean_t was;
+
+	if (t == NULL) {
+		return;
+	}
+	was_phase = __atomic_exchange_n(&therm_phase, 3u, __ATOMIC_ACQ_REL);
+	if (was_phase == 0 || was_phase == 3) {
+		__atomic_store_n(&therm_phase, was_phase, __ATOMIC_RELEASE);
+		return;
+	}
+	was = therm_take();
+	for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+		struct therm_ctl *k = &t->ctl[c];
+		const vm_offset_t tm = tsens_tm[c];
+		const uint32_t ours = therm_ours(ice_tsens[c].count);
+
+		if (!k->used) {
+			continue;
+		}
+		therm_wr(tm + TM_UPPER_LOWER_MASK, therm_rd(tm + TM_UPPER_LOWER_MASK) | ours);
+		therm_pulse(tm, ours);
+		for (uint32_t s = 0; s < ice_tsens[c].count; s++) {
+			if (k->written & (1u << s)) {
+				therm_wr(tm + TM_UPPER_LOWER + 4 * s, k->found_word[s]);
+			}
+		}
+		if (k->inten_set) {
+			therm_wr(tm + TM_INT_EN, k->found_inten);
+		}
+		k->armed = 0;
+	}
+	t->armed_any = false;
+	therm_give(was);
+	for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+		struct therm_ctl *k = &t->ctl[c];
+
+		if (k->attached) {
+			iceirq_detach(k->line);
+			k->attached = false;
+			lines++;
+		}
+		if (k->used) {
+			const vm_offset_t tm = tsens_tm[c];
+			const uint32_t ours = therm_ours(ice_tsens[c].count);
+
+			was = therm_take();
+			therm_wr(tm + TM_UPPER_LOWER_MASK, (therm_rd(tm + TM_UPPER_LOWER_MASK) & ~ours) | (k->found_mask & ours));
+			therm_give(was);
+		}
+	}
+	say("irq: OFF (%s)%s: %llu threshold events (%llu upper, %llu lower), %llu rests; every up/low interrupt masked, "
+	    "thresholds, INT_EN and masks back as found, %u lines given back: the governor ticks as before\n", why,
+	    was_phase == 1 ? " at the start" : "", t->events, t->uppers, t->lowers, t->rests, lines);
+}
+
+/* the proof on controller c's sensor s at d (TsensIrq.h start()): the upper threshold under the reading, then the lower one
+ * above it; each must interrupt within 250 ms. false: why says it. */
+static bool
+therm_proof(unsigned c, unsigned s, int32_t d, uint32_t ms[2], char *why, size_t size)
+{
+	struct therm_ctl *k = &therm->ctl[c];
+	const vm_offset_t tm = tsens_tm[c];
+	char a[16], b[16];
+	boolean_t was;
+
+	for (unsigned step = 0; step < 2; step++) {
+		const bool upper = step == 0;
+		const int32_t thr = therm_clamp(upper ? d - THERM_PROOF_DECI : d + THERM_PROOF_DECI);
+		const uint32_t word = therm_word(k->found_word[s], upper ? THERM_TRIP_MIN : thr, upper ? thr : THERM_TRIP_MAX);
+		const uint32_t bit = upper ? 1u << (16 + s) : 1u << s;
+		uint64_t t0, ns = 0;
+		uint32_t rb;
+		bool came = false;
+
+		therm_wr(tm + TM_UPPER_LOWER + 4 * s, word);
+		k->written |= (uint16_t)(1u << s);
+		rb = therm_rd(tm + TM_UPPER_LOWER + 4 * s);
+		if ((rb & 0xffffffu) != (word & 0xffffffu)) {
+			snprintf(why, size, "tsens%u s%u: its threshold word reads %#x after %#x", c, s, rb, word);
+			return false;
+		}
+		(void)__atomic_exchange_n(&k->events, 0u, __ATOMIC_ACQ_REL);
+		t0 = mach_absolute_time();
+		was = therm_take();
+		therm_wr(tm + TM_UPPER_LOWER_MASK, therm_rd(tm + TM_UPPER_LOWER_MASK) & ~bit);
+		therm_give(was);
+		for (;;) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			if ((__atomic_load_n(&k->events, __ATOMIC_ACQUIRE) & bit) != 0) {
+				came = true;
+				break;
+			}
+			if (ns >= THERM_PROOF_MS * NSEC_PER_MSEC || iceirq_polling(k->line)) {
+				break;
+			}
+			(void)iceirq_wait(k->line, THERM_PROOF_MS - (uint32_t)(ns / NSEC_PER_MSEC), 0);
+		}
+		ms[step] = (uint32_t)(ns / NSEC_PER_MSEC);
+		(void)__atomic_exchange_n(&k->events, 0u, __ATOMIC_ACQ_REL);
+		if (!came) {
+			snprintf(why, size, "proof: tsens%u s%u at %s C: the %s threshold %s C and no interrupt in %u ms (status %#x, int "
+			    "status %#x, mask %#x%s)", c, s, deci_str(a, sizeof(a), d), upper ? "upper" : "lower",
+			    deci_str(b, sizeof(b), thr), THERM_PROOF_MS, therm_rd(tm + TM_STATUS + 4 * s), therm_rd(tm + TM_UPLOW_STATUS),
+			    therm_rd(tm + TM_UPPER_LOWER_MASK), iceirq_polling(k->line) ? "; the line stormed" : "");
+			return false;
+		}
+	}
+	return true;
+}
+
+/* tsens_thread, once the pages are mapped: the words, each controller's line and proof, then live (or OFF for the boot) */
+static void
+therm_start(void)
+{
+	struct therm_state *t;
+	char a[16], b[16], c2[16], why[200];
+	unsigned controllers = 0, sensors = 0;
+	uint32_t v;
+
+	t = kalloc_data(sizeof(*t), Z_WAITOK | Z_ZERO);
+	if (t == NULL) {
+		say("irq: icetherm_irq=1: no memory: off\n");
+		return;
+	}
+	t->up = 700;
+	t->win = 50;
+	t->rest_ms = 200;
+	if (PE_parse_boot_argn("icetherm_irq_up", &v, sizeof(v))) {
+		t->up = v < 500 ? 500 : v > 950 ? 950 : (int32_t)v;
+	}
+	if (PE_parse_boot_argn("icetherm_irq_win", &v, sizeof(v))) {
+		t->win = v < 20 ? 20 : v > 150 ? 150 : (int32_t)v;
+	}
+	if (PE_parse_boot_argn("icetherm_irq_rest", &v, sizeof(v))) {
+		t->rest_ms = v < 100 ? 100 : v > 2000 ? 2000 : v;
+	}
+	therm = t;
+	__atomic_store_n(&therm_phase, 1u, __ATOMIC_RELEASE);
+	say("irq: icetherm_irq=1: the up/low threshold interrupts of tsens0-6 (SPI 771-774, 543-545 = INTID 803-806, 575-577, "
+	    "level); windows of +-%s C around each reading, never above %s C; the governor rests %u ms on a quiet screen while "
+	    "every sensor is under %s C; a proof on each controller first (piano PianoThermalIrq)\n",
+	    deci_str(a, sizeof(a), t->win), deci_str(b, sizeof(b), t->up), t->rest_ms, deci_str(c2, sizeof(c2), t->up - t->win));
+	for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+		struct therm_ctl *k = &t->ctl[c];
+		const vm_offset_t tm = tsens_tm[c];
+		const uint32_t n = ice_tsens[c].count, ours = therm_ours(n);
+		int32_t d = -1000;
+		unsigned s = 0;
+		uint32_t ms[2] = { 0, 0 }, rb;
+		boolean_t was;
+
+		snprintf(k->name, sizeof(k->name), "icetsens%u", c);
+		for (uint32_t i = 0; i < n; i++) {
+			const int32_t r = therm_deci(c, i);
+
+			if (r > -1000) {
+				k->usable |= (uint16_t)(1u << i);
+				if (r > d) {
+					d = r;
+					s = i;
+				}
+			}
+		}
+		if (k->usable == 0) {
+			say("irq: tsens%u: no valid sensor: not armed (its sensors stay polled)\n", c);
+			continue;
+		}
+		k->found_mask = therm_rd(tm + TM_UPPER_LOWER_MASK);
+		k->found_inten = therm_rd(tm + TM_INT_EN);
+		for (uint32_t i = 0; i < n; i++) {
+			k->found_word[i] = therm_rd(tm + TM_UPPER_LOWER + 4 * i);
+		}
+		k->used = true;
+		/* quiet first: its own interrupts masked and cleared before the line is taken */
+		was = therm_take();
+		therm_wr(tm + TM_UPPER_LOWER_MASK, k->found_mask | ours);
+		therm_pulse(tm, ours);
+		rb = therm_rd(tm + TM_UPPER_LOWER_MASK);
+		therm_give(was);
+		if ((rb & ours) != ours) {
+			snprintf(why, sizeof(why), "tsens%u: its up/low mask reads %#x after %#x", c, rb, k->found_mask | ours);
+			therm_off(why);
+			return;
+		}
+		k->line = iceirq_attach(k->name, 32u + therm_spi[c], ICEIRQ_LEVEL, therm_isr, k);
+		if (k->line == NULL) {
+			snprintf(why, sizeof(why), "tsens%u: INTID %u (SPI %u) not attached", c, 32u + therm_spi[c], therm_spi[c]);
+			therm_off(why);
+			return;
+		}
+		k->attached = true;
+		if (iceirq_polling(k->line)) {
+			snprintf(why, sizeof(why), "tsens%u: INTID %u stormed at its attach with every interrupt masked", c,
+			    32u + therm_spi[c]);
+			therm_off(why);
+			return;
+		}
+		if ((k->found_inten & 7u) != 7u) {
+			therm_wr(tm + TM_INT_EN, k->found_inten | 7u);
+			k->inten_set = true;
+			rb = therm_rd(tm + TM_INT_EN);
+			if ((rb & 7u) != 7u) {
+				snprintf(why, sizeof(why), "tsens%u: TM_INT_EN reads %#x after %#x", c, rb, k->found_inten | 7u);
+				therm_off(why);
+				return;
+			}
+		}
+		if (!therm_proof(c, s, d, ms, why, sizeof(why))) {
+			therm_off(why);
+			return;
+		}
+		/* back to quiet: masked, cleared, the proof sensor's word as found until the governor arms it */
+		was = therm_take();
+		therm_wr(tm + TM_UPPER_LOWER_MASK, therm_rd(tm + TM_UPPER_LOWER_MASK) | ours);
+		therm_pulse(tm, ours);
+		therm_wr(tm + TM_UPPER_LOWER + 4 * s, k->found_word[s]);
+		therm_give(was);
+		say("irq: tsens%u: proof on s%u at %s C: upper %s C -> interrupt in %u ms, lower %s C -> interrupt in %u ms (INTID %u; "
+		    "found: mask %#x, int_en %#x%s)\n", c, s, deci_str(a, sizeof(a), d),
+		    deci_str(b, sizeof(b), therm_clamp(d - THERM_PROOF_DECI)), ms[0],
+		    deci_str(c2, sizeof(c2), therm_clamp(d + THERM_PROOF_DECI)), ms[1], 32u + therm_spi[c], k->found_mask,
+		    k->found_inten, k->inten_set ? ", int_en set to 7" : "");
+		controllers++;
+		sensors += (unsigned)__builtin_popcount(k->usable);
+	}
+	for (unsigned c = 0; c < TSENS_CONTROLLERS && therm_waiter == NULL; c++) {
+		if (t->ctl[c].attached) {
+			therm_waiter = iceirq_child(t->ctl[c].line, "icetherm", NULL, NULL);
+			if (therm_waiter == NULL) {
+				break;
+			}
+		}
+	}
+	if (controllers == 0 || therm_waiter == NULL) {
+		therm_off(controllers == 0 ? "no controller has a valid sensor" : "no waiter for the governor");
+		return;
+	}
+	t->minute_at = mach_absolute_time();
+	__atomic_store_n(&therm_phase, 2u, __ATOMIC_RELEASE);
+	say("irq: live: %u sensors on %u controllers; every up/low interrupt masked until the governor rests (%u ms, ended by a "
+	    "threshold crossed)\n", sensors, controllers, t->rest_ms);
+}
+
+/* the governor: whether icetherm_irq=1 is on the line (its quiet rule is then computed with or without icecpu_rest) */
+bool
+hakios_iceland_tsens_irq_wanted(void)
+{
+	return therm_wanted();
+}
+
+/* one threshold event (the governor's step): counted, said (the first 16, then every 100th) */
+static void
+therm_event(struct therm_ctl *k, unsigned c, unsigned s, bool upper, int32_t d)
+{
+	struct therm_state *t = therm;
+	char a[16], b[16], c2[16];
+
+	t->events++;
+	if (upper) {
+		t->uppers++;
+	} else {
+		t->lowers++;
+	}
+	if (t->logged < THERM_LOGGED || t->events % 100 == 0) {
+		t->logged++;
+		say("irq: event %llu: tsens%u s%u %s threshold crossed at %s C (window %s..%s C): the governor kicked\n", t->events, c,
+		    s, upper ? "upper" : "lower", deci_str(a, sizeof(a), d), deci_str(b, sizeof(b), k->lo[s]),
+		    deci_str(c2, sizeof(c2), k->hi[s]));
+	}
+}
+
+/*
+ * The governor's thread, after each tick: the guards, the handler's events, the readings, then the windows armed around the
+ * readings while quiet and nothing is near U (masked otherwise). true: the next tick may be the long rest.
+ */
+bool
+hakios_iceland_tsens_irq_step(bool quiet)
+{
+	struct therm_state *t = therm;
+	char why[160], a[16];
+	int32_t hottest = -1000;
+	uint64_t now, ns;
+	boolean_t was;
+	bool want;
+
+	if (__atomic_load_n(&therm_phase, __ATOMIC_ACQUIRE) != 2) {
+		return false;
+	}
+	now = mach_absolute_time();
+	for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+		if (t->ctl[c].attached && iceirq_polling(t->ctl[c].line)) {
+			snprintf(why, sizeof(why), "storm on INTID %u (tsens%u): iceirq masked the line", 32u + therm_spi[c], c);
+			therm_off(why);
+			return false;
+		}
+	}
+	if (iceirq_polling(therm_waiter)) {
+		therm_off("missed: 3 rests in a row ended by their timeout with a sensor 2 C past its window, its interrupt unmasked");
+		return false;
+	}
+	for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+		struct therm_ctl *k = &t->ctl[c];
+		const uint32_t ev = __atomic_exchange_n(&k->events, 0u, __ATOMIC_ACQ_REL);
+
+		if (ev == 0) {
+			continue;
+		}
+		for (uint32_t s = 0; s < ice_tsens[c].count; s++) {
+			if ((ev & therm_sbits(1u << s)) == 0) {
+				continue;
+			}
+			k->armed &= (uint16_t)~(1u << s);       /* the handler masked it: re-armed around its new reading below */
+			if (ev & (1u << (16 + s))) {
+				therm_event(k, c, s, true, therm_deci(c, s));
+			}
+			if (ev & (1u << s)) {
+				therm_event(k, c, s, false, therm_deci(c, s));
+			}
+		}
+		absolutetime_to_nanoseconds(now - t->storm_at, &ns);
+		if (t->storm_at == 0 || ns >= (uint64_t)THERM_STORM_S * NSEC_PER_SEC) {
+			t->storm_at = now;
+			t->storm_n = 0;
+		}
+		t->storm_n += (uint32_t)__builtin_popcount(ev);
+		if (t->storm_n > THERM_STORM_EVENTS) {
+			snprintf(why, sizeof(why), "stormy: more than %u threshold events in %u s", THERM_STORM_EVENTS, THERM_STORM_S);
+			therm_off(why);
+			return false;
+		}
+	}
+	absolutetime_to_nanoseconds(now - t->minute_at, &ns);
+	if (quiet || ns >= 60 * NSEC_PER_SEC) {
+		/* (the 55 readings only when they decide something: a quiet tick, or the minute line) */
+		for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+			for (uint32_t s = 0; s < ice_tsens[c].count; s++) {
+				const int32_t d = t->ctl[c].used ? therm_deci(c, s) : -1000;
+
+				hottest = d > hottest ? d : hottest;
+			}
+		}
+	}
+	if (quiet) {
+		t->near = hottest > t->up - t->win - (t->near ? THERM_HYST_DECI : 0);
+	}
+	want = quiet && !t->near;
+	uint32_t arms[TSENS_CONTROLLERS] = { 0 };
+	if (want) {
+		/* the windows from the readings first (reads only; this thread alone sets armed / lo / hi), the writes under the lock */
+		for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+			struct therm_ctl *k = &t->ctl[c];
+
+			for (uint32_t s = 0; k->attached && s < ice_tsens[c].count; s++) {
+				const int32_t d = (k->usable & ~k->armed & (1u << s)) ? therm_deci(c, s) : -1000;
+				int32_t hi;
+
+				if (d <= -1000) {
+					continue;
+				}
+				hi = d + t->win < t->up ? d + t->win : t->up;
+				k->lo[s] = (int16_t)therm_clamp(d - t->win);
+				k->hi[s] = (int16_t)therm_clamp(hi);
+				arms[c] |= 1u << s;
+			}
+		}
+	}
+	was = therm_take();
+	if (__atomic_load_n(&therm_phase, __ATOMIC_ACQUIRE) == 2) {
+		if (want) {
+			bool armed_now = false;
+
+			for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+				struct therm_ctl *k = &t->ctl[c];
+				const vm_offset_t tm = tsens_tm[c];
+				const uint32_t arm = arms[c];
+				uint32_t m;
+
+				if (arm == 0) {
+					continue;
+				}
+				/* both bits of each masked, its new window, stale statuses cleared, then both unmasked */
+				m = therm_rd(tm + TM_UPPER_LOWER_MASK) | therm_sbits(arm);
+				therm_wr(tm + TM_UPPER_LOWER_MASK, m);
+				for (uint32_t s = 0; s < ice_tsens[c].count; s++) {
+					if (arm & (1u << s)) {
+						therm_wr(tm + TM_UPPER_LOWER + 4 * s, therm_word(k->found_word[s], k->lo[s], k->hi[s]));
+					}
+				}
+				k->written |= (uint16_t)arm;
+				therm_pulse(tm, therm_sbits(arm));
+				therm_wr(tm + TM_UPPER_LOWER_MASK, m & ~therm_sbits(arm));
+				k->armed |= (uint16_t)arm;
+				armed_now = true;
+			}
+			if (armed_now && !t->armed_any) {
+				t->arms++;
+			}
+			t->armed_any = t->armed_any || armed_now;
+		} else if (t->armed_any) {
+			for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+				struct therm_ctl *k = &t->ctl[c];
+				const vm_offset_t tm = tsens_tm[c];
+				const uint32_t ours = therm_ours(ice_tsens[c].count);
+
+				if (!k->attached) {
+					continue;
+				}
+				therm_wr(tm + TM_UPPER_LOWER_MASK, therm_rd(tm + TM_UPPER_LOWER_MASK) | ours);
+				therm_pulse(tm, ours);
+				k->armed = 0;
+			}
+			t->armed_any = false;
+		}
+	}
+	therm_give(was);
+	if (ns >= 60 * NSEC_PER_SEC) {
+		const uint64_t rests = t->rests - t->m_rests;
+
+		t->minute_at = now;
+		say("irq: 60 s: threshold events %llu (upper %llu, lower %llu in all), armed %llu times, rests %llu of %u ms (%llu ms "
+		    "each), kicked %llu; now %s, hottest %s C\n", t->events - t->m_events, t->uppers, t->lowers, t->arms - t->m_arms,
+		    rests, t->rest_ms, rests ? (t->rest_ns - t->m_rest_ns) / rests / NSEC_PER_MSEC : 0, t->kicked - t->m_kicked,
+		    t->armed_any ? "armed" : t->near ? "masked (near a threshold)" : "masked (not quiet)",
+		    deci_str(a, sizeof(a), hottest));
+		t->m_events = t->events;
+		t->m_arms = t->arms;
+		t->m_rests = t->rests;
+		t->m_rest_ns = t->rest_ns;
+		t->m_kicked = t->kicked;
+	}
+	return want && t->armed_any;
+}
+
+/* an armed sensor 2 C past its window with its interrupt unmasked (read only): the miss guard's "pending" */
+static bool
+therm_past(void)
+{
+	struct therm_state *t = therm;
+
+	for (unsigned c = 0; c < TSENS_CONTROLLERS; c++) {
+		const struct therm_ctl *k = &t->ctl[c];
+		uint32_t mask;
+
+		if (!k->attached || k->armed == 0) {
+			continue;
+		}
+		mask = therm_rd(tsens_tm[c] + TM_UPPER_LOWER_MASK);
+		for (uint32_t s = 0; s < ice_tsens[c].count; s++) {
+			const int32_t d = (k->armed & (1u << s)) ? therm_deci(c, s) : -1000;
+
+			if (d <= -1000) {
+				continue;
+			}
+			if ((d >= k->hi[s] + THERM_MISS_DECI && !(mask & (1u << (16 + s)))) ||
+			    (d <= k->lo[s] - THERM_MISS_DECI && !(mask & (1u << s)))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* the governor's long rest: until a threshold is crossed (or a kick), at most icetherm_irq_rest ms. true: kicked */
+bool
+hakios_iceland_tsens_irq_wait(void)
+{
+	struct therm_state *t = therm;
+	uint64_t t0, ns;
+	bool kicked;
+
+	if (__atomic_load_n(&therm_phase, __ATOMIC_ACQUIRE) != 2 || therm_waiter == NULL) {
+		delay_for_interval(20, NSEC_PER_MSEC);
+		return false;
+	}
+	t0 = mach_absolute_time();
+	kicked = iceirq_wait(therm_waiter, t->rest_ms, t->rest_ms / 8);
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	t->rests++;
+	t->rest_ns += ns;
+	t->kicked += kicked;
+	if (!kicked) {
+		iceirq_note_pending(therm_waiter, therm_past());
+	}
+	return kicked;
+}
+
+/* any thread: end the governor's long rest now (a key press: bsd/dev/hakios_iceland_buttons.c); nothing when not live */
+void
+hakios_iceland_tsens_irq_kick(void)
+{
+	if (__atomic_load_n(&therm_phase, __ATOMIC_ACQUIRE) == 2) {
+		iceirq_kick(therm_waiter);
+	}
+}
+
+/* the run's end (osfmk/arm64/psci_halt.c reset-after, thread context): every register back as found, the lines given back */
+void
+hakios_iceland_tsens_irq_stop(void)
+{
+	therm_off("the run's end");
 }

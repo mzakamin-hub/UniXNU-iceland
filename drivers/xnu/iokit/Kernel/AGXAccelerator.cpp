@@ -638,6 +638,34 @@ agx_cc_now(void)
 static volatile UInt32 agx_cc_counts[3];        /* CHX: owned BOs made coherent, read-only imports snooped, their pages */
 
 /*
+ * KIT3 G6, boot-arg iceagx_nolock=1 (default 0: as before): the user client without IOUserClient's default locking (initWithTask)
+ * and BoMap's physical walk in one pass (one getPhysicalSegment per contiguous run, not one per page). After Thxsry/unixnu-elden
+ * 66da4ff (NativeAdrenoPublish.cpp defaultLocking off; NativeAdrenoMemory.cpp "enumerate physical segments once";
+ * BSD-2-Clause-Patent, written here). Its third hunk, the GX keep-alive released before a preemption switch (A830Preempt.cpp), has
+ * no counterpart: our GPU half has one ring and no preemption. sheng 9a69dc2d's only default-locking use keeps it ON for its
+ * ThermalLevel client (ThermalLevel.cpp:145); its GPU client has nothing to follow.
+ */
+static bool
+agx_nolock(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t v = 0, k3 = 0;
+
+		if (!PE_parse_boot_argn("iceagx_nolock", &v, sizeof(v)) && PE_parse_boot_argn("icekit3", &k3, sizeof(k3)) && (k3 & 32)) {
+			v = 1;          /* KIT3: icekit3 bit 5 */
+		}
+		on = v != 0;
+		if (on) {
+			IOLog("agx: iceagx_nolock=1: user clients without default locking (map / unmap never wait behind WaitFence / "
+			    "Submit); BoMap walks each physical run once\n");
+		}
+	}
+	return on != 0;
+}
+
+/*
  * An import's descriptor (g6b-2 F3, as Adreno740 c0e3199 NativeAdrenoMemory.cpp:162-175): first with a memory entry of its
  * own (kIOMemoryPersistent), which references the VM object, so the owner may unmap or free its range while the GPU still
  * uses it and the object lives on until the import completes, instead of being torn down under a wired UPL (their
@@ -930,6 +958,17 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 	fg_ = bg_ = -1;
 	wcscan_ = 0;
 	(void)PE_parse_boot_argn("iceagx_wcscan", &wcscan_, sizeof(wcscan_));   /* render1: see the submission's walk */
+	if (agx_nolock()) {
+		/*
+		 * KIT3 G6, iceagx_nolock=1: no IOUserClient default locking, so IOConnectMapMemory64 / UnmapMemory64 (the family's
+		 * write lock) never wait behind a WaitFence / Submit asleep in externalMethod (its read lock). This connection's state
+		 * is lock_'s already: every live() case, clientMemoryForType, shut() / clientClose and stop() take it, and a wait
+		 * drops it (WaitFence, Submit's wait_fence). After Thxsry/unixnu-elden 66da4ff drivers/adreno830/NativeAdrenoPublish.cpp
+		 * native_adreno_new_user_client (BSD-2-Clause-Patent; one property). The family reads it when the connection opens
+		 * (IOUserClient.cpp is_io_service_open_extended: kIOUserClientDefaultLockingKey present -> defaultLocking false).
+		 */
+		setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
+	}
 	return lock_ != NULL;
 }
 
@@ -1854,6 +1893,15 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out)
 			pa[i] = bo->memory->getPhysicalSegment(bo->from + 4096ull * i, &got, kIOMemoryMapperNone);
 			if (pa[i] == 0 || (pa[i] & 4095) || (pa[i] >> 36) != 0) {
 				r = kIOReturnNoResources;       /* (outside the SMMU's 36-bit output) */
+			} else if (agx_nolock()) {
+				/* KIT3 G6: the rest of this contiguous run filled from the one lookup (elden 66da4ff's one-pass walk) */
+				for (uint64_t at = 4096; at + 4096 <= got && i + 1 < pages; at += 4096) {
+					if (((pa[i] + 4096) >> 36) != 0) {
+						break;          /* (the next page alone answers it: the check above) */
+					}
+					pa[i + 1] = pa[i] + 4096;
+					i++;
+				}
 			}
 		}
 		/* Read-only: what the caller asked, or what an import could only pin for reading. Write-back and shareability are
@@ -1870,6 +1918,26 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out)
 			if (r == kIOReturnSuccess && gpu_ == &agx_a840) {
 				if (!bo->imported) {
 					cached = bo->cc;
+				} else if (!ro && (agx_cc_now() & 4) != 0) {
+					/*
+					 * KIT3 G3 (iceagx_rwsnoop=1, the probe passed): a GPU-writable import of write-back RAM, the same page rule
+					 * (yzddmr6 8e45c11 piano-gpu-cohtest level 2; sheng 9a69dc2d GpuPowerProbe.cpp:1154)
+					 */
+					static volatile UInt32 agx_rw_counts[2];        /* writable imports snooped, their pages */
+
+					cached = true;
+					for (uint32_t i = 0; i < pages && cached; i++) {
+						cached = (pmap_cache_attributes((ppnum_t)atop_64(pa[i])) & VM_WIMG_MASK) == VM_WIMG_DEFAULT;
+					}
+					if (cached) {
+						UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&agx_rw_counts[0]);
+
+						OSAddAtomic((SInt32)pages, (volatile SInt32 *)&agx_rw_counts[1]);
+						if (n < 4 || (n & (n - 1)) == 0) {
+							IOLog("agx: %s: writable import %u (%u pages) snooped: write-back inner-shareable PTEs; %u pages "
+							    "so far (iceagx_rwsnoop=1)\n", name_, (unsigned)n + 1, pages, (unsigned)agx_rw_counts[1]);
+						}
+					}
 				} else if (ro && (agx_cc_now() & 2) != 0) {
 					cached = true;
 					for (uint32_t i = 0; i < pages && cached; i++) {

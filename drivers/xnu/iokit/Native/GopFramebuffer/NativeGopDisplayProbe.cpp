@@ -275,6 +275,68 @@ namespace {
 const uint32_t kIcelandPanelDpi = 315;
 uint32_t gScaleAsked, gScaleDpi;
 
+// iceland DP2, boot-arg icedpfake=1|2|3 (default 0 or absent: nothing here runs, no second nub, no second instance): DP stage S0,
+// the fake external display, after piano's D6 (lenzhang/UniXNU-xiaomipad8pro 5ba8df86 docs/drivers/displayport.md 8.1,
+// package/PianoDp/DpFake.h, BSD-2-Clause-Patent). Once the panel's display started: a second NativeLegacyDisplay on a nub of its own
+// ("NativeDpFakeFramebuffer", no device memory: the display allocates a RAM surface), the nub's "icedpfake" property telling the
+// display what it is (NativeLegacyDisplay.cpp startFake), its density 92 dots per inch (1920 px on 530 mm), and with phase 4 the same
+// /arm-io "display-subsystem" node the panel's nub has (IOMobileFramebuffer.framework counts those nodes and waits for as many
+// framebuffers), named dpfake-display. =1: connected from its start; =2: plugged 10 s after the panel's first accepted swap; =3:
+// then unplugged 25 s later and plugged again 25 s after that. A start that fails takes the node out of /arm-io again (so
+// WindowServer does not wait for it) and leaves the objects, as the panel's does. Lines "dpfake: ".
+void startDpFake(unsigned mode, unsigned phase)
+{
+	const uint32_t dpi = 92;
+	IOService *display = native_legacy_display_allocate();
+	if (!display || !display->init()) {
+		OSSafeReleaseNULL(display);
+		IOLog("dpfake: icedpfake=%u: no display object\n", mode);
+		return;
+	}
+	IOService *nub = new IOService;
+	IOService *parent = IOService::getResourceService();
+	IORegistryEntry *dtParent = nullptr;
+	bool nubStarted = false, dtAttached = false, attached = false, started = false;
+	if (nub && parent && nub->init()) {
+		nub->setName("NativeDpFakeFramebuffer");
+		nub->setProperty("icedpfake", (unsigned long long)mode, 32);
+		if (OSData *pitch = OSData::withBytes(&dpi, sizeof(dpi))) {
+			nub->setProperty("dot-pitch", pitch);
+			pitch->release();
+		}
+		nubStarted = nub->attach(parent) && nub->start(parent);
+		if (nubStarted && phase == 4) {
+			dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+			const char type[] = "display-subsystem";
+			OSData *data = OSData::withBytes(type, sizeof(type));
+			if (dtParent && data && nub->setProperty("device_type", data)) {
+				nub->setName("dpfake-display", gIODTPlane);
+				dtAttached = nub->attachToParent(dtParent, gIODTPlane);
+			}
+			OSSafeReleaseNULL(data);
+		}
+		if (nubStarted && (phase != 4 || dtAttached)) {
+			SInt32 score = 0;
+			if (display->probe(nub, &score) == display && (attached = display->attach(nub))) {
+				started = display->start(nub);
+			}
+		}
+	}
+	if (!started) {
+		if (dtAttached) {
+			nub->detachFromParent(dtParent, gIODTPlane);
+		}
+		IOLog("dpfake: icedpfake=%u: the second display did not start: nub %d, /arm-io %d, attach %d, phase %u (its node is out of "
+		    "/arm-io again; the panel goes on alone)\n", mode, nubStarted, dtAttached, attached, phase);
+		OSSafeReleaseNULL(dtParent);
+		return;
+	}
+	OSSafeReleaseNULL(dtParent);
+	OSString *uuid = OSDynamicCast(OSString, display->getProperty("IOMFBUUID"));
+	IOLog("dpfake: icedpfake=%u: the second display started on %s (/arm-io %s): IOMFBUUID %s\n", mode, nub->getName(),
+	    dtAttached ? "dpfake-display" : "-", uuid ? uuid->getCStringNoCopy() : "-");
+}
+
 void worker(void *, wait_result_t)
 {
 	native_wait_for_launchd("disp");
@@ -409,6 +471,21 @@ void worker(void *, wait_result_t)
 		    (video.v_height * 254 / gScaleDpi + 50) / 100, video.v_width / 2, video.v_height / 2);
 	} else {
 		IOLog("disp: scale: no density (icedisp_scale is not 2 and no gop-dpi): the display has no physical size, as before\n");
+	}
+	// iceland DP2: the fake second display, only with icedpfake=1..3 (any other value: said, nothing made)
+	unsigned dpfake = 0;
+	if (PE_parse_boot_argn("icedpfake", &dpfake, sizeof(dpfake)) && dpfake) {
+		if (dpfake <= 3) {
+			startDpFake(dpfake, phase);
+		} else {
+			IOLog("dpfake: icedpfake=%u is not 1, 2 or 3: no second display\n", dpfake);
+		}
+	}
+	// iceland DP10: icedp_out bit 0 (the desktop on a DisplayPort monitor): the second display as icedpfake=4, unplugged until
+	// bsd/dev/hakios_iceland_dpu.c's DP-out sees the link (NativeLegacyDisplay.cpp dpoPrep / dpoPlugCb); not with icedpfake=
+	unsigned dpout = 0;
+	if (!dpfake && PE_parse_boot_argn("icedp_out", &dpout, sizeof(dpout)) && (dpout & 1)) {
+		startDpFake(4, phase);
 	}
 	thread_t thread = nullptr;
 	if (kernel_thread_start(report, nullptr, &thread) == KERN_SUCCESS) {

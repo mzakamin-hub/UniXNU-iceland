@@ -29,10 +29,14 @@
  */
 #include <pexpert/pexpert.h>
 
-char PE_builtin_boot_args[] =
+const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
 #if XNU_TARGET_OS_OSX
-    /* bsd/kern/kern_exec.c:2796, kern_exit.c:2406: an exec and an exit line per program (UniXNU exec-log; 1eab56b) */
-    "exec-log=1"
+    /*
+     * bsd/kern/kern_exec.c:2796, kern_exit.c:2406: an exec and an exit line per program (UniXNU exec-log; 1eab56b).
+     * SIZE1 C3 (30 Nov, owner "A"): off by default, as every tablet line since install-6.2 had it (exec-log=0 there);
+     * exec-log=1 on a line (the QEMU bars' q60-i685.sh line has it) turns the lines on.
+     */
+    "exec-log=0"
     /* bsd/kern/bsd_init.c:833: the owner root binding check before bsd_autoconf (offline-owner-root-binding-audit; a428336) */
     " offline-owner-root-check=1"
     /* bsd/kern/ubc_subr.c:6348 (TUNABLE): code signatures hashed per block at first use (q31e; sheng builds it in too) */
@@ -43,8 +47,11 @@ char PE_builtin_boot_args[] =
     " apfs-boot-shim=1"
     /* pexpert/arm/pe_init.c:589: the kernel console as text (verbose-text-console; 5158fb8) */
     " vc-text=1"
-    /* bsd/kern/sys_generic.c:677 (TUNABLE): writes to fd 1/2 and pid 1's writes copied to the log (D25, q35b) */
-    " stderr-log=2"
+    /*
+     * bsd/kern/sys_generic.c:677 (TUNABLE): writes to fd 1/2 and pid 1's writes copied to the log (D25, q35b). SIZE1 C3:
+     * off by default (the tablet lines' stderr-log=0); stderr-log=2 on a line (the QEMU bars') turns it on.
+     */
+    " stderr-log=0"
     /* security/mac_process.c:926: launch constraints skipped (zzyc-owner-skip-launch-constraints; bec518b, q42b) */
     " no-lc=1"
     /* bsd/kern/kern_exec.c:7023 (TUNABLE_STR): PerfPowerServices is not started (q40; every kit since) */
@@ -154,8 +161,10 @@ char PE_builtin_boot_args[] =
      * ShengNovatekTouch's device-verified return uses (0.38 s/s of touch CPU to none). The command on our chip's
      * running firmware is UNVERIFIED: a refusal is only counted and touch keeps working, and icetouch_doze=0 on a
      * line turns it off (the line wins, as every word here).
+     * FINAL1 (30 Nov, SURV2): NO LONGER BUILT IN. Our NT36536 never takes the command: 375 "request N was not taken"
+     * lines and 0 accepted across the run logs, so the built-in only cost one SPI command and one line per idle stretch.
+     * Without it the touch thread behaves as icetouch_doze=0 (as before install 6); icetouch_doze=3 on a line asks again.
      */
-    " icetouch_doze=3"
     /*
      * gains1 (21 Nov): the all-gains kit's two diagnostics, built in (the line is 960 of 969 bytes); each is read with
      * PE_parse_boot_argn(), so name=0 on a line turns it off.
@@ -290,6 +299,14 @@ char PE_builtin_boot_args[] =
      * on a line turns it off.
      */
     " icepon=1"
+    /*
+     * FINAL1 (30 Nov, orchestrator: a run froze with no watchdog and needed the owner's key press): the Gunyah watchdog
+     * for every UNATTENDED run. icewdt=2 (osfmk/arm64/psci_halt.c icewdt_init) arms it only when reset-after= is armed
+     * (the pings end at reset-after + 30 s, the bark's own PSCI reset at 20 s before the 30 s bite: icewdt_bark=20, the
+     * code's default, written out). A boot without reset-after (the installed line) prints "icewdt=2: no reset-after
+     * armed: off" and runs as before. icewdt=1 on a line arms it on any boot; icewdt=0 turns it off.
+     */
+    " icewdt=2 icewdt_bark=20"
 #endif /* XNU_TARGET_OS_OSX */
     "";
 
@@ -307,27 +324,72 @@ char PE_builtin_boot_args[] =
  *          (1024 B) has no room for it on the owner-present line. STAB icepcie_force=1 icegpu_eco25=1 (icedsp_stopfirst=1
  *          is OUT: on the tablet the stop was not acknowledged; a line word brings it back); CAM3 icecam_cam3=63 (bcm=2 phyrst=1 trace=1
  *          catchup=1 bufs=6 rearm=70); GAINS-LD icedpu_ssip=1 (read only) icewifi_scanprio=1; K2's unattended set (k2 line)
- *          icebcopy_bounce=1 icefb_finfo=1 icecpu_keyboost=1 icepmap_batch=1 (two of them TUNABLEs, which read these sets
- *          too); PUD's (pud line) icecpufeat=1 icertc_pub=1 icecpu_shed=1 icegpu_tlbkeep=1 icegpu_subchk=1; CHK's umbrella
+ *          icebcopy_bounce=1 icecpu_keyboost=1 icepmap_batch=1 (two of them TUNABLEs, which read these sets too;
+ *          icefb_finfo=1 is OUT: in QEMU it puts WindowServer in a crash loop, bars all1nu vs all1nf on 642f4b8 and K2's
+ *          own k2on on 48c768c; a line word brings it back); PUD's (pud line) icecpufeat=1 icertc_pub=1 icecpu_shed=1 icegpu_tlbkeep=1 icegpu_subchk=1; CHK's umbrella
  *          icechk=0x7ff (= its three unattended lines chka 0x1c + chkb 0x60 + chkc 0x783; a CHK word on the line still wins);
  *          CHX's iceagx_ccprobe=1 (the GPU coherence probe, log only; iceagx_cc=2, iceagx_rosnoop and icesched_2pl stay out).
  *   set 2, unattended only: CAM3 icecam_test=1 (the camera-setup job's root 150-picture probe + JPEG, as cam3t / i688t).
+ *          MERGE (kit2-all, 01 Dec): set 2 is now the merged kernel's gains set (below); icecam_test=1 is a line word again.
  *   set 3, owner present only: GAINS-LD iceiris_seek=1 iceiris_buf=1 (the seek test); CAM3's agx-surface64=1 (i689s); UH10's iceusbh_ma=2000
  *          keep_words=iceusbh (the line itself carries iceusbh=, which the base line has); K2's k2g gpu-bundle-system=1
  *          (with D1's bindfs union) agx-glbundle=1. Not in any set: K2's icekdp_usb=1 (its own k2d line: KDP needs the USB
  *          device console, which all1o gives to the host role, and with KDP a panic waits for lldb); STAB's icegpu_restart=2
  *          icegpu_hangtest=60 (OUT: the tablet's stabhr run failed "restart 1 FAILED at step 5 (secure mode)").
  */
-char PE_iceset1_user[] = "agx-usecount=cb agx-present-sync=1 agx-bindcache=1 agx-cbsched=1 log-gpu=1";
-char PE_iceset1_kern[] = "icepcie_force=1 icegpu_eco25=1 icecam_cam3=63 icedpu_ssip=1 icewifi_scanprio=1"
-    " icebcopy_bounce=1 icefb_finfo=1 icecpu_keyboost=1 icepmap_batch=1"
+const char PE_iceset1_user[] = "agx-usecount=cb agx-present-sync=1 agx-bindcache=1 agx-cbsched=1 log-gpu=1";
+const char PE_iceset1_kern[] = "icepcie_force=1 icegpu_eco25=1 icecam_cam3=63 icedpu_ssip=1 icewifi_scanprio=1"
+    " icebcopy_bounce=1 icecpu_keyboost=1 icepmap_batch=1"
     " icecpufeat=1 icertc_pub=1 icecpu_shed=1 icegpu_tlbkeep=1 icegpu_subchk=1"
     " icechk=0x7ff iceagx_ccprobe=1";
-char PE_iceset2_user[] = "icecam_test=1";
-char PE_iceset2_kern[] = "";
-char PE_iceset3_user[] = "agx-surface64=1";
-char PE_iceset3_kern[] = "iceiris_seek=1 iceiris_buf=1 iceusbh_ma=2000 keep_words=iceusbh"
+/*
+ * MERGE (kit2-all, 01 Dec 2026; the owner: "merge and test all possible on tablet"): set 2 (iceset bit 1, so the lines say
+ * iceset=10 with the install set) is now THE GAINS SET of the merged kernel: every word the lanes proved on the tablet, which
+ * the main line (base 871 B + these 141 B) has no room for. ALL1's set 2 (CAM3's icecam_test=1, its unattended camera-test
+ * job) leaves it: no kit2-final1-based line names set 2, and icecam_test=1 on a line brings it back. Kernel words only (each
+ * read with PE_parse_boot_argn() by the kernel or the linked video object), so kern.bootargs gains nothing; a word on the line
+ * still wins (name=0 turns one gain off for an A/B). Proofs (build/runs/auto/LOG.md JUDGE lines, 01 Dec):
+ *   icedsp_irq=1                  DSP1 dsp1b: the DSP / battery threads on the IPCC interrupt (SPI 246)
+ *   icewifi_irq=1                 WIFI1 wifi1: the Wi-Fi pump on PCIe0's iMSI (INTID 173)
+ *   iceusb_tiers=1 iceusb_irq=1   USB1 usb1: piano's wait tiers and the DWC3 interrupt (INTID 165)
+ *   icebt_irq=1                   BTT1 btt1: the BT pump on UART18 + the RX-wake pin
+ *   icetherm_irq=1                PMT1 pmt1: the CPU governor's long rest on the TSENS thresholds
+ *   icevideo_park=1 icevideo_irq=1 icegpu_dcvs_park=1   IRQA irqa1: the video poll parked, the Iris line, the DCVS park
+ *   iceramp=1                     WS1 ws1 (the owner kept the ramp only): both governors' tick at an animation's start
+ * NOT here (off unless a line names them): icetouch_irq (proven idle only: a tap test is pending), icebtn_irq / icebuttons
+ * (an owner press test is pending), icellcc_island (deferred), icep2 / icegl4_log, iceft / icefps_pipe / icegesture_wait /
+ * icegesture_hz, icegpu_uifloor / icecpu_floor0 / icecpu_keyboost beyond the built-ins (dropped by the owner), icecallout
+ * (a probe), the DP words (owner-present lines carry them).
+ */
+const char PE_iceset2_user[] = "";
+const char PE_iceset2_kern[] = "icedsp_irq=1 icewifi_irq=1 iceusb_tiers=1 iceusb_irq=1 icebt_irq=1 icetherm_irq=1"
+    " icevideo_park=1 icevideo_irq=1 icegpu_dcvs_park=1 iceramp=1";
+const char PE_iceset3_user[] = "agx-surface64=1";
+const char PE_iceset3_kern[] = "iceiris_seek=1 iceiris_buf=1 iceusbh_ma=2000 keep_words=iceusbh"
     " gpu-bundle-system=1 agx-glbundle=1";
+/*
+ * SIZE1 C1 (30 Nov 2026, owner "A" = OD-SZ4): set 4, iceset=8 (bit 3), the INSTALL SET: install-6.9's line
+ * (build/install-s0/install6-9/install-6.9-args-tablet.toml, 68 words, 947 B; every word tablet-PASS) less what stays on
+ * the line: the words user space reads from kern.bootargs (the GPU add-on's agx-mac-profile ci-mps metal-flow ca-free-wakeup
+ * ca-triple-buffer and agx-usecount / agx-set; icessh, the sshd enabler's gate; icewl_root iceautofix iceidle_lock, which no
+ * kernel code reads), the words the tablet tools check on the line itself (offline-legacy-gop=1, rtc-wait=1, icehid=1 and
+ * icetouch=3 for tab-boot-s1.sh; launchd-disable=2 for the payload), and exec-log=0 stderr-log=0 gpu-addon=1 (built in
+ * above). Each word here is read only by the kernel through PE_parse_boot_argn() / PE_parse_boot_arg_str() / a TUNABLE
+ * (runs/size1/logs/line-readers.txt; the storage archive libsourcestorage.a reads native-source-storage / native-ufs-root /
+ * data-persist through PE_parse_boot_argn too). Looked up after sets 3, 2, 1 and before the built-ins: a word on the line
+ * (or in a test set) still wins. Cost: changing an install word needs a kernel; kern.bootargs and the panic log show only
+ * the short line ("boot-args: iceset: set 4" at boot lists these). No user-space words, so kern.bootargs gains nothing.
+ */
+const char PE_iceset4_user[] = "";
+const char PE_iceset4_kern[] =
+    "debug=0x8 lowdma=0xf4800000 lowdma_mb=128 cpus=8 native-source-storage=1"
+    " exec_deny=locationd,remotemanagementd icecpu=5 psci-panic-reset=20 iceufs=4 native-ufs-root=1"
+    " iceufs_smmu=1 iceufs_write=1 data-persist=2 iceusb=1 icegpu=6 icegpu_persist=1 icegpu_metal=1"
+    " iceagx_client=1 gpu-addon-daemons=1 vm-swapin-io=1 icewl=20 icetouch_dig=1 dpu-direct=1 icedsp=10"
+    " iceaudio=1 icesmmu=1 icesnd=1 icesnddev=2 icesnd_loud=1 icepcie_lx=1 icewifi_net=1 disp-sleep=1"
+    " icebl=2 icebt_tenc=3 aks_ext=1 iceld=12345 icebatt=6 iceufs_part=userdata iceufs_native=1"
+    " iceusbh=469237687 iceusbh_ma=2000 native-ufs-wb=1 icesdam=1 iceidle_panel=10 icewk_vt=1 icewk_map=1"
+    " icecam=5 icepcie_force=1 icegpu_eco25=1 icecam_cam3=63";
 #endif /* XNU_TARGET_OS_OSX */
 
 /*

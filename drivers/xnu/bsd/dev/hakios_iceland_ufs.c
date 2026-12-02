@@ -2823,6 +2823,16 @@ static void close_say(const char *line);
 #define NAT_RCHUNK              256u            /* blocks: 1 MB per queued READ(16) (the bench's DIRECT_MAX) */
 #define NAT_WCHUNK              BUF_BLOCKS      /* 512 KB per queued WRITE(10): win_permitted's own limit */
 #define NAT_AHIT                (10u | 3u << 10)        /* 10 x 1 ms (156ub's AHIT_BENCH) */
+/*
+ * PWR EL-P4 (30 Nov 2026), iceufs_ah8=2: auto-hibern8 as 1, and the Qualcomm vendor register UFS_AH8_CFG (0xfc) |= 0x3c,
+ * the hardware clock-request enables of sys / ICE core / UniPro core / aux clocks (bits 2..5), so those clocks drop their
+ * votes while the link sits in auto-hibern8. Read back and logged; the value as found is put back wherever AHIT is
+ * (nat_ah8_off, nat_close). Facts: Linux ufs-qcom.h UFS_AH8_CFG 0xFC / UFS_HW_CLK_CTRL_EN, set after link startup when
+ * auto-hibern8 is supported (ufs-qcom.c ufs_qcom_link_startup_post_change); elden drivers/ufs/NativeUfs.cpp:1566-1577
+ * (BSD-2-Clause, Thxsry/unixnu-elden e46c7d4), the same value. Sheng: none (ShengUfs sets no auto-hibern8).
+ */
+#define REG_AH8_CFG             0xfc
+#define AH8_CLK_REQ             0x3cu
 #define NAT_TEST_BLOCKS         1024u           /* the self-test's 4 MB from block 0 */
 #define NAT_UTRD(t)             (nat->utrd + 32 * (t))   /* kit1: through the descriptors' view (iceufs_wclist) */
 #define NAT_UCD(t)              (nat->va + 4096 + NAT_UCD_SIZE * (t))
@@ -2836,9 +2846,9 @@ struct nat {
 	uint32_t uboot_lo, uboot_hi;    /* U-Boot's list base, as read before the switch */
 	uint32_t qd, busy, most;        /* depth; the tags taken (nat_mtx); most taken at once */
 	volatile uint32_t in_flight;    /* tags taken (for the close) */
-	bool irq_attached, ah8_on;
+	bool irq_attached, ah8_on, ah8_cfg_on;
 	volatile bool irq_use, irq_masked;
-	uint32_t ah8_saved, ah8_is_before, other_is;
+	uint32_t ah8_saved, ah8_is_before, other_is, ah8_cfg;   /* ah8_cfg: UFS_AH8_CFG as found (PWR, iceufs_ah8=2) */
 	volatile uint64_t n_irq, n_irq_done, n_h8_enter, n_h8_exit;
 	uint64_t n_cmds, n_rd, n_wr, n_retries, n_cleared, n_clear_failed, n_timeouts, n_sleeps;
 	/* kit1 (sheng's extras, see "the native path's kit1 extras" below) */
@@ -3368,6 +3378,11 @@ nat_ah8_off(void)
 
 	(void)read_blocks(0, 1);
 	wr(hc + REG_AHIT, nat->ah8_saved);
+	if (nat->ah8_cfg_on) {
+		wr(hc + REG_AH8_CFG, nat->ah8_cfg);     /* PWR EL-P4: as found */
+		(void)rd(hc + REG_AH8_CFG);             /* (read back: the Gunyah MMIO rule) */
+		nat->ah8_cfg_on = false;
+	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	nat->ah8_on = false;
 	make(&c, tur, 6, 0);
@@ -3653,8 +3668,16 @@ nat_start(bool ownlist)
 		n->ah8_is_before = rd(hc + REG_IS);
 		n->ah8_on = true;
 		wr(hc + REG_AHIT, NAT_AHIT);
+		if (ah8 == 2) {                 /* PWR EL-P4: the clock requests drop in auto-hibern8 */
+			n->ah8_cfg = rd(hc + REG_AH8_CFG);
+			n->ah8_cfg_on = true;
+			wr(hc + REG_AH8_CFG, n->ah8_cfg | AH8_CLK_REQ);
+		}
 		__asm__ volatile ("dsb sy" ::: "memory");
 		lck_mtx_unlock(&iceufs_mtx);
+		if (n->ah8_cfg_on) {
+			say("native: iceufs_ah8=2: AH8_CFG %#x -> %#x\n", n->ah8_cfg, rd(hc + REG_AH8_CFG));
+		}
 	}
 	say("native: %s: %s; list %#llx (U-Boot's %#x:%#x), tags 1..%u, interrupt %s (%llu), AHIT %#x\n",
 	    problem ? "self-test FAIL" : "ON, self-test PASS", line, n->pa, n->uboot_hi, n->uboot_lo, qd,
@@ -3705,6 +3728,10 @@ nat_close(void)
 	nat->irq_use = false;
 	if (nat->ah8_on) {
 		wr(hc + REG_AHIT, nat->ah8_saved);      /* (156ub: best effort; without the lock no read is made first) */
+		if (nat->ah8_cfg_on) {
+			wr(hc + REG_AH8_CFG, nat->ah8_cfg);     /* PWR EL-P4: as found */
+			nat->ah8_cfg_on = false;
+		}
 		nat->ah8_on = false;
 	}
 	if (nat->irq_attached) {

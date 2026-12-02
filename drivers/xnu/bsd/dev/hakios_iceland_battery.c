@@ -442,6 +442,9 @@ static bool usbh_apple, usbh_own_said;  /* USBH-B: iceusbh 0x80 + 0x04 (macOS's 
 static bool usbh_own_bus(void);
 static bool usbh_queue(const uint8_t *p, uint32_t n, uint32_t owner, uint32_t type, uint32_t opcode);
 static void usbh_service(void);
+/* DP4 (30 Nov 2026, bsd/dev/hakios_iceland_dp.c): icedp 0x01 sets the flag (0 without icedp: nothing changes here) */
+extern volatile uint32_t hakios_iceland_dp_pan_on;
+extern void hakios_iceland_dp_pan(const uint8_t *p, uint32_t n);
 
 static bool
 typec_gate(void)
@@ -480,6 +483,9 @@ typec_seen(const uint8_t *p, uint32_t n)
 	memcpy(&owner, p, 4);
 	memcpy(&type, p + 4, 4);
 	memcpy(&opcode, p + 8, 4);
+	if (owner == 32780u && hakios_iceland_dp_pan_on) {
+		hakios_iceland_dp_pan(p, n);    /* DP4 (icedp 0x01, hakios_iceland_dp.c): a copy for its thread; nothing else */
+	}
 	if (owner == 32778u) {
 		return usbh_bits != 0 && usbh_queue(p, n, owner, type, opcode);        /* lane E VBUS: its notifications */
 	}
@@ -995,10 +1001,46 @@ get_property(uint32_t opcode, uint32_t property, uint32_t *value)
 static bool usbh_top_wait;              /* USBH-D: inside the battery thread's own 5 s wait (not a charger step's) */
 static void usbh_vbus_due(void);
 
+/* DSP1 (bsd/dev/hakios_iceland_ipcc.c, icedsp_irq=1): the SoCCP's IPCC doorbell instead of the 10 ms poll */
+extern bool hakios_iceland_ipcc_batt_live(void);
+extern void hakios_iceland_ipcc_batt_wait(uint32_t ms, bool (*pending)(void));
+
+/* a whole message of the SoCCP's waits in its FIFO (the doorbell's miss check) */
+static bool
+batt_glink_waiting(void)
+{
+	return desc != 0 && theirs_size != 0 && waiting() >= 8;
+}
+
 /* the channel pumped for `ms` (a sleep that keeps reading what the SoCCP sends) */
 static void
 wait_pumping(uint32_t ms)
 {
+	if (hakios_iceland_ipcc_batt_live()) {
+		/* DSP1: pumped at each doorbell and at least every second, exactly ms in all (the poll's 10 ms steps otherwise) */
+		const uint64_t t0 = mach_absolute_time();
+
+		for (;;) {
+			uint64_t ns = 0;
+
+			pump();
+			if (usbh_bits != 0) {
+				usbh_service();
+				if (usbh_top_wait) {
+					usbh_vbus_due();
+				}
+			}
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			if (ns / 1000000 >= ms) {
+				return;
+			}
+			if (!hakios_iceland_ipcc_batt_live()) {
+				sleep_ms(10);   /* (it fell back to polling inside this wait: the 10 ms steps again) */
+				continue;
+			}
+			hakios_iceland_ipcc_batt_wait(ms - (uint32_t)(ns / 1000000), batt_glink_waiting);
+		}
+	}
 	for (uint32_t t = 0; t < ms; t += 10) {
 		pump();
 		if (usbh_bits != 0) {
@@ -1859,7 +1901,13 @@ usbh_pan(const uint8_t *p, uint32_t n)
 {
 	uint32_t opcode = ucsi_get32(p + 8);
 
-	if (opcode != 0x16 || n < 12 + 16) {
+	/*
+	 * DP4 (30 Nov 2026): Linux takes the opcode's low byte and the SVID from its high half (linux a2e1ea44d3c3
+	 * drivers/soc/qcom/pmic_glink_altmode.c:585-586, facts only), so a DisplayPort notification arrives as 0xff010016 and
+	 * the exact compare below dropped it unseen and unacknowledged. With icedp 0x01 the low byte decides and the
+	 * notification is acknowledged as Linux does; without it, the exact compare as before.
+	 */
+	if ((hakios_iceland_dp_pan_on ? (opcode & 0xffu) : opcode) != 0x16 || n < 12 + 16) {
 		return;
 	}
 	/* struct usbc_notify: port, orientation, mux (0 none, 1 USB3, 2 DP 4 lanes, 3 USB3 + DP), res, vid, svid, dp byte */
@@ -2092,11 +2140,27 @@ usbh_tick5(void)
 
 /* ---- all of it together ---------------------------------------------------------------------------------------- */
 
+extern int hakios_iceland_backlight_dark(void);        /* PWR EL-P5 (hakios_iceland_backlight.c) */
+extern bool native_legacy_display_dark(void);           /* gains1 P1 (iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp) */
+
 static void
 icebatt_thread(void *parameter, __unused wait_result_t result)
 {
 	uint32_t stage = (uint32_t)(uintptr_t)parameter, size = 0, every_s = 30, load_s = 0, waited_s = 0;
+	uint32_t dark_s = 0, dark_w = 0;
+	bool was_dark = false;
 
+	/*
+	 * PWR EL-P5 (30 Nov 2026), icebatt_dark=S (default 0: the gauge every 5 s as before): while the panel is dark
+	 * (hakios_iceland_backlight_dark: the idle timer or the display sleep, or macOS's own display off,
+	 * native_legacy_display_dark) the gauge between the rounds is read every S s (5..3600; S >= icebatt_s leaves only the
+	 * rounds' own reads), and the charger poll that follows each read with it. Not while a 9 V request is in force
+	 * (chg.ours_9v: PD 9 V stays exactly as it is, owner rule); the rounds, their charger poll and every guard stay as they
+	 * are. Back to 5 s at once when the panel lights. Source: elden d101d44 ChargePoll (BSD-2-Clause-Patent; 5 s lit, 30 s
+	 * dark). Sheng: none. One line at each change: "icebatt: dark 1|0".
+	 */
+	PE_parse_boot_argn("icebatt_dark", &dark_s, sizeof(dark_s));
+	dark_s = dark_s < 5 || dark_s > 3600 ? 0 : dark_s;
 	PE_parse_boot_argn("icebatt_s", &every_s, sizeof(every_s));
 	if (every_s < 5 || every_s > 3600) {
 		every_s = 30;
@@ -2217,6 +2281,7 @@ icebatt_thread(void *parameter, __unused wait_result_t result)
 	}
 	for (unsigned round = 1;; round++) {
 		battery_round(round);
+		dark_w = 0;                     /* PWR EL-P5: the round read the gauge */
 		if (stage >= 5) {
 			charger_poll();         /* (the first one decides, right after the first round's lines) */
 		}
@@ -2233,7 +2298,22 @@ icebatt_thread(void *parameter, __unused wait_result_t result)
 				load_test();
 			}
 			if (s + 5 <= every_s) {         /* (the round itself reads the last one) */
-				bool got = read_gauge();
+				bool got;
+
+				if (dark_s != 0) {      /* PWR EL-P5 */
+					bool dark = !chg.ours_9v && (hakios_iceland_backlight_dark() || native_legacy_display_dark());
+
+					if (dark != was_dark) {
+						was_dark = dark;
+						dark_w = 0;
+						say("dark %u: gauge every %u s\n", dark, dark ? dark_s : 5);
+					}
+					if (dark && (dark_w += 5) < dark_s) {
+						continue;
+					}
+					dark_w = 0;
+				}
+				got = read_gauge();
 
 				/* icebatt=6 also polls without an answer: its guard turns charging off on one */
 				if (stage >= 6 || (got && stage >= 5)) {

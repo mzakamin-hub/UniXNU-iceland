@@ -15,6 +15,7 @@
  *            of icepcie_lx=1, which then has the chip powered in the order the iPadOS target proved). KBT G1: without
  *            it, icebt_wgate=1 (default) starts when the Wi-Fi side has its radio registered or failed, 15 s at most
  *   icebt_qbtwait=S  (KBT G1, default 60, was 30) how long a BlueTool sysctl read waits for the controller
+ *   icebt_irq=1  (BTT1, default 0) stage d's pump sleeps on uart18's interrupt and the RX wake pin instead of its naps (bti_*)
  *   bt1 (code defaults, so __DATA is unchanged; each word on a line wins): icebt_retry=2 (a failed bring-up undone and
  *            tried again), icebt_pinout=1 (bt-enable found as an output is taken), icebt_ev59=1 (event 0x59 framed)
  * Lines "icebt: ". This is the iPadOS target's sequence (hakios_iceland_harvest.c, kits 23f2 bt-enable, 23h / 23h3 the
@@ -1984,6 +1985,8 @@ struct kb_state {
 	uint32_t nap_ms, wakes, naps, w_last, n_last, t_last, nap_lines;
 	uint32_t le_links, le_feat, le_real_len, le_real_phy, le_host, le_inj_len, le_inj_phy, le_full, le_lines;
 	struct kb_le le[KB_LE_N];
+	/* BTT1 icebt_irq (bti_*): the pump's interrupt waits, those a kick ended, the RX-wake pin's arms; the same at the last line */
+	uint32_t irq_waits, irq_woke, irq_rxw, iw_last, ik_last, ir_last;
 };
 #define KB      ((struct kb_state *)(void *)(B4 + 1))
 /*
@@ -3849,6 +3852,191 @@ c2h_byte(uint8_t b)
 	}
 }
 
+/*
+ * ---- BTT1 (01 Dec), icebt_irq=1 (default 0: the pump exactly as before): the pump sleeps on interrupts (IRQ-PLAN P6) ----
+ * The pump's idle wait was a nap: 1 ms for 50 ms after the last byte, then 5 ms, 30 ms while both in-band sleep sides sleep
+ * (KBT G4): ~33-90 wakes a second with nothing to do. sheng's way (UniXNU-sheng 8b4da064 package/BluetoothProbe.cpp:115-131
+ * rxIrq / serialIrq and clockVote's arming of the RX wake only while the link sleeps, :380-381 the two attaches) and caihong's
+ * (UniXNU-caihong 5052611 package/PadBluetooth.cpp:97 the handler quiets the line and wakes the worker, :371-384 the engine's
+ * IRQ enables, then the line); SPDX-License-Identifier: BSD-2-Clause-Patent, Copyright the UniXNU authors; the shape ported
+ * with attribution, written in this file's terms, on IRQA's iceirq (osfmk/arm64/iceirq.h: the contract) instead of ArmCpu's
+ * armcpu_spi_*:
+ *   - uart18's own line, GIC SPI 587 = INTID 619 (kaanapali.dtsi:2266, level; exclusive). The engine (FIFO mode) raises it
+ *     for the S sequencer's RX FIFO watermark (2 words, 0x810) and RX last (the stale timer, 0x294): S_IRQ_EN bits 26 / 27,
+ *     the two Linux's qcom_geni_serial_start_rx_fifo turns on (facts only: geni-se.h :247-266, qcom_geni_serial.c :983-988),
+ *     and for the S bits already on (d_prep's errors, se_setup's 0x21). The device-side mask is the engine's top gate
+ *     SE_IRQ_EN (0xe1c: bit 3 the S sequencer, 2 the M one, 0-1 DMA; geni-se.h, qcom-geni-se.c :316-319): only bit 3 is ever
+ *     opened here, so the M sequencer's command-done that se_tx polls for never reaches the line and nothing se_tx reads
+ *     changes. The gate is open only while the pump waits. The handler (interrupt context, CPU0) claims the line when the
+ *     gate is open and an enabled S status is up, shuts the gate (one write) and lets iceirq kick the pump.
+ *   - the RX wake: gpio27, uart18's RX pad (kaanapali.dtsi:6033-6036; the pad stays on qup3_se5, as Linux's wakeup_irq on
+ *     an RX pin), through IRQA I3's TLMM dispatcher on the summary INTID 240, falling edge (a start bit). Armed only while
+ *     both in-band sleep sides sleep and the pump waits, masked again at every wake (sheng's rule: the raw latch follows every
+ *     start bit, only the armed edge counts); its handler kicks the pump. The engine's clock stays on here (no gating yet), so
+ *     the engine's interrupt sees the chip's WAKE_IND byte too: the pin is the path that will survive a clock gate.
+ *   - the wait, in iceirq.h's order: the pin's latch cleared, the S status cleared, the RX FIFO looked at, then the pin and
+ *     the gate opened. A turn that found work does not wait (the old 0 ms turn). Backstop 1 s; while this side is awake under
+ *     in-band sleep, until its 2 s SLEEP_IND is due; 250 ms with icebt_lesec / icebt_lerdy (their ticks). A client write, an
+ *     open, the BlueTool power-on read and the run's stop kick it. While the client's FIFO holds the chip back (RFR) or holds
+ *     the client's own bytes back, the old naps stay (the client's read does not wake the pump).
+ *   - fallbacks: the word off, refused or not attached: the naps above, exactly; the storm or the miss guard trips: the same,
+ *     for good.
+ * HW WRITES (new kind, logged by pw with the read-back, refused and put back when it does not read back): SE5's S_IRQ_EN |
+ * bits 26-27 and SE_IRQ_EN (0, and 8 around each wait); gpio27's INTR_CFG / INTR_STATUS by iceirq_tlmm (logged there).
+ * se_restore puts both SE words back (se_regs[] holds 0x644 and 0xe1c); gpio27's INTR_CFG stays as iceirq leaves it (enable
+ * off, the polled state). A G3 power-up masks the line while (a) and (b) set the engine up again, then sets the two words
+ * again; the undo masks it first. Lines "(d) BTT1 ..." and iceirq's minute lines "iceirq: icebt: ..." / "iceirq: icebt-rxw:".
+ */
+typedef struct iceirq iceirq_t;                 /* osfmk/arm64/iceirq.h (IRQA I7, ICEIRQ_API_VERSION 1; not an exported header) */
+extern iceirq_t *iceirq_attach(const char *name, uint32_t intid, uint32_t flags, bool (*handler)(void *ctx), void *ctx);
+extern iceirq_t *iceirq_tlmm_attach(const char *name, uint32_t pin, uint32_t trigger, bool (*handler)(void *ctx), void *ctx);
+extern void iceirq_tlmm_ack(iceirq_t *pin);
+extern void iceirq_mask(iceirq_t *irq);
+extern void iceirq_unmask(iceirq_t *irq);
+extern bool iceirq_wait(iceirq_t *irq, uint32_t timeout_ms, uint32_t leeway_ms);
+extern void iceirq_kick(iceirq_t *irq);
+extern bool iceirq_polling(iceirq_t *irq);
+extern void iceirq_note_pending(iceirq_t *irq, bool pending_at_timeout);
+extern bool iceirq_wanted(const char *word);
+#define BTI_LEVEL       0x01u                   /* ICEIRQ_LEVEL */
+#define BTI_FALLING     0x20u                   /* ICEIRQ_EDGE_FALLING */
+#define BTI_INTID       619u                    /* uart18: GIC SPI 587 */
+#define BTI_RX_PIN      27u                     /* uart18 RX */
+#define SE_IRQ_EN       0xe1cu
+#define SE_IRQ_S        (1u << 3)
+#define S_RX            ((1u << 26) | (1u << 27))       /* S_RX_FIFO_WATERMARK, S_RX_FIFO_LAST */
+
+static iceirq_t *bti, *bti_rxw;                 /* NULL: no interrupt (the word off, refused): the naps */
+
+/* interrupt context, CPU0, before the EOI: ours when the gate is open and an enabled S status is up; the gate shut */
+static bool
+bti_primary(__unused void *ctx)
+{
+	if (!(rd(se, SE_IRQ_EN) & SE_IRQ_S) || (rd(se, 0x640) & rd(se, 0x644)) == 0) {
+		return false;
+	}
+	wr(se, SE_IRQ_EN, 0);
+	return true;
+}
+
+/* interrupt context: gpio27 fell while the link slept (the dispatcher has masked the pin): the pump's wake */
+static bool
+bti_rxw_fired(__unused void *ctx)
+{
+	iceirq_kick(bti);
+	return true;
+}
+
+/* the engine's two words for the interrupt: the gate shut, the RX events on; true when both read back */
+static bool
+bti_engine(bool logged)
+{
+	const uint32_t s_en = rd(se, 0x644) | S_RX;
+
+	if (logged) {
+		pw(se, "se5 SE_IRQ_EN (BTT1: the gate shut until the pump waits)", SE_IRQ_EN, 0);
+		pw(se, "se5 S_IRQ_EN (BTT1: + RX watermark, RX last)", 0x644, s_en);
+	} else {
+		wr(se, SE_IRQ_EN, 0);
+		wr(se, 0x644, s_en);
+	}
+	return rd(se, SE_IRQ_EN) == 0 && (rd(se, 0x644) & S_RX) == S_RX;
+}
+
+/* stage d's start (thread): the line and the RX-wake pin, once per boot; a try again after icebt_retry takes them up again */
+static void
+bti_start(void)
+{
+	uint32_t gate0, s_en0;
+	const char *why = NULL;
+
+	/*
+	 * MERGE (kit2-all): the engine's two words are read after the word / simulation check, not before. Under QEMU (sv.sim:
+	 * the stand-in controller, no uart18 mapping, se == 0) the reads in the declarations were a data abort at stage d's start
+	 * whatever icebt_irq said (bar alloff on 3a867c3: "Kernel data abort" at _stage_d+0x12c, 36.8 s). On the Pad nothing
+	 * changes with the word on (the same two reads, before the same writes); with it off the two reads are no longer made.
+	 */
+	if (sv.sim || !iceirq_wanted("icebt_irq")) {
+		return;
+	}
+	gate0 = rd(se, SE_IRQ_EN);
+	s_en0 = rd(se, 0x644);
+	if (bti != NULL) {
+		why = bti_engine(false) ? NULL : "the engine's words do not read back";
+		if (why == NULL) {
+			iceirq_unmask(bti);
+			say("(d) BTT1 icebt_irq=1: the line taken up again after a try again\n");
+			return;
+		}
+	} else if (!bti_engine(true)) {
+		why = "the engine's words do not read back";
+	} else if ((bti = iceirq_attach("icebt", BTI_INTID, BTI_LEVEL, bti_primary, NULL)) == NULL) {
+		why = "iceirq refused the line";
+	}
+	if (why != NULL) {
+		iceirq_mask(bti);
+		wr(se, 0x644, s_en0);
+		wr(se, SE_IRQ_EN, gate0);
+		bti = NULL;
+		say("(d) BTT1 icebt_irq=1: uart18's interrupt NOT attached (%s): the engine's words put back (S_IRQ_EN %08x, "
+		    "SE_IRQ_EN %08x); the pump naps as before\n", why, rd(se, 0x644), rd(se, SE_IRQ_EN));
+		return;
+	}
+	bti_rxw = iceirq_tlmm_attach("icebt-rxw", BTI_RX_PIN, BTI_FALLING, bti_rxw_fired, NULL);
+	say("(d) BTT1 icebt_irq=1: the pump sleeps on uart18's interrupt (INTID 619, SPI 587: RX watermark, RX last, the engine's "
+	    "errors; gate SE_IRQ_EN bit 3)%s; backstop 1000 ms (to the 2 s SLEEP_IND while this side is awake, 250 ms with lesec "
+	    "or lerdy)\n", bti_rxw != NULL ? " and, while both in-band sleep sides sleep, on gpio27's falling edge (the RX wake, "
+	    "TLMM summary INTID 240)" : "; the RX wake pin NOT attached: the engine's interrupt alone");
+}
+
+/* the pump's idle wait on the interrupt (thread); false, not waited, when bytes or an engine error came in meanwhile (the
+ * caller naps as before and the next turn takes them) */
+static bool
+bti_wait(void)
+{
+	struct kb_state *k = KB;
+	struct b4_state *s = B4;
+	const bool pin = s->on && s->tx == 0 && s->rx == 0 && bti_rxw != NULL && !iceirq_polling(bti_rxw);
+	uint32_t st, ms = 1000;
+	bool woke;
+
+	/* ack, re-check, unmask: the pin's latch, then the S status (the error bits are the turn's: counted and cleared there) */
+	if (pin) {
+		iceirq_tlmm_ack(bti_rxw);
+	}
+	st = rd(se, 0x640) & rd(se, 0x644);
+	if (st & ~S_ERR) {
+		wr(se, 0x648, st & ~S_ERR);
+	}
+	if ((st & S_ERR) != 0 || (rd(se, 0x804) & 0x1ffffffu) != 0) {
+		return false;
+	}
+	if (pin) {
+		iceirq_unmask(bti_rxw);
+		k->irq_rxw++;
+	}
+	if (s->on && s->tx == 2) {
+		const uint32_t el = b4_ms() - s->t_tx;
+
+		ms = el >= 2000 ? 1 : 2000 - el + 2 < ms ? 2000 - el + 2 : ms;
+	}
+	if ((LS_ON || k->lerdy) && ms > 250) {
+		ms = 250;
+	}
+	k->irq_waits++;
+	wr(se, SE_IRQ_EN, SE_IRQ_S);
+	woke = iceirq_wait(bti, ms, ms >= 20 ? ms / 8 : 0);
+	if (!woke) {
+		iceirq_note_pending(bti, (rd(se, SE_IRQ_EN) & SE_IRQ_S) != 0 && (rd(se, 0x640) & rd(se, 0x644)) != 0);
+	}
+	wr(se, SE_IRQ_EN, 0);
+	if (pin) {
+		iceirq_mask(bti_rxw);
+	}
+	k->irq_woke += woke;
+	return true;
+}
+
 /* ---- /dev/cu.BLTH ---- */
 static int
 sv_open(__unused dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
@@ -3869,6 +4057,7 @@ sv_open(__unused dev_t dev, __unused int flags, __unused int devtype, struct pro
 			KB->want_up = 1;
 			KB->err = 0;
 			wakeup(&sd);
+			iceirq_kick(bti);               /* BTT1 */
 		}
 	}
 	/* the node is there before the controller is up: the opener waits for it here */
@@ -3985,6 +4174,7 @@ sv_write(__unused dev_t dev, struct uio *uio, int ioflag)
 		}
 		lck_mtx_unlock(&sv_lock);
 		wakeup(&sd);                            /* the pump */
+		iceirq_kick(bti);                       /* BTT1: the pump waiting on the interrupt */
 	}
 	return error;
 }
@@ -4534,7 +4724,12 @@ kb_pwr_step(void)
 		kb_power_off();
 	}
 	if (on && !stop_req) {
+		iceirq_mask(bti);               /* BTT1: (a) and (b) set the engine up again, every source on: the line off meanwhile */
 		kb_power_on();
+		if (bti != NULL) {
+			(void)bti_engine(false);
+			iceirq_unmask(bti);
+		}
 	}
 	return k->down != 0;
 }
@@ -4550,11 +4745,19 @@ kb_nap_line(void)
 		say("(d) G4 nap: %u wakeups/s over the last %u s (%u%% of them naps of %u ms; icebt_nap %u); ibs %u, this side %s, "
 		    "the chip %s\n", (uint32_t)((uint64_t)dw * 1000u / dt), dt / 1000, dw ? (uint32_t)((uint64_t)dn * 100u / dw) : 0,
 		    k->nap_ms, k->nap_ms, B4->on, B4->tx == 0 ? "asleep" : "awake", B4->rx == 0 ? "asleep" : "awake");
+		if (bti != NULL) {
+			say("(d) BTT1 irq: %u interrupt waits over the last %u s, %u ended by a kick, %u with the RX wake armed; mode %s\n",
+			    k->irq_waits - k->iw_last, dt / 1000, k->irq_woke - k->ik_last, k->irq_rxw - k->ir_last,
+			    iceirq_polling(bti) ? "poll (the naps)" : "irq");
+		}
 	}
 	k->nap_lines += k->t_last != 0;
 	k->t_last = t ? t : 1;
 	k->w_last = k->wakes;
 	k->n_last = k->naps;
+	k->iw_last = k->irq_waits;
+	k->ik_last = k->irq_woke;
+	k->ir_last = k->irq_rxw;
 }
 
 static bool
@@ -4582,10 +4785,11 @@ stage_d(void)
 	t_up = t_stat = idle_since = mach_absolute_time();
 	nanoseconds_to_absolutetime(60000000000ull, &iv60);
 	kb_nap_line();                                  /* KBT G4: the counter's start (no line) */
+	bti_start();                                    /* BTT1 icebt_irq=1 (off: nothing) */
 	while (!stop_req) {
 		uint8_t chunk[256], b;
 		uint32_t n, room;
-		bool did = false;
+		bool did = false, held = false;             /* held (BTT1): the client's FIFO holds bytes back either way */
 
 		KB->wakes++;                            /* KBT G4: the pump's turns, for the wakeups/s line */
 		if (kb_pwr_step()) {
@@ -4612,6 +4816,7 @@ stage_d(void)
 			fifo_get(sv.tx, &sv.tx_head, &sv.tx_len, chunk, n);
 			wake_writers();
 		}
+		held = n == 0 && sv.tx_len != 0;
 		lck_mtx_unlock(&sv_lock);
 		for (uint32_t i = 0; i < n; i++) {
 			h2c_byte(chunk[i]);
@@ -4629,6 +4834,7 @@ stage_d(void)
 				room = TTY_FIFO - sv.rx_len;
 				lck_mtx_unlock(&sv_lock);
 				if (room < PKT_MAX && sv.open) {
+					held = true;
 					break;
 				}
 			}
@@ -4673,6 +4879,8 @@ stage_d(void)
 		}
 		if (did) {
 			idle_since = now;
+		} else if (bti != NULL && !held && !iceirq_polling(bti) && bti_wait()) {
+			/* BTT1 icebt_irq=1: slept on uart18's interrupt (and the RX wake pin) instead of a nap */
 		} else {
 			/* nothing either way: 1 ms naps for the first 50 ms, then 5 ms (a write to the node wakes the pump) */
 			struct timespec ts = { 0, now - idle_since > iv60 / 1200 ? 5000000 : 1000000 };
@@ -4693,6 +4901,12 @@ stage_d(void)
 			(void)msleep(&sd, &sv_lock, PZERO, "icebt-pump", &ts);
 			lck_mtx_unlock(&sv_lock);
 		}
+	}
+	if (bti != NULL) {
+		iceirq_mask(bti);                       /* BTT1: the line off (the gate is shut after every wait) before the undo */
+		iceirq_mask(bti_rxw);
+		say("(d) BTT1 irq: %u interrupt waits in all, %u ended by a kick, %u with the RX wake armed; the line masked\n",
+		    KB->irq_waits, KB->irq_woke, KB->irq_rxw);
 	}
 	lck_mtx_lock(&sv_lock);
 	sv.gone = true;
@@ -4719,6 +4933,8 @@ bt_down(const char *why)
 	if (d == 0 || !__sync_bool_compare_and_swap(&down_once, 0, 1)) {
 		return;
 	}
+	iceirq_mask(bti);                       /* BTT1: the line off before the engine and its clock vote go back (any context) */
+	iceirq_mask(bti_rxw);
 	say("undo (%s): done %#x\n", why, d);
 	if (d & D_PADS) {
 		for (int i = 0; i < 4; i++) {
@@ -4946,6 +5162,7 @@ qbt_sysctl SYSCTL_HANDLER_ARGS
 			KB->want_up = 1;
 			KB->err = 0;
 			wakeup(&sd);
+			iceirq_kick(bti);               /* BTT1 */
 		} else if (KB->down) {
 			value = ENETDOWN;
 		}
@@ -5024,6 +5241,7 @@ void
 hakios_iceland_bt_stop(void)
 {
 	stop_req = 1;
+	iceirq_kick(bti);                       /* BTT1: the pump's interrupt wait ends now, not at its backstop */
 	for (int i = 0; i < 100 && busy; i++) {
 		IOSleep(50);
 	}

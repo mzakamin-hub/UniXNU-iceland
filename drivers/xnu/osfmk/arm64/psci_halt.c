@@ -61,6 +61,7 @@
 #include <kern/debug.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <machine/machine_routines.h>          /* CH2: ml_get_interrupts_enabled (icewdt_apple) */
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -76,7 +77,6 @@ static TUNABLE(uint32_t, psci_reset_after, "reset-after", 0);
 extern uint64_t loader_stub_slot[4];    /* start.s: [1] is the loader's return stub, 0 when no loader listens */
 extern void redwood_adreno_stop(void);
 extern void redwood_wifi_stop(void);
-extern void redwood_adsp_stop(void);
 void psci_panic_reset_wait(void);
 #if defined(XNU_TARGET_OS_OSX)
 extern void hakios_iceland_dpu_panic_show(void);        /* bsd/dev/hakios_iceland_dpu.c (dpu-direct=1) */
@@ -320,6 +320,43 @@ icewdt_stop(bool disarm)
 	return true;
 }
 
+/*
+ * CH2 item 2, icewdt_apple=1 (iokit/Native/IcelandWatchdog: the collection's IOWatchdog published with this watchdog behind
+ * it): 0 disableWatchdog, 1 enableWatchdog, 2 extendWatchdog. 1 and 2 are a ping while armed (never past reset-after's
+ * deadline or a panic: the heartbeat's own rule); 0 is counted only (the heartbeat keeps pinging: a hung kernel is still
+ * reset). A line for each enable / disable and the 1st, 100th and 10000th extend, only with interrupts on. 1: armed.
+ */
+/* FINAL1: 1 while icewdt has the Gunyah watchdog armed (icewdt=1, or icewdt=2 with reset-after); IcelandWatchdog's gate */
+int icewdt_armed(void);
+int
+icewdt_armed(void)
+{
+	return __atomic_load_n(&icewdt_until, __ATOMIC_RELAXED) != 0;
+}
+
+int icewdt_apple(int what);
+int
+icewdt_apple(int what)
+{
+	static uint32_t n[3];
+	uint64_t until = __atomic_load_n(&icewdt_until, __ATOMIC_RELAXED);
+	const bool armed = until != 0 && (until == UINT64_MAX || mach_absolute_time() < until);
+	uint32_t k;
+
+	if (what < 0 || what > 2) {
+		return 0;
+	}
+	k = __atomic_add_fetch(&n[what], 1, __ATOMIC_RELAXED);
+	if (what != 0 && armed) {
+		(void)icewdt_call(ICEWDT_PING, 0, 0, NULL);
+	}
+	if ((what != 2 || k == 1 || k == 100 || k == 10000) && ml_get_interrupts_enabled()) {
+		printf("icewdt: apple: %s %u: %s\n", what == 0 ? "disable" : what == 1 ? "enable" : "extend", k,
+		    !armed ? "not armed" : what != 0 ? "pinged" : "kept armed");
+	}
+	return armed;
+}
+
 static void
 icewdt_init(bool timed)
 {
@@ -327,7 +364,16 @@ icewdt_init(bool timed)
 	uint64_t since = 0, until = UINT64_MAX;
 	int32_t status, set = 0, enable = 0;
 
-	if (!PE_parse_boot_argn("icewdt", &on, sizeof(on)) || on != 1) {
+	if (!PE_parse_boot_argn("icewdt", &on, sizeof(on)) || (on != 1 && on != 2)) {
+		return;
+	}
+	/*
+	 * FINAL1 (30 Nov): icewdt=2, built in (pexpert/arm/pe_builtin_args.c), arms only an UNATTENDED run: one whose
+	 * reset-after= is armed (timed). An install boot (no reset-after on its line) gets no watchdog, as before; icewdt=1 on
+	 * a line still arms it on any boot, icewdt=0 turns it off.
+	 */
+	if (on == 2 && !timed) {
+		printf("icewdt: icewdt=2: no reset-after armed: off\n");
 		return;
 	}
 	if (PE_halt_restart != psci_halt_restart) {
@@ -527,9 +573,15 @@ psci_reset_after_fire(__unused thread_call_param_t p0, __unused thread_call_para
 
 	printf("reset-after: %u s reached: the run's end (GPU, Wi-Fi, audio DSP stopped), then %s (icesdam %d)\n",
 	    psci_reset_after, a3 ? "reenter-uboot" : "PSCI SYSTEM_RESET", hakios_iceland_sdam_reason(ICESDAM_RESET_AFTER, 0));
+	{
+		extern void hakios_iceland_buttons_stop(void);  /* PMT1: bsd/dev/hakios_iceland_buttons.c (icebtn_irq=1) */
+		extern void hakios_iceland_tsens_irq_stop(void); /* PMT1: bsd/dev/hakios_iceland_tsens.c (icetherm_irq=1) */
+
+		hakios_iceland_buttons_stop();          /* the PON / gpio6 interrupt bytes as found (nothing without the word) */
+		hakios_iceland_tsens_irq_stop();        /* the TSENS masks, thresholds, INT_EN as found, lines given back */
+	}
 	redwood_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 	redwood_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
-	redwood_adsp_stop();            /* and the audio DSP */
 	{
 		extern void hakios_iceland_adsp_stop(void);     /* bsd/dev/hakios_iceland_adsp.c (icedsp=) */
 

@@ -67,6 +67,43 @@
 // icesnddev_beep=T: at T s of uptime, if the audio server holds the speaker, six presses 3 s apart, the letter q and
 // Command-J in turn, through the HID keyboard (iceland_hid_line): with the Finder in front and nothing to select the
 // letter is the alert sound -- a sound from macOS with nobody at the tablet. Off by default.
+//
+// AUD2 (30 Nov 2026, survey final-2026-11-30 A-1; UniXNU/UniXNU-sheng PR #162 head 39e883d2, BSD-2-Clause-Patent; the pure
+// parts in IcelandAudioVolume.h, which names their sources):
+// A-1a, a pure fix: per-connection stream ownership. Each connection that StartIO'd holds one reference (its startedIO);
+// the first reference starts the engine and only the last one's StopIO or close stops it, so a second connection that opens
+// and closes (a probe, a restarted client) no longer stops what another plays. Before, one device-wide `running` meant any
+// connection's StopIO, and the close of any connection that had ever started, stopped everyone (sheng #162
+// ShengAudioClient.h; Apple's IOAudioEngine counts its active user clients the same way). The self-test is an owner too.
+// A-1b, icesnd_volctl=1 (off by default; without it nothing here changes): the speaker publishes a volume control
+// (levl/vlme, raw 0..64, four raw steps per macOS key step) and a mute control (togl/mute) the system slider and keys drive
+// through SetControlValue (selector 2), in piano's IOAudio2 form (lenzhang/UniXNU-xiaomipad8pro e76e8079,
+// package/PianoAudio/PianoAudioDevice.cpp makeControl, AudioLevelDictionary.h, AudioControlNotification.h; BSD-2-Clause-Patent,
+// Copyright (c) 2026 Leo Zhang; there the volume keys and osascript follow on the tablet, docs/results-2026-11-17.md): the
+// control dictionaries, the 32.32 range map and the counted 'cval' notification on the connection's type-0 port. The range
+// map is sheng #162's curve (16 ranges); the engine applies its gain to each period before the transport, with sheng's
+// 480-frame slew and TPDF dither (exact zero at raw 0 and mute; untouched at 0 dB). The sound service's cap (-8 dBFS with
+// icesnd_loud=1, else -20 dBFS) stays on top, in the sink. icesnddev_own=1 / 2: a test of A-1a (see ownCheck); off.
+//
+// DPA3 (kit2-dpa3, 02 Dec 2026; runs/dpa3): icedpa bit 0x40 (off by default; without it nothing below runs) adds a third
+// device, the TV / monitor behind the USB-C DisplayPort link: UID "DisplayPort-0", the name the DP driver gives (the EDID's
+// monitor name if it looks real, else "DisplayPort"), one output stream (48 kHz, 2 x 16 bit), transport 'dprt' and terminal
+// 'dprt' (icedpa_tt=1: 'hdmi' / 'hdmi'; =2: 'thun' / 'dprt', sheng's Thunderbolt route), its own clock domain (2), its own
+// volume (levl/vlme 0..64, sheng #162's curve, start 48 = -16 dB) and mute (togl/mute) always published, applied by its engine
+// as the speaker's (ramp + TPDF dither). Its engine hands each period to hakios_iceland_dpa_sink() (bsd/dev/
+// hakios_iceland_adsp.c: a 2 s ring the ADSP's DISPLAY_PORT_RX_0 stream takes from while macOS plays); the speaker's sink,
+// counters, running bit and amplifier gate are not touched. A worker (dpWorker, every 100 ms) publishes it when
+// bsd/dev/hakios_iceland_dp.c asks (hakios_iceland_dpa_dev_want = the plug: the link up, the DP audio engine on, the sink's
+// CTA offers LPCM) and, when the ask goes (HPD low, a mode change; the DP stream already stopped), stops its IO and
+// terminates it: the audio server drops it and falls back to the speakers. Each plug is a new IOKit object with the same UID
+// (the HAL keeps its settings). Each connection holds the device (retain) so a terminated device outlives its last client.
+// Why an IOAudio2Device and not a HAL plug-in: piano's DeviceFactory note (VirtualAudio classifies devices by the UID; built-in
+// ports only through Apple's port descriptions) and sheng's plug-in note (cd89265 hal/ShengAudioPlugIn.c:347-350, BSD: a
+// device whose transport is not built-in and not USB becomes a driver device with ports of its own) both say a non-built-in
+// transport is a device of its own, outside the built-in port classes -- the same path a Mac's HDMI / DP output takes. That
+// the audio server accepts this one on our stack is the first thing run dpa3s checks (system_profiler SPAudioDataType, the
+// clients / maps lines below). Lines start with "icesnddev: DP". icedpa_qtest=1 (QEMU's virt only): a self-test that
+// publishes, plays 2 s, unplugs and re-plugs the device with no DP hardware (see dpQemuTest).
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -81,9 +118,12 @@
 #include <libkern/OSKextLib.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/ipc_mig.h>
+#include <mach/message.h>
 #include <pexpert/pexpert.h>
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "IcelandAudioVolume.h"
 
 extern "C" {
 void native_iceland_audio_probe(void);
@@ -107,6 +147,17 @@ volatile uint64_t iceland_audio_dev_periods, iceland_audio_dev_late, iceland_aud
 volatile uint64_t iceland_audio_dev_selectors, iceland_audio_dev_bad_selectors, iceland_audio_dev_maps;
 volatile uint64_t iceland_audio_dev_in_periods, iceland_audio_dev_captured, iceland_audio_dev_starts;
 volatile uint64_t iceland_audio_dev_in_padded;  // frames of the input periods the source could not give (zero-padded)
+// DPA3: the DisplayPort device (icedpa 0x40). The sink and the DP driver's words; its own counters (the speaker's untouched).
+uint32_t hakios_iceland_dpa_sink(const int16_t *frames, uint32_t count);                // bsd/dev/hakios_iceland_adsp.c
+extern volatile uint32_t hakios_iceland_dpa_dev_want, hakios_iceland_dpa_dev_has;       // bsd/dev/hakios_iceland_dp.c
+extern char hakios_iceland_dpa_dev_name[16];
+extern uint32_t psci_smp_hvc;                                                           // 1: QEMU's virt
+extern volatile uint32_t iceland_audio_dev_dp_running;          // read by hakios_iceland_adsp.c (the DP stream's open / close)
+extern volatile uint64_t iceland_audio_dev_dp_starts;
+volatile uint32_t iceland_audio_dev_dp_running;
+volatile uint64_t iceland_audio_dev_dp_starts, iceland_audio_dev_dp_periods, iceland_audio_dev_dp_sound, iceland_audio_dev_dp_late;
+volatile uint64_t iceland_audio_dev_dp_taken, iceland_audio_dev_dp_lost, iceland_audio_dev_dp_selectors, iceland_audio_dev_dp_maps;
+volatile uint32_t iceland_audio_dev_dp_clients;
 }
 
 namespace {
@@ -122,7 +173,16 @@ enum : uint32_t {
 	kTerminalMicrophone = 0x6d696372,                               // 'micr'
 	kStatusType = 0, kStreamMemory = 0x10000000,
 	kSilence = 8,                                                   // samples no larger than this are silence
+	// DPA3: the DisplayPort device's transports / terminals (CoreAudio's public kAudioDeviceTransportType* and
+	// kAudioStreamTerminalType* values; IOAudioFamily 6fdf5140 IOAudioTypes.h:477-478 for 'dprt' / 'hdmi')
+	kTransportDisplayPort = 0x64707274,                             // 'dprt'
+	kTransportHdmi = 0x68646d69,                                    // 'hdmi'
+	kTransportThunderbolt = 0x7468756e,                             // 'thun'
+	kDpVolStart = 48,                                               // -16 dB on sheng #162's curve
+	kDpLatency = 9600,      // 200 ms: up to 6 x 21.3 ms pieces at the DSP + the DP ring's start fill (A/V sync's figure)
 };
+// DPA3: icedpa_tt (0 'dprt', 1 'hdmi', 2 'thun') and the stream's terminal type to go with it
+uint32_t gDpTransport = kTransportDisplayPort, gDpTerminal = kTransportDisplayPort;
 struct EngineStatus { volatile uint64_t sampleTime, hostTime, seed, reserved, writeEnd; };
 static_assert(sizeof(EngineStatus) >= 0x28, "the audio server refuses a smaller engine status");
 static_assert(kRingFrames % kPeriodFrames == 0, "the ring holds whole periods");
@@ -134,6 +194,9 @@ fixed64(uint32_t hz)
 // Wired kernel memory a client maps: the engine status and the ring.
 const IOOptionBits kShared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
 uint32_t gUnknownLogged;
+uint32_t gOwnLogged, gVolLogged;        // AUD2: the ownership and volume lines, bounded
+uint32_t gDpVolLogged;                  // DPA3: the TV's volume / mute lines, bounded (400)
+bool gVolCtl;                           // AUD2: icesnd_volctl=1
 }  // namespace
 
 class IcelandAudioDevice : public IOService {
@@ -150,13 +213,31 @@ public:
 	uint64_t micStartPadded, micStartSkipped, micStartLate; // the same for the source's counters and the late periods
 	uint32_t seed;
 	int32_t hogOwner;
+	IOLock *ownLock;                // AUD2 A-1a: serializes the owners' count with the engine's start and stop
+	iceaud::Owners owners;
+	iceaud::Slew slew;              // AUD2 A-1b: the engine's gain (the engine thread's)
+	volatile uint32_t volWant;      // the controls' gain, Q24
+	uint32_t volRaw;                // the volume control, 0..64
+	bool volMute;
+	// DPA3: the DisplayPort device
+	bool isDp;                      // the TV / monitor behind the DP link: output, its own sink and counters
+	volatile bool gone;             // unplugged: IO stopped, no new StartIO (set under ownLock)
+	uint32_t dpPlug;                // the DP driver's plug number it was published for
+	char dpName[24];
+	uint64_t dpStartPeriods, dpStartSound, dpStartLate, dpStartTaken, dpStartLost; // the counters at its StartIO
 
 	uint32_t
 	channels() const
 	{
 		return isInput ? uint32_t(kInputChannels) : uint32_t(kChannels);
 	}
-	bool initDevice(bool input);
+	const char *
+	label() const
+	{
+		return isDp ? "DisplayPort" : isInput ? "Mic" : "Speaker";
+	}
+	bool initDevice(bool input, bool dp = false);
+	void forceStop();
 	void free() override;
 	bool start(IOService *provider) override;
 	EngineStatus *
@@ -167,6 +248,9 @@ public:
 	IOMemoryDescriptor *memory(uint32_t type);
 	IOReturn startIO();
 	IOReturn stopIO();
+	IOReturn own(bool &mine, bool start);
+	OSArray *controls();
+	IOReturn setControl(uint32_t id, uint64_t raw);
 	void publish(IORegistryEntry *entry);
 	IOReturn setProperties(OSObject *properties) override;
 	IOReturn apply(OSObject *properties, IORegistryEntry *client);
@@ -178,11 +262,14 @@ class IcelandAudioUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(IcelandAudioUserClient)
 	typedef IOUserClient super;
 	IcelandAudioDevice *device;
-	bool startedIO;
+	bool startedIO;                 // AUD2 A-1a: this connection's reference on the device's stream
+	mach_port_t port;               // AUD2 A-1b: the type-0 notification port (icesnd_volctl=1 only)
 public:
 	bool start(IOService *provider) override;
+	void free() override;
 	IOReturn clientClose() override;
 	void stop(IOService *provider) override;
+	mach_msg_return_t notify(uint32_t id, uint32_t value);
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
 	    OSObject *target, void *reference) override;
 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
@@ -257,20 +344,79 @@ absolute(uint64_t frames)
 	nanoseconds_to_absolutetime(frames * 1000000000ULL / kRate, &t);
 	return t;
 }
+// AUD2 A-1b: one IOAudio2 control's description, the keys of piano's makeControl (PianoAudioDevice.cpp e76e8079): the volume
+// (ID 1, levl/vlme, 0..64, a range map) or the mute (ID 2, togl/mute, 0..1), output scope, the main element, both channels.
+OSDictionary *
+makeControl(bool mute, uint32_t value)
+{
+	static const char *const keys[] = {
+		"control ID", "UsageCase", "base class", "class", "scope", "element", "value", "minimum value", "maximum value",
+		"left value", "center value", "right value", "left channel", "right channel", "IOAudioEngineDescription", "selectors",
+		"mapping options", "descriptor", "integer steps",
+	};
+	const uint32_t values[] = {
+		mute ? 2u : 1u, mute ? 2u : 1u, mute ? 0x746f676cu : 0x6c65766cu, mute ? 0x6d757465u : 0x766c6d65u, 0x6f757470u, 0,
+		value, 0, mute ? 1u : uint32_t(iceaud::kVolRawMax), value, value, value, 1, 2, 0, 0, 0, 0, 1,
+	};
+	static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]), "one value a key");
+	OSDictionary *d = OSDictionary::withCapacity(24);
+	OSArray *selectors = OSArray::withCapacity(2), *map = mute ? nullptr : OSArray::withCapacity(16);
+	if (!d || !selectors || (!mute && !map)) {
+		OSSafeReleaseNULL(d);
+		OSSafeReleaseNULL(selectors);
+		OSSafeReleaseNULL(map);
+		return nullptr;
+	}
+	for (uint32_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+		setNumber(d, i == 18 && !mute ? "transfer function" : keys[i], i == 18 && !mute ? 0 : values[i]);
+	}
+	setNumber(d, "SampleRate", uint64_t(fixed64(kRate)), 64);
+	d->setObject("read only", kOSBooleanFalse);
+	static const uint32_t propertySelectors[2] = { 0x6376616cu, 0x63726e67u };      // 'cval', 'crng'
+	for (uint32_t s : propertySelectors) {
+		if (OSNumber *n = OSNumber::withNumber(s, 32)) {
+			selectors->setObject(n);
+			n->release();
+		}
+	}
+	d->setObject("property selectors", selectors);
+	selectors->release();
+	// sheng #162's curve: 16 ranges of four raw steps; dB as signed 32.32 (eighths x 2^29; a quarter step = span x 2^27)
+	for (uint32_t s = 0; map && s < 16; s++) {
+		if (OSDictionary *r = OSDictionary::withCapacity(4)) {
+			setNumber(r, "start int value", 4 * s);
+			setNumber(r, "start db value", uint64_t(int64_t(iceaud::kStepDb8[s]) * (int64_t(1) << 29)), 64);
+			setNumber(r, "integer steps", 4);
+			setNumber(r, "db per step", uint64_t(int64_t(iceaud::kStepDb8[s + 1] - iceaud::kStepDb8[s]) * (int64_t(1) << 27)), 64);
+			map->setObject(r);
+			r->release();
+		}
+	}
+	if (map) {
+		d->setObject("range map", map);
+		map->release();
+	}
+	return d;
+}
 }  // namespace
 
 bool
-IcelandAudioDevice::initDevice(bool input)
+IcelandAudioDevice::initDevice(bool input, bool dp)
 {
 	if (!super::init(nullptr)) {
 		return false;
 	}
 	isInput = input;
+	isDp = dp && !input;
 	hogOwner = -1;
+	volRaw = isDp ? uint32_t(kDpVolStart) : uint32_t(iceaud::kVolRawMax);  // 0 dB: the level of a line without the word
+	volWant = iceaud::gainQ24(volRaw, false);                               // (DPA3: the TV starts at -16 dB)
+	iceaud::slewReset(slew, volWant);
 	lock = IOLockAlloc();
+	ownLock = IOLockAlloc();
 	statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, page_size, page_size);
 	ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, kRingFrames * 2 * channels(), page_size);
-	if (!lock || !statusMemory || !ring) {
+	if (!lock || !ownLock || !statusMemory || !ring) {
 		return false;
 	}
 	bzero(statusMemory->getBytesNoCopy(), page_size);
@@ -287,6 +433,10 @@ IcelandAudioDevice::free()
 		IOLockFree(lock);
 	}
 	lock = nullptr;
+	if (ownLock) {
+		IOLockFree(ownLock);
+	}
+	ownLock = nullptr;
 	super::free();
 }
 
@@ -296,14 +446,15 @@ void
 IcelandAudioDevice::publish(IORegistryEntry *e)
 {
 	// The audio server's VirtualAudio layer picks the physical-device class by the UID (piano's note): "Speaker", "Mic".
-	const char *uid = isInput ? "Mic" : "Speaker";
+	const char *uid = isDp ? "DisplayPort-0" : isInput ? "Mic" : "Speaker";
 	e->setProperty("device UID", uid);
-	e->setProperty("device name", uid);
-	e->setProperty("device manufacturer", "Apple Inc.");
-	e->setProperty("model UID", uid);
-	setNumber(e, "transport type", kTransportBuiltIn);
-	setNumber(e, "clock domain", 1);        // the server warns that a built-in device in clock domain 0 is unusual
-	setNumber(e, "output latency", kLatency);
+	e->setProperty("device name", isDp ? dpName : uid);
+	e->setProperty("device manufacturer", isDp ? "iceland" : "Apple Inc.");
+	e->setProperty("model UID", isDp ? "iceland-DisplayPort" : uid);
+	// DPA3: the TV is not built in: DisplayPort's own transport and its own clock domain
+	setNumber(e, "transport type", isDp ? gDpTransport : uint32_t(kTransportBuiltIn));
+	setNumber(e, "clock domain", isDp ? 2 : 1);     // the server warns that a built-in device in clock domain 0 is unusual
+	setNumber(e, "output latency", isDp ? uint32_t(kDpLatency) : uint32_t(kLatency));
 	setNumber(e, "input latency", kLatency);
 	setNumber(e, "output safety offset", kSafetyOffset);
 	setNumber(e, "input safety offset", kSafetyOffset);
@@ -317,15 +468,69 @@ IcelandAudioDevice::publish(IORegistryEntry *e)
 	e->setProperty("wants output trap", kOSBooleanFalse);
 	e->setProperty("wants input trap", kOSBooleanFalse);
 	// One direction each: the speaker device has an output stream, the microphone device an input stream.
-	if (OSArray *a = streams(channels(), isInput ? uint32_t(kTerminalMicrophone) : uint32_t(kTerminalSpeaker))) {
+	if (OSArray *a = streams(channels(), isDp ? gDpTerminal : isInput ? uint32_t(kTerminalMicrophone) :
+	    uint32_t(kTerminalSpeaker))) {
 		e->setProperty(isInput ? "input streams" : "output streams", a);
 		a->release();
 	}
-	if (OSArray *a = OSArray::withCapacity(1)) {
+	if (OSArray *a = controls()) {          // empty (as before) unless icesnd_volctl=1 on the speaker; always on the TV
 		e->setProperty("controls", a);
 		a->release();
 	}
-	e->setProperty("iceland-audio-transport", "redwood-audio");
+	e->setProperty("iceland-audio-transport", isDp ? "adsp-displayport" : "redwood-audio");
+	if (isDp) {
+		setNumber(e, "iceland-dp-plug", dpPlug);
+	}
+}
+
+// AUD2 A-1b: the speaker's volume and mute with icesnd_volctl=1; else none. DPA3: the TV's always.
+OSArray *
+IcelandAudioDevice::controls()
+{
+	OSArray *a = OSArray::withCapacity(2);
+	for (uint32_t id = 1; a && (isDp || (gVolCtl && !isInput)) && id <= 2; id++) {
+		if (OSDictionary *d = makeControl(id == 2, id == 2 ? uint32_t(volMute) : volRaw)) {
+			a->setObject(d);
+			d->release();
+		}
+	}
+	return a;
+}
+
+// AUD2 A-1b: SetControlValue's control ID and raw value (the HAL converts its scalar / dB to raw): the gain the engine moves to
+IOReturn
+IcelandAudioDevice::setControl(uint32_t id, uint64_t raw)
+{
+	if ((!gVolCtl && !isDp) || isInput || (id != 1 && id != 2) || raw > (id == 1 ? uint64_t(iceaud::kVolRawMax) : 1)) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(lock);
+	if (id == 1) {
+		volRaw = uint32_t(raw);
+	} else {
+		volMute = raw != 0;
+	}
+	volWant = iceaud::gainQ24(volRaw, volMute);
+	IOLockUnlock(lock);
+	publish(this);                  // the new value in the description the HAL reads back
+	return kIOReturnSuccess;
+}
+
+// AUD2 A-1a: this owner's reference (mine) taken or given back; the first starts the engine, only the last stops it
+IOReturn
+IcelandAudioDevice::own(bool &mine, bool start)
+{
+	IOLockLock(ownLock);
+	const int r = iceaud::own(owners, mine, start, [this] { return startIO() == kIOReturnSuccess ? 0 : 1; },
+	    [this] { stopIO(); });
+	const uint32_t users = owners.users;
+	IOLockUnlock(ownLock);
+	if (r > 0 && users != 0 && gOwnLogged < 16) {
+		gOwnLogged++;
+		IOLog("icesnddev: %s: a StopIO / close %s: the engine keeps running for %u owner(s)\n", label(),
+		    r == 1 ? "by one of its owners" : "by a connection that owns no stream", users);
+	}
+	return r < 0 ? kIOReturnNoResources : kIOReturnSuccess;
 }
 
 bool
@@ -381,10 +586,26 @@ IcelandAudioDevice::memory(uint32_t type)
 	return nullptr;
 }
 
+// DPA3: the TV unplugged (the DP driver's ask gone; its stream already stopped): every owner's reference dropped, the engine
+// stopped, and no StartIO taken from now on. The connections' later StopIO / close find nothing to give back.
+void
+IcelandAudioDevice::forceStop()
+{
+	IOLockLock(ownLock);
+	gone = true;
+	owners.users = 0;
+	stopIO();
+	IOLockUnlock(ownLock);
+}
+
 IOReturn
 IcelandAudioDevice::startIO()
 {
 	IOLockLock(lock);
+	if (gone) {                     // DPA3: unplugged
+		IOLockUnlock(lock);
+		return kIOReturnNotAttached;
+	}
 	if (!running) {
 		while (stopping) {
 			IOLockSleep(lock, &stopping, THREAD_UNINT);
@@ -396,6 +617,7 @@ IcelandAudioDevice::startIO()
 		s->hostTime = startTime;
 		s->seed = ++seed;
 		s->writeEnd = 0;
+		iceaud::slewReset(slew, volWant);       // AUD2: a new stream starts at the controls' gain, no ramp
 		__asm__ volatile ("dmb ish" ::: "memory");
 		running = true;
 		setProperty("is running", kOSBooleanTrue);
@@ -404,12 +626,26 @@ IcelandAudioDevice::startIO()
 		} else {
 			running = false;
 		}
-		if (isInput) {
+		if (isDp) {
+			// DPA3: the TV's own bit and counters (the speaker's amplifier gate and own check never see them)
+			dpStartPeriods = iceland_audio_dev_dp_periods;
+			dpStartSound = iceland_audio_dev_dp_sound;
+			dpStartLate = iceland_audio_dev_dp_late;
+			dpStartTaken = iceland_audio_dev_dp_taken;
+			dpStartLost = iceland_audio_dev_dp_lost;
+			iceland_audio_dev_dp_starts = iceland_audio_dev_dp_starts + 1;
+			__asm__ volatile ("dmb ish" ::: "memory");
+			iceland_audio_dev_dp_running = running ? 1 : 0;
+			IOLog("icesnddev: DP IO STARTED (start %llu, plug %u): the audio server plays to \"%s\" (volume %u/64%s)\n",
+			    iceland_audio_dev_dp_starts, dpPlug, dpName, volRaw, volMute ? ", MUTED" : "");
+		} else if (isInput) {
 			iceland_audio_dev_in_running = running ? 1 : 0;
 		} else {
 			iceland_audio_dev_running = running ? 1 : 0;
 		}
-		iceland_audio_dev_starts = iceland_audio_dev_starts + 1;
+		if (!isDp) {
+			iceland_audio_dev_starts = iceland_audio_dev_starts + 1;
+		}
 		if (isInput) {
 			// w4-audio round 6: a line at once (the worker's comes up to 5 s later): a recorder has the microphone, and
 			// the PC that plays for it starts on this line.
@@ -438,7 +674,14 @@ IcelandAudioDevice::stopIO()
 			IOLockSleep(lock, &stopping, THREAD_UNINT);     // the engine thread clears it as it leaves
 		}
 		setProperty("is running", kOSBooleanFalse);
-		if (isInput) {
+		if (isDp) {
+			iceland_audio_dev_dp_running = 0;
+			const uint64_t p = iceland_audio_dev_dp_periods - dpStartPeriods;
+			IOLog("icesnddev: DP IO STOPPED%s (plug %u): %llu periods (%llu ms), %llu with sound, %llu late; %llu frames taken by "
+			    "the DP stream's ring, %llu lost (no sound service / ring full)\n", gone ? " (unplugged)" : "", dpPlug, p, p * 5,
+			    iceland_audio_dev_dp_sound - dpStartSound, iceland_audio_dev_dp_late - dpStartLate,
+			    iceland_audio_dev_dp_taken - dpStartTaken, iceland_audio_dev_dp_lost - dpStartLost);
+		} else if (isInput) {
 			iceland_audio_dev_in_running = 0;
 			// w4-audio round 7: one line per recording with what became of its periods: the engine's, how much of the
 			// source's was missing (zero-padded), what the source's clamp dropped while this reader was reading, the
@@ -480,12 +723,32 @@ IcelandAudioDevice::run()
 		}
 		const uint64_t deadline = startTime + absolute(done + kPeriodFrames);
 		if (mach_absolute_time() > deadline + absolute(kPeriodFrames)) {
-			iceland_audio_dev_late = iceland_audio_dev_late + 1;
+			if (isDp) {
+				iceland_audio_dev_dp_late = iceland_audio_dev_dp_late + 1;
+			} else {
+				iceland_audio_dev_late = iceland_audio_dev_late + 1;
+			}
 		} else {
 			clock_delay_until(deadline);
 		}
 		int16_t *at = buffer + uint32_t(done % kRingFrames) * channels();
-		if (isInput) {
+		if (isDp) {
+			// DPA3: the TV: the period at its own volume / mute (always: its controls are always published), then to the DP
+			// stream's ring (the ADSP's DISPLAY_PORT_RX_0 path); erased behind, as the speaker's
+			bool sound = false;
+			iceaud::apply(at, kPeriodFrames, slew, volWant, done);
+			for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; i++) {
+				sound = at[i] > int16_t(kSilence) || at[i] < -int16_t(kSilence);
+			}
+			const uint32_t taken = hakios_iceland_dpa_sink(at, kPeriodFrames);
+			bzero(at, kPeriodFrames * 2 * kChannels);
+			iceland_audio_dev_dp_taken = iceland_audio_dev_dp_taken + taken;
+			iceland_audio_dev_dp_lost = iceland_audio_dev_dp_lost + (kPeriodFrames - taken);
+			if (sound) {
+				iceland_audio_dev_dp_sound = iceland_audio_dev_dp_sound + 1;
+			}
+			iceland_audio_dev_dp_periods = iceland_audio_dev_dp_periods + 1;
+		} else if (isInput) {
 			// The microphone: the period the position just passed, from the capture source; what it cannot give is silence.
 			// Round 7: the source is asked again for what is still missing (a 240-frame period against its 5760-frame
 			// priming block), so a period that can be filled is; a call that gives nothing ends it.
@@ -506,6 +769,9 @@ IcelandAudioDevice::run()
 			iceland_audio_dev_in_periods = iceland_audio_dev_in_periods + 1;
 		} else {
 			bool sound = false;
+			if (gVolCtl) {
+				iceaud::apply(at, kPeriodFrames, slew, volWant, done);  // AUD2 A-1b: the control's gain (ramped, dithered)
+			}
 			for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; i++) {
 				sound = at[i] > int16_t(kSilence) || at[i] < -int16_t(kSilence);
 			}
@@ -537,22 +803,40 @@ IcelandAudioUserClient::start(IOService *provider)
 {
 	device = OSDynamicCast(IcelandAudioDevice, provider);
 	if (!device || !super::start(provider)) {
+		device = nullptr;
 		return false;
 	}
+	device->retain();               // DPA3: the device outlives this connection (a TV's is terminated at its unplug)
 	// iceland: the kernel's own locking of the methods and setProperties (IOUserClient.cpp asks every client to say so)
 	setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
 	setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanTrue);
 	setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanTrue);
 	device->publish(this);
-	iceland_audio_dev_clients = iceland_audio_dev_clients + 1;
+	if (device->isDp) {
+		iceland_audio_dev_dp_clients = iceland_audio_dev_dp_clients + 1;
+	} else {
+		iceland_audio_dev_clients = iceland_audio_dev_clients + 1;
+	}
 	return true;
 }
 
+void
+IcelandAudioUserClient::free()
+{
+	if (port != MACH_PORT_NULL) {
+		releaseNotificationPort(port);
+		port = MACH_PORT_NULL;
+	}
+	OSSafeReleaseNULL(device);      // DPA3: the start()'s retain
+	super::free();
+}
+
+// AUD2 A-1a: a closing connection gives back only its own reference (the engine stops only if it was the last owner)
 IOReturn
 IcelandAudioUserClient::clientClose()
 {
-	if (startedIO && device) {
-		device->stopIO();
+	if (device) {
+		device->own(startedIO, false);
 	}
 	startedIO = false;
 	if (!isInactive()) {
@@ -564,7 +848,11 @@ IcelandAudioUserClient::clientClose()
 void
 IcelandAudioUserClient::stop(IOService *provider)
 {
-	iceland_audio_dev_clients = iceland_audio_dev_clients - 1;
+	if (device && device->isDp) {
+		iceland_audio_dev_dp_clients = iceland_audio_dev_dp_clients - 1;
+	} else {
+		iceland_audio_dev_clients = iceland_audio_dev_clients - 1;
+	}
 	super::stop(provider);
 }
 
@@ -572,28 +860,58 @@ IOReturn
 IcelandAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
     OSObject *, void *)
 {
-	iceland_audio_dev_selectors = iceland_audio_dev_selectors + 1;
+	if (!device) {
+		return kIOReturnNotAttached;
+	}
+	if (device->isDp) {
+		iceland_audio_dev_dp_selectors = iceland_audio_dev_dp_selectors + 1;
+	} else {
+		iceland_audio_dev_selectors = iceland_audio_dev_selectors + 1;
+	}
 	switch (selector) {
-	case 0: case 10: {                                      // StartIO, StartIOWithFlags
-		IOReturn r = device->startIO();
-		if (r == kIOReturnSuccess) {
-			startedIO = true;
+	case 0: case 10: {                                      // StartIO, StartIOWithFlags: this connection's reference
+		if (device->gone) {
+			return kIOReturnNotAttached;            // DPA3: the TV is unplugged
 		}
+		IOReturn r = device->own(startedIO, true);
 		if (selector == 10 && a->scalarOutputCount >= 1) {
 			a->scalarOutput[0] = 0;
 			a->scalarOutputCount = 1;
 		}
 		return r;
 	}
-	case 1: case 11:                                        // StopIO, StopIOWithFlags
-		startedIO = false;
-		return device->stopIO();
-	case 2:                                                 // SetControlValue: no controls are published
+	case 1: case 11:                                        // StopIO, StopIOWithFlags: given back (the last stops)
+		return device->own(startedIO, false);
+	case 2:                                                 // SetControlValue: control ID, raw (icesnd_volctl=1)
+		if (a->scalarInputCount >= 2 && a->scalarInput[0] <= 2 &&
+		    device->setControl(uint32_t(a->scalarInput[0]), a->scalarInput[1]) == kIOReturnSuccess) {
+			const uint32_t id = uint32_t(a->scalarInput[0]), raw = uint32_t(a->scalarInput[1]);
+			const int32_t e = -iceaud::rawDb8(device->volRaw);
+			device->publish(this);
+			const mach_msg_return_t sent = notify(id, raw);
+			if (a->scalarOutputCount >= 1) {
+				a->scalarOutput[0] = raw;
+				a->scalarOutputCount = 1;
+			}
+			if (device->isDp && gDpVolLogged < 400) {
+				gDpVolLogged++;
+				IOLog("icesnddev: DP volctl: %s %u: volume %u/64 = -%d.%03d dB%s, gain %u/16777216 (sheng #162 curve); cval %#x\n",
+				    id == 1 ? "volume" : "mute", raw, device->volRaw, e / 8, e % 8 * 125, device->volMute ? ", MUTED" : "",
+				    device->volWant, sent);
+			} else if (!device->isDp && gVolLogged < 64) {
+				gVolLogged++;
+				IOLog("icesnddev: volctl: %s %u: volume %u/64 = -%d.%03d dB%s, gain %u/16777216 (sheng #162 curve); cval %#x\n",
+				    id == 1 ? "volume" : "mute", raw, device->volRaw, e / 8, e % 8 * 125, device->volMute ? ", MUTED" : "",
+				    device->volWant, sent);
+			}
+			return kIOReturnSuccess;
+		}
 		if (gUnknownLogged < 16) {
 			gUnknownLogged++;
-			IOLog("icesnddev: SetControlValue on %s (%u scalars: %#llx %#llx, %u bytes): no control is published\n",
-			    device->isInput ? "Mic" : "Speaker", a->scalarInputCount, a->scalarInputCount > 0 ? a->scalarInput[0] : 0,
-			    a->scalarInputCount > 1 ? a->scalarInput[1] : 0, a->structureInputSize);
+			IOLog("icesnddev: SetControlValue on %s (%u scalars: %#llx %#llx, %u bytes): %s\n",
+			    device->label(), a->scalarInputCount, a->scalarInputCount > 0 ? a->scalarInput[0] : 0,
+			    a->scalarInputCount > 1 ? a->scalarInput[1] : 0, a->structureInputSize, gVolCtl || device->isDp ? "refused" :
+			    "no control is published");
 		}
 		return kIOReturnBadArgument;
 	case 3:                                                 // PerformConfigChange: none is ever requested
@@ -640,7 +958,11 @@ IcelandAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, 
 	m->retain();
 	*memory = m;
 	*options = 0;
-	iceland_audio_dev_maps = iceland_audio_dev_maps + 1;
+	if (device->isDp) {
+		iceland_audio_dev_dp_maps = iceland_audio_dev_dp_maps + 1;
+	} else {
+		iceland_audio_dev_maps = iceland_audio_dev_maps + 1;
+	}
 	return kIOReturnSuccess;
 }
 
@@ -650,11 +972,47 @@ IcelandAudioUserClient::setProperties(OSObject *properties)
 	return device ? device->apply(properties, this) : kIOReturnNotReady;
 }
 
-// The audio server registers for config-change requests; this device never asks for one.
+// The audio server registers for config-change requests; this device never asks for one. AUD2: with icesnd_volctl=1 the
+// type-0 port is kept for the control-value notifications (released when replaced and in free()); without, as before.
 IOReturn
-IcelandAudioUserClient::registerNotificationPort(mach_port_t, UInt32, io_user_reference_t)
+IcelandAudioUserClient::registerNotificationPort(mach_port_t p, UInt32 type, io_user_reference_t)
 {
+	if ((gVolCtl || (device && device->isDp)) && type == 0) {      // DPA3: the TV's controls are always published
+		const mach_port_t old = port;
+		port = p;
+		if (old != MACH_PORT_NULL) {
+			releaseNotificationPort(old);
+		}
+	}
 	return kIOReturnSuccess;
+}
+
+// AUD2 A-1b: the applied value to the HAL, piano's AudioControlNotification.h form (e76e8079): one counted 32-byte record
+// ('cval', the control ID, the raw value) after the header and two words; the kernel's 32-byte header is the user's 24 on
+// copyout, so the HAL gets piano's 64-byte message. Never waits (a full queue loses the notice; the registry has the value).
+mach_msg_return_t
+IcelandAudioUserClient::notify(uint32_t id, uint32_t value)
+{
+	struct {
+		mach_msg_header_t header;
+		uint32_t reserved, count;
+		uint32_t controlID, event;
+		int32_t value;
+		uint32_t pad[5];
+	} m;
+	static_assert(sizeof(m) == sizeof(mach_msg_header_t) + 40, "the IOAudio2 record message");
+	if (port == MACH_PORT_NULL) {
+		return MACH_SEND_INVALID_DEST;
+	}
+	bzero(&m, sizeof(m));
+	m.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	m.header.msgh_size = sizeof(m);
+	m.header.msgh_remote_port = port;
+	m.count = 1;
+	m.controlID = id;
+	m.event = 0x6376616c;           // 'cval'
+	m.value = int32_t(value);
+	return mach_msg_send_from_kernel_with_options(&m.header, sizeof(m), MACH64_SEND_TIMEOUT, MACH_MSG_TIMEOUT_NONE);
 }
 
 namespace {
@@ -693,9 +1051,10 @@ selfTest()
 	const uint64_t periods = iceland_audio_dev_periods, sound = iceland_audio_dev_sound, late = iceland_audio_dev_late;
 	const uint64_t inPeriods = iceland_audio_dev_in_periods, captured = iceland_audio_dev_captured;
 	IOReturn out = kIOReturnNotAttached, in = kIOReturnNotAttached;
+	bool outOwned = false, inOwned = false;         // AUD2: the self-test is an owner like any connection
 
 	if (gDevices[0]) {
-		out = gDevices[0]->startIO();
+		out = gDevices[0]->own(outOwned, true);
 		if (out == kIOReturnSuccess) {
 			int16_t *ring = static_cast<int16_t *>(gDevices[0]->ring->getBytesNoCopy());
 			for (uint32_t f = 2 * kPeriodFrames; f < kRingFrames; f++) {    // 96 frames a cycle: 500 Hz, whole cycles
@@ -704,18 +1063,65 @@ selfTest()
 		}
 	}
 	if (gDevices[1]) {
-		in = gDevices[1]->startIO();
+		in = gDevices[1]->own(inOwned, true);
 	}
 	IOSleep(2000);
-	if (gDevices[0] && out == kIOReturnSuccess) {
-		gDevices[0]->stopIO();
+	if (gDevices[0]) {
+		gDevices[0]->own(outOwned, false);
 	}
-	if (gDevices[1] && in == kIOReturnSuccess) {
-		gDevices[1]->stopIO();
+	if (gDevices[1]) {
+		gDevices[1]->own(inOwned, false);
 	}
 	IOLog("icesnddev: self-test: speaker engine %#x, 2 s: %llu periods (%llu with sound, %llu late); mic engine %#x: %llu "
 	    "periods, %llu frames from the source\n", out, iceland_audio_dev_periods - periods, iceland_audio_dev_sound - sound,
 	    iceland_audio_dev_late - late, in, iceland_audio_dev_in_periods - inPeriods, iceland_audio_dev_captured - captured);
+}
+
+// AUD2 A-1a's test, icesnddev_own=1 (off by default): two kernel owners on the speaker, as two connections hold it: the
+// first one's stop must leave the engine running, the last one's stops it (one line, PASS / FAIL). =2 also: once the audio
+// server's own IO runs (a sound plays; icesnddev_beep makes some), a probe owner opens and closes beside it: the server's
+// stream must go on with no restart (up to 3 tries if that IO ends inside the 300 ms; 30 min at most). No hardware beyond
+// what any StartIO does (with icesnd=1 the amplifiers follow the speaker's IO).
+void
+ownCheck(void *parameter, wait_result_t)
+{
+	IcelandAudioDevice *d = gDevices[0];
+	bool a = false, b = false;
+	uint64_t s0 = iceland_audio_dev_starts, p0;
+
+	d->own(a, true);
+	d->own(b, true);
+	IOSleep(100);
+	p0 = iceland_audio_dev_periods;
+	d->own(a, false);
+	IOSleep(100);
+	const bool kept = d->running && iceland_audio_dev_periods > p0;
+	d->own(b, false);
+	IOLog("icesnddev: own check: of 2 owners the first stopped: engine %s (%llu periods on), %llu start(s); then the last: "
+	    "engine %s: %s\n", kept ? "kept running" : "STOPPED", iceland_audio_dev_periods - p0, iceland_audio_dev_starts - s0,
+	    d->running ? "running (another owner)" : "stopped", kept && iceland_audio_dev_starts - s0 <= 1 ? "PASS" : "FAIL");
+	for (uint32_t tries = 0, ms = 0; uintptr_t(parameter) == 2 && tries < 3 && ms < 1800000; ms += 20) {
+		IOSleep(20);
+		if (!d->running || d->owners.users == 0) {
+			continue;
+		}
+		s0 = iceland_audio_dev_starts;
+		p0 = iceland_audio_dev_periods;
+		d->own(a, true);
+		IOSleep(200);
+		d->own(a, false);
+		IOSleep(100);
+		const uint32_t users = d->owners.users;
+		const bool ok = d->running && iceland_audio_dev_starts == s0 && iceland_audio_dev_periods > p0 + 40;
+		tries++;
+		IOLog("icesnddev: own check %u, during the audio server's IO: a probe owner opened and closed: engine %s, %llu "
+		    "periods, %llu restart(s), owners %u: %s\n", tries, d->running ? "running" : "stopped", iceland_audio_dev_periods - p0,
+		    iceland_audio_dev_starts - s0, users, ok ? "PASS" : users == 0 ? "the server stopped too (again)" : "FAIL");
+		if (ok || users != 0) {
+			return;
+		}
+		ms += 300;
+	}
 }
 
 // One device on a built-in nub of IOResources: the speaker ("iceland-audio-out") or the microphone ("iceland-audio-in").
@@ -747,6 +1153,242 @@ publishDevice(IOService *resources, bool input)
 	}
 	gDevices[input ? 1 : 0] = device;
 	return 4;
+}
+
+// ---- DPA3: the DisplayPort device (icedpa 0x40) ------------------------------------------------------------------------------
+IcelandAudioDevice *gDp;                // the TV's device while published (our reference) and its nub
+IOService *gDpNub;
+
+const char *
+fourcc(uint32_t v, char *s)
+{
+	for (uint32_t i = 0; i < 4; i++) {
+		const char c = char((v >> (24 - 8 * i)) & 0xff);
+		s[i] = c >= 0x20 && c < 0x7f ? c : '?';
+	}
+	s[4] = 0;
+	return s;
+}
+
+// The TV's device on a nub of IOResources ("iceland-audio-dp", not built in): 4 published, < 0 not
+int
+publishDp(uint32_t plug, const char *name)
+{
+	IOService *resources = IOService::getResourceService();
+	IOService *nub = resources ? OSTypeAlloc(IOService) : nullptr;
+	if (!nub || !nub->init()) {
+		OSSafeReleaseNULL(nub);
+		return -3;
+	}
+	nub->setName("iceland-audio-dp");
+	nub->setProperty("built-in", kOSBooleanFalse);
+	if (!nub->attach(resources)) {
+		nub->release();
+		return -3;
+	}
+	nub->registerService();
+	IcelandAudioDevice *device = OSTypeAlloc(IcelandAudioDevice);
+	bool ok = device && device->initDevice(false, true);
+	if (ok) {
+		device->dpPlug = plug;
+		strlcpy(device->dpName, name != nullptr && name[0] != 0 ? name : "DisplayPort", sizeof(device->dpName));
+		ok = device->attach(nub) && device->start(nub);
+	}
+	if (!ok) {
+		if (device) {
+			if (device->getProvider()) {
+				device->detach(nub);
+			}
+			device->release();
+		}
+		nub->terminate();
+		nub->release();
+		return -4;
+	}
+	gDp = device;
+	gDpNub = nub;
+	char t[5], m[5];
+	const int32_t e = -iceaud::rawDb8(device->volRaw);
+	IOLog("icesnddev: DP \"%s\" published as an IOAudio2Device (UID DisplayPort-0, plug %u): 48 kHz, 2 x 16 bit, transport '%s', "
+	    "terminal '%s', clock domain 2; volume %u/64 = -%d.%03d dB and mute controls; its periods go to the ADSP's "
+	    "DISPLAY_PORT_RX_0 stream (hakios_iceland_dpa_sink)\n", device->dpName, plug, fourcc(gDpTransport, t),
+	    fourcc(gDpTerminal, m), device->volRaw, e / 8, e % 8 * 125);
+	return 4;
+}
+
+// The TV gone (the DP driver's ask withdrawn after its stream stopped): its IO stopped (every owner's reference dropped), then
+// the device terminated, so the audio server drops it and moves its default output elsewhere
+void
+unpublishDp(const char *why)
+{
+	IcelandAudioDevice *d = gDp;
+	IOService *nub = gDpNub;
+	if (d == nullptr) {
+		return;
+	}
+	const bool wasRunning = d->running;
+	const uint32_t users = d->owners.users;
+	d->forceStop();
+	gDp = nullptr;
+	gDpNub = nullptr;
+	nub->terminate();
+	IOLog("icesnddev: DP \"%s\" unpublished (%s, plug %u): %s, then the device terminated (the audio server drops it and its "
+	    "output falls back); %u connection(s) open then\n", d->dpName, why, d->dpPlug, wasRunning ?
+	    (users != 0 ? "IT WAS PLAYING: its IO stopped first" : "its engine stopped first") : "it was not playing",
+	    iceland_audio_dev_dp_clients);
+	d->release();
+	nub->release();
+}
+
+// a line when the audio server's use of the TV changed (connections, maps, IO), and one every 10 s while its IO runs
+struct DpSeen {
+	uint32_t clients, running;
+	uint64_t maps, periods, taken, lost, sound, late, at;
+};
+void
+dpStatus(DpSeen &v, uint64_t nowMs)
+{
+	const uint32_t clients = iceland_audio_dev_dp_clients, running = iceland_audio_dev_dp_running;
+	const uint64_t maps = iceland_audio_dev_dp_maps;
+	const bool changed = clients != v.clients || maps != v.maps || running != v.running;
+	if (!changed && !(running && nowMs - v.at >= 10000)) {
+		return;
+	}
+	const uint64_t dt = nowMs - v.at ? nowMs - v.at : 1;
+	IOLog("icesnddev: DP %s: connections %u, maps %llu, selectors %llu; IO %s; %llu periods (+%llu), %llu with sound (+%llu), %llu "
+	    "late (+%llu); %llu frames to the DP ring (%llu/s since the last line), %llu lost (+%llu)\n", changed ? "changed" : "10 s",
+	    clients, maps, iceland_audio_dev_dp_selectors, running ? "RUNNING" : "stopped", iceland_audio_dev_dp_periods,
+	    iceland_audio_dev_dp_periods - v.periods, iceland_audio_dev_dp_sound, iceland_audio_dev_dp_sound - v.sound,
+	    iceland_audio_dev_dp_late, iceland_audio_dev_dp_late - v.late, iceland_audio_dev_dp_taken,
+	    (iceland_audio_dev_dp_taken - v.taken) * 1000 / dt, iceland_audio_dev_dp_lost, iceland_audio_dev_dp_lost - v.lost);
+	v.clients = clients;
+	v.running = running;
+	v.maps = maps;
+	v.periods = iceland_audio_dev_dp_periods;
+	v.taken = iceland_audio_dev_dp_taken;
+	v.lost = iceland_audio_dev_dp_lost;
+	v.sound = iceland_audio_dev_dp_sound;
+	v.late = iceland_audio_dev_dp_late;
+	v.at = nowMs;
+}
+
+uint64_t
+uptimeMs()
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000ULL;
+}
+
+// sleep ms in 100 ms steps, the status lines going on
+void
+dpWait(DpSeen &v, uint32_t ms)
+{
+	for (uint32_t t = 0; t < ms; t += 100) {
+		IOSleep(100);
+		dpStatus(v, uptimeMs());
+	}
+}
+
+// icedpa_qtest=1 on QEMU's virt (no DP, no DSP: the sink takes nothing, the frames count as lost): the device's life without
+// hardware. Published (plug 1); 2 s of IO by a kernel owner with a tone in its ring; kept published icedpa_qtest_s s (default
+// 240: on QEMU the audio server comes minutes after launchd; the "changed" lines say whether it opened and mapped the
+// device); then unplugged WHILE a kernel owner plays (the forced stop); re-plugged (plug 2) 5 s later, 60 s, unplugged. One
+// verdict line. Never on the tablet.
+void
+dpQemuTest(DpSeen &v)
+{
+	static const int16_t q[8] = { 0, 5793, 8192, 5793, 0, -5793, -8192, -5793 };
+	uint32_t holdS = 240;
+	bool mine = false, ok = true;
+
+	PE_parse_boot_argn("icedpa_qtest_s", &holdS, sizeof(holdS));
+	holdS = holdS < 10 ? 10 : holdS > 1200 ? 1200 : holdS;
+	IOLog("icesnddev: DP qtest (QEMU): publish, 2 s of IO, %u s published, an unplug while playing, a re-plug, an unplug\n",
+	    holdS);
+	dpWait(v, 5000);
+	ok = publishDp(1, "DisplayPort") == 4 && ok;
+	const uint64_t p0 = iceland_audio_dev_dp_periods, s0 = iceland_audio_dev_dp_sound;
+	IOReturn r = gDp ? gDp->own(mine, true) : kIOReturnNotAttached;
+	if (r == kIOReturnSuccess) {
+		int16_t *ring = static_cast<int16_t *>(gDp->ring->getBytesNoCopy());
+		for (uint32_t f = 2 * kPeriodFrames; f < kRingFrames; f++) {    // 1 kHz at a quarter of full scale (before the volume)
+			ring[2 * f] = ring[2 * f + 1] = q[f / 6 % 8];
+		}
+	}
+	dpWait(v, 2000);
+	if (gDp) {
+		gDp->own(mine, false);
+	}
+	const uint64_t periods = iceland_audio_dev_dp_periods - p0, sound = iceland_audio_dev_dp_sound - s0;
+	ok = ok && r == kIOReturnSuccess && periods >= 360 && periods <= 440 && sound > 0 && iceland_audio_dev_dp_running == 0;
+	IOLog("icesnddev: DP qtest: 2 s of IO: start %#x, %llu periods (%llu with sound), engine %s\n", r, periods, sound,
+	    iceland_audio_dev_dp_running ? "STILL RUNNING" : "stopped");
+	dpWait(v, holdS * 1000);
+	bool mine2 = false;
+	r = gDp ? gDp->own(mine2, true) : kIOReturnNotAttached;
+	dpWait(v, 500);
+	const bool playing = iceland_audio_dev_dp_running != 0;
+	unpublishDp("qtest: an unplug while playing");
+	const bool stopped = iceland_audio_dev_dp_running == 0 && gDp == nullptr;
+	bool mine3 = false;
+	ok = ok && r == kIOReturnSuccess && playing && stopped;
+	dpWait(v, 5000);
+	ok = publishDp(2, "DisplayPort") == 4 && ok;
+	const IOReturn again = gDp ? gDp->own(mine3, true) : kIOReturnNotAttached;
+	dpWait(v, 1000);
+	if (gDp) {
+		gDp->own(mine3, false);
+	}
+	dpWait(v, 59000);
+	unpublishDp("qtest: the last unplug");
+	ok = ok && again == kIOReturnSuccess && gDp == nullptr && iceland_audio_dev_dp_running == 0;
+	IOLog("icesnddev: DP qtest: unplug while playing: %s, engine %s; re-plug: start %#x; the audio server's connections now %u, "
+	    "maps %llu in all: %s\n", playing ? "it was playing" : "it was NOT playing", stopped ? "stopped, device gone" : "NOT stopped",
+	    again, iceland_audio_dev_dp_clients, iceland_audio_dev_dp_maps, ok ? "PASS" : "FAIL");
+}
+
+// The TV's worker (icedpa 0x40): every 100 ms, the DP driver's ask (hakios_iceland_dpa_dev_want: the plug, 0 none) against what is
+// published; has = the plug published (0 none): hakios_iceland_dp.c waits for 0 before its engine goes off
+void
+dpWorker(void *, wait_result_t)
+{
+	DpSeen v = { ~0u, ~0u, ~0ull, 0, 0, 0, 0, 0, uptimeMs() };
+	uint32_t failed = 0, qtest = 0;
+
+	if (psci_smp_hvc != 0 && PE_parse_boot_argn("icedpa_qtest", &qtest, sizeof(qtest)) && qtest == 1) {
+		dpQemuTest(v);
+		return;
+	}
+	for (;;) {
+		IOSleep(100);
+		__asm__ volatile ("dmb ish" ::: "memory");
+		const uint32_t want = hakios_iceland_dpa_dev_want;
+		if (gDp != nullptr && want != gDp->dpPlug) {
+			unpublishDp(want == 0 ? "the DP driver: HPD low or the link changes; the DP stream already stopped" :
+			    "the DP driver: a new plug");
+		}
+		if (gDp == nullptr && want == 0) {
+			failed = 0;
+		}
+		if (gDp == nullptr && want != 0 && want != failed) {
+			char name[16];
+			memcpy(name, hakios_iceland_dpa_dev_name, sizeof(name));
+			name[sizeof(name) - 1] = 0;
+			const int r = publishDp(want, name);
+			if (r != 4) {
+				failed = want;
+				IOLog("icesnddev: DP device NOT published (plug %u, stage %d): the TV stays silent until the next plug\n", want, r);
+			}
+		}
+		const uint32_t has = gDp != nullptr ? gDp->dpPlug : 0;
+		if (hakios_iceland_dpa_dev_has != has) {
+			__asm__ volatile ("dmb ish" ::: "memory");
+			hakios_iceland_dpa_dev_has = has;
+			__asm__ volatile ("dmb ish" ::: "memory");
+		}
+		dpStatus(v, uptimeMs());
+	}
 }
 
 // Links the two classes under the family's and publishes the speaker device, and with icesnddev=2 the microphone device.
@@ -800,9 +1442,35 @@ worker(void *parameter, wait_result_t)
 		IOLog("icesnddev: \"Mic\" %s, 48 kHz, 1 x 16 bit, from redwood-audio's capture source (the DSP's capture service "
 		    "with icemic_svc=1; none: silence)\n", micPublished ? "published as an IOAudio2Device" : "NOT published");
 	}
+	if (gVolCtl) {
+		IOLog("icesnddev: icesnd_volctl=1: \"Speaker\" publishes a volume (0-64 on sheng #162's curve: 0 mute, -51.0..0 dB in 16 "
+		    "steps, 480-frame ramp, TPDF dither) and a mute control; the cap above stays\n");
+	}
+	uint32_t dpa = 0, tt = 0;
+	thread_t dpThread;
+	if (PE_parse_boot_argn("icedpa", &dpa, sizeof(dpa)) && (dpa & 0x40u) != 0) {        // DPA3: the TV's device
+		char t[5], m[5];
+		PE_parse_boot_argn("icedpa_tt", &tt, sizeof(tt));
+		gDpTransport = tt == 1 ? uint32_t(kTransportHdmi) : tt == 2 ? uint32_t(kTransportThunderbolt) :
+		    uint32_t(kTransportDisplayPort);
+		gDpTerminal = tt == 1 ? uint32_t(kTransportHdmi) : uint32_t(kTransportDisplayPort);
+		const bool started = kernel_thread_start(dpWorker, nullptr, &dpThread) == KERN_SUCCESS;
+		if (started) {
+			thread_deallocate(dpThread);
+		}
+		IOLog("icesnddev: icedpa 0x40 (DPA3): the DisplayPort device (UID DisplayPort-0, transport '%s', terminal '%s', volume "
+		    "and mute) follows the DP driver's ask: published while the link is up and the sink offers LPCM, unpublished at "
+		    "its unplug; worker %s\n", fourcc(gDpTransport, t), fourcc(gDpTerminal, m), started ? "started" : "NOT started");
+	}
 	uint32_t test = 0;
 	if (PE_parse_boot_argn("icesnddev_selftest", &test, sizeof(test)) && test == 1) {
 		selfTest();
+	}
+	uint32_t ownTest = 0;
+	thread_t checker;
+	if (PE_parse_boot_argn("icesnddev_own", &ownTest, sizeof(ownTest)) && (ownTest == 1 || ownTest == 2) &&
+	    kernel_thread_start(ownCheck, reinterpret_cast<void *>(uintptr_t(ownTest)), &checker) == KERN_SUCCESS) {
+		thread_deallocate(checker);
 	}
 	uint32_t clients = 0, running = 0, quiet = 0;
 	uint64_t selectors = 0, maps = 0;
@@ -860,6 +1528,8 @@ native_iceland_audio_probe(void)
 	if (!PE_parse_boot_argn("icesnddev", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2)) {
 		return;
 	}
+	uint32_t volctl = 0;
+	gVolCtl = PE_parse_boot_argn("icesnd_volctl", &volctl, sizeof(volctl)) && volctl == 1;
 	if (kernel_thread_start(worker, reinterpret_cast<void *>(uintptr_t(enabled)), &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {

@@ -12,6 +12,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -29,6 +30,18 @@
 #include <IOKit/IOCommandGate.h>
 #include <sys/errno.h>
 extern "C" void vc_progress_set(boolean_t enable, uint32_t vc_delay);   // osfmk/console/video_console.h
+// iceland DP2 (icedpfake=1|2|3): the RAM-backed second display (DP stage S0) and piano's D6 plug schedule (DpFake.h, BSD)
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include "DpFake.h"
+extern "C" void proc_selfname(char *, int);
+// iceland DP3 (icedpfake only): the fake display takes Core Animation's 'b3a8' frames (DpFakeB3a8.h). The collection's per-plane
+// IOSurface accessors, (surface, plane index), bound next to the surface accessors above (native_gop_*_26C5035r.s; an index at or
+// past the plane count gives 0): width, height, the two offset words, bytes per row, size, bytes per element.
+#include "DpFakeB3a8.h"
+extern "C" uint64_t native_legacy_surface_plane_width(OSObject *,uint32_t),native_legacy_surface_plane_height(OSObject *,uint32_t);
+extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t),native_legacy_surface_plane_offset2(OSObject *,uint32_t);
+extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t),native_legacy_surface_plane_size(OSObject *,uint32_t);
+extern "C" uint32_t native_legacy_surface_plane_element(OSObject *,uint32_t);
 #endif
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -93,6 +106,12 @@ extern "C" int hakios_chk_word(const char *name,unsigned int bit);     // CHK: p
 extern "C" bool hakios_iceland_dpu_direct_start(uint64_t panel,uint32_t width,uint32_t height,uint32_t stride);
 // GAINS-LD D1 (bsd/dev/hakios_iceland_dpu.c): icedpu_ssip=1|2, kaanapali's MDP SS IP clock read / set at the display's start
 extern "C" void hakios_iceland_dpu_ssip(void);
+// iceland DP10 (bsd/dev/hakios_iceland_dpu.c, icedp_out=): DP-out's DPU half; the link contract bsd/dev/hakios_iceland_dp_link.h
+#include "../../../bsd/dev/hakios_iceland_dp_link.h"
+extern "C" void hakios_iceland_dpout_start(void);
+extern "C" int hakios_iceland_dpout_register(void *ctx,int (*prep)(void *,const struct hakios_dp_link *,uint64_t *,uint32_t,uint32_t *),
+                                             void (*plug)(void *,int));
+extern "C" int hakios_iceland_dpout_set_mode(uint32_t index);
 extern "C" bool hakios_iceland_dpu_flip(uint32_t iova);
 extern "C" bool hakios_iceland_dpu_flushed(void);
 extern "C" bool hakios_iceland_dpu_faulted(void);
@@ -111,9 +130,25 @@ extern "C" void hakios_iceland_dpu_trace_latch(uint64_t id,bool latched,uint32_t
 extern "C" bool hakios_iceland_dpu_fix(void);
 // perf1, icedtr_scanw=1 (bsd/dev/hakios_iceland_dpu.c): sample addresses of the next flip's buffer, for the scan-write check
 extern "C" void hakios_iceland_dpu_trace_samples(uint64_t buf,const uint64_t *pa,uint32_t n);
+// GL4, icegl4_log=1 (bsd/dev/hakios_iceland_dpu.c): the scan-write check's run totals (written by the latch / before the flip)
+extern "C" void hakios_iceland_dpu_scanw_totals(uint64_t *by_latch,uint64_t *before_flip);
 // iceland w6-perf, vsync-lock=1: the panel's frame counter and the time since its refresh began (read only, bsd/dev/hakios_iceland_dpu.c)
 extern "C" bool hakios_iceland_dpu_refresh_probe(void);
 extern "C" bool hakios_iceland_dpu_refresh(uint32_t *frame,uint64_t *since_ns,uint32_t *since_q16);
+// CH2 item 1 (bsd/dev/hakios_iceland_dpu.c): icedpu_vblirq=1 counts the DPU's vblank interrupt (SPI 115) against the refresh
+// tick, read only for the present path; =2 the tick and the direct path's latch check run at the interrupt (one-shot, armed by
+// each tick), the timer only a backup; 64 spurious interrupts in a row: the timer alone again.
+extern "C" uint32_t hakios_iceland_dpu_vblirq_start(void (*cb)(void *),void *ctx);
+extern "C" bool hakios_iceland_dpu_vblirq_arm(void);
+extern "C" void hakios_iceland_dpu_vblirq_tick(bool from_irq);
+extern "C" void hakios_iceland_dpu_vblirq_off(bool quiet);
+// P2 (01 Dec), icep2=1 (bsd/dev/hakios_iceland_gpu.c): the GPU's completion interrupt calls back once (interrupt context) when
+// the named fence is back; refused (false) without the interrupt, then the display polls as before
+extern "C" void hakios_iceland_gpu_fence_watch_start(void (*cb)(void *),void *ctx);
+extern "C" bool hakios_iceland_gpu_fence_watch(uint32_t target);
+extern "C" void hakios_iceland_gpu_fence_unwatch(void);
+// P2: the per-surface producer table (agx_surface_wrote's; empty until a producer feeds it): read at each flip, counted only
+extern "C" bool agx_surface_fence(uint64_t first_pa,uint32_t *fence);
 // The lock's counters for the report (NativeGopDisplayProbe.cpp): [0] ticks placed by the panel's phase, [1] by the period only,
 // [2] by the tick's own clock, [3] stops when idle, [4] starts after one, [5] the measured period in ps, [6] refreshes a tick,
 // [7] phase error sum (us) and [8] its count, [9] time since the refresh at the tick, sum (us), [10] late ticks, [11] phase dropped
@@ -132,7 +167,20 @@ extern "C" {volatile uint64_t native_legacy_gpuwait[3];}
 // The time of the last accepted swap: icegpu's ui floor (icegpu_uifloor) and the CPU governor's (icecpu) "the window server is
 // drawing" hint. Defined in iokit/Kernel/MiniDriversMacOS.cpp, which leaves it 0 on macOS; NativeLegacyDisplay writes it.
 extern "C" volatile uint64_t hakios_ui_swap_at;
+// WS1 (01 Dec), iceramp=1 (bsd/dev/hakios_iceland_cpu.c; returns at once without it): the first SwapEnd after a quiet spell
+// runs the CPU governor's and the GPU DCVS's tick at once, so their "drawing" floors are voted now, not up to 20 / 16 ms later
+extern "C" void hakios_ui_kick(uint64_t before);
 #endif
+// FT1 (osfmk/arm64/hakios_frametime.c), boot-arg iceft=1 (default 0: each hook returns at once): the frame-time probe. Events:
+// 1 validated, 2 taken up by the direct path, 3 flipped, 4 latched, 5 retired, 6 copied instead, 7 blank.
+extern "C" void hakios_ft_start(void);
+extern "C" void hakios_ft_disp(unsigned event,const void *request,unsigned arg);
+// FPS1 (the same file): piano's per-swap anchors, hakios_ft_mark(what, request, a, b), asked only while hakios_ft_on() (iceft=1).
+// What: 1 the family's words at validation, 2 at the first take-up, 3 right before the flip (masks | ready << 32, drops),
+// 4 the GPU fence seen back (target, the first poll's time), 5 the latch (the vblank interrupt's time, 1 at its work),
+// 6 icefps_pipe's outcome at a latch with a swap queued behind, 7 icefps_pipe at start, 8 the queued swap's fence back early.
+extern "C" bool hakios_ft_on(void);
+extern "C" void hakios_ft_mark(unsigned what,const void *request,uint64_t a,uint64_t b);
 static volatile uint32_t native_legacy_dpu_probe;   // 1 once dpu-scanout-probe=1 has run (macOS, probeDpu)
 static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
 {
@@ -370,6 +418,43 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOMemoryMap *bootMapping=nullptr;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
+    // iceland DP2, boot-arg icedpfake=1|2|3 (NativeGopDisplayProbe.cpp makes this second instance on a nub of its own; default 0:
+    // no second instance, nothing below runs): this instance is the fake external display of DP stage S0, 1920x1080@60 in a
+    // kernel RAM buffer (bootMapping maps it; nothing scans it out), after piano's D6 (lenzhang/UniXNU-xiaomipad8pro 5ba8df86,
+    // DpFake.h, docs/drivers/displayport.md 8.1, BSD-2-Clause-Patent). It takes swaps like the panel's instance (scans()), keeps
+    // its own counters (dpf[], the observers below) so the panel's report, rings and governors' hints never see it, has its own
+    // 60 Hz tick (stopped while unplugged) and no panel callout. Lines "dpfake: ". No initializers (see validatedAt: IOKit objects
+    // are allocated zeroed, and the constructor's call to the original stays where the binding check looks for it).
+    bool fake,fakePlugged;
+    unsigned fakeMode;
+    // iceland DP10 (icedp_out bit 0: icedpfake=4, the DP-out display): the link whose modes are being published (dpoPrep only), the
+    // published timings (element kDpoTimingID + k is the link's mode dpoIndex[k]; dpoCurrent the one the link runs), the sink's
+    // name / maker / product from its EDID. No initializers (see validatedAt).
+    const struct hakios_dp_link *dpoL;
+    uint32_t dpoModes,dpoCurrent,dpoProduct;
+    uint8_t dpoIndex[HAKIOS_DP_MODES];
+    bool dpoContainer;
+    char dpoName[14],dpoMfr[4];
+    enum {kFkOpens,kFkOpenFails,kFkAccepted,kFkRefused,kFkReason,kFkCopies,kFkCopyUsMax,kFkCopyFails,kFkBlank,kFkRetired,kFkTicks,
+          kFkModes,kFkRegistrations,kFkPlugs,kFkUnplugs,kFkRejected,
+          // iceland DP3: 'b3a8' frames converted, retired unconverted (under 1/60 s after the last), failed at the copy, refused at
+          // validation (their layout), the slowest conversion (us), the last refusal's DPF_BAD_* code
+          kFkXr,kFkXrSkips,kFkXrFails,kFkXrRefused,kFkXrUsMax,kFkXrBad,
+          // iceland DP5: the connection (plug count + 1) whose first surface format was said (fakeFormatSeen)
+          kFkFormatSaid,kFkCount};
+    uint32_t dpf[kFkCount];
+    bool scans() const {return primary || fake;}
+    // The memory this instance's frames go to, as PE_current_console describes the panel's (0: described): the fake display's RAM
+    // surface (bootMapping) at its published size.
+    int scanVideo(PE_Video *video) {
+        if(!fake)return PE_current_console(video);
+        if(!bootMapping)return -1;
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        bzero(video,sizeof(*video));
+        video->v_baseAddr=(unsigned long)bootMapping->getPhysicalAddress();video->v_width=width;video->v_height=height;
+        video->v_rowBytes=(unsigned long)width*4;video->v_depth=32;
+        return 0;
+    }
     bool logicalPM=false;
     bool transferred=false;
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
@@ -406,8 +491,58 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     unsigned geometryRefusals=0;
     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
     unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
-    void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
+    void stat(unsigned index) {if(fake)return;native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    // iceland DP2: the board's observers (NativeGopDisplayProbe.cpp) and the file's counters, as this class's members of the same
+    // names: unqualified calls in the members below find these first. The panel's instance passes every call on as before; the
+    // fake display's counts go to dpf[] alone.
+    void native_legacy_registration_observed(IOService *s) {if(fake){dpf[kFkRegistrations]++;return;}::native_legacy_registration_observed(s);}
+    void native_legacy_client_observed(IOReturn status,IOUserClient *client) {
+        if(!fake){::native_legacy_client_observed(status,client);return;}
+        dpf[kFkOpens]++;if(status)dpf[kFkOpenFails]++;
+        if(dpf[kFkOpens]<=12){char name[20]={};proc_selfname(name,sizeof(name));IOLog("dpfake: %s opens the display: %#x\n",name,status);}
+    }
+    void native_legacy_pm_observed(unsigned stage,IOReturn status,unsigned long ordinal) {
+        if(!fake){::native_legacy_pm_observed(stage,status,ordinal);return;}
+        if(status)IOLog("dpfake: power stage %u: %#x (state %lu)\n",stage,status,ordinal);
+    }
+    void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy) {
+        if(!fake){::native_legacy_frame_observed(kind,count,minx,miny,maxx,maxy);return;}
+        if(kind==1){dpf[kFkBlank]++;dpoClean();}
+    }
+    void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
+        if(!fake){::native_legacy_swap_validation_observed(accepted,reason,request,surface);return;}
+        if(accepted){if(!dpf[kFkAccepted]++)IOLog("dpfake: first swap accepted (reason %u): WindowServer presents to the second display\n",reason);}
+        else{dpf[kFkRefused]++;dpf[kFkReason]=reason;if(dpf[kFkRefused]<=4)IOLog("dpfake: swap refused, reason %u\n",reason);}
+    }
+    void native_legacy_surface_rejected(uint64_t w,uint64_t h,uint32_t f,uint32_t p,uint64_t s,uint64_t a,uint64_t b) {
+        if(!fake){::native_legacy_surface_rejected(w,h,f,p,s,a,b);return;}
+        if(dpf[kFkRejected]++<4)IOLog("dpfake: refused surface %llux%llu format %08x planes %u stride %llu\n",w,h,f,p,s);
+    }
+    void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
+        if(!fake){::native_legacy_transfer_observed(status,request,bytes);return;}
+        if(status && dpf[kFkCopyFails]++<4)IOLog("dpfake: copy not done: %#x\n",status);
+    }
+    void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
+        if(!fake){::native_legacy_copy_timing_observed(ticks,bytes);return;}
+        uint64_t ns=0;absolutetime_to_nanoseconds(ticks,&ns);
+        const uint32_t us=uint32_t(ns/1000);if(us>dpf[kFkCopyUsMax])dpf[kFkCopyUsMax]=us;
+        if(!dpf[kFkCopies]++)IOLog("dpfake: first frame copied into the RAM surface: %llu bytes in %u us\n",bytes,us);
+        dpoClean();   // DP10: the DPU reads this memory around the processor's cache
+    }
+    // iceland DP10: the DP-out display's RAM surface is the DPU's framebuffer (read non-cacheable): each frame cleaned to memory
+    void dpoClean() {
+        if(fake && fakeMode==4 && bootMapping)
+            flush_dcache64((addr64_t)bootMapping->getVirtualAddress(),(unsigned)bootMapping->getLength(),false);
+    }
+    void native_legacy_retirement_observed(IOService *s) {if(fake){dpf[kFkRetired]++;return;}::native_legacy_retirement_observed(s);}
+    void native_legacy_vsync_observed(unsigned event,unsigned hz) {if(fake){if(event==1)dpf[kFkTicks]++;return;}::native_legacy_vsync_observed(event,hz);}
+    void native_legacy_gpu_fallback_observed(int status) {if(!fake)::native_legacy_gpu_fallback_observed(status);}
+    void noteSurface(OSObject *surface,IOMemoryDescriptor *memory) {if(!fake)::noteSurface(surface,memory);}
+    void countFormat(unsigned index) {if(!fake)::countFormat(index);}
+#endif
     void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {
+        if(fake)return;
         if(&native_gpu_trace_enabled && native_gpu_trace_enabled()) {
             OSObject *surface=nullptr;
             if(request)memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
@@ -501,6 +636,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t lockT0=0,lockPeriodQ16=0,lockLastStart=0,lockErrUs=0,lockErrN=0;
     unsigned lockK=1;
     static constexpr uint64_t kLockLeadUs=250;    // after the refresh began, so the tick reads a small, fresh time since it
+    // CH2 item 1, icedpu_vblirq (no initializers: see validatedAt): the mode that runs (0 none), the work-loop source the
+    // interrupt wakes in mode 2, and "this tick is the interrupt's"
+    unsigned vblMode;
+    IOInterruptEventSource *vblSource;
+    bool vblTick;
 #else
     static constexpr bool kVsyncFree=false;
 #endif
@@ -537,6 +677,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t directPanelStride;   // no initializer (see validatedAt)
     void startDirect() {
         unsigned mode=0;PE_parse_boot_argn("dpu-direct",&mode,sizeof(mode));
+        gl4Mode();                      // GL4: its words said once (also where the direct path does not start, e.g. QEMU)
         PE_Video video={};
         if(mode!=1 || !primary || !bootMapping || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress())return;
         IOWorkLoop *loop=getWorkLoop();
@@ -564,6 +705,51 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!hakios_iceland_dpu_flip(iova))directFailed();
     }
     bool directLatched() {return hakios_iceland_dpu_latch2_on()?hakios_iceland_dpu_latched2():hakios_iceland_dpu_flushed();}
+    // KIT3 G5, boot-arg icevsync_order=1 (default 0: as before). From yzddmr6/onepluspad-2pro-macos 418ffb0 display-smoothness.patch
+    // (BSD-2-Clause-Patent; written here): (1) each page of a flipped surface that is write-back RAM cleaned to memory before the
+    // CTL_FLUSH (theirs: the clean rejected surfaces whose pages are not contiguous; ours had none: a CPU-drawn copyback surface
+    // could be scanned with its last lines still in a cache), the pages walked per physical run, then one DSB SY; (2) DSB SY
+    // before a GPU copy's done is signalled (finishGpuSwap), as the CPU copy already does; (3) a frame is counted shown only when
+    // the pipes latched it (theirs: frames-shown "only when the content reaches the display hardware"); one line "disp:
+    // icevsync_order:" at 10, 20, 30 s, then every 60 s. Elden 7df6fb5's VSync seqlock barriers (OS-neutral) are already ours
+    // (NXB, hakios_iceland_dpu.c vblirq writer / reader), and its dfAwait-before-CTL_FLUSH has no counterpart: this latch wait is
+    // armed and checked on the work loop that flips (latchTick from latchTimer / vblWork). sheng 9a69dc2d DisplayTimingProbe.cpp
+    // :131-133 orders its flip the same way (DSB SY, CTL_FLUSH, DSB SY); it cleans nothing (nothing more to follow).
+    static bool vsyncOrder() {static int on=-1;if(on<0){unsigned v=0,k3=0;
+        if(!PE_parse_boot_argn("icevsync_order",&v,sizeof v) && PE_parse_boot_argn("icekit3",&k3,sizeof k3) && (k3&16))v=1;   // KIT3: icekit3 bit 4
+        on=v==1;
+        if(on)IOLog("disp: icevsync_order=1: write-back pages of a flipped surface cleaned before its flush, DSB before a GPU copy's done, frames counted shown at their latch\n");}return on==1;}
+    uint32_t vo[6];               // KIT3 G5: flips cleaned, pages cleaned, pages left (not write-back), latched, let go, GPU copies (no initializer)
+    uint64_t voAt;uint32_t voLines;
+    void orderClean(int slot) {
+        if(!vsyncOrder() || slot<0)return;
+        IOMemoryDescriptor *memory=directSlots[slot].memory;
+        if(!memory)return;
+        uint32_t cleaned=0,left=0;
+        for(IOByteCount offset=0;offset<memory->getLength();) {
+            IOByteCount length=0;
+            const addr64_t pa=memory->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            if(!pa || !length)break;
+            for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096) {
+                if((pmap_cache_attributes((unsigned int)((pa+at)>>12))&0xff)==0x2){flush_dcache64(pa+at,4096,true);cleaned++;}
+                else left++;
+            }
+            offset+=length;
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        vo[0]++;vo[1]+=cleaned;vo[2]+=left;
+    }
+    void orderLatch(bool latched) {
+        if(!vsyncOrder())return;
+        vo[latched?3:4]++;
+        const uint64_t now=mach_absolute_time();
+        if(!voAt){voAt=now;return;}
+        uint64_t ns=0;absolutetime_to_nanoseconds(now-voAt,&ns);
+        if(ns<(voLines<3?10ull:60ull)*1000000000ull)return;
+        IOLog("disp: icevsync_order: %llu s: flips cleaned %u (pages %u cleaned, %u not write-back); shown at the latch %u, let go unlatched %u; GPU copies %u\n",
+              ns/1000000000ull,vo[0],vo[1],vo[2],vo[3],vo[4],vo[5]);
+        bzero(vo,sizeof(vo));voAt=now;voLines++;
+    }
     // CHK D1, the probe (read only, always): the flipped surface's first page's attribute, a line when it differs from the last
     // flip's (at most 16 lines; the counts stay in native_legacy_wimg).
     static void probeWimg(uint64_t physical) {
@@ -728,6 +914,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool traceGpuComplete=false;
     bool gpuWrote(const OriginalLegacySwapRequest *request) {
         traceGpuComplete=false;
+        if(p2On())p2Unwatch();          // P2: a watch armed at the last call is let go (this call is the poll's, or the interrupt's)
         if(fenceFor!=request) {
             fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
         }
@@ -748,6 +935,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             // would be scanned while the GPU still draws it; UniXNU-caihong 9977d5de CH-D2); the wait goes on to 1 s, then gives up
             // as before (a stuck GPU slows the display, never stops it)
             if(late>=(fenceWait()?1000000000ull:50000000ull)) {
+                if(p2On()){p2Stat[12]++;p2Line();}   // P2: cut by the cap (the frame goes with its fence not back)
                 native_legacy_direct[12]=native_legacy_direct[12]+1;fenceFor=nullptr;
                 if(fenceWait())IOLog("icegop: icegop_fencewait=1: a fence 1 s late: the frame goes (%u so far)\n",native_legacy_direct[12]);
                 return true;
@@ -756,8 +944,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #endif
         if(known && !fenceCaptured) {
             fenceTarget=submitted;fenceCaptured=true;
+            // FPS1, icefps_pipe=1: the frame's own fence, the last one submitted when its swap came (validateSwap, inside
+            // WindowServer's swap_submit: noteOwnFence), not the one at this first take-up. With the display idle the take-up
+            // is the kick inside that same swap_submit (no WindowServer submission between), so the two are the same fence but
+            // for another client's work; behind a latch the take-up comes a refresh later and its fence also covers work
+            // submitted after the swap (FT1's c-fence), which this frame does not need. Never earlier than the frame's work.
+            uint32_t own=0;
+            if((pipeOn() || p2On()) && ownFenceOf(request,&own)) {
+                if(p2On() && int32_t(submitted-own)>0)p2Stat[16]++;   // P2: work submitted after the swap, not waited for
+                fenceTarget=own;
+            } else if(p2On())p2Stat[15]++;   // P2: no own fence recorded (the take-up's fence, as before)
         }
         if(known && int32_t(retired-fenceTarget)>=0) {
+            if(ftOn)hakios_ft_mark(4,request,fenceTarget,fenceSince);   // FPS1: the fence seen back (and since when polled)
             traceGpuComplete=true;
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);
             if(fenceSince)note(3,-1,request);
@@ -768,6 +967,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(us>native_legacy_direct[11])native_legacy_direct[11]=us;
                 if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;
             }
+            if(p2On())p2Done(fenceSince);   // P2: no wait, or how long
             fenceFor=nullptr;return true;
         }
         if(!fenceSince) {fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
@@ -778,9 +978,287 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             fenceSlow=true;
         }
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
-        fenceTimer->setTimeoutUS(fastPoll()?100:200);
+        if(p2On()) {
+            // P2: the GPU's completion interrupt ends this wait (p2Irq); the poll stays as the backstop. The fence is read again
+            // after the watch is armed, so a completion between the read above and the arming is not missed: then at once.
+            if(p2Arm(fenceTarget))return gpuWrote(request);
+            fenceTimer->setTimeoutUS(p2Wait?500:100);
+            return false;
+        }
+        fenceTimer->setTimeoutUS(fastPoll() || pipeOn()?100:200);   // FPS1: icefps_pipe polls at PR #10's 100 us
         return false;
     }
+    // ---- FPS1 (01 Dec), boot-arg icefps_pipe=1 (default 0: pipeMode 1, and every use below is behind pipeOn()) -----------------
+    // The direct path keeps one flip outstanding (the CTL has one set of addresses), and today swap N+1 is taken up only after N's
+    // latch has retired N (latchTick -> finishTransfer -> retireSwap -> kickSwapQueue -> kickOnce), its GPU fence target taken
+    // then. With the word:
+    //  - each swap's own fence is taken at its validation (noteOwnFence; gpuWrote above uses it);
+    //  - while N waits for its latch, the swap queued right behind it in the family's pending queue is looked at (pipeWatch: read
+    //    only, the latch poll's own wake-ups; no timer of its own) and counted when its fence is back;
+    //  - at N's latch (latched, not the 50 ms give-up), that swap is flipped at once if pipeAdmit takes it -- validated, the
+    //    family's single main layer (+0x478 == 1, drops & ~8 clear), the family's fence-ready bit +0x47c bit 0 set (elden's
+    //    NATIVE_LEGACY_SWAP_SURFACES_READY rule: never ahead of the family's IOSurface fences), the direct path's own surface
+    //    conditions, and its own GPU fence back (never a buffer ahead of its fence) -- and only then is N retired, exactly as
+    //    finishTransfer would (pipeAhead): N's buffer is let go no earlier than today (at its own latch, a few us later).
+    //  - anything else: today's order, unchanged.
+    // WindowServer's swap_submit never waits here: validateSwap only reads the fence counters, the kick inside it is today's.
+    unsigned pipeMode;                                    // 0 not read (start reads it), 1 off, 2 on; no initializer (see validatedAt)
+    uint32_t ownFence[8];bool ownFenceOk[8];              // index for index with validated[] (written at each validation)
+    const OriginalLegacySwapRequest *watchFor;            // the queued swap whose early fence was counted (once)
+    const OriginalLegacySwapRequest *pipeOrphan;          // flipped ahead but not the family's head after N's retirement
+    bool ftOn,latchIrq;uint64_t vblAt;                     // FPS1 probe: iceft on; latchTick from the vblank's work; its time
+    bool pipeOn() const {return pipeMode==2;}
+    static bool readFences(uint32_t *submitted,uint32_t *retired) {
+        uint32_t detail[3]={0,0,4};
+        if(&native_adreno_fences_detail)return native_adreno_fences_detail(submitted,retired,detail);
+        return &native_adreno_fences && native_adreno_fences(submitted,retired);
+    }
+    void noteOwnFence(const OriginalLegacySwapRequest *request) {
+        uint32_t submitted=0,retired=0;
+        const bool known=readFences(&submitted,&retired);
+        if(p2On()){p2Stat[0]++;if(known && int32_t(retired-submitted)>=0)p2Stat[1]++;}   // P2: swaps; the GPU already done
+        for(unsigned i=0;i<8;++i)if(validated[i]==request){ownFence[i]=submitted;ownFenceOk[i]=known;return;}
+    }
+    bool ownFenceOf(const OriginalLegacySwapRequest *request,uint32_t *fence) const {
+        for(unsigned i=0;i<8;++i)if(validated[i]==request && ownFenceOk[i]){*fence=ownFence[i];return true;}
+        return false;
+    }
+    // The family's words of a request (26C5035r kernel request): +0x478 the layer mask (kRequestMasks), +0x47c the next word
+    // (validateSwap's "disabled" mask; piano: the family's fence-ready mask, set by swap_apply_fences / swap_signal), drops +0x48c.
+    static uint64_t familyWords(const OriginalLegacySwapRequest *request,uint64_t *drops) {
+        uint32_t w[2]={},d=0;auto bytes=reinterpret_cast<const unsigned char *>(request);
+        memcpy(w,bytes+kRequestMasks,sizeof(w));memcpy(&d,bytes+kRequestDropReasons,sizeof(d));
+        *drops=d;return uint64_t(w[0])|uint64_t(w[1])<<32;
+    }
+    void markWords(unsigned what,const OriginalLegacySwapRequest *request) {
+        uint64_t drops=0;const uint64_t words=familyWords(request,&drops);hakios_ft_mark(what,request,words,drops);
+    }
+    // The swap right behind REQUEST in the family's pending queue (a request's next at +4040, as activateOnlyPendingSwap reads it)
+    static const OriginalLegacySwapRequest *queuedBehind(const OriginalLegacySwapRequest *request) {
+        const OriginalLegacySwapRequest *next=nullptr;
+        if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+4040,sizeof(next));
+        return next;
+    }
+    // 1: NEXT may be flipped now (its surface, memory and stride out); else why not: 2 not validated / path off, 3 layers / drops,
+    // 4 the family's ready bit clear, 6 not the direct path's kind of surface, 5 its own fence not back (or not known).
+    unsigned pipeAdmit(const OriginalLegacySwapRequest *next,OSObject **surfaceOut,IOMemoryDescriptor **memoryOut,uint64_t *strideOut) {
+        if(!next || !isValidated(next) || !directOn || gpuBypass || !bootMapping)return 2;
+        uint64_t drops=0;const uint64_t words=familyWords(next,&drops);
+        if(uint32_t(words)!=1 || (drops&~8ull))return 3;
+        if(!((words>>32)&1))return 4;
+        OSObject *surfaces[4]={};memcpy(surfaces,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surfaces));
+        OSObject *surface=surfaces[0];
+        if(!surface || surfaces[1] || surfaces[2] || surfaces[3] || !surface->metaCast("IOSurface"))return 6;
+        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        const uint64_t stride=native_legacy_surface_stride(surface);
+        PE_Video video={};
+        // kickOnce's direct-path conditions, for an unscaled 8-bit surface
+        if(scaledSize(next,nullptr,nullptr) || !memory || !memory->metaCast("IOMemoryDescriptor") ||
+           !native_legacy_surface_bounds(width,height,stride,native_legacy_surface_allocation(surface),memory->getLength()) ||
+           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+           !nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) || !directStrideFits(stride) ||
+           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width ||
+           video.v_height!=height || video.v_depth!=32 || video.v_rotate)return 6;
+        uint32_t own=0,submitted=0,retired=0;
+        if(!ownFenceOf(next,&own) || !readFences(&submitted,&retired) || int32_t(retired-own)<0)return 5;
+        *surfaceOut=surface;*memoryOut=memory;*strideOut=stride;
+        return 1;
+    }
+    // While latchRequest waits for its latch (latchTick's poll / the vblank's work): the swap behind it, read only, counted once
+    // when it could go
+    void pipeWatch() {
+        const OriginalLegacySwapRequest *next=queuedBehind(latchRequest);
+        if(!next || next==watchFor || pendingSwapRequest()!=latchRequest)return;
+        OSObject *surface=nullptr;IOMemoryDescriptor *memory=nullptr;uint64_t stride=0;
+        if(pipeAdmit(next,&surface,&memory,&stride)==1){watchFor=next;if(ftOn)hakios_ft_mark(8,next,0,0);}
+    }
+    // At REQUEST's latch (latched; shownSlot is its slot, pendingSlot -1, latchRequest cleared, transferred still set): the swap
+    // queued behind it flipped first (kickOnce's direct-path steps, the same order), then REQUEST retired. False: nothing done,
+    // the caller retires REQUEST as before.
+    bool pipeAhead(const OriginalLegacySwapRequest *request) {
+        const OriginalLegacySwapRequest *next=queuedBehind(request);
+        if(!next)return false;
+        auto self=reinterpret_cast<const unsigned char *>(this);
+        const void *current=nullptr,*previous=nullptr;
+        memcpy(&current,self+kLegacyCurrentSwap,sizeof(current));
+        memcpy(&previous,reinterpret_cast<const unsigned char *>(request)+4048,sizeof(previous));
+        OSObject *surface=nullptr;IOMemoryDescriptor *memory=nullptr;uint64_t stride=0;
+        // activateOnlyPendingSwap's own conditions for REQUEST, so the retirement below cannot be refused
+        unsigned why=(current || pendingSwapRequest()!=request || previous!=self+8200)?2:pipeAdmit(next,&surface,&memory,&stride);
+        int slot=-1;
+        if(why==1 && (slot=directSlot(surface,memory))<0)why=7;
+        if(why!=1){if(ftOn)hakios_ft_mark(6,next,why,0);return false;}
+        hakios_ft_disp(2,next,0);   // FT1: taken up (at the latch before it)
+        if(ftOn) {   // FPS1: the words at this take-up; the fence it went by (~0: back before the take-up, no wait, no fo)
+            markWords(2,next);uint32_t own=0;if(ownFenceOf(next,&own))hakios_ft_mark(4,next,own,~0ull);
+        }
+        noteSurface(surface,memory);
+        native_legacy_swap_stage(1);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        hakios_iceland_dpu_trace_samples(directSlots[slot].physical,directSlots[slot].sample,directSlots[slot].samples);   // perf1
+        hakios_iceland_dpu_trace_next(traceId(next),directSlots[slot].physical);   // gains2: icedtr
+        probeWimg(directSlots[slot].physical);     // CHK D1 (read only)
+        orderClean(slot);                          // KIT3 G5: icevsync_order (nothing without the word)
+        gl4Flip(next,slot);                        // GL4 (P2: also for icefps_pipe's flip at the latch)
+        if(p2On())p2Flip(directSlots[slot].physical);   // P2: the per-surface table read (counted only)
+#endif
+        if(ftOn)markWords(3,next);
+        flip(directSlots[slot].iova,uint32_t(stride));
+        if(!directOn){if(ftOn)hakios_ft_mark(6,next,7,0);return false;}   // the bank faulted (directFailed): today's way from here
+        directBoot=false;
+        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+        stat(9);note(4,slot,next);noteFlipDelay(next);
+        hakios_ft_disp(3,next,0);   // FT1: flipped
+        shadowValid=false;pendingSlot=slot;latchRequest=next;transferred=true;
+        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(fastPoll()?200:500);
+        if(ftOn)hakios_ft_mark(6,next,1,0);
+        // REQUEST retires as finishTransfer would; transferred stays set (NEXT is in flight), so a kick from the family's
+        // completion returns at once, as it does behind any flip
+        if(!retireSwap(request,true) && pipeLines++<8)IOLog("disp: icefps_pipe: a latched swap was not retired (the family's head moved)\n");
+        if(pendingSwapRequest()!=next) {
+            // the family's queue changed under the completion: NEXT is on its way to the screen but not the head; at its latch
+            // it is let go without a retirement and the head kicked (latchTick)
+            pipeOrphan=next;
+            if(pipeLines++<8)IOLog("disp: icefps_pipe: the flipped swap is not the family's head after the retirement: let go at its latch\n");
+        }
+        return true;
+    }
+    unsigned pipeLines;                                   // the two lines above, at most 8 (no initializer)
+    // start(): the word, once, and the probe told
+    void pipeStart() {
+        unsigned word=0;PE_parse_boot_argn("icefps_pipe",&word,sizeof(word));
+        pipeMode=word==1?2:1;
+        if(pipeMode==2)IOLog("disp: icefps_pipe=1: own GPU fence per swap, the next swap flipped at the latch when the family says it is ready\n");
+        if(ftOn)hakios_ft_mark(7,this,pipeMode==2,0);
+    }
+    // ---- P2 (01 Dec), boot-arg icep2=1 (default 0: p2Mode 1, and every use is behind p2On()) ----------------------------------
+    // WS1: a frame is one serial chain -- ~2 ms of WindowServer CPU, then ~3.7 ms of its GPU work waited for INSIDE its commit
+    // (the add-on's agx-present-sync=1: a render-server command buffer that writes a surface is complete when -commit returns),
+    // then the swap, the flip at the next refresh; a frame is late when that chain passes the refresh. P2 moves the GPU wait
+    // from WindowServer's thread to this display path:
+    //  - each swap's own fence is taken at its validation (noteOwnFence, as icefps_pipe takes it): the last fence submitted when
+    //    WindowServer's swap_submit came. The GPU runs one ring in order and writes its fence word in that order, so the word
+    //    reaching it means every job submitted before the swap -- the frame's surface writes among them -- has finished. That
+    //    needs the frame's GPU work in the kernel BEFORE its swap: the add-on's agx-present-sync=2 (kit2-p2 userland) keeps
+    //    exactly that part of present-sync (the commit returns once its command buffer is in the GPU ring, not once it is
+    //    complete); with agx-present-sync=1 (p2a) the whole wait stays in the commit and this fence is always back already;
+    //  - the direct path's take-up (kickOnce -> gpuWrote) waits for that fence, not for the one at the take-up (FT1's c-fence
+    //    covers work submitted after the swap, which this frame does not need), at most 50 ms as before (icegop_fencewait: 1 s);
+    //  - that wait ends from the GPU's completion interrupt (hakios_iceland_gpu_fence_watch -> p2Cb -> p2Source on this work
+    //    loop -> p2Irq -> fenceTick), the poll kept as a 500 us backstop (100 us when the interrupt is not there);
+    //  - every 10 s with frames, one line (p2Line).
+    // Nothing else moves: a buffer is still flipped only after its fence (never ahead of its GPU writes), and a swap is still
+    // released at its own latch, as before (GL4: not earlier). Without the word: none of this runs.
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    unsigned p2Mode;                                      // 0 not read (start reads it), 1 off, 2 on (no initializers: see validatedAt)
+    bool p2Wait,p2Said;                                   // the interrupt's watch is armed for the take-up in wait; said once
+    IOInterruptEventSource *p2Source;
+    // this window's counts: [0] swaps validated, [1] their fence already back at the validation (the GPU was done when the swap
+    // came); take-ups: [2] fence back with no wait, [3] waited, [4..11] the waits by length (us < 100, 250, 500, 1000, 2000, 4000,
+    // 8000, more), [12] cut at the 50 ms cap; [13] waits ended by the interrupt, [14] by the poll; [15] no own fence recorded (the
+    // take-up's fence, as before), [16] work submitted after the swap not waited for; [17] the longest wait (us); flips whose
+    // surface the per-surface table names [18], and of them with that fence not back at the flip [19] (a producer's write
+    // still running: glitch evidence once producers feed the table)
+    uint32_t p2Stat[20];
+    // right before a direct flip of the surface whose first page is PA (read only)
+    void p2Flip(uint64_t pa) {
+        uint32_t fence=0,submitted=0,retired=0;
+        if(!agx_surface_fence(pa,&fence))return;
+        p2Stat[18]++;
+        if(readFences(&submitted,&retired) && int32_t(retired-fence)<0)p2Stat[19]++;
+    }
+    uint64_t p2LineAt;
+    bool p2On() const {return p2Mode==2;}
+    static void p2Cb(void *ctx) {        // interrupt context (bsd/dev/hakios_iceland_gpu.c gpu_irq -> p2_check), once per arming
+        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(ctx);
+        if(self && self->p2Source)self->p2Source->interruptOccurred(nullptr,nullptr,0);
+    }
+    static void p2Fired(OSObject *owner,IOInterruptEventSource *,int) {static_cast<NativeLegacyDisplay *>(owner)->p2Irq();}
+    void p2Irq() {
+        if(!p2Wait || !fenceFor || !fenceTimer){p2Wait=false;return;}   // that wait already ended (the poll first): nothing
+        p2Wait=false;p2Stat[13]++;
+        fenceTimer->cancelTimeout();    // (a callout already on its way is dropped by the timer's generation)
+        fenceTick();
+    }
+    // the take-up in wait: the interrupt armed for TARGET. True: the fence came back meanwhile (the watch let go): go on now.
+    bool p2Arm(uint32_t target) {
+        p2Wait=p2Source && hakios_iceland_gpu_fence_watch(target);
+        if(!p2Wait)return false;
+        if(!p2Said){p2Said=true;IOLog("disp: icep2: the first fence wait armed on the GPU's completion interrupt (fence %u)\n",target);}
+        uint32_t submitted=0,retired=0;
+        if(!readFences(&submitted,&retired) || int32_t(retired-target)<0)return false;
+        p2Wait=false;hakios_iceland_gpu_fence_unwatch();
+        return true;
+    }
+    void p2Unwatch() {
+        if(!p2Wait)return;
+        p2Wait=false;hakios_iceland_gpu_fence_unwatch();p2Stat[14]++;
+    }
+    void p2Start() {
+        unsigned word=0;PE_parse_boot_argn("icep2",&word,sizeof(word));
+        p2Mode=word==1?2:1;
+        if(!p2On())return;
+        IOWorkLoop *loop=getWorkLoop();
+        if(loop && fenceTimer) {
+            p2Source=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::p2Fired);
+            if(p2Source && loop->addEventSource(p2Source)!=kIOReturnSuccess)OSSafeReleaseNULL(p2Source);
+            if(p2Source)hakios_iceland_gpu_fence_watch_start(&NativeLegacyDisplay::p2Cb,this);
+        }
+        p2LineAt=mach_absolute_time();
+        IOLog("disp: icep2=1: the flip waits for its swap's own GPU fence (taken at the validation); %s\n",
+              p2Source?"the wait ends at the GPU's completion interrupt, the poll every 500 us as the backstop":
+              fenceTimer?"polled every 100 us (no interrupt source)":"no direct path: nothing to wait for");
+    }
+    void p2Stop() {
+        if(p2Source) {
+            hakios_iceland_gpu_fence_watch_start(nullptr,nullptr);
+            if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(p2Source);
+            OSSafeReleaseNULL(p2Source);
+        }
+        p2Wait=false;
+    }
+    // a take-up's fence back: SINCE the wait's start (0: no wait)
+    void p2Done(uint64_t since) {
+        if(!since)p2Stat[2]++;
+        else {
+            uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-since,&ns);
+            const uint32_t us=ns/1000>0xffffffffull?0xffffffffu:uint32_t(ns/1000);
+            static const uint32_t under[7]={100,250,500,1000,2000,4000,8000};
+            unsigned by=0;
+            while(by<7 && us>=under[by])by++;
+            p2Stat[3]++;p2Stat[4+by]++;
+            if(us>p2Stat[17])p2Stat[17]=us;
+        }
+        p2Line();
+    }
+    void p2Line() {
+        const uint64_t now=mach_absolute_time();
+        uint64_t ns=0,up=0;absolutetime_to_nanoseconds(now-p2LineAt,&ns);
+        if(ns<10000000000ull)return;
+        absolutetime_to_nanoseconds(now,&up);
+        p2LineAt=now;
+        // (short: the tablet's console cuts a kernel line at ~330 characters) swaps / back at the swap; take-ups with no wait /
+        // waited, the waits by us (<100,<250,<500,<1000,<2000,<4000,<8000,more) and the longest; cut at the cap; ended by the
+        // interrupt / the poll; no own fence; later work not waited for
+        IOLog("disp: icep2: %llu s: swaps %u back %u; nowait %u waited %u us %u,%u,%u,%u,%u,%u,%u,%u max %u; cut %u; irq %u poll %u; "
+              "noown %u later %u; surf %u notback %u\n",up/1000000000ull,
+              p2Stat[0],p2Stat[1],p2Stat[2],p2Stat[3],p2Stat[4],p2Stat[5],p2Stat[6],p2Stat[7],p2Stat[8],p2Stat[9],p2Stat[10],
+              p2Stat[11],p2Stat[17],p2Stat[12],p2Stat[13],p2Stat[14],p2Stat[15],p2Stat[16],p2Stat[18],p2Stat[19]);
+        memset(p2Stat,0,sizeof(p2Stat));
+    }
+#else
+    bool p2Wait;
+    bool p2On() const {return false;}
+    bool p2Arm(uint32_t) {return false;}
+    void p2Unwatch() {}
+    void p2Start() {}
+    void p2Stop() {}
+    void p2Done(uint64_t) {}
+    void p2Line() {}
+    void p2Flip(uint64_t) {}
+    uint32_t p2Stat[20];
+#endif
     // kit2 g-gpu D7: GopFramebuffer PR #10 (open, not in sheng's tree; BSD-2-Clause-Patent): the direct-scanout fence poll
     // 100 us (was 200) and the latch poll 200 us (was 500), less wake latency after the GPU's completion at 120 Hz.
     // icegop_poll=1 takes PR #10's values; default 0 = sheng's (the PR is not merged).
@@ -807,7 +1285,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #endif
         const bool latched=directLatched();
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),latched?0:1,ns,shownSlot,pendingSlot);
-        if(!latched && ns<50000000ull){latchTimer->setTimeoutUS(fastPoll()?200:500);return;}
+        if(!latched && ns<50000000ull){if(pipeOn())pipeWatch();latchTimer->setTimeoutUS(fastPoll()?200:500);return;}   // FPS1: pipeWatch
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // CHK D2, icegop_latch2=1: a late frame is never finished early (UniXNU-caihong 9977d5de package/PadDpuScanout.inc:846-868,
         // BSD-2-Clause-Patent): past 50 ms counted once ([3]) and polled every 16 ms, finished as before only at 1 s
@@ -824,12 +1302,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t us=uint32_t(ns/1000);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         hakios_iceland_dpu_trace_latch(traceId(latchRequest),latched,us);     // gains2: icedtr
+        gl4Latch(latched,us);                                                // GL4: the buffer it took off the screen, written?
+        orderLatch(latched);                                                 // KIT3 G5: shown only when latched (counted)
 #endif
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         shownSlot=pendingSlot;pendingSlot=-1;
         stat(10);note(5,shownSlot,latchRequest);
+        if(ftOn)hakios_ft_mark(5,latchRequest,latchIrq?vblAt:0,latchIrq?1:0);   // FPS1: the latch's interrupt and frame counter
+        hakios_ft_disp(4,latchRequest,latched?1:0);   // FT1: latched
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        gl4Release(latched?0:1);                                             // GL4: completed next (its own latch, or none seen)
+#endif
+        if(pipeOn()) {
+            // FPS1: a swap flipped ahead that the family no longer has at its head is let go here (no retirement), the head kicked
+            if(request==pipeOrphan){pipeOrphan=nullptr;removeValidated(request);transferred=false;kickSwapQueue();return;}
+            if(latched && pipeAhead(request))return;    // the next swap flipped at this latch, then this one retired
+        }
         finishTransfer(request,true);
     }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
@@ -845,13 +1335,89 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #endif
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    // GL4 (01 Dec), the glitch row. The direct path completes a swap at its own latch (latchTick -> finishTransfer -> retireSwap
+    // -> completeCurrentSwap) while the pipes fetch its buffer until the next swap latches. p3g (icedtr_scanw) found shown buffers
+    // written while on the screen in 0.6-1 % of move frames; p5g's hold (completion moved to the next latch) did not lower that
+    // (1.4-1.7 %) and cost 16 % fps. Two causes fit: (R) WindowServer redraws a buffer it got back (the writing GPU job was
+    // submitted after the release), or (L) the buffer's own frame is still being drawn when it is shown (the writing job was
+    // submitted before the release: the fence taken when the swap came in did not cover it, the frame's GPU work having reached
+    // the kernel after its swap).
+    // icegl4_log=1 (default 0; with icedtr=3's scan-write check): each buffer found written while on the screen gets one line
+    // (the first 40): its swap, how and when it was released, the GPU's submitted / retired fences at its flip, latch, release
+    // and at the check, and the verdict: every job that finished while it was shown was submitted before its release (L, not a
+    // reuse), or jobs submitted after the release finished too (R possible). A summary every 10 s. Read only.
+    struct Gl4Rec {uint64_t id,tK,tL,tR;uint32_t vUs,sK,rK,sL,rL,sR,sNext,rNext;int slot;uint8_t path;bool on,next;};
+    Gl4Rec gl4Pend,gl4Shown;            // no initializers (see validatedAt)
+    uint32_t gl4Stat[8];                // latched, writes, before the flip, L, R, no job, own latch, no latch
+    uint64_t gl4LastLate,gl4LastEarly,gl4SumAt;
+    unsigned gl4Bits;                   // 0 not read yet, else 0x100 | 1 log
+    unsigned gl4Mode() {
+        if(!gl4Bits) {
+            unsigned lg=0;PE_parse_boot_argn("icegl4_log",&lg,sizeof lg);
+            gl4Bits=0x100|(lg==1?1:0);
+            if(gl4Bits&1)IOLog("gl4: icegl4_log=1: shown buffers' writes attributed\n");
+        }
+        return gl4Bits&3;
+    }
+    static void gl4Fences(uint32_t *s,uint32_t *r) {*s=0;*r=0;if(&native_adreno_fences)(void)native_adreno_fences(s,r);}
+    void gl4Flip(const OriginalLegacySwapRequest *request,int slot) {
+        if(!gl4Mode())return;
+        uint32_t s=0,r=0;gl4Fences(&s,&r);
+        if(gl4Shown.on){gl4Shown.sNext=s;gl4Shown.rNext=r;gl4Shown.next=true;}   // the shown buffer's check runs in this flip
+        gl4Pend={};gl4Pend.id=traceId(request);gl4Pend.tK=mach_absolute_time();gl4Pend.vUs=uint32_t(sinceValidated(request));
+        gl4Pend.sK=s;gl4Pend.rK=r;gl4Pend.slot=slot;gl4Pend.on=true;
+    }
+    void gl4Latch(bool latched,uint32_t) {
+        if(!gl4Mode())return;
+        const uint64_t now=mach_absolute_time();
+        uint64_t late=0,early=0;hakios_iceland_dpu_scanw_totals(&late,&early);
+        uint32_t s=0,r=0;gl4Fences(&s,&r);
+        if((gl4Mode()&1) && late>gl4LastLate && gl4Shown.on)gl4Write(early>gl4LastEarly,s,r);
+        gl4LastLate=late;gl4LastEarly=early;
+        gl4Shown=gl4Pend;gl4Shown.on=gl4Pend.on && latched;gl4Shown.tL=now;gl4Shown.sL=s;gl4Shown.rL=r;
+        gl4Pend.on=false;
+        if(latched)gl4Stat[0]++;
+        if(absToUs(now-gl4SumAt)<10000000ull)return;
+        gl4SumAt=now;
+        IOLog("gl4: %llu s: latched %u; written on the screen %u (seen before the next flip %u): writer before its release %u, "
+              "after it (a reuse possible) %u, no GPU job %u; released at its own latch %u, with no latch %u\n",
+              absToUs(now)/1000000ull,gl4Stat[0],gl4Stat[1],gl4Stat[2],gl4Stat[3],gl4Stat[4],gl4Stat[5],gl4Stat[6],gl4Stat[7]);
+    }
+    // the buffer gl4Shown named was written while on the screen. The GPU runs one ring in order, so the writer is a job retired
+    // after rL (at its latch) or still running at the check: one submitted by sAt (the submitted fence at the check: right
+    // before the next flip when the check saw it there, else at this latch). None submitted after its release (sR) means
+    // WindowServer had not got the buffer back when the writer was queued: not a reuse.
+    void gl4Write(bool beforeFlip,uint32_t s,uint32_t r) {
+        const Gl4Rec &w=gl4Shown;
+        const bool atFlip=beforeFlip && w.next;
+        const uint32_t sAt=atFlip?w.sNext:s,rAt=atFlip?w.rNext:r;
+        unsigned k;const char *verdict;
+        if(int32_t(sAt-w.rL)<=0){k=2;verdict="no GPU job ran while it was shown";}
+        else if(!w.tR || int32_t(sAt-w.sR)<=0){k=0;verdict="no job submitted after its release had run: not a reuse (late GPU work)";}
+        else {k=1;verdict="jobs submitted after its release ran too: a reuse is possible";}
+        gl4Stat[1]++;if(beforeFlip)gl4Stat[2]++;gl4Stat[3+k]++;
+        if(gl4Stat[1]>40)return;
+        IOLog("gl4: write %u: swap %llu slot %d: validated->flip %u us, flip->latch %llu us; released %s %lld us after its latch; "
+              "GPU s/r at the flip %u/%u, at the latch %u/%u, at the release s %u, at the check %u/%u (%s): %s\n",gl4Stat[1],w.id,w.slot,
+              w.vUs,absToUs(w.tL-w.tK),!w.tR?"(not)":w.path==0?"at its own latch,":"with no latch seen,",
+              w.tR?(long long)absToUs(w.tR-w.tL):0ll,w.sK,w.rK,w.sL,w.rL,w.sR,sAt,rAt,beforeFlip?"before the next flip":"by the next latch",
+              verdict);
+    }
+    void gl4Release(unsigned path) {
+        if(!(gl4Mode()&1))return;
+        uint32_t s=0,r=0;gl4Fences(&s,&r);
+        gl4Shown.tR=mach_absolute_time();gl4Shown.sR=s;gl4Shown.path=uint8_t(path);
+        gl4Stat[6+(path?1:0)]++;
+    }
+#endif
     bool vsyncWanted() const {
         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
     }
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
     // the last client is removed.
     void armVsync() {
-        if(!vsyncTimer || vsyncArmed || !(kVsyncFree || vsyncWanted()))return;
+        if(!vsyncTimer || vsyncArmed || !(kVsyncFree || vsyncWanted()) || (fake && !fakePlugged))return;
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(lockMode) {
@@ -860,9 +1426,59 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(lockStopped){lockStopped=false;lockCount(4);}
         }
 #endif
-        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
+        wakeTick(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
     }
     static void vsyncFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->vsyncTick();}
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    // CH2 item 1: the next tick at `at` -- with icedpu_vblirq=2 at the vblank after it (the interrupt armed, the timer 50 ms
+    // later as the backup), else the timer as before
+    void wakeTick(uint64_t at) {
+        vsyncArmed=true;
+        if(vblMode==2 && hakios_iceland_dpu_vblirq_arm()) {
+            uint64_t backup=0;nanoseconds_to_absolutetime(50000000ull,&backup);
+            vsyncTimer->wakeAtTime(at+backup);return;
+        }
+        vsyncTimer->wakeAtTime(at);
+    }
+    static void vblCb(void *ctx) {      // interrupt context (hakios_iceland_dpu.c vb_irq)
+        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(ctx);
+        if(self && self->ftOn)self->vblAt=mach_absolute_time();   // FPS1 probe: the interrupt's time (one store, iceft=1 only)
+        if(self && self->vblSource)self->vblSource->interruptOccurred(nullptr,nullptr,0);
+    }
+    static void vblFired(OSObject *owner,IOInterruptEventSource *,int) {static_cast<NativeLegacyDisplay *>(owner)->vblWork();}
+    // The work loop, after an armed vblank (or the fallback's wake): the direct path's latch is checked at the edge it latches
+    // on; the tick runs unless this edge is before the refresh the tick wants (vsync=60: every second one), then the next edge.
+    void vblWork() {
+        if(!vsyncTimer || !vsyncArmed)return;
+        if(latchRequest) {
+            // FPS1 probe: this work is the vblank interrupt's when its time is fresh (not the fallback's wake)
+            uint64_t fresh=0;if(ftOn)nanoseconds_to_absolutetime(4000000ull,&fresh);
+            latchIrq=ftOn && vblAt && mach_absolute_time()-vblAt<fresh;
+            latchTick();latchIrq=false;
+        }
+        if(!hakios_iceland_dpu_vblirq_arm()){vsyncTimer->wakeAtTime(vsyncNext);return;}   // fell back: the timer alone
+        if(mach_absolute_time()+(vsyncInterval>>2)<vsyncNext)return;                       // armed again for the next edge
+        vsyncTimer->cancelTimeout();
+        vblTick=true;vsyncTick();vblTick=false;
+    }
+    void startVbl(IOWorkLoop *loop) {
+        unsigned want=0;PE_parse_boot_argn("icedpu_vblirq",&want,sizeof want);
+        if(!want)return;
+        if(want==2) {
+            vblSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::vblFired);
+            if(vblSource && loop->addEventSource(vblSource)!=kIOReturnSuccess)OSSafeReleaseNULL(vblSource);
+        }
+        vblMode=hakios_iceland_dpu_vblirq_start(vblSource?&NativeLegacyDisplay::vblCb:nullptr,this);
+        if(vblMode!=2 && vblSource){loop->removeEventSource(vblSource);OSSafeReleaseNULL(vblSource);}
+    }
+    void stopVbl() {
+        if(vblMode)hakios_iceland_dpu_vblirq_off(false);
+        vblMode=0;
+        if(vblSource){if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vblSource);OSSafeReleaseNULL(vblSource);}
+    }
+#else
+    void wakeTick(uint64_t at) {vsyncArmed=true;vsyncTimer->wakeAtTime(at);}
+#endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     static void lockCount(unsigned index,uint64_t by=1) {native_legacy_lock[index]=native_legacy_lock[index]+by;}
     static uint64_t absToUs(uint64_t t) {uint64_t ns=0;absolutetime_to_nanoseconds(t,&ns);return ns/1000;}
@@ -928,15 +1544,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         vsyncStamp=start?start+(cont-abs):cont;
         if(vsyncWanted())native_legacy_vsync_notify(this,start?start:now,vsyncStamp,interval);
         native_legacy_vsync_observed(1,vsyncHz);
-        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        wakeTick(vsyncNext);
     }
 #endif
     void vsyncTick() {
         vsyncArmed=false;
         if(!vsyncTimer)return;
+        if(fake && !fakePlugged)return;   // iceland DP2: no tick while the fake display is unplugged (its plug arms it again)
         if(!kVsyncFree && !vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
         const uint64_t now=mach_absolute_time();
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(vblMode)hakios_iceland_dpu_vblirq_tick(vblTick);     // CH2 item 1: counted against the vblank
         if(lockMode){lockTick(now);return;}
         vsyncStamp=mach_continuous_time();
         if(vsyncWanted())
@@ -945,11 +1563,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_vsync_observed(1,vsyncHz);
         vsyncNext+=vsyncInterval;
         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
-        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        wakeTick(vsyncNext);
     }
     void startVsync() {
-        unsigned hz=native_legacy_refresh_hz();
-        if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
+        unsigned hz=fake?60:native_legacy_refresh_hz();   // iceland DP2: the fake display's tick is its 60 Hz timing's
+        if(!hz || hz>240 || !scans() || !bootMapping || vsyncTimer)return;
         IOWorkLoop *loop=getWorkLoop();
         if(!loop)return;
         IOTimerEventSource *timer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::vsyncFired);
@@ -958,7 +1576,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // iceland w6-disp2, icedisp_rates=1: a mode WindowServer chose before the tick existed (setDigitalOutMode then) is what
         // rateDiv already says; it is 1 without that boot-arg.
         // perf1, icedisp_pace=N: the divider from the start (no mode choice comes without icedisp_rates=1)
-        if(!ratesOn() && rateDiv==1 && paceDiv()>1) {
+        if(!fake && !ratesOn() && rateDiv==1 && paceDiv()>1) {
             rateDiv=paceDiv();
             IOLog("disp: pace: icedisp_pace=%u: the refresh tick and the refresh attributes at %u Hz, every %u panel refreshes\n",
                   rateDiv,hz/rateDiv,rateDiv);
@@ -966,7 +1584,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         nanoseconds_to_absolutetime(1000000000ull*rateDiv/hz,&vsyncInterval);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         unsigned lock=0;PE_parse_boot_argn("vsync-lock",&lock,sizeof(lock));
-        if(lock==1) {
+        if(lock==1 && !fake) {
             lockMode=lock;nanoseconds_to_absolutetime(NSEC_PER_SEC,&lockSecond);lockNominal=vsyncInterval;
             lockHw=hakios_iceland_dpu_refresh_probe();lockPhase=lockHw;
             IOLog("disp: refresh lock: vsync=%u, the tick stops after 1 s without a swap; %s\n",hz,
@@ -974,6 +1592,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
 #endif
         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(!fake)startVbl(loop);        // CH2 item 1 (nothing without icedpu_vblirq); the DPU's vblank is the panel's
+#endif
         // A client may already have registered: arm under the gate, like the registration does.
         loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             static_cast<NativeLegacyDisplay *>(owner)->armVsync();return kIOReturnSuccess;
@@ -981,6 +1602,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void stopVsync() {
         if(!vsyncTimer)return;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        stopVbl();
+#endif
         vsyncTimer->cancelTimeout();
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
@@ -1003,6 +1627,7 @@ public:
         directToBoot();latchRequest=nullptr;pendingSlot=-1;
         for(auto &view:views)dropView(&view);
         forgetCopyFence();
+        p2Stop();                   // P2: the GPU interrupt's callback cleared before its event source goes
         if(copyFenceTimer){if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(copyFenceTimer);OSSafeReleaseNULL(copyFenceTimer);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
@@ -1023,7 +1648,7 @@ public:
         OriginalLegacyStateRequest request={0,1,0,1,1,{}};
         // disp-sleep=1: only the system word, as a display with power support starts; the render server's own power request
         // (or its first swap) then turns the display on through doPowerStateChange, which sends it the notification.
-        if(sleepEnabled())request.skipPowered=1;
+        if(sleepEnabled() && !fake)request.skipPowered=1;   // iceland DP2: the fake display has no display sleep: powered as without it
 #else
         OriginalLegacyStateRequest request={1,0,0,1,1,{}};
 #endif
@@ -1033,10 +1658,18 @@ public:
         if(!startDisplay(provider))return false;
         publishOneLayer();
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        // iceland DP2: the fake display takes its 60 Hz tick and its watch (the plug schedule, the report); none of the panel's
+        // callouts (display sleep, the MDP clock, the direct path, the copy's GPU fence wait, the DPU probe)
+        if(fake){startVsync();startFakeWatch();return true;}
         startSleepTest();
         hakios_iceland_dpu_ssip();   // GAINS-LD D1: icedpu_ssip (default 0: returns at once)
+        hakios_iceland_dpout_start();   // DP10: icedp_out's watch thread (default 0: returns at once)
 #endif
         startVsync();startDirect();startCopyFence();
+        hakios_ft_start();          // FT1: iceft=1 (nothing without the word)
+        ftOn=hakios_ft_on();        // FPS1: the anchors are asked for only with iceft=1
+        pipeStart();                // FPS1: icefps_pipe (off without the word)
+        p2Start();                  // P2: icep2 (off without the word)
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         probeDpu();
 #endif
@@ -1219,11 +1852,11 @@ public:
             volatile uint64_t (*memory)[2]=(volatile uint64_t (*)[2])IOMallocZero(sizeof(uint64_t)*2*cap);
             if(memory) {native_legacy_ring=memory;native_legacy_ring_cap=cap;}
         }
-        if(primary && bootMapping)announcePoweredByFirmware();
+        if(scans() && bootMapping)announcePoweredByFirmware();
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled));
         if(!enabled)return true;
         unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
-        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {
+        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !scans()) {
             native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;
         }
         // Actual IOKit PM lifecycle for logical scanout scheduling only. GOP
@@ -1291,6 +1924,7 @@ public:
     // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+        if(fake)return true;   // iceland DP2: the fake display is the family's 60 Hz
         unsigned hz=native_legacy_refresh_hz();
         if(hz<=60 || hz>240 || !refreshFollowsVsync())return true;
         // iceland w6-disp2, icedisp_rates=1: after WindowServer chooses the half-rate timing, the interval this reports is the pace
@@ -1323,7 +1957,7 @@ public:
     void kickOnce() {
         static int64_t transferArg=-1;const unsigned enabled=argOnce(transferArg,"offline-legacy-transfer",0);   // CHK D5
         stat(1);
-        if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
+        if(enabled!=1 || !logicalPM || !bootMapping || !scans()){stat(3);return;}
         if(transferred){stat(2);return;}
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request)){stat(4);return;}
@@ -1341,7 +1975,7 @@ public:
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
             uint64_t blankLength=(uint64_t)bw*bh*4;
-            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+            if(scanVideo(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
                blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
                !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
@@ -1357,12 +1991,16 @@ public:
             transferred=true;
             native_legacy_frame_observed(1,0,0,0,0,0);
             stat(8);note(8,-1,request);
+            hakios_ft_disp(7,request,0);   // FT1: a blank frame
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
             finishTransfer(request);
             return;
         }
         if(!surface->metaCast("IOSurface"))return;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(fake && native_legacy_surface_format(surface)==DPF_B3A8){fakeXrFrame(request,surface);return;}   // iceland DP3
+#endif
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         PE_Video video={};
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -1379,7 +2017,7 @@ public:
         if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(copyWidth,copyHeight,sourceStride,allocation,memory->getLength()) ||
            native_legacy_surface_width(surface)<copyWidth || native_legacy_surface_height(surface)<copyHeight ||
            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
-           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
@@ -1410,6 +2048,8 @@ public:
         // fetch the panel's own geometry, and there is no board scaler here), so it takes the scaled copy at the end of this function.
         const bool scaled=!half && recorded;
         if(directOn && !half && !gpuBypass && !latchRequest && !scaled && directStrideFits(sourceStride)) {
+            hakios_ft_disp(2,request,0);   // FT1: taken up by the direct path (the probe keeps the first time)
+            if(ftOn)markWords(2,request);  // FPS1: the family's words at the take-up (the probe keeps the first)
             if(!gpuWrote(request)) {transferred=true;return;}
             const int slot=directSlot(surface,memory);
             if(slot>=0) {
@@ -1418,13 +2058,18 @@ public:
                 hakios_iceland_dpu_trace_samples(directSlots[slot].physical,directSlots[slot].sample,directSlots[slot].samples);   // perf1
                 hakios_iceland_dpu_trace_next(traceId(request),directSlots[slot].physical);   // gains2: icedtr
                 probeWimg(directSlots[slot].physical);     // CHK D1 (read only)
+                gl4Flip(request,slot);                     // GL4: this flip's record (and the GPU state right before it)
+                if(p2On())p2Flip(directSlots[slot].physical);   // P2: the per-surface table read (counted only)
+                orderClean(slot);                          // KIT3 G5: icevsync_order (nothing without the word)
 #endif
+                if(ftOn)markWords(3,request);  // FPS1: the words and the frame counter right before the flip
                 flip(directSlots[slot].iova,uint32_t(sourceStride));
             }
             if(slot>=0 && directOn) {
                 directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 stat(9);note(4,slot,request);noteFlipDelay(request);
+                hakios_ft_disp(3,request,0);   // FT1: flipped
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();latchTimer->setTimeoutUS(fastPoll()?200:500);
                 return;
@@ -1433,6 +2078,7 @@ public:
         }
         directToBoot();
         stat(7);note(7,-1,request);
+        hakios_ft_disp(6,request,0);   // FT1: copied instead
         if(!gpuBypass && !scaled && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);countFormat(half?7:6);
@@ -1457,7 +2103,7 @@ public:
         // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
         // iceland w2-vsync: where a swap's time goes before and after its copy (native_legacy_phase, the report's "phases").
         const uint64_t phase0=mach_absolute_time();
-        native_legacy_phase[0]=native_legacy_phase[0]+1;native_legacy_phase[1]=native_legacy_phase[1]+sinceValidated(request);
+        if(!fake){native_legacy_phase[0]=native_legacy_phase[0]+1;native_legacy_phase[1]=native_legacy_phase[1]+sinceValidated(request);}
         SourceView *view=sourceView(surface,memory);   // fb-view=1: the surface's kept view; the exits below release one reference
         IOMemoryMap *source=view?view->map:memory->map(kIOMapAnywhere|kIOMapReadOnly|viewCache());   // CHK D1: icefb_wcview
         if(view)source->retain();
@@ -1470,7 +2116,7 @@ public:
         const bool banded=view && viewMode==3 && !half && !scaled && !diffWanted();
         if(!banded)flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
         const uint64_t phase2=mach_absolute_time();
-        native_legacy_phase[2]=native_legacy_phase[2]+(phase1-phase0);native_legacy_phase[3]=native_legacy_phase[3]+(phase2-phase1);
+        if(!fake){native_legacy_phase[2]=native_legacy_phase[2]+(phase1-phase0);native_legacy_phase[3]=native_legacy_phase[3]+(phase2-phase1);}
         if(half) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             const uint64_t copyStart=mach_absolute_time();
@@ -1564,7 +2210,7 @@ public:
         {const uint64_t copyEnd=mach_absolute_time();native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
         const uint64_t phase3=mach_absolute_time();
         OSSafeReleaseNULL(source);transferred=true;countFormat(8);
-        native_legacy_phase[4]=native_legacy_phase[4]+(mach_absolute_time()-phase3);
+        if(!fake)native_legacy_phase[4]=native_legacy_phase[4]+(mach_absolute_time()-phase3);
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         endCopy(request);
     }
@@ -1611,6 +2257,7 @@ public:
         if(!view->surface)return;
         const uint64_t bytes=view->map?view->map->getLength():0;
         OSSafeReleaseNULL(view->map);OSSafeReleaseNULL(view->memory);OSSafeReleaseNULL(view->surface);view->used=0;
+        if(fake)return;   // iceland DP2: the views line is the panel's
         native_legacy_views[0]=native_legacy_views[0]-1;native_legacy_views[1]=native_legacy_views[1]-bytes;
         native_legacy_views[3]=native_legacy_views[3]+1;
         if(why)native_legacy_views[3+why]=native_legacy_views[3+why]+1;
@@ -1640,6 +2287,7 @@ public:
         if(!map)return nullptr;
         surface->retain();memory->retain();
         pick->surface=surface;pick->memory=memory;pick->map=map;pick->used=viewClock;
+        if(fake)return pick;   // iceland DP2: the views line is the panel's
         native_legacy_phase[5]=native_legacy_phase[5]+1;
         native_legacy_views[0]=native_legacy_views[0]+1;native_legacy_views[1]=native_legacy_views[1]+map->getLength();
         native_legacy_views[2]=native_legacy_views[2]+1;
@@ -1686,6 +2334,9 @@ public:
         const OriginalLegacySwapRequest *request=gpuRequest;
         if(!request)return;
         gpuRequest=nullptr;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(vsyncOrder()){__asm__ volatile("dsb sy" ::: "memory");vo[5]++;}   // KIT3 G5: the copy's writes ordered before its done
+#endif
         if(gpuRetired) {
             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
             // (the next one takes the CPU copy).
@@ -1708,6 +2359,7 @@ public:
         if(!(retire==1 || cpuPresent==1 || force))return false;
         if(!activateOnlyPendingSwap(request))return false;
         stat(11);note(6,-1,request);
+        hakios_ft_disp(5,request,0);   // FT1: retired
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
         native_legacy_retirement_observed(this);
@@ -1883,7 +2535,7 @@ public:
         // iceland w6-disp2, icedisp_scaler=1: the accepted scaled swap's source size, recorded once accepted (named apart from the members).
         uint32_t scaledSourceWidth=0,scaledSourceHeight=0;
         static int64_t validateArg=-1;const unsigned enabled=argOnce(validateArg,"offline-legacy-validate",0);   // CHK D5
-        if(enabled==1 && logicalPM && primary && bootMapping && request) {
+        if(enabled==1 && logicalPM && scans() && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
@@ -1915,7 +2567,16 @@ public:
                     const uint32_t copyWidth=scaled?scaledSourceWidth:width,copyHeight=scaled?scaledSourceHeight:height;
                     // iceland w6-disp2: the half-float conversion is a table of the panel's own rows, so a scaled half-float swap is
                     // refused with a reason of its own (6) instead of being scaled.
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                    if(fake)fakeFormatSeen(format,planes,surface);   // iceland DP5: Core Animation's framebuffer format, once a connection
+#endif
                     if(scaled && nativeHalf(format,planes)) reason=6;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                    // iceland DP3: the fake display takes a full-size 'b3a8' frame whose two planes fit its memory (fakeXrLayout);
+                    // one that does not goes on to the refusal below (its "refused surface" line names the format)
+                    else if(fake && format==DPF_B3A8 && !scaled && memory && memory->metaCast("IOMemoryDescriptor") &&
+                            fakeXrLayout(surface,memory->getLength(),width,height,nullptr)) {reason=0;accepted=true;}
+#endif
                     else if(native_legacy_surface_width(surface)>=copyWidth && native_legacy_surface_height(surface)>=copyHeight &&
                        nativeScanoutFormat(format,planes) &&
                        memory && memory->metaCast("IOMemoryDescriptor") &&
@@ -1947,7 +2608,7 @@ public:
             // console, as IOFramebuffer does when the window server takes a Mac's display over. With vc-text=1 (text console on the
             // boot framebuffer), console lines kept landing over the compositor's frames (macOS run35).
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-            if(!consoleReleased){
+            if(!consoleReleased && !fake){   // iceland DP2: the console is the panel's
                 consoleReleased=true;
                 // BUNDLE-687 item 5, iceprogress_stop=1 (default; 0 = the old way), moved here from MiniIOMobileFramebuffer.cpp
                 // (iOS only: never compiled for macOS). GopFramebuffer #11 (UniXNU, BSD-2-Clause-Patent; sheng, macOS 27.3):
@@ -1966,11 +2627,20 @@ public:
             }
 #endif
             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
+            hakios_ft_disp(1,request,0);   // FT1: validated (WindowServer's swap_submit, its own thread)
+            if(ftOn)markWords(1,request);  // FPS1: the family's words before its finalize
+            if(pipeOn() || p2On())noteOwnFence(request);   // FPS1 icefps_pipe=1 / P2 icep2=1: this swap's own fence (two reads, no wait)
             // iceland w6-disp2: always, with 0 when the swap is not scaled, so a slot given to this request (or reused for it) never
             // keeps an earlier request's source size.
             recordScaled(request,scaledSourceWidth,scaledSourceHeight);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-            hakios_ui_swap_at=mach_absolute_time();   // the governors' "the window server is drawing" hint (MiniDriversMacOS.cpp)
+            // MERGE (kit2-all): DP2's rule (the panel's swaps only are the governors' hint; the fake / DP-out display's are not) with
+            // WS1's ramp kick inside it, so iceramp follows the same rule.
+            if(!fake){
+                const uint64_t swapBefore=hakios_ui_swap_at;
+                hakios_ui_swap_at=mach_absolute_time();   // the governors' "the window server is drawing" hint (MiniDriversMacOS.cpp)
+                hakios_ui_kick(swapBefore);               // WS1 iceramp=1: after a quiet spell, both governors' tick at once
+            }
 #endif
         }
         else removeValidated(request);
@@ -2023,6 +2693,11 @@ public:
         unsigned enabled=0;
         PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));
         if(enabled!=1)return false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        // iceland DP2: the nub NativeGopDisplayProbe.cpp makes for icedpfake= carries the mode; this instance is then the fake display
+        if(IOService *nub=getProvider())
+            if(OSNumber *mode=OSDynamicCast(OSNumber,nub->getProperty("icedpfake")))return startFake(mode->unsigned32BitValue());
+#endif
         PE_Video video={};IOService *provider=getProvider();
         if(!provider || PE_current_console(&video) || !video.v_baseAddr ||
            !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
@@ -2082,10 +2757,24 @@ public:
     // display has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities.
     // The physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
     bool publishDisplayAttributes(uint32_t width,uint32_t height) {
-        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
-        if(!ratesOn() && paceDiv()>1 && hz/paceDiv()>=24)hz/=paceDiv();   // perf1: icedisp_pace=N, the timing element at the pace
-        const unsigned rates=rateCount(hz);
-        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
+        unsigned hz=60;
+        if(!fake) {   // iceland DP2: the fake display is 60 Hz, one timing
+            PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
+            if(!ratesOn() && paceDiv()>1 && hz/paceDiv()>=24)hz/=paceDiv();   // perf1: icedisp_pace=N, the timing element at the pace
+        }
+        const unsigned rates=fake?1:rateCount(hz);
+        const bool dpout=fake && fakeMode==4,dpo=dpout && dpoL;   // iceland DP10: the link's modes (dpoPrep), else the placeholder
+        // iceland DP5: the fake display's colour element names Colorimetry 0, not 16 (boot-arg icedpfake_cm=N, fake only, gives N;
+        // 16 is DP2 / DP3's). QuartzCore 27.3 IOMFBDisplay::update_digital_modes classes an 8-bit RGB full-range colour mode with
+        // Colorimetry 16 as mode class 13 when the display's flag +0x7848 is set, and update_framebuffer_locked then sets the
+        // display's flag 0x8 for a class-13 mode (or any class 16-28), which makes framebuffer_pixel_format answer 'b3a8': SkyLight
+        // aborts on it (DP2 / DP3 QEMU stderr, DP5 bar dpx3 with IOMFBSupportsICC false alone). Another Colorimetry leaves the mode
+        // class 1 (the 8-bit SDR class), flag 0x8 clear: 'BGRA'. The panel's element is unchanged.
+        unsigned colorimetry=16;
+        if(fake){colorimetry=0;PE_parse_boot_argn("icedpfake_cm",&colorimetry,sizeof(colorimetry));}
+        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,colorimetry,false,nullptr,nullptr,nullptr,nullptr);
+        if(fake)IOLog("dpfake: colour element: RGB 8-bit, Colorimetry %u (icedpfake_cm; DP2 / DP3: 16, mode class 13 -> 'b3a8'): %s\n",
+                      colorimetry,color?"made":"NOT MADE");
         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
         OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(rates),*timingColors=OSArray::withCapacity(1);
@@ -2100,13 +2789,43 @@ public:
             ident(color,kDisplayColorID,uint32_t(kDisplayColorID));
             if(!colors->setObject(color) || !timingColors->setObject(color))break;
             bool timingsDone=true;
-            for(unsigned index=0;index<rates && timingsDone;++index) {
+            // iceland DP10: the DP-out display publishes every mode of the link that one layer mixer and a 32 MiB window take
+            // (dpoFits), as DP9 listed them (EDID + link budget + the branch's downstream limit); the mode the link runs scores
+            // highest (WindowServer's default), then the EDID's preferred one, then DP9's order. Element kDpoTimingID + k.
+            if(dpo) {
+                dpoModes=0;dpoCurrent=0;
+                for(uint32_t i=0;i<dpoL->n_modes && i<HAKIOS_DP_MODES && timingsDone;++i) {
+                    const hakios_dp_mode &m=dpoL->modes[i];
+                    if(!dpoFits(m))continue;
+                    uint8_t timingData[80]={};
+                    auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
+                    const uint32_t hTotal=uint32_t(m.hdisplay)+m.hfp+m.hsync+m.hbp,vTotal=uint32_t(m.vdisplay)+m.vfp+m.vsync+m.vbp;
+                    word(4,hTotal);word(8,m.hdisplay);word(12,m.hsync);word(16,m.hbp);word(20,m.hfp);word(28,1);
+                    word(36,vTotal);word(40,m.vdisplay);word(44,m.vsync);word(48,m.vbp);word(52,m.vfp);
+                    word(56,uint32_t((uint64_t(m.vrefresh_mhz)<<16)/1000));word(68,m.pclk_khz*1000);
+                    OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+                    if(!timing){timingsDone=false;break;}
+                    const uint32_t k=dpoModes++;
+                    dpoIndex[k]=uint8_t(i);
+                    if(i==dpoL->chosen)dpoCurrent=k;
+                    ident(timing,kDpoTimingID+k,i==dpoL->chosen?3000u:m.preferred?2500u:2000u-k);
+                    native_legacy_ioav_timing_colors(timing,timingColors);
+                    timingsDone=timings->setObject(timing);
+                    OSSafeReleaseNULL(timing);
+                }
+                if(!dpoModes)timingsDone=false;
+            }
+            for(unsigned index=0;!dpo && index<rates && timingsDone;++index) {
                 const unsigned rate=rateHz(hz,index);
                 uint8_t timingData[80]={};
                 uint32_t hTotal=width+160,vTotal=height+23;
                 auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
-                word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
-                word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,rate<<16);
+                // iceland DP2: the fake display's 1920x1080 is CEA-861's 1080p60 (VIC 16: 148.5 MHz, 2200 x 1125; sync 44 / 5, back
+                // porch 148 / 36, front porch 88 / 4), the same timing as its EDID's detailed timing
+                const bool cea=fake && width==1920 && height==1080;
+                if(cea){hTotal=2200;vTotal=1125;}
+                word(4,hTotal);word(8,width);word(12,cea?44:32);word(16,cea?148:80);word(20,cea?88:48);word(28,1);
+                word(36,vTotal);word(40,height);word(44,cea?5:6);word(48,cea?36:14);word(52,cea?4:3);word(56,rate<<16);
                 word(68,(uint32_t)((uint64_t)hTotal*vTotal*rate));
                 OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
                 if(!timing){timingsDone=false;break;}
@@ -2118,18 +2837,26 @@ public:
                 OSSafeReleaseNULL(timing);
             }
             if(!timingsDone)break;
-            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
-               !putString(product,"ProductName","UniXNU Display"))break;
+            if(!putString(product,"ManufacturerID",dpo && dpoMfr[0]?dpoMfr:"UNX") ||
+               !putNumber(product,"ProductID",dpo && dpoMfr[0]?dpoProduct:fake?kFakeProductId:0) || !putNumber(product,"SerialNumber",0) ||
+               !putString(product,"ProductName",dpo && dpoName[0]?dpoName:dpout?kDpoName:fake?kFakeName:"UniXNU Display"))break;
             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
                !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
             if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) || !attributes->setObject("ProductAttributes",product) ||
-               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||
+               // iceland DP2: the fake display says its default color space is sRGB (QEMU bar dpf1, 3526fde: without it WindowServer
+               // gave the second display a 10-bit 'b3a8' framebuffer, which its software compositor cannot write: SkyLight abort in
+               // WSCompositeDestinationCreateWithIOSurface, three times; the panel's sRGB comes from the ADT's artwork-display-gamut)
+               !attributes->setObject("Chromaticity",chromaticity) ||
+               !attributes->setObject("DefaultColorSpaceIsSRGB",fake?kOSBooleanTrue:kOSBooleanFalse) ||
                !attributes->setObject("DefaultWhitePoint",white) || !attributes->setObject("SupportsStandby",kOSBooleanTrue) ||
                !putNumber(attributes,"ContinuousFrequencySupport",3) ||
-               !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
-               !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
+               !putNumber(attributes,"NativeFormatHorizontalPixels",nativeW(width)) ||
+               !putNumber(attributes,"NativeFormatVerticalPixels",nativeH(height)) ||
+               !putNumber(attributes,"PreciseAspectRatio",((uint64_t)nativeW(width)<<16)/nativeH(height)))break;
             uint32_t pitch=0;
-            if(getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
+            if(dpo && dpoL->edid_len>=128 && dpoL->edid[21] && dpoL->edid[22]) {   // DP10: the sink's own size (cm)
+                if(!putNumber(attributes,"MaxHorizontalImageSize",dpoL->edid[21]) || !putNumber(attributes,"MaxVerticalImageSize",dpoL->edid[22]))break;
+            } else if(getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
                 // Dot pitch in dots per inch; image size in centimetres.
                 if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||
                    !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
@@ -2138,7 +2865,9 @@ public:
             if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
                !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
                !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
-            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
+            // iceland DP10: the DP-out display's DMA pipe has no scaler (the VIG pipes are the panel's): no layer scaling claimed, so
+            // WindowServer renders a HiDPI mode's backing store and scales it to the mode itself; the DPU scans 1:1
+            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",dpout?1:4) || !putNumber(scaling,"RGBLayer_MaxScale",dpout?1:4))break;
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
                  setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
         } while(false);
@@ -2154,7 +2883,7 @@ public:
     // DisplayID extension (tag 0x70). So a display object of the original IOGraphicsFamily class, never started or registered (no
     // IOGraphics display behavior), sits below this framebuffer with a 256-byte EDID: a base block describing the scanned-out mode
     // (the same derived timing as the timing element) and that extension. The touch screen (ShengHidInput) publishes the same UUID.
-    static void containerID(uint8_t uuid[16]) {
+    static void containerID(uint8_t uuid[16],const char *label="builtin-display-container") {
         // FNV-1a of /chosen/unique-chip-id, then of the label; name-based (version 5 bits), RFC 4122 variant. The touch device makes it the
         // same way (NativeHidInput.cpp); without a chip id both use the label alone.
         uint64_t seed=0;
@@ -2163,7 +2892,6 @@ public:
             if(id && id->getLength()>=sizeof(seed))memcpy(&seed,id->getBytesNoCopy(),sizeof(seed));
             chosen->release();
         }
-        static const char label[]="builtin-display-container";
         uint64_t h=0xcbf29ce484222325ull;
         for(unsigned i=0;i<8;++i)h=(h^((seed>>(8*i))&0xff))*0x100000001b3ull;
         for(unsigned half=0;half<2;++half) {
@@ -2247,10 +2975,414 @@ public:
             display->setName("NativeDisplay");
             attached=display->attach(self);
         }
-        IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
+        IOLog("%s: display object %s (kext %d)\n",self->fake?"dpfake":"NativeLegacyDisplay",attached?"attached":"not attached",(int)loaded);
         OSSafeReleaseNULL(object);
         self->release();
         thread_terminate(current_thread());
+    }
+    // ---- iceland DP2 (icedpfake=1|2|3): the fake external display of DP stage S0 ------------------------------------------------
+    // Its identity: piano D6's product number (DpFake.h kFakeProductId), a name of ours, a 24-inch 16:9 size (piano's 527x296 mm:
+    // 92 dots per inch on the nub, NativeGopDisplayProbe.cpp), a UUID of its own. The plug schedule (piano's FakeConfig / plugStep):
+    // icedpfake=1 connected from the start; =2 plugged kFakePlugS s after the panel's first accepted swap (the compositor
+    // presenting); =3 then unplugged kFakeUnplugS s later and plugged again after as long (two connections, ending connected).
+    static constexpr uint32_t kFakeProductId=pianodp::kFakeProductId;
+    static constexpr const char *kFakeName="UniXNU DPFake";   // 13 characters: the EDID's name descriptor holds it whole
+    // (10 s / 25 s: the whole =3 cycle fits a QEMU bar, whose compositor presents first at ~440 s of ~540)
+    static constexpr uint32_t kFakeDpi=92,kFakePlugS=10,kFakeUnplugS=25,kFakeAnchorMaxS=900,kFakeReportS=1500;
+    // iceland DP3: the report line's room (DP2's 240 plus the 'b3a8' counters); one 'b3a8' conversion each 1/60 s at most
+    static constexpr size_t kFakeLine=320;
+    static constexpr uint64_t kFakeXrMinNs=16666667;
+    // startHardware's fake branch: the RAM surface (wired kernel memory, allocated here, never a static), the size, the default
+    // surface, the timing and color elements and attributes as the panel's (publishDisplayAttributes), an EDID, hot plug.
+    bool startFake(unsigned mode) {
+        // iceland DP10: icedpfake=4 (made for icedp_out bit 0) starts unplugged at a 1280x720 placeholder; the link's first mode
+        // resizes it (dpoPrep) before its first hot plug
+        const uint32_t width=mode==4?1280:1920,height=mode==4?720:1080;
+        const uint64_t bytes=uint64_t(width)*4*height;
+        if(mode<1 || mode>4)return false;
+        IOBufferMemoryDescriptor *ram=IOBufferMemoryDescriptor::withOptions(kIODirectionInOut,(vm_size_t)bytes,PAGE_SIZE);
+        IOMemoryMap *map=ram?ram->map():nullptr;
+        OSSafeReleaseNULL(ram);
+        if(!map || !map->getVirtualAddress() || map->getLength()<bytes) {
+            OSSafeReleaseNULL(map);IOLog("dpfake: no RAM surface of %llu bytes: not started\n",bytes);return false;
+        }
+        bzero(reinterpret_cast<void *>(map->getVirtualAddress()),(size_t)bytes);
+        installBootDimensions(width,height);
+        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+        if(w!=width || h!=height){OSSafeReleaseNULL(map);IOLog("dpfake: the display says %ux%u: not started\n",w,h);return false;}
+        OSSafeReleaseNULL(bootMapping);bootMapping=map;primary=false;fake=true;fakeMode=mode;
+        if(!installDefaultSurface(width,height)){IOLog("dpfake: no default surface: not started\n");return false;}
+        if(!publishDisplayAttributes(width,height))IOLog("dpfake: display attributes not published\n");
+        // iceland DP5: no ICC colour management on the fake display. QuartzCore 27.3 AppleDisplay::update_display_limits reads the
+        // framebuffer's IOMFBSupportsICC (copy_display_property: the service's own property); absent, it takes
+        // CADeviceDisplaySupportsICC (true unless the CAEnableDisplayICC preference says no) and marks the display ICC-managed.
+        // IOMFBDisplay::framebuffer_pixel_format then gives an ICC-managed display on a universal-compression device the 10-bit
+        // 'b3a8' framebuffer, and SkyLight's WSCompositeDestinationCreateWithIOSurface has no 'b3a8' case: "Unimplemented pixel
+        // format", abort (DP2's QEMU stderr; tablet run dp3: WindowServer SIGABRT 0.06-0.5 s after each plug and again after every
+        // restart while plugged). false closes that branch. It was not the one taken on QEMU (DP5 bar dpx3 still aborted with it):
+        // the other one, the display's flag 0x8 from its mode class, is closed by the colour element (publishDisplayAttributes).
+        setProperty("IOMFBSupportsICC",false);
+        IOLog("dpfake: IOMFBSupportsICC false: no ICC colour management here, so Core Animation's ICC 'b3a8' framebuffer branch is "
+              "off for this display (expect 'BGRA' in the first-surface line)\n");
+        if(mode!=4)publishFakeContainer(width,height);   // DP10: the DP-out display's waits for the sink's EDID (dpoPrep)
+        setProperty("external",true);
+        fakePlugged=mode==1;
+        native_legacy_hotplug_notify(this,fakePlugged?1:0);
+        if(mode==4) {
+            const int r=hakios_iceland_dpout_register(this,&dpoPrepCb,&dpoPlugCb);
+            IOLog("dpout: the DP-out display waits for the link (icedp_out): %s\n",r?"NOT registered: off":"registered");
+        }
+        IOLog("dpfake: RAM surface %ux%u, %u B a row (%llu bytes): frames are copied there, nothing scans it out; 1920x1080@60 "
+              "(CEA 1080p60), %u dpi; hot plug %u at the start (icedpfake=%u)\n",width,height,width*4,bytes,kFakeDpi,fakePlugged?1u:0u,mode);
+        return true;
+    }
+    // A 128-byte EDID 1.4 of a 1080p60 DisplayPort monitor: "UNX", product 0xd6, no serial number, the size, sRGB-like primaries,
+    // the standard timing 1920x1080 16:9 60 Hz, the detailed timing CEA-861 VIC 16 (as the timing element), range limits, the name.
+    // The IOMFBUUID comes from its own container label, so WindowServer keeps it apart from the panel.
+    void publishFakeContainer(uint32_t width,uint32_t height,const struct hakios_dp_link *l=nullptr) {
+        uint8_t e[256]={};
+        uint32_t len=128;
+        const bool dpout=fakeMode==4;
+        static const uint8_t header[8]={0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
+        memcpy(e,header,8);
+        e[8]=0x55;e[9]=0xd8;e[10]=uint8_t(kFakeProductId);    // "UNX", product 0xd6 (bytes 12-15: serial number 0)
+        e[16]=48;e[17]=2026-1990;e[18]=1;e[19]=4;             // week 48 of 2026, EDID 1.4
+        e[20]=0xa5;                                           // digital, 8 bits per color, DisplayPort
+        const uint32_t wMm=uint32_t(width*254ULL/kFakeDpi/10),hMm=uint32_t(height*254ULL/kFakeDpi/10);   // 530 x 298 mm
+        e[21]=uint8_t((wMm+5)/10);e[22]=uint8_t((hMm+5)/10);e[23]=120;e[24]=0x06;   // cm; gamma 2.2; RGB 4:4:4, sRGB, native preferred
+        static const uint8_t srgb[10]={0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54};
+        memcpy(e+25,srgb,10);
+        for(unsigned i=38;i<54;++i)e[i]=0x01;                 // unused standard timings
+        e[38]=0xd1;e[39]=0xc0;                                // 1920 wide, 16:9, 60 Hz
+        static const uint8_t dtd[18]={0x02,0x3a,0x80,0x18,0x71,0x38,0x2d,0x40,0x58,0x2c,0x45,0x00,0,0,0,0,0,0x1e};
+        memcpy(e+54,dtd,18);                                  // 148.5 MHz; 1920 + 280 (88/44); 1080 + 45 (4/5); h+ v+
+        e[66]=uint8_t(wMm);e[67]=uint8_t(hMm);e[68]=uint8_t(((wMm>>8)&0xf)<<4|((hMm>>8)&0xf));
+        static const uint8_t range[18]={0,0,0,0xfd,0,56,76,30,83,15,0x01,0x0a,0x20,0x20,0x20,0x20,0x20,0x20};
+        memcpy(e+72,range,18);                                // 56-76 Hz, 30-83 kHz, 150 MHz
+        static const uint8_t name[18]={0,0,0,0xfc,0,'U','n','i','X','N','U',' ','D','P','F','a','k','e'};
+        memcpy(e+90,name,18);
+        e[108+3]=0x10;                                        // a dummy descriptor; no extension
+        if(dpout && l && l->chosen<l->n_modes) {              // iceland DP10: the link's mode, the DP-out name
+            dpoDtd(e+54,l->modes[l->chosen],wMm,hMm);
+            e[38]=uint8_t(width/8-31);e[39]=0xc0;
+            static const char dn[13]={'U','n','i','X','N','U',' ','D','P','-','o','u','t'};
+            memcpy(e+95,dn,13);
+        }
+        unsigned sum=0;for(unsigned i=0;i<127;++i)sum+=e[i];e[127]=uint8_t(0x100-(sum&0xff));
+        // iceland DP10: the sink's own EDID when its base block (and first extension) check out; only the blocks passed on
+        if(dpout && l && l->edid_len>=128 && dpoEdidOk(l->edid)) {
+            len=l->edid_len>=256 && l->edid[126] && dpoEdidOk(l->edid+128)?256:128;
+            memcpy(e,l->edid,len);
+            if(len==128 && e[126]){e[126]=0;sum=0;for(unsigned i=0;i<127;++i)sum+=e[i];e[127]=uint8_t(0x100-(sum&0xff));}
+        }
+        uint8_t u[16];containerID(u,dpout?"dpout-display-container":"dpfake-display-container");
+        char text[37];
+        snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],
+                 u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+        setProperty("IOMFBUUID",text);
+        OSData *data=OSData::withBytes(e,len);
+        if(!data)return;
+        setProperty("NativeDisplayEDID",data);   // the IODisplay below the framebuffer gets it (attachDisplayObject)
+        data->release();
+        retain();
+        thread_t thread=nullptr;
+        if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+        else release();
+    }
+    void startFakeWatch() {
+        retain();
+        thread_t thread=nullptr;
+        if(kernel_thread_start(fakeWatch,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+        else{release();IOLog("dpfake: no watch thread: no plug schedule, no report\n");}
+    }
+    static void fakeWatch(void *context,wait_result_t) {
+        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
+        self->fakeRun();
+        self->release();
+        thread_terminate(current_thread());
+    }
+    // The hot plug state on the work loop (where the family's own calls run), then the tick again when connected.
+    void fakePlug(bool on) {
+        IOWorkLoop *loop=getWorkLoop();
+        if(!loop)return;
+        loop->runAction([](OSObject *owner,void *connect,void *,void *,void *)->IOReturn {
+            NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(owner);
+            self->fakePlugged=connect!=nullptr;
+            native_legacy_hotplug_notify(self,connect?1:0);
+            self->dpf[connect?kFkPlugs:kFkUnplugs]++;
+            if(connect)self->armVsync();
+            return kIOReturnSuccess;
+        },this,on?this:nullptr);
+    }
+    // ---- iceland DP10 (icedp_out bit 0, icedpfake=4): the DP-out display ----------------------------------------------------------
+    // bsd/dev/hakios_iceland_dpu.c's watch thread calls dpoPrep at each link up (and at each mode change, the display unplugged
+    // first): the RAM surface resized to the link's chosen mode (the DPU's framebuffer: its 4 KiB pages handed back), the mode
+    // list published, the container (the sink's EDID) the first time; then dpoPlug(1). Unplug: dpoPlug(0), the DPU stops after.
+    static constexpr uint64_t kDpoTimingID=2000;
+    static constexpr const char *kDpoName="UniXNU DP-out";
+    static bool dpoFits(const hakios_dp_mode &m) {
+        return !m.interlaced && m.hdisplay>=640 && m.hdisplay<=hakios_iceland_dpout_max_width() && m.vdisplay>=480 &&
+               uint64_t(m.hdisplay)*m.vdisplay*4<=(32ull<<20) && m.vrefresh_mhz>=23000 && m.vrefresh_mhz<=121000 && m.pclk_khz;
+    }
+    static bool dpoEdidOk(const uint8_t *b) {unsigned s=0;for(unsigned i=0;i<128;++i)s+=b[i];return (s&0xff)==0;}
+    // an EDID detailed timing descriptor for mode M (VESA E-EDID 1.4 3.10.2)
+    static void dpoDtd(uint8_t *x,const hakios_dp_mode &m,uint32_t wMm,uint32_t hMm) {
+        const uint32_t pc=m.pclk_khz/10,hb=uint32_t(m.hfp)+m.hsync+m.hbp,vb=uint32_t(m.vfp)+m.vsync+m.vbp;
+        x[0]=uint8_t(pc);x[1]=uint8_t(pc>>8);x[2]=uint8_t(m.hdisplay);x[3]=uint8_t(hb);x[4]=uint8_t((m.hdisplay>>8)<<4|(hb>>8));
+        x[5]=uint8_t(m.vdisplay);x[6]=uint8_t(vb);x[7]=uint8_t((m.vdisplay>>8)<<4|(vb>>8));x[8]=uint8_t(m.hfp);x[9]=uint8_t(m.hsync);
+        x[10]=uint8_t((m.vfp&0xf)<<4|(m.vsync&0xf));x[11]=uint8_t((m.hfp>>8)<<6|(m.hsync>>8)<<4|(m.vfp>>4)<<2|(m.vsync>>4));
+        x[12]=uint8_t(wMm);x[13]=uint8_t(hMm);x[14]=uint8_t(((wMm>>8)&0xf)<<4|((hMm>>8)&0xf));x[15]=x[16]=0;
+        x[17]=uint8_t(0x18|(m.vsync_neg?0:4)|(m.hsync_neg?0:2));
+    }
+    // NativeFormat*Pixels: the EDID's preferred mode among the published ones (else the mode itself)
+    uint32_t nativeW(uint32_t w) const {const hakios_dp_mode *p=dpoPreferred();return p?p->hdisplay:w;}
+    uint32_t nativeH(uint32_t h) const {const hakios_dp_mode *p=dpoPreferred();return p?p->vdisplay:h;}
+    const hakios_dp_mode *dpoPreferred() const {
+        if(!fake || fakeMode!=4 || !dpoL)return nullptr;
+        for(uint32_t i=0;i<dpoL->n_modes && i<HAKIOS_DP_MODES;++i)if(dpoL->modes[i].preferred && dpoFits(dpoL->modes[i]))return &dpoL->modes[i];
+        return nullptr;
+    }
+    static int dpoPrepCb(void *ctx,const struct hakios_dp_link *l,uint64_t *pages,uint32_t max,uint32_t *count) {
+        return static_cast<NativeLegacyDisplay *>(ctx)->dpoPrep(l,pages,max,count);
+    }
+    static void dpoPlugCb(void *ctx,int on) {
+        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(ctx);
+        IOLog("dpout: hot plug %d\n",on);
+        self->fakePlug(on!=0);
+    }
+    int dpoPrep(const struct hakios_dp_link *l,uint64_t *pages,uint32_t max,uint32_t *count) {
+        *count=0;
+        if(!l || l->chosen>=l->n_modes || !dpoFits(l->modes[l->chosen]))return -1;
+        const hakios_dp_mode &m=l->modes[l->chosen];
+        const uint32_t width=m.hdisplay,height=m.vdisplay;
+        const uint64_t bytes=uint64_t(width)*4*height;
+        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+        if(w!=width || h!=height || !bootMapping || bootMapping->getLength()<bytes) {
+            IOBufferMemoryDescriptor *ram=IOBufferMemoryDescriptor::withOptions(kIODirectionInOut,(vm_size_t)bytes,PAGE_SIZE);
+            IOMemoryMap *map=ram?ram->map():nullptr;
+            OSSafeReleaseNULL(ram);
+            if(!map || !map->getVirtualAddress() || map->getLength()<bytes) {
+                OSSafeReleaseNULL(map);IOLog("dpout: no RAM surface of %llu bytes\n",bytes);return -1;
+            }
+            bzero(reinterpret_cast<void *>(map->getVirtualAddress()),(size_t)bytes);
+            flush_dcache64((addr64_t)map->getVirtualAddress(),(unsigned)bytes,false);
+            // the swap on the work loop, where the copies run: the old surface goes once nothing copies into it (the DPU stopped first)
+            struct Swap {IOMemoryMap *map;uint32_t w,h;} swap={map,width,height};
+            IOWorkLoop *loop=getWorkLoop();
+            auto action=[](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+                NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(owner);
+                Swap *s=static_cast<Swap *>(arg);
+                IOMemoryMap *old=self->bootMapping;
+                self->bootMapping=s->map;self->installBootDimensions(s->w,s->h);self->shadowValid=false;
+                s->map=old;
+                return kIOReturnSuccess;
+            };
+            if(loop)loop->runAction(action,this,&swap);
+            else action(this,&swap,nullptr,nullptr,nullptr);
+            OSSafeReleaseNULL(swap.map);
+            IOLog("dpout: RAM surface %ux%u -> %ux%u (%llu bytes)\n",w,h,width,height,bytes);
+        }
+        if(l->edid_len>=128 && dpoEdidOk(l->edid)) {   // the sink's maker, product and name (descriptor 0xfc)
+            const uint16_t id=uint16_t(l->edid[8]<<8|l->edid[9]);
+            dpoMfr[0]=char('@'+((id>>10)&31));dpoMfr[1]=char('@'+((id>>5)&31));dpoMfr[2]=char('@'+(id&31));dpoMfr[3]=0;
+            dpoProduct=uint32_t(l->edid[10]|l->edid[11]<<8);
+            for(unsigned k=0;k<4;++k) {
+                const uint8_t *x=l->edid+54+18*k;
+                if(x[0] || x[1] || x[3]!=0xfc)continue;
+                unsigned n=0;
+                for(;n<13 && x[5+n]!='\n' && x[5+n]>=0x20 && x[5+n]<0x7f;++n)dpoName[n]=char(x[5+n]);
+                while(n && dpoName[n-1]==' ')--n;
+                dpoName[n]=0;
+            }
+        }
+        dpoL=l;
+        const bool published=publishDisplayAttributes(width,height);
+        if(!dpoContainer){publishFakeContainer(width,height,l);dpoContainer=true;}
+        dpoL=nullptr;
+        IOLog("dpout: %s %s, %ux%u@%u.%03u: %u of the link's %u modes published%s\n",dpoMfr[0]?dpoMfr:"-",dpoName[0]?dpoName:"-",width,height,
+              m.vrefresh_mhz/1000,m.vrefresh_mhz%1000,dpoModes,l->n_modes,published?"":" (attributes NOT published)");
+        for(IOByteCount offset=0;offset<bytes;) {
+            IOByteCount length=0;
+            const addr64_t pa=bootMapping->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            if(!pa || (pa&0xfff) || !length)return -1;
+            for(IOByteCount at=0;at<length && offset+at<bytes;at+=4096) {
+                if(*count>=max)return -1;
+                pages[(*count)++]=pa+at;
+            }
+            offset+=length;
+        }
+        return 0;
+    }
+    // The watch: each second the schedule, every 10 s the report (said when it changed) for kFakeReportS s; three thumbnails.
+    void fakeRun() {
+        pianodp::FakeArgs args;
+        // DP10: icedpfake=4 (the DP-out display) follows the link: no schedule (args.dp 0)
+        args.dp=fakeMode==4?0:1;args.boot=fakeMode==1;args.plug=fakeMode==1?0:kFakePlugS;args.unplug=fakeMode==3?kFakeUnplugS:0;args.cycles=fakeMode==3?2:0;
+        const pianodp::FakeConfig config=pianodp::fakeConfig(args);
+        const uint32_t events=pianodp::plugEvents(config);
+        IOLog("dpfake: icedpfake=%u: %s; %u hot plug step(s) from the panel's first accepted swap (at most %u s)\n",fakeMode,
+              config.atBoot?"connected from the start":"disconnected until the schedule plugs it",events,kFakeAnchorMaxS);
+        uint32_t anchor=0,step=0,thumbs=0,thumbAt=0;
+        char last[kFakeLine]="";
+        for(uint32_t second=1;second<=kFakeReportS;second++) {
+            IOSleep(1000);
+            if(!anchor && (native_legacy_swapstat[0] || second>=kFakeAnchorMaxS)) {
+                anchor=second;
+                if(events)IOLog("dpfake: %u s: the schedule starts (%s)\n",second,native_legacy_swapstat[0]?"the panel's first swap":"no panel swap yet");
+            }
+            while(anchor && step<events) {
+                const pianodp::PlugStep s=pianodp::plugStep(config,step);
+                if(!s.valid || second<anchor+s.atS)break;
+                fakePlug(s.connect);step++;
+                IOLog("dpfake: %u s: hot plug %u, %u s into the schedule (connection %u of %u)%s\n",second,s.connect?1u:0u,s.atS,
+                      s.plugNumber,config.cycles,step<events?"":"; the schedule is done");
+            }
+            if(!(second%10))fakeReport(second,last,sizeof(last),thumbs,thumbAt);
+        }
+        IOLog("dpfake: %u s: the watch ends\n",kFakeReportS);
+    }
+    // One look at the RAM surface (FNV-1a of every pixel, the lit share) and the counters; a line when anything changed. The power
+    // words: the system's, the render server's, powered (as disp-sleep's line names them).
+    void fakeReport(uint32_t second,char *last,size_t lastSize,uint32_t &thumbs,uint32_t &thumbAt) {
+        if(!bootMapping)return;
+        const volatile uint32_t *px=reinterpret_cast<const volatile uint32_t *>(bootMapping->getVirtualAddress());
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        const uint64_t pixels=uint64_t(width)*height;
+        if(!pixels || pixels*4>bootMapping->getLength())return;
+        uint32_t hash=2166136261u;uint64_t lit=0;
+        for(uint64_t i=0;i<pixels;++i){const uint32_t p=px[i];hash=(hash^p)*16777619u;if(p&0xffffff)++lit;}
+        const uint64_t perMille=lit*1000/pixels;
+        auto self=reinterpret_cast<const unsigned char *>(this);
+        uint32_t words[3]={};memcpy(&words[0],self+kLegacySystemPower,4);memcpy(&words[1],self+kLegacyApiPower,4);memcpy(&words[2],self+kLegacyHardwarePowered,4);
+        char line[kFakeLine];
+        // iceland DP3: and the 'b3a8' frames: converted, retired unconverted, failed, refused (the last refusal's code), slowest
+        snprintf(line,sizeof(line),"plugged %u (+%u -%u), opens %u/%u, modes %u, power %u/%u/%u, swaps %u ok %u refused (%u), %u copied "
+                 "(%u us max), b3a8 %u conv %u skip %u fail %u refused (%u; %u us max), blank %u, retired %u, ticks %u; RAM %08x %llu.%llu%% lit",
+                 fakePlugged?1u:0u,dpf[kFkPlugs],dpf[kFkUnplugs],
+                 dpf[kFkOpens],dpf[kFkOpenFails],dpf[kFkModes],words[0],words[1],words[2],dpf[kFkAccepted],dpf[kFkRefused],dpf[kFkReason],
+                 dpf[kFkCopies],dpf[kFkCopyUsMax],dpf[kFkXr],dpf[kFkXrSkips],dpf[kFkXrFails],dpf[kFkXrRefused],dpf[kFkXrBad],dpf[kFkXrUsMax],
+                 dpf[kFkBlank],dpf[kFkRetired],dpf[kFkTicks],hash,perMille/10,perMille%10);
+        if(strcmp(line,last)){IOLog("dpfake: %u s: %s\n",second,line);strlcpy(last,line,lastSize);}
+        if(lit && thumbs<3 && second>=thumbAt){thumbs++;thumbAt=second+120;fakeThumb(second,px,width,height,perMille);}
+    }
+    // piano's thumbnail (NativeGopDisplay.cpp logThumbnail, BSD-2-Clause-Patent): kRows lines of kCols characters, each cell's mean
+    // luma as one of " .:-=+*#%@" (dark to bright), from every fourth pixel of every fourth row.
+    void fakeThumb(uint32_t second,const volatile uint32_t *px,uint32_t width,uint32_t height,uint64_t perMille) {
+        static constexpr unsigned kCols=48,kRows=27;
+        static const char kRamp[]=" .:-=+*#%@";
+        const uint32_t cw=width/kCols,ch=height/kRows;
+        uint32_t *cells=static_cast<uint32_t *>(IOMallocZero(2*kCols*kRows*sizeof(uint32_t)));
+        if(!cells || !cw || !ch){if(cells)IOFree(cells,2*kCols*kRows*sizeof(uint32_t));return;}
+        uint64_t r=0,g=0,b=0,n=0;
+        for(uint32_t y=0;y<kRows*ch;y+=4)for(uint32_t x=0;x<kCols*cw;x+=4) {
+            const uint32_t p=px[uint64_t(y)*width+x],pr=(p>>16)&0xff,pg=(p>>8)&0xff,pb=p&0xff;
+            r+=pr;g+=pg;b+=pb;n++;
+            const unsigned cell=(y/ch)*kCols+x/cw;
+            cells[cell]+=(pr*77+pg*150+pb*29)>>8;cells[kCols*kRows+cell]++;
+        }
+        if(!n)n=1;
+        IOLog("dpfake: thumb at %u s: %ux%u, %llu.%llu%% lit, mean #%02llx%02llx%02llx, %ux%u cells of %ux%u px, ramp \" .:-=+*#%%@\"\n",
+              second,width,height,perMille/10,perMille%10,r/n,g/n,b/n,kCols,kRows,cw,ch);
+        char text[kCols+1];
+        for(unsigned row=0;row<kRows;row++) {
+            for(unsigned column=0;column<kCols;column++) {
+                const unsigned cell=row*kCols+column,count=cells[kCols*kRows+cell];
+                const uint32_t luma=count?cells[cell]/count:0;
+                text[column]=kRamp[luma*10/256];
+            }
+            text[kCols]=0;
+            IOLog("dpfake: thumb %02u |%s|\n",row,text);
+        }
+        IOFree(cells,2*kCols*kRows*sizeof(uint32_t));
+    }
+    // ---- iceland DP3 (icedpfake only): Core Animation's 'b3a8' frames on the fake display (DpFakeB3a8.h) ----------------------
+    // The surface's two planes as the collection's per-plane accessors give them, checked against memBytes of memory for the
+    // display's width x height (DpFakeB3a8.h dpf_b3a8_check: format, two planes, sizes, equal offset words, rows, every row inside
+    // the memory). out (optional) receives the planes. A refusal is counted, its code kept, the first four said.
+    // ---- iceland DP5: the format Core Animation gave this display, said once per connection (the plug count + 1: connection 0 is
+    // the time before the first plug), from validateSwap's surface (a blank swap has none). 'BGRA' after DP5's IOMFBSupportsICC =
+    // false; 'b3a8' or '&b38' would mean the ICC branch is still taken. Fake only.
+    void fakeFormatSeen(uint32_t format,uint32_t planes,OSObject *surface) {
+        const uint32_t key=dpf[kFkPlugs]+1;
+        if(dpf[kFkFormatSaid]==key)return;
+        dpf[kFkFormatSaid]=key;
+        char cc[5];
+        for(unsigned i=0;i<4;++i){const char c=char((format>>(24-8*i))&0xff);cc[i]=(c>=0x20 && c<0x7f)?c:'.';}
+        cc[4]=0;
+        IOLog("dpfake: connection %u (plugged %u): Core Animation's first surface for this display is '%s' (%08x), %u planes, "
+              "%llux%llu\n",key-1,fakePlugged?1u:0u,cc,format,planes,native_legacy_surface_width(surface),native_legacy_surface_height(surface));
+    }
+    bool fakeXrLayout(OSObject *surface,uint64_t memBytes,uint32_t width,uint32_t height,dpf_plane *out) {
+        dpf_plane p[2];
+        for(uint32_t i=0;i<2;++i) {
+            p[i].width=native_legacy_surface_plane_width(surface,i);p[i].height=native_legacy_surface_plane_height(surface,i);
+            p[i].offset=native_legacy_surface_plane_offset(surface,i);p[i].offset2=native_legacy_surface_plane_offset2(surface,i);
+            p[i].stride=native_legacy_surface_plane_stride(surface,i);p[i].size=native_legacy_surface_plane_size(surface,i);
+            p[i].element=native_legacy_surface_plane_element(surface,i);
+        }
+        const uint32_t planes=native_legacy_surface_planes(surface);
+        const int bad=dpf_b3a8_check(native_legacy_surface_format(surface),planes,p,width,height,memBytes);
+        if(out){out[0]=p[0];out[1]=p[1];}
+        if(!bad)return true;
+        dpf[kFkXrBad]=uint32_t(bad);
+        if(dpf[kFkXrRefused]++<4)
+            IOLog("dpfake: b3a8 surface refused (%d) for %ux%u: %u planes; plane 0 %llux%llu at %llu/%llu, %llu B a row, size %llu, %u B "
+                  "a pixel; plane 1 %llux%llu at %llu/%llu, %llu B a row, size %llu, %u B a pixel; memory %llu\n",bad,width,height,planes,
+                  p[0].width,p[0].height,p[0].offset,p[0].offset2,p[0].stride,p[0].size,p[0].element,
+                  p[1].width,p[1].height,p[1].offset,p[1].offset2,p[1].stride,p[1].size,p[1].element,memBytes);
+        return false;
+    }
+    // A validated 'b3a8' swap on the fake display, from kickOnce (the family's gate or the work loop; never an interrupt). At most one
+    // conversion each 1/60 s: a swap sooner than that after the last converted one is retired unconverted (the RAM keeps the last
+    // frame). The planes are read again against the mapping actually made, every row is bounded by it, the alpha plane is not read.
+    // Any failure retires the swap too (a fake display must never hold the compositor), counted and said four times.
+    uint64_t fakeXrAt;   // no initializer (see validatedAt)
+    void fakeXrFrame(const OriginalLegacySwapRequest *request,OSObject *surface) {
+        cpuRetired=false;
+        const uint64_t now=mach_absolute_time();
+        uint64_t sinceNs=0;absolutetime_to_nanoseconds(now-fakeXrAt,&sinceNs);
+        if(fakeXrAt && sinceNs<kFakeXrMinNs){dpf[kFkXrSkips]++;transferred=true;endCopy(request);return;}
+        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        PE_Video video={};
+        dpf_plane planes[2]={};
+        IOMemoryMap *source=nullptr;
+        const char *why=nullptr;
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !fakeXrLayout(surface,memory->getLength(),width,height,planes))why="layout";
+        else if(scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height ||
+                video.v_depth!=32 || !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength()))
+            why="RAM surface";
+        else {
+            SourceView *view=sourceView(surface,memory);   // fb-view=1|2: the surface's kept view (one reference released below)
+            source=view?view->map:memory->map(kIOMapAnywhere|kIOMapReadOnly|viewCache());
+            if(view && source)source->retain();
+            const uint64_t end0=source?dpf_plane_end(&planes[0],width,height,4):0;
+            if(!source || !source->getVirtualAddress() || dpf_b3a8_check(DPF_B3A8,2,planes,width,height,source->getLength())!=DPF_OK ||
+               !end0 || end0-planes[0].offset>UINT32_MAX)why="mapping";
+            else {
+                // the GPU wrote plane 0 behind the processor's cache: clean and invalidate the rows read, then convert
+                flush_dcache64((addr64_t)(source->getVirtualAddress()+planes[0].offset),unsigned(end0-planes[0].offset),false);
+                const uint64_t start=mach_absolute_time();
+                if(!dpf_b3a8_convert(reinterpret_cast<uint32_t *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),2,planes,width,height,0,height))why="convert";
+                else {
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+                    const uint32_t us=uint32_t(ns/1000);if(us>dpf[kFkXrUsMax])dpf[kFkXrUsMax]=us;
+                    fakeXrAt=now;
+                    dpoClean();   // DP10
+                    if(!dpf[kFkXr]++)
+                        IOLog("dpfake: first b3a8 frame converted into the RAM surface in %u us: plane 0 at %llu, %llu B a row (size %llu, %u B "
+                              "a pixel), plane 1 at %llu, %llu B a row (size %llu, %u B a pixel), memory %llu\n",us,planes[0].offset,
+                              planes[0].stride,planes[0].size,planes[0].element,planes[1].offset,planes[1].stride,planes[1].size,
+                              planes[1].element,source->getLength());
+                }
+            }
+        }
+        OSSafeReleaseNULL(source);
+        if(why && dpf[kFkXrFails]++<4)IOLog("dpfake: b3a8 frame not converted (%s): the swap retires unconverted\n",why);
+        transferred=true;
+        endCopy(request);
     }
     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
     // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
@@ -2277,11 +3409,29 @@ public:
         // The lock's nominal interval is what its k follows: twice the panel's period is a tick on every second refresh.
         if(lockMode)lockNominal=interval;
         // The next tick at the new period, from now: the lock reads the panel's phase again and places the one after it.
-        vsyncArmed=true;vsyncNext=mach_absolute_time()+interval;vsyncTimer->wakeAtTime(vsyncNext);
-        IOLog("disp: rate: timing %u: the refresh tick every %u panel refresh%s (%u Hz)\n",
+        vsyncNext=mach_absolute_time()+interval;wakeTick(vsyncNext);
+        IOLog("disp: rate: timing %u:the refresh tick every %u panel refresh%s (%u Hz)\n",
               unsigned(kDisplayTimingID)+(div==2?1u:0u),div,div==1?"":"es",hz/div);
     }
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+        if(fake && fakeMode==4) {   // iceland DP10: the DP-out display: any published mode of the link
+            const uint32_t k=timingID-uint32_t(kDpoTimingID);
+            if(colorID!=kDisplayColorID || timingID<kDpoTimingID || k>=dpoModes)return kIOReturnBadArgument;
+            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+            if(dpf[kFkModes]++<16)IOLog("dpout: mode set: timing %u = link mode %u%s\n",timingID,dpoIndex[k],
+                                        k==dpoCurrent?" (the link's own)":": asked of the link; unplug, resize, plug follow");
+            if(k!=dpoCurrent)(void)hakios_iceland_dpout_set_mode(dpoIndex[k]);
+            return kIOReturnSuccess;
+        }
+        if(fake) {   // iceland DP2: WindowServer sets the fake display's one mode (the first eight said)
+            const bool ours=colorID==kDisplayColorID && timingID==kDisplayTimingID;
+            if(dpf[kFkModes]++<8)IOLog("dpfake: mode set: color %u timing %u: %s\n",colorID,timingID,ours?"taken":"refused");
+            if(!ours)return kIOReturnBadArgument;
+            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+            return kIOReturnSuccess;
+        }
         // iceland w6-disp2, icedisp_rates=1: both published timings name the same panel size, so accepting the second one only moves
         // the compositor's tick (the swap info's period, and the refresh attributes getRefreshAttributes reports) to every second
         // refresh; the panel keeps scanning at its own rate. Without the boot-arg the function is what it was.

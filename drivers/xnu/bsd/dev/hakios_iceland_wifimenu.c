@@ -101,6 +101,7 @@ int hakios_iceland_wifimenu_poll(void);
 int hakios_iceland_wifimenu_holds(void);
 void hakios_iceland_wifimenu_event(int kind, int value);
 void hakios_iceland_wifimenu_opened(void);
+void hakios_iceland_wifimenu_close(void);
 
 #define WM_SET 0x802869c8ul     /* SIOCSA80211, _IOW('i', 200, struct apple80211req) */
 #define WM_GET 0xc02869c9ul     /* SIOCGA80211, _IOWR('i', 201, struct apple80211req) */
@@ -199,6 +200,8 @@ enum { JOB_JOIN = 1, JOB_LEAVE = 2, JOB_SCAN = 4 };
 struct wm_state {
 	bool power, suppress, modern, pending, inflight, draining, keyed;
 	bool announce;                  /* DRIVER_AVAILABLE goes out at the next request (a connection opened) */
+	bool closed;                    /* WIFI1: the run's end: the station is going, nothing reaches it (wm_lock) */
+	uint32_t closed_refused;        /* WIFI1: requests refused since */
 	uint32_t gaps;                  /* icewifi_menu_gaps */
 	uint8_t owner;                 /* the association's maker: 0 none, 1 W2 (private records), 2 airportd */
 	int result;
@@ -1049,6 +1052,16 @@ wm_request(bool set, struct wm_req *rq, const char *via)
 		return ENOMEM;
 	}
 	lck_mtx_lock(&wm_lock);
+	if (w->closed) {
+		/* WIFI1: the run's end: the station is being taken down (nw_wifi_stop frees the driver's hw): nothing is read */
+		if (w->closed_refused++ == 0) {
+			say("the station is closing (the run's end): airportd's %s type %d refused from here on (ENXIO)\n",
+			    set ? "set" : "get", type);
+		}
+		lck_mtx_unlock(&wm_lock);
+		kfree_data(k, sizeof(*k));
+		return ENXIO;
+	}
 	e = set ? wm_set(w, rq, k) : wm_get(w, rq, k);
 	first = type >= 0 && type < 256 && !(w->logged[type / 32] & (1u << (type % 32)));
 	if (type >= 0 && type < 256) {
@@ -1124,7 +1137,7 @@ hakios_iceland_wifimenu_poll(void)
 	uint64_t now;
 	int did = 0;
 
-	if (w == NULL || (w->job == 0 && !w->inflight)) {
+	if (w == NULL || w->closed || (w->job == 0 && !w->inflight)) {
 		return 0;
 	}
 	now = wm_ms();
@@ -1197,8 +1210,8 @@ hakios_iceland_wifimenu_event(int kind, int value)
 	struct wm_state *w = wm;
 	union wm_status u;
 
-	if (w == NULL) {
-		return;
+	if (w == NULL || w->closed) {
+		return;                 /* (WIFI1: closed: the driver's teardown reports nothing to airportd) */
 	}
 	lck_mtx_lock(&wm_lock);
 	if (kind == 0) {
@@ -1275,5 +1288,32 @@ hakios_iceland_wifimenu_opened(void)
 	}
 	lck_mtx_lock(&wm_lock);
 	w->announce = true;
+	lck_mtx_unlock(&wm_lock);
+}
+
+/*
+ * WIFI1 (01 Dec 2026): the end-of-run kernel data abort. From the driver's thread (hakios_iceland_ath12k.c) at the run's end,
+ * before nw_wifi_stop(). airportd's requests come on its own threads and read the station (nw_wifi_status_get,
+ * nw_wifi_bss_*): one that came during or after the driver's exit read the freed hw (nw_wifi_status_get + 0xb4,
+ * g_hw->wiphy->bands[0], FAR 0x108; runs dp4c, dp4s2, nxar40, nxb2, nxb1b). The request inside the station (wm_lock held)
+ * finishes first; every later one is refused with ENXIO and the mailbox and the events are not served any more. A plain
+ * fix, no word: it acts only at the run's end, once the driver's loop has ended.
+ */
+void
+hakios_iceland_wifimenu_close(void)
+{
+	struct wm_state *w = wm;
+
+	if (w == NULL) {
+		return;
+	}
+	lck_mtx_lock(&wm_lock);
+	if (!w->closed) {
+		w->closed = true;
+		w->job = 0;
+		w->inflight = false;
+		bzero(w->key, sizeof(w->key));
+		say("closed at the run's end: the station is taken down next; airportd's requests are refused from here on\n");
+	}
 	lck_mtx_unlock(&wm_lock);
 }

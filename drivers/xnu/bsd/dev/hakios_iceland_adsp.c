@@ -126,6 +126,14 @@ extern processor_t thread_bind(processor_t processor);
 extern processor_t cpu_to_processor(int cpu);
 extern int ml_get_max_cpu_number(void);
 extern wait_result_t thread_block(thread_continue_t continuation);
+/* DSP1 (01 Dec): the LLCC island before the DSP starts (hakios_iceland_llcc.c, icellcc_island=), the IPCC doorbells by
+ * interrupt (hakios_iceland_ipcc.c, icedsp_irq=1); both off by default */
+extern void hakios_iceland_llcc_island(const char *when);
+extern void hakios_iceland_llcc_island_look(const char *when);
+extern bool hakios_iceland_ipcc_start(void);
+extern void hakios_iceland_ipcc_dsp_wait(uint32_t poll_ms, bool idle, bool (*pending)(void));
+extern void hakios_iceland_ipcc_dsp_kick(void);
+extern void hakios_iceland_ipcc_off(bool quiet);
 
 void hakios_iceland_adsp_init(void);
 
@@ -559,6 +567,65 @@ crash_reason(void)
 	bzero(text, sizeof(text));
 	peek(at, text, LESSER(size, sizeof(text) - 1));
 	say("the DSP's last words (item %u, %u bytes): \"%s\"\n", ITEM_CRASH_REASON, size, text);
+}
+
+/*
+ * STAB3 (S-1, final survey 30 Nov), icedsp_fwatch (read only; default 1, 0 off): stabr, cam3t and gpb5 asked a DSP that
+ * was already fatal (slave-kernel 0x107) to stop, and no line said when it went: the SHARED share (the kit's thread keeps
+ * the DSP) has no fatal watch (svc_life's 100 ms check is the service's own life only). fwatch: the share's poll looks
+ * every 100 ms and logs the fatal edge with its time and the SMEM last words; each run-end teardown step logs the word
+ * after it. Bit 2 (icedsp_fwatch=3) also skips the stop ask of a DSP already fatal (pudding 0f98f0b5
+ * drivers/board/adsp.c:1170-1177's pre-check: an entry not "up", or fatal, is not asked; the idea only, our own code).
+ */
+static uint32_t
+dsp_fwatch(void)
+{
+	static int arg = -1;
+
+	if (arg < 0) {
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("icedsp_fwatch", &v, sizeof(v));
+		arg = (int)v;
+	}
+	return (uint32_t)arg;
+}
+
+/* the word now (after `step`, NULL: the 100 ms look, silent but for the edge); the fatal edge once, with the last words */
+static void
+dsp_fwatch_look(const char *step)
+{
+	static bool told;
+	struct smp2p w;
+	uint32_t s;
+
+	if (dsp_fwatch() == 0 || smem == 0 || !their_words(&w)) {
+		return;
+	}
+	s = slave_kernel(&w);
+	if (step != NULL) {
+		say("fwatch: %s: slave-kernel %#x at %llu ms\n", step, s, now_us() / 1000);
+	}
+	if ((s & DSP_FATAL) && !told) {
+		told = true;
+		say("fwatch: THE DSP WENT FATAL by %llu ms (slave-kernel %#x)%s%s\n", now_us() / 1000, s, step ? ", after " : "",
+		    step ? step : "");
+		crash_reason();
+		if (step == NULL) {
+			hakios_iceland_llcc_island_look("the slice when the DSP went fatal");   /* DSP1 (thread context only) */
+		}
+	}
+}
+
+static void
+dsp_fwatch_tick(void)
+{
+	static uint64_t next;
+
+	if (now_us() >= next) {
+		next = now_us() + 100000;
+		dsp_fwatch_look(NULL);
+	}
 }
 
 static void
@@ -1989,13 +2056,13 @@ static struct {
 static uint32_t g_desc, g_tx, g_tx_size, g_rx, g_rx_size, g_features = G_FEATURE_INTENT_REUSE, g_heard, g_said;
 static uint32_t g_level, g_next_lcid = 1;
 static bool g_agreed, g_broken, g_closing;
-static struct gchan g_chan[G_CHANNELS];
+static struct gchan g_chan[G_CHANNELS] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
 static unsigned g_nchan;
 static struct {
 	struct gchan *ch;
 	uint32_t fill;
 	uint8_t buf[G_INTENT_SIZE];
-} g_rxi[G_INTENTS];                     /* intent id = index + 1 */
+} g_rxi[G_INTENTS] __attribute__((section("__BOOTDATA,__icekeep")));   /* intent id = index + 1 (SIZE1 R6) */
 
 static void qrtr_rx(struct gchan *ch, const uint8_t *p, uint32_t len);
 static void gpr_rx(const uint8_t *p, uint32_t len);
@@ -2422,6 +2489,13 @@ g_pump(void)
 	}
 }
 
+/* DSP1 (icedsp_irq=1): a message of the DSP's waits in its FIFO (the doorbell's miss check, after a timed-out wait) */
+static bool
+dsp_glink_waiting(void)
+{
+	return g_desc != 0 && g_rx != 0 && !g_broken && g_avail() >= 8;
+}
+
 /* one message to the DSP on an open channel, in one of its intents (qcom_glink_tx + qcom_glink_request_intent) */
 static bool
 g_tx_data(struct gchan *ch, const void *data, uint32_t len)
@@ -2716,6 +2790,9 @@ static struct {
 	uint32_t lsw, status;
 } tone_done_ring[64];
 static uint32_t tone_done_in, tone_done_out;
+/* DPA2 (icedpa 0x20): the DP tone stream's GPR port (the next dynamic port after the speakers' 0x10000001) and its dones */
+#define DPT_PORT                0x10000002u
+static volatile uint32_t dpt_done_in, dpt_done_bad;
 /*
  * 17r2: the RD_SHARED_MEM_EP's "buffer filled" answers (q6apm.c graph_callback DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2 =
  * struct data_cmd_rsp_rd_sh_mem_ep_data_buffer_done_v2 {status, buf_addr_lsw, buf_addr_msw, mem_map_handle, data_size,
@@ -2751,6 +2828,14 @@ gpr_rx(const uint8_t *p, uint32_t len)
 	}
 	q = p + hdr_words * 4;
 	pl = len - hdr_words * 4;
+	if ((opcode == DATA_RSP_WR_DONE_V2 || opcode == DATA_RSP_WR_DONE) && pl >= 16 && dst_port == DPT_PORT) {
+		dpt_done_in++;          /* DPA2: the DP stream's own buffers (its graph's port), never the speakers' count */
+		if (le32(q + 12) != 0) {
+			dpt_done_bad++;
+		}
+		chat("GPR < DP buffer done %#x status %#x (token %#x)\n", le32(q), le32(q + 12), token);
+		return;
+	}
 	if ((opcode == DATA_RSP_WR_DONE_V2 || opcode == DATA_RSP_WR_DONE) && pl >= 16) {
 		if (tone_done_in - tone_done_out < 64) {
 			tone_done_ring[tone_done_in % 64].lsw = le32(q);
@@ -3630,6 +3715,39 @@ au_sample(vm_offset_t tlmm, const char *when)
 }
 
 /*
+ * KIT3 G1, boot-arg icedsp_holdclk=1 (default 0: released at every close, as before): while the LLCC island is not set up
+ * (icellcc_island absent or 0: we never set it up), the TDM PRM clock vote (PRI_TDM_IBIT) and the microphone's PRM votes are
+ * held across graph closes instead of PRM_RELEASE_HW_RSC, and a later back end does not ask the held clock again. After
+ * yzddmr6/onepluspad-2pro-macos 5c5f671 drivers/soc/audio/ErhaiAudio.cpp:137-186 ("holding TDM PRM clock across closes
+ * (LLCC ISLAND1 not reserved)"), CapturePipeline.cpp:73 (closeClocks) and erhai-audioreach.patch ar_speaker_steps_held, from
+ * piano PianoAudio (BSD-2-Clause-Patent; written here). sheng 9a69dc2d has no PRM clock code (nothing to follow). No LLCC
+ * write; the ADSP is never stopped by this (the run's end stops it as before).
+ */
+static bool au_tdm_held;
+
+static bool
+dsp_holdclk(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t w = 0, island = 0, k3 = 0;
+
+		(void)PE_parse_boot_argn("icedsp_holdclk", &w, sizeof(w));
+		if (w == 0 && PE_parse_boot_argn("icekit3", &k3, sizeof(k3)) && (k3 & 1)) {
+			w = 1;          /* KIT3 icekit3 bit 0 */
+		}
+		(void)PE_parse_boot_argn("icellcc_island", &island, sizeof(island));
+		on = w != 0 && island == 0;
+		if (w != 0) {
+			say("icedsp_holdclk=%u: PRM clock votes %s\n", w, on ? "held across graph closes (LLCC ISLAND1 not set up)" :
+			    "released as before (icellcc_island set)");
+		}
+	}
+	return on == 1;
+}
+
+/*
  * tone 0: C1 alone. tone 1 / 2 (level D, from audio_tone with C2 set up): the back end as C1, and once it runs silence
  * tone_play (the stream graph, the amplifiers, the tone) instead of the hold; tone 2 = Linux's order: the stream graph
  * opened first, the FE-BE connection in the back end's GRAPH_OPEN. The stream graph is always closed before the back
@@ -3653,6 +3771,7 @@ audio_c1(struct gchan *apps, uint32_t tone, bool *tone_ok)
 		return false;
 	}
 	mark(M_AUDIO, MARK_BUSY);
+	(void)dsp_holdclk();    /* KIT3 G1: its line at the back end's start */
 	say("audio: level C1: the speakers' back end (PRIMARY_TDM_RX_0), silence; %s\n", tone ?
 	    "then level D's tone through the stream graph" : "amplifiers untouched");
 	if (tone == 2) {
@@ -3669,8 +3788,13 @@ audio_c1(struct gchan *apps, uint32_t tone, bool *tone_ok)
 	au_param(&o, GPR_PRM_IID, PARAM_ID_RSC_AUDIO_HW_CLK, 4 + 16);
 	au_put(&o, 1);
 	au_put(&o, CLK_PRI_TDM_IBIT); au_put(&o, TDM_BCLK_HZ); au_put(&o, 1); au_put(&o, 0);
-	s = gpr_call(apps, GPR_PRM_IID, PRM_REQUEST_HW_RSC, b, (uint32_t)(o - b), PRM_RSP_REQUEST_HW_RSC,
-	    "PRM: PRI_TDM_IBIT 12.288 MHz requested");
+	if (au_tdm_held) {
+		s = 0;                  /* KIT3 G1: the vote held since the last close (yzddmr6: clock_already_on, no request step) */
+		say("icedsp_holdclk=1: PRI_TDM_IBIT still held from the last close: not requested again\n");
+	} else {
+		s = gpr_call(apps, GPR_PRM_IID, PRM_REQUEST_HW_RSC, b, (uint32_t)(o - b), PRM_RSP_REQUEST_HW_RSC,
+		    "PRM: PRI_TDM_IBIT 12.288 MHz requested");
+	}
 	clock = s == 0;
 	ok = clock;
 	if (ok) {
@@ -3764,7 +3888,10 @@ audio_c1(struct gchan *apps, uint32_t tone, bool *tone_ok)
 		n = au_mgmt(b, AU_SG);
 		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "APM: GRAPH_CLOSE");
 	}
-	if (clock) {
+	if (clock && dsp_holdclk()) {
+		au_tdm_held = true;     /* KIT3 G1: the vote stays (yzddmr6 ar_speaker_steps_held: no release step) */
+		say("icedsp_holdclk=1: PRI_TDM_IBIT held across the close (LLCC ISLAND1 not set up): not released\n");
+	} else if (clock) {
 		o = b;
 		au_param(&o, GPR_PRM_IID, PARAM_ID_RSC_AUDIO_HW_CLK, 4 + 4);
 		au_put(&o, 1);
@@ -4935,7 +5062,7 @@ static uint32_t
 frpc_apps_std(uint32_t method, const uint8_t *const *p, const uint32_t *s, unsigned got, unsigned nout, uint32_t *res,
     uint8_t *enc, uint32_t room)
 {
-	static uint8_t data[FRPC_READ_MAX];
+	static uint8_t data[FRPC_READ_MAX] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
 	uint32_t po[24];
 	const void *pp[4] = { po, data, NULL, NULL };
 	uint32_t sz[4] = { 0, 0, 0, 0 };
@@ -5072,7 +5199,7 @@ frpc_listener_probe(struct gchan *ch)
 	uint32_t reqs = 16, rctx = 0, res = 0xffffffffu, served = 0, hdl = 0, ret_len = 0, serve = 0, secs = 20, idle_ms = 8000;
 	uint64_t t0 = now_us();
 	int32_t r;
-	static uint8_t ret_enc[FRPC_READ_MAX + 256];
+	static uint8_t ret_enc[FRPC_READ_MAX + 256] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
 
 	PE_parse_boot_argn("icefrpc_reqs", &reqs, sizeof(reqs));
 	PE_parse_boot_argn("icefrpc_serve", &serve, sizeof(serve));
@@ -6662,8 +6789,8 @@ msv_make(void)
 	uint32_t other = 0;
 	int major;
 
-	if (PE_parse_boot_argn("mic", &other, sizeof(other)) || PE_parse_boot_argn("dadaaudio", &other, sizeof(other))) {
-		mic("r2: service REFUSED: boot-arg mic= / dadaaudio= given (their drivers make /dev/redwood-mic): meter only\n");
+	if (PE_parse_boot_argn("mic", &other, sizeof(other))) {
+		mic("r2: service REFUSED: boot-arg mic= given (its driver makes /dev/redwood-mic): meter only\n");
 		return false;
 	}
 	if (msv_ring == NULL) {
@@ -7650,13 +7777,18 @@ release:
 		tlmm161 = 0;
 	}
 	/* no LPASS register is read from here on */
-	if (v_mclk) {
+	const bool held = (v_mclk || v_dcodec || v_macro) && dsp_holdclk();
+	if (held) {
+		/* KIT3 G1: the capture's PRM votes held (yzddmr6 CapturePipeline.cpp:73 closeClocks: CapturePRMHeldForIsland) */
+		mic("icedsp_holdclk=1: TX_CORE_MCLK / DCODEC / MACRO votes held (LLCC ISLAND1 not set up): not released\n");
+	}
+	if (v_mclk && !held) {
 		put_back &= mic_prm(apps, false, PARAM_ID_RSC_AUDIO_HW_CLK, MIC_CLK_TX_CORE_MCLK, 0, "TX_CORE_MCLK released") == 0;
 	}
-	if (v_dcodec) {
+	if (v_dcodec && !held) {
 		put_back &= mic_prm(apps, false, PARAM_ID_RSC_HW_CORE, MIC_HW_DCODEC, 0, "LPASS_HW_DCODEC_VOTE released") == 0;
 	}
-	if (v_macro) {
+	if (v_macro && !held) {
 		put_back &= mic_prm(apps, false, PARAM_ID_RSC_HW_CORE, MIC_HW_LPASS, 0, "LPASS_HW_MACRO_VOTE released") == 0;
 	}
 	put_back &= mic_bad == 0;
@@ -7963,7 +8095,13 @@ glink_listen(uint32_t level, uint32_t seconds)
 				sns_step = 5;
 			}
 		}
-		sleep_ms(2);
+		/*
+		 * DSP1 (icedsp_irq=1): once every step above has settled (HELLO out, GPR asked, the sound service / mic / FastRPC /
+		 * SNS turns over), the pass waits for the DSP's doorbell (or the safety timeout) instead of 2 ms; else as before
+		 */
+		hakios_iceland_ipcc_dsp_wait(2, (level < 9 || q_hello_sent) && (level < 10 || gpr_step == 9) &&
+		    (!tone_wanted || audio_done) && (!audio_wanted || audio_done) && (smmu_wanted != 1 || smmu_done) && mic_done &&
+		    frpc_done && (level < 11 || sns_step == 5) && q_resume_due == 0, dsp_glink_waiting);
 	}
 	/*
 	 * The run ends (adsp_stop_req) while the sensors stream: their client stops first, as at the end of icesns_secs --
@@ -7989,6 +8127,7 @@ glink_listen(uint32_t level, uint32_t seconds)
 			g_pump();
 			sleep_ms(2);
 		}
+		dsp_fwatch_look("kit sensors off");     /* STAB3 (S-1) */
 	}
 	svc_shared_end(g_broken);               /* laneD: the share's clients stop (or hear of the crash) before GLINK closes */
 	list[0] = 0;
@@ -8060,6 +8199,7 @@ glink_listen(uint32_t level, uint32_t seconds)
 			g_pump();
 			sleep_ms(2);
 		}
+		dsp_fwatch_look("GLINK closed");        /* STAB3 (S-1) */
 	}
 	mark(M_GLINK, ok ? MARK_OK : MARK_FAIL);
 	return ok;
@@ -8077,6 +8217,15 @@ dsp_stop_ask(const char *when)
 	uint32_t state = 0;
 	bool was_up = their_words(&w) && (slave_kernel(&w) & DSP_READY);
 
+	if (was_up && (slave_kernel(&w) & DSP_FATAL) && dsp_fwatch() != 0) {
+		/* STAB3 (S-1): say it was fatal before the stop; icedsp_fwatch=3: not asked (pudding's pre-check) */
+		say("stop asked%s: fatal before the stop (slave-kernel %#x)%s\n", when, slave_kernel(&w), (dsp_fwatch() & 2) ?
+		    ": not asked" : "");
+		if (dsp_fwatch() & 2) {
+			mark(M_STOP, MARK_FAIL);
+			return;
+		}
+	}
 	if (our_item != 0 && was_up) {
 		mark(M_STOP, MARK_BUSY);
 		our_stop_bit(true);
@@ -8228,6 +8377,7 @@ static void
 banks_down(void)
 {
 	fx_teardown();
+	dsp_fwatch_look("frpc teardown");       /* STAB3 (S-1) */
 	c2_teardown();
 }
 
@@ -8251,6 +8401,9 @@ adsp_down(const char *why, bool quiet)
 		say("stop (%s): the DSP %s; banks 8 / 7 put back where they were set\n", why, was ? "stopped" :
 		    "was not running");
 	}
+	if (!quiet) {
+		hakios_iceland_llcc_island_look("the slice after the DSP's stop");      /* DSP1 (icellcc_island= only) */
+	}
 }
 
 void
@@ -8260,15 +8413,18 @@ hakios_iceland_adsp_stop(void)
 	if (!adsp_used) {
 		return;
 	}
+	hakios_iceland_ipcc_dsp_kick();         /* DSP1: a thread asleep on the doorbell sees the stop at once */
 	for (int i = 0; i < 160 && adsp_thread_live; i++) {
 		sleep_ms(50);
 	}
 	if (adsp_thread_live) {
 		say("stop: the DSP's thread has not ended in 8 s: stopped from here with a panic's rules\n");
 		adsp_down("stop, the thread did not end", true);
+		hakios_iceland_ipcc_off(true);
 		return;
 	}
 	adsp_down("stop", false);
+	hakios_iceland_ipcc_off(false);         /* DSP1: the IPCC ids off, the SPI given back (nothing without icedsp_irq) */
 }
 
 void
@@ -8278,6 +8434,7 @@ hakios_iceland_adsp_quiesce(void)
 	if (!adsp_used) {
 		return;
 	}
+	hakios_iceland_ipcc_off(true);          /* DSP1: masked only, a panic's rules */
 	adsp_down("quiesce", true);
 }
 
@@ -8510,6 +8667,11 @@ icedsp_levels(void *parameter)
 	}
 	say("stage %u (hold %u s, keep %u, crypto vote %u), on cpu %d of 0..%d\n", stage, hold_s, keep, ce, cpu_number(),
 	    last);
+	/* DSP1 (01 Dec): both off by default; each refuses on QEMU by itself */
+	hakios_iceland_llcc_island("the audio kit's thread, before the DSP starts");    /* icellcc_island= */
+	if (stage >= 7) {
+		(void)hakios_iceland_ipcc_start();      /* icedsp_irq=1: the SPI routed to this bound CPU */
+	}
 
 	/* 1: RAM only */
 	mark(M_PARSE, MARK_BUSY);
@@ -9595,6 +9757,749 @@ tone_send(struct gchan *apps, uint32_t slot, uint32_t len)
 	return g_tx_data(apps, w, sizeof(w));
 }
 
+/*
+ * ---- DPA2 (kit2-dpa2, 02 Dec 2026): the first sound on the TV, a kernel tone through DISPLAY_PORT_RX_0 ---------------------
+ * Word: icedpa bit 0x20 (absent: one PE_parse_boot_argn at the sound service's start, nothing else; the speakers' slots and
+ * look-ahead exactly as before). hakios_iceland_dp.c sets hakios_iceland_dpt_go (the seconds) once its audio engine runs
+ * (S3's link up, the DPU's stream on, the SDPs set: icedpa 0x08) and clears it before every engine off / link change; this
+ * side, inside the sound service's loop (snd_service: the thread that owns GLINK / GPR), answers in
+ * hakios_iceland_dpt_state: 1 opening, 2 playing, 3 closing, 4 closed, 5 failed (whatever was opened closed again).
+ * The graphs are the topology's (audioreach-topology OnePlus-Pad4.m4:43-44, 101-105, 113 / 118, BSD-3-Clause; Linaro's
+ * subgraph-stream-vol-playback.m4 and subgraph-device-display-port-playback.m4), built by hand as the speakers' are:
+ *   back end  SG / container 0x4010: LOG 0x60B0 (code 0x19ab) -> DISPLAY_PORT_SINK 0x07001069 at 0x60B1; the sink's three
+ *             params in one SET_CFG as Linux's audioreach_display_port_set_media_format (a2e1ea44 audioreach.c:671-726,
+ *             audioreach.h:656-676, GPL: facts only): HW_EP_MF_CFG 0x08001017 {48000, 16, 2, fixed point},
+ *             FRAME_SIZE_FACTOR 0x08001018 {1}, DISPLAY_PORT_INTF_CFG 0x08001154 {channel allocation 0 (2 ch), mst 0,
+ *             dptx 0 (DISPLAY_PORT_RX_0, q6apm-lpass-dais.c:167-179)}
+ *   stream    MultiMedia6, SG / container 0x400b: WR_SH 0x60A0 -> PCM DEC 0x60A1 -> PCM CNV 0x60A2 -> VOL 0x60A3 -> MFC
+ *             0x60A4 -> LOG 0x60A5 (code 0x19af), its GRAPH_OPEN carrying the FE-BE connection LOG 0x60A5:1 -> LOG 0x60B0:2
+ *             (the speakers' handover order: the back end opened and started first, tone_fe_open's form); its own GPR
+ *             port DPT_PORT (0x10000002) for the WR_SHARED_MEM_EP's media format and data, its dones counted apart (gpr_rx)
+ *   buffer    C2's mapped 64 KiB (one map handle, as the speakers'): slots 10..15 for the DP stream, 6 pieces ahead (128 ms);
+ *             with the word the speakers keep slots 0..9 and 10 ahead (12 of 16 before)
+ * Sheng (cd89265 ShengGpr.c / ShengAudioReach.c, BSD-2-Clause-Patent) has no DP sink; its GPR matches an answer by the
+ * reversed ports (ShengGpr.c:69) and builds graph-open payloads with out port 1 / in port 2 (ShengAudioReach.c:39-40), as
+ * ours. tb323fu (same SoC, GPL: facts only): 0077 the DSP's answers up to 1024 B -- our intents are G_INTENT_SIZE 1024; 0075 /
+ * 0076 the reply comes to the sender's port and the receive path must be wired first -- gpr_rx is wired at level 10, long
+ * before the service, and each graph's commands go from its own port. yzddmr6 ErhaiAudio (BSD): graphs open and close at
+ * run time, the ADSP is never stopped, the TDM PRM vote held (KIT3 G1). RULES kept here: NO PRM message at all for the DP path
+ * (Linux votes no clock for it; nothing to release), never an ADSP stop or restart; the graphs stop and close only (stream
+ * first, then the back end), always before icedp's engine goes off. The tone: 440 Hz, -20 dBFS (3277 of 32767, whatever
+ * icesnd_loud says: the TV's volume is the owner's), 1 s on / 1 s off with 10 ms fades, 48 kHz 2 ch 16 bit.
+ */
+extern volatile uint32_t hakios_iceland_dpt_go, hakios_iceland_dpt_state;      /* hakios_iceland_dp.c */
+#define DPT_SG                  0x400bu
+#define DPT_IID_WRSH            0x60A0u
+#define DPT_IID_DEC             0x60A1u
+#define DPT_IID_CNV             0x60A2u
+#define DPT_IID_VOL             0x60A3u
+#define DPT_IID_MFC             0x60A4u
+#define DPT_IID_LOG             0x60A5u
+#define DPT_BE_SG               0x4010u
+#define DPT_IID_BLOG            0x60B0u
+#define DPT_IID_SINK            0x60B1u
+#define DPT_MOD_SINK            0x07001069u
+#define DPT_SLOT0               10u
+#define DPT_SLOTS               6u
+#define DPT_AMP                 3277            /* 20 log10(3277 / 32767) = -20.00 dBFS */
+static uint32_t dpt_word;               /* icedpa & 0x20, read at the service's start (DPA3: & 0x60) */
+static bool dpd_on;                     /* DPA3: icedpa 0x40, macOS's DisplayPort device feeds the DP stream (dpd_*) */
+static uint32_t dpt_secs, dpt_sent, dpt_done, dpt_bad_seen;
+static uint64_t dpt_frames, dpt_t0, dpt_prog;
+static bool dpt_be_open, dpt_be_run, dpt_fe_open, dpt_fe_run;
+
+static void
+dpt_set(uint32_t s)
+{
+	__asm__ volatile ("dmb ish" ::: "memory");
+	hakios_iceland_dpt_state = s;
+	__asm__ volatile ("dmb ish" ::: "memory");
+}
+
+/* the stream graph's GRAPH_OPEN with the FE-BE connection (tone_fe_open's form: 64 + 80 + 80 + 168 + 120 = 512 bytes) */
+static bool
+dpt_fe_open_graph(struct gchan *apps)
+{
+	static const uint32_t mods[6][4] = {    /* module id, instance id, input ports, output ports */
+		{ 0x07001000u, DPT_IID_WRSH, 0, 1 }, { 0x07001005u, DPT_IID_DEC, 1, 1 }, { 0x07001003u, DPT_IID_CNV, 1, 1 },
+		{ 0x0700101Bu, DPT_IID_VOL, 1, 1 }, { AU_MOD_MFC, DPT_IID_MFC, 1, 1 }, { AU_MOD_LOG, DPT_IID_LOG, 1, 1 },
+	};
+	uint8_t b[560], *o = b;
+	uint32_t mc = (20 + 6 * 16 + 7) & ~7u;
+
+	bzero(b, sizeof(b));
+	au_param(&o, APM_IID, 0x08001001, 64 - 16);                    /* sub-graph */
+	au_put(&o, 1);
+	au_put(&o, DPT_SG); au_put(&o, 3);
+	au_put(&o, 0x0800100E); au_put(&o, 4); au_put(&o, AU_PERF_LOW_LATENCY);
+	au_put(&o, 0x0800100F); au_put(&o, 4); au_put(&o, 2);          /* direction RX */
+	au_put(&o, 0x08001010); au_put(&o, 4); au_put(&o, 1);          /* scenario: playback */
+	au_param(&o, APM_IID, 0x08001000, 80 - 16);                    /* container */
+	au_put(&o, 1);
+	au_put(&o, DPT_SG); au_put(&o, 4);
+	au_put(&o, 0x08001011); au_put(&o, 8); au_put(&o, 1); au_put(&o, AU_CONT_TYPE_GC);
+	au_put(&o, 0x08001012); au_put(&o, 4); au_put(&o, 1);                          /* graph position: stream */
+	au_put(&o, 0x08001013); au_put(&o, 4); au_put(&o, 8192);                       /* stack size */
+	au_put(&o, 0x08001014); au_put(&o, 4); au_put(&o, 2);                          /* processor domain: ADSP */
+	au_param(&o, APM_IID, 0x08001002, 80 - 16);                    /* module list: 20 + 12 + 6 x 8 */
+	au_put(&o, 1);
+	au_put(&o, DPT_SG); au_put(&o, DPT_SG); au_put(&o, 6);
+	for (unsigned i = 0; i < 6; i++) {
+		au_put(&o, mods[i][0]); au_put(&o, mods[i][1]);
+	}
+	au_param(&o, APM_IID, 0x08001003, 168 - 16);                   /* module properties: 20 + 6 x 24, aligned */
+	au_put(&o, 6);
+	for (unsigned i = 0; i < 6; i++) {
+		au_put(&o, mods[i][1]); au_put(&o, 1); au_put(&o, 0x08001015); au_put(&o, 8); au_put(&o, mods[i][2]);
+		au_put(&o, mods[i][3]);
+	}
+	au_put(&o, 0);
+	au_param(&o, APM_IID, 0x08001004, mc - 16);                    /* connections: 5 inside + the FE-BE one */
+	au_put(&o, 6);
+	for (unsigned i = 0; i < 5; i++) {
+		au_put(&o, mods[i][1]); au_put(&o, 1); au_put(&o, mods[i + 1][1]); au_put(&o, 2);
+	}
+	au_put(&o, DPT_IID_LOG); au_put(&o, 1); au_put(&o, DPT_IID_BLOG); au_put(&o, 2);
+	o = b + 64 + 80 + 80 + 168 + mc;
+	dpt_fe_open = gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, b, (uint32_t)(o - b), 0xffffffffu,
+	    "DP: stream GRAPH_OPEN sub-graph 0x400b (MultiMedia6, 6 modules) + the FE-BE connection LOG 0x60A5:1 -> LOG 0x60B0:2") == 0;
+	return dpt_fe_open;
+}
+
+/* the back end: GRAPH_OPEN (64 + 80 + 48 + 72 + 40 = 304 bytes), the LOG, the sink's three params, PREPARE, START */
+static bool
+dpt_be_up(struct gchan *apps)
+{
+	uint8_t b[320], *o = b;
+	bool ok;
+	uint32_t n;
+
+	bzero(b, sizeof(b));
+	au_param(&o, APM_IID, 0x08001001, 64 - 16);                    /* sub-graph */
+	au_put(&o, 1);
+	au_put(&o, DPT_BE_SG); au_put(&o, 3);
+	au_put(&o, 0x0800100E); au_put(&o, 4); au_put(&o, AU_PERF_LOW_LATENCY);
+	au_put(&o, 0x0800100F); au_put(&o, 4); au_put(&o, 1);          /* direction TX (a device) */
+	au_put(&o, 0x08001010); au_put(&o, 4); au_put(&o, 1);          /* scenario: playback */
+	au_param(&o, APM_IID, 0x08001000, 80 - 16);                    /* container */
+	au_put(&o, 1);
+	au_put(&o, DPT_BE_SG); au_put(&o, 4);
+	au_put(&o, 0x08001011); au_put(&o, 8); au_put(&o, 1); au_put(&o, AU_CONT_TYPE_GC);
+	au_put(&o, 0x08001012); au_put(&o, 4); au_put(&o, 1);                          /* graph position: stream (the m4's) */
+	au_put(&o, 0x08001013); au_put(&o, 4); au_put(&o, 8192);                       /* stack size */
+	au_put(&o, 0x08001014); au_put(&o, 4); au_put(&o, 2);                          /* processor domain: ADSP */
+	au_param(&o, APM_IID, 0x08001002, 48 - 16);                    /* module list: 20 + 12 + 2 x 8 */
+	au_put(&o, 1);
+	au_put(&o, DPT_BE_SG); au_put(&o, DPT_BE_SG); au_put(&o, 2);
+	au_put(&o, AU_MOD_LOG); au_put(&o, DPT_IID_BLOG);
+	au_put(&o, DPT_MOD_SINK); au_put(&o, DPT_IID_SINK);
+	au_param(&o, APM_IID, 0x08001003, 72 - 16);                    /* module properties: 20 + 2 x 24 = 68, aligned 72 */
+	au_put(&o, 2);
+	au_put(&o, DPT_IID_BLOG); au_put(&o, 1); au_put(&o, 0x08001015); au_put(&o, 8); au_put(&o, 1); au_put(&o, 1);
+	au_put(&o, DPT_IID_SINK); au_put(&o, 1); au_put(&o, 0x08001015); au_put(&o, 8); au_put(&o, 1); au_put(&o, 0);
+	au_put(&o, 0);
+	au_param(&o, APM_IID, 0x08001004, 40 - 16);                    /* connections: 20 + 16 = 36, aligned 40 */
+	au_put(&o, 1);
+	au_put(&o, DPT_IID_BLOG); au_put(&o, 1); au_put(&o, DPT_IID_SINK); au_put(&o, 2);
+	au_put(&o, 0);
+	dpt_be_open = gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, b, (uint32_t)(o - b), 0xffffffffu,
+	    "DP: back end GRAPH_OPEN sub-graph 0x4010 (DISPLAY_PORT_RX_0: LOG 0x60B0 -> DISPLAY_PORT_SINK 0x60B1)") == 0;
+	ok = dpt_be_open;
+	if (ok) {
+		o = b;
+		au_param(&o, DPT_IID_BLOG, 0x08001026, 4);
+		au_put(&o, 1);
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 20, 0xffffffffu, "DP: back end LOG 0x60B0 enabled") == 0;
+	}
+	if (ok) {
+		o = b;
+		au_param(&o, DPT_IID_BLOG, 0x08001031, 12);
+		au_put(&o, 0x19ab); au_put(&o, 1); au_put(&o, 0);
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 28, 0xffffffffu, "DP: back end LOG code 0x19ab tap 1") == 0;
+	}
+	if (ok) {               /* the sink: hardware endpoint format (28 -> 32), frame size factor (20 -> 24), DP interface (28 -> 32) */
+		bzero(b, 88);
+		o = b;
+		au_param(&o, DPT_IID_SINK, 0x08001017, 32 - 16);
+		au_put(&o, 48000); au_put16(&o, 16); au_put16(&o, 2); au_put(&o, 1);
+		o = b + 32;
+		au_param(&o, DPT_IID_SINK, 0x08001018, 24 - 16);
+		au_put(&o, 1);
+		o = b + 56;
+		au_param(&o, DPT_IID_SINK, 0x08001154, 32 - 16);
+		au_put(&o, 0); au_put(&o, 0); au_put(&o, 0);
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 88, 0xffffffffu,
+		    "DP: DISPLAY_PORT_SINK 0x60B1: 48 kHz / 16 bit / 2 ch fixed point, frame size factor 1, channel allocation 0, mst 0, "
+		    "dptx 0") == 0;
+	}
+	if (ok) {
+		n = au_mgmt(b, DPT_BE_SG);
+		ok = gpr_call(apps, APM_IID, APM_CMD_GRAPH_PREPARE_, b, n, 0xffffffffu, "DP: back end GRAPH_PREPARE") == 0;
+	}
+	if (ok) {
+		n = au_mgmt(b, DPT_BE_SG);
+		ok = gpr_call(apps, APM_IID, APM_CMD_GRAPH_START_, b, n, 0xffffffffu, "DP: back end GRAPH_START") == 0;
+		dpt_be_run = ok;
+	}
+	return ok;
+}
+
+/* the stream: media formats, the volume, PREPARE, START (tone_fe_start's form with MultiMedia6's ids and DPT_PORT) */
+static bool
+dpt_fe_up(struct gchan *apps)
+{
+	uint8_t b[64], *o;
+	bool ok = true;
+	uint32_t n;
+
+	for (unsigned k = 0; k < 2 && ok; k++) {        /* PCM decoder (interleaved), PCM converter (deinterleaved unpacked) */
+		bzero(b, sizeof(b));
+		o = b;
+		au_param(&o, k ? DPT_IID_CNV : DPT_IID_DEC, 0x08001008, 48 - 16);
+		au_put(&o, 1); au_put(&o, 0x09001000); au_put(&o, 20);
+		au_put16(&o, 16); au_put16(&o, 1); au_put16(&o, 16); au_put16(&o, 15);
+		au_put16(&o, 1); au_put16(&o, k ? 3 : 1); au_put16(&o, 0); au_put16(&o, 2);
+		*o++ = 1;
+		*o++ = 2;
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 48, 0xffffffffu, k ?
+		    "DP: stream PCM converter 0x60A2: 16 bit, 2 ch FL FR, deinterleaved unpacked" :
+		    "DP: stream PCM decoder 0x60A1: 16 bit, 2 ch FL FR, interleaved") == 0;
+	}
+	if (ok) {
+		o = b;
+		au_param(&o, DPT_IID_MFC, 0x08001024, 12);
+		au_put(&o, TONE_RATE); au_put16(&o, 16); au_put16(&o, 2); au_put16(&o, 1); au_put16(&o, 2);
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 28, 0xffffffffu,
+		    "DP: stream MFC 0x60A4 output 48 kHz / 16 bit / 2 ch FL FR") == 0;
+	}
+	if (ok) {
+		o = b;
+		au_param(&o, DPT_IID_LOG, 0x08001026, 4);
+		au_put(&o, 1);
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 20, 0xffffffffu, "DP: stream LOG 0x60A5 enabled") == 0;
+	}
+	if (ok) {
+		o = b;
+		au_param(&o, DPT_IID_LOG, 0x08001031, 12);
+		au_put(&o, 0x19af); au_put(&o, 1); au_put(&o, 0);
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 28, 0xffffffffu, "DP: stream LOG code 0x19af tap 1") == 0;
+	}
+	if (ok) {
+		bzero(b, sizeof(b));
+		o = b;
+		au_param(&o, DPT_IID_WRSH, 0x0800100C, 48 - 16);
+		au_put(&o, 1); au_put(&o, 0x09001000); au_put(&o, 48 - 12);
+		au_put(&o, TONE_RATE);
+		au_put16(&o, 16); au_put16(&o, 1); au_put16(&o, 16); au_put16(&o, 15); au_put16(&o, 1); au_put16(&o, 2);
+		*o++ = 1;
+		*o++ = 2;
+		ok = gpr_call2(apps, DPT_PORT, DPT_IID_WRSH, APM_CMD_SET_CFG_, b, 48, 0xffffffffu,
+		    "DP: stream WR_SHARED_MEM_EP 0x60A0 media format 48 kHz / 16 bit / 2 ch FL FR (from port 0x10000002)") == 0;
+	}
+	if (ok) {
+		o = b;
+		au_param(&o, DPT_IID_VOL, 0x08001035, 4);
+		au_put16(&o, (uint16_t)TONE_VOL); au_put16(&o, 0);
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 20, 0xffffffffu,
+		    "DP: stream volume 0x60A3 master gain 8192 (Q13 = 0 dB)") == 0;
+	}
+	if (ok) {
+		n = au_mgmt(b, DPT_SG);
+		ok = gpr_call(apps, APM_IID, APM_CMD_GRAPH_PREPARE_, b, n, 0xffffffffu, "DP: stream GRAPH_PREPARE") == 0;
+	}
+	if (ok) {
+		n = au_mgmt(b, DPT_SG);
+		ok = gpr_call(apps, APM_IID, APM_CMD_GRAPH_START_, b, n, 0xffffffffu, "DP: stream GRAPH_START") == 0;
+		dpt_fe_run = ok;
+	}
+	return ok;
+}
+
+/* everything opened closed again, the stream first (tone_fe_close's then C1's order); NO PRM message, no ADSP stop */
+static void
+dpt_down(struct gchan *apps, const char *why)
+{
+	uint8_t b[32];
+	uint32_t n;
+
+	if (dpt_fe_run) {
+		n = au_mgmt(b, DPT_SG);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_STOP_, b, n, 0xffffffffu, "DP: stream GRAPH_STOP sub-graph 0x400b");
+	}
+	if (dpt_fe_open) {
+		n = au_mgmt(b, DPT_SG);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "DP: stream GRAPH_CLOSE sub-graph 0x400b");
+	}
+	if (dpt_be_run) {
+		n = au_mgmt(b, DPT_BE_SG);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_STOP_, b, n, 0xffffffffu, "DP: back end GRAPH_STOP sub-graph 0x4010");
+	}
+	if (dpt_be_open) {
+		n = au_mgmt(b, DPT_BE_SG);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "DP: back end GRAPH_CLOSE sub-graph 0x4010");
+	}
+	say("%s: down (%s): %u pieces sent, %u done (%u status not 0), %llu frames, %llu ms since the start; graphs %s; no PRM "
+	    "message, the ADSP untouched\n", dpd_on ? "DP dev" : "DP tone", why, dpt_sent, dpt_done, dpt_done_bad, dpt_frames,
+	    dpt_t0 ? (now_us() - dpt_t0) / 1000 : 0, dpt_fe_open || dpt_be_open ? "stopped and closed" : "none was open");
+	dpt_fe_run = dpt_fe_open = dpt_be_run = dpt_be_open = false;
+}
+
+/* frame n of the DP tone: 440 Hz in the even seconds of the first dpt_secs, silence else; 10 ms fades */
+static int16_t
+dpt_sample(uint64_t n)
+{
+	uint64_t sec = n / TONE_RATE;
+	uint32_t in = (uint32_t)(n % TONE_RATE), k = (uint32_t)((n * 11u) % 1200u);
+	int32_t q, v;
+
+	if ((sec & 1) || sec >= dpt_secs) {
+		return 0;
+	}
+	q = k <= 300 ? tone_q[k] : k <= 600 ? tone_q[600 - k] : k <= 900 ? -tone_q[k - 600] : -tone_q[1200 - k];
+	v = (int32_t)(((int64_t)q * DPT_AMP + (q >= 0 ? 16383 : -16383)) / 32767);
+	if (in < TONE_FADE) {
+		v = v * (int32_t)in / (int32_t)TONE_FADE;
+	} else if (in >= TONE_RATE - TONE_FADE) {
+		v = v * (int32_t)(TONE_RATE - 1 - in) / (int32_t)TONE_FADE;
+	}
+	return (int16_t)v;
+}
+
+/* one 4 KB piece to the DP stream's WR_SHARED_MEM_EP (tone_send's packet from DPT_PORT) */
+static bool
+dpt_send(struct gchan *apps, uint32_t slot)
+{
+	uint32_t w[17];
+	uint64_t iova = C2_DSP_ADDR + (uint64_t)slot * TONE_PIECE;
+
+	bzero(w, sizeof(w));
+	w[0] = 0 | 6u << 4 | (uint32_t)sizeof(w) << 8;
+	w[1] = GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8;
+	w[2] = DPT_PORT;
+	w[3] = DPT_IID_WRSH;
+	w[4] = slot | TONE_PIECE << 16;
+	w[5] = DATA_CMD_WR_SH_V2;
+	w[6] = (uint32_t)iova;
+	w[7] = (uint32_t)(iova >> 32);
+	w[8] = tone_handle;
+	w[9] = TONE_PIECE;
+	w[12] = TONE_NO_TIMESTAMP;
+	return g_tx_data(apps, w, sizeof(w));
+}
+
+static bool dpd_can_open(void);
+
+/* true while the DP path wants the sound service's loop awake (a tone asked, opening, playing or closing) */
+static bool
+dpt_busy(void)
+{
+	uint32_t s = hakios_iceland_dpt_state;
+
+	if (dpd_on) {           /* DPA3: busy while the stream is open, or while macOS plays to the device and the link allows */
+		return s == 1 || s == 2 || s == 3 || (hakios_iceland_dpt_go != 0 && dpd_can_open());
+	}
+	return dpt_word != 0 && (s == 1 || s == 2 || s == 3 || (s == 0 && hakios_iceland_dpt_go != 0));
+}
+
+static void dpd_step(struct gchan *apps, bool ending);
+
+/* one pass of the sound service's loop: start when asked, feed while playing, close when told or done; ENDING: the service
+ * ends (its time, the run's end, GLINK broken): whatever runs is closed, nothing new starts */
+static void
+dpt_step(struct gchan *apps, bool ending)
+{
+	uint32_t s = hakios_iceland_dpt_state;
+
+	if (dpt_word == 0) {
+		return;
+	}
+	if (dpd_on) {
+		dpd_step(apps, ending);         /* DPA3: macOS's device, not the tone */
+		return;
+	}
+	if (s == 0 && hakios_iceland_dpt_go != 0 && !ending) {
+		dpt_set(1);
+		if (hakios_iceland_dpt_go == 0) {       /* icedp's stop crossed the start (dpt_stop's barrier pairs with ours) */
+			dpt_set(0);
+			return;
+		}
+		dpt_secs = LESSER(hakios_iceland_dpt_go, 120u);
+		dpt_sent = dpt_done = dpt_bad_seen = 0;
+		dpt_done_in = dpt_done_bad = 0;
+		dpt_frames = 0;
+		dpt_t0 = now_us();
+		g_quiet = false;
+		say("DP tone: icedp's engine runs: the DISPLAY_PORT_RX_0 graphs open now for %u s of 440 Hz (1 s on / 1 s off, "
+		    "-20 dBFS); C2 slots %u-%u; no PRM message\n", dpt_secs, DPT_SLOT0, DPT_SLOT0 + DPT_SLOTS - 1);
+		if (!dpt_be_up(apps) || !dpt_fe_open_graph(apps) || !dpt_fe_up(apps)) {
+			say("DP tone: FAIL: a graph step was refused or not answered (above): everything opened is closed again\n");
+			dpt_down(apps, "a step failed");
+			dpt_set(5);
+			g_quiet = true;
+			return;
+		}
+		say("DP tone: THE DP GRAPHS RUN (back end 0x4010 and stream 0x400b started): the tone goes out\n");
+		g_quiet = true;
+		dpt_prog = now_us();
+		dpt_set(2);
+		s = 2;
+	}
+	if (s != 2) {
+		return;
+	}
+	while (dpt_done != dpt_done_in) {
+		dpt_done++;
+		dpt_prog = now_us();
+	}
+	if (dpt_sent != dpt_done && now_us() - dpt_prog > 2000000ull && hakios_iceland_dpt_go != 0 && !ending) {
+		g_quiet = false;
+		say("DP tone: the DSP took no DP buffer for 2 s (%u sent, %u done): the DP sink is not consuming -- closed\n", dpt_sent,
+		    dpt_done);
+		dpt_set(3);
+		dpt_down(apps, "the DSP took no DP buffer for 2 s");
+		dpt_set(5);
+		return;
+	}
+	if (dpt_done_bad != dpt_bad_seen) {
+		g_quiet = false;
+		say("DP tone: %u buffer(s) came back with a status not 0 (piece %u)\n", dpt_done_bad - dpt_bad_seen, dpt_done);
+		g_quiet = true;
+		dpt_bad_seen = dpt_done_bad;
+	}
+	if (ending || hakios_iceland_dpt_go == 0) {
+		g_quiet = false;
+		dpt_set(3);
+		dpt_down(apps, ending ? "the sound service ends" : "icedp asked the stop (its engine goes off next)");
+		dpt_set(4);
+		return;
+	}
+	if (dpt_frames >= (uint64_t)dpt_secs * TONE_RATE) {
+		if (dpt_done == dpt_sent || now_us() - dpt_t0 > ((uint64_t)dpt_secs + 2) * 1000000ull) {
+			g_quiet = false;
+			dpt_set(3);
+			dpt_down(apps, dpt_done == dpt_sent ? "the tone's end, every piece taken back" :
+			    "the tone's end, NOT every piece taken back in time + 2 s");
+			dpt_set(4);
+		}
+		return;
+	}
+	while (dpt_sent - dpt_done < DPT_SLOTS && dpt_frames < (uint64_t)dpt_secs * TONE_RATE) {
+		uint32_t slot = DPT_SLOT0 + dpt_sent % DPT_SLOTS, fsr = rd(c2.cb + 0x58);
+		int16_t *pcm = (int16_t *)(c2.buf + (vm_offset_t)slot * TONE_PIECE);
+
+		if (fsr != 0 && fsr != c2_fsr_found) {
+			g_quiet = false;
+			say("DP tone: bank %u FSR %#x (FAR %#x_%08x): a DSP access faulted -- no further piece\n", c2.bank, fsr,
+			    rd(c2.cb + 0x64), rd(c2.cb + 0x60));
+			dpt_set(3);
+			dpt_down(apps, "an SMMU fault on bank 7");
+			dpt_set(5);
+			return;
+		}
+		for (uint32_t f = 0; f < TONE_PIECE / 4u; f++) {
+			int16_t v = dpt_sample(dpt_frames + f);
+
+			pcm[2 * f] = v;
+			pcm[2 * f + 1] = v;
+		}
+		c2_clean(c2.buf + (vm_offset_t)slot * TONE_PIECE, TONE_PIECE);
+		if (!dpt_send(apps, slot)) {
+			g_quiet = false;
+			dpt_set(3);
+			dpt_down(apps, "a DP buffer could not be sent");
+			dpt_set(5);
+			return;
+		}
+		dpt_sent++;
+		dpt_frames += TONE_PIECE / 4u;
+		if (dpt_sent == 1) {
+			g_quiet = false;
+			say("DP tone: the first piece is out (slot %u, map handle %#x)\n", slot, tone_handle);
+			g_quiet = true;
+		}
+	}
+}
+
+/*
+ * ---- DPA3 (kit2-dpa3, 02 Dec 2026): macOS's DisplayPort device on the DISPLAY_PORT_RX_0 path -------------------------------
+ * Word: icedpa bit 0x40 (absent: DPA2's behaviour; with it the tone is off). IcelandAudioDevice.cpp's "DisplayPort" output
+ * device (published at hakios_iceland_dp.c's ask while the link is up and the sink offers LPCM) hands each 5 ms period, at the
+ * volume / mute the HAL set, to hakios_iceland_dpa_sink(): a 2 s ring of its own (the speakers' ring and path untouched).
+ * This loop (snd_service's, the thread that owns GLINK / GPR):
+ *   open   when icedp allows (hakios_iceland_dpt_go != 0) AND macOS runs IO on the device (iceland_audio_dev_dp_running):
+ *          at most DPD_START_MS of what waited kept (the newest) and its leading silence dropped, then DPA2's graphs as
+ *          they are (back end 0x4010 -> DISPLAY_PORT_SINK 48 kHz / 16 bit / 2 ch; stream 0x400b from port 0x10000002)
+ *   feed   4 KB pieces (1024 frames, 21.3 ms) from the ring into C2 slots 10..15, up to 6 at the DSP (128 ms); the first
+ *          once 3 pieces wait (or 150 ms passed); later, when the ring has no whole piece while IO runs and the DSP holds
+ *          fewer than 2, the rest of a piece is zeros so the stream never starves (an underrun, counted)
+ *   close  icedp's stop (HPD low, a mode change: before the device goes and before the engine is off), the service's end,
+ *          or idle: macOS's IO stopped DPD_IDLE_MS ago and everything sent came back; a refused step or a DSP that takes no
+ *          piece for 2 s closes too and waits for macOS's next IO start. NO PRM message, never an ADSP stop (DPA2's rules).
+ * A line every 10 s while open: pieces sent / done, frames from macOS (per second), zeros padded, underruns, the ring.
+ * Sheng (cd89265 package/ShengAudioService.cpp / ShengAudioReach.c, BSD-2-Clause-Patent): the stream graph opened at the
+ * client's first StartIO and closed after its last StopIO, a ring between the HAL side and the WR_SH_MEM writer -- this
+ * file's shape; sheng has no DP sink and one device only.
+ */
+#define DPD_RING_FRAMES         96000u          /* 2 s */
+#define DPD_PIECE_FRAMES        (TONE_PIECE / 4u)
+#define DPD_START_MS            100u            /* (+ the ~90 ms the graphs take to open: dpa2s 262.275 -> 262.364) */
+#define DPD_IDLE_MS             3000u
+#define DPD_SILENCE             8
+static LCK_GRP_DECLARE(dpd_lck_grp, "iceland-dpa");
+static LCK_MTX_DECLARE(dpd_lock, &dpd_lck_grp);
+static int16_t *dpd_ring;
+static uint64_t dpd_head, dpd_tail, dpd_lost;
+static uint64_t dpd_from_mac, dpd_from_mac_line, dpd_padded, dpd_underruns, dpd_idle_at, dpd_last_line;
+static uint32_t dpd_fail_start = ~0u, dpd_opens;
+static bool dpd_primed;
+#if XNU_TARGET_OS_OSX
+extern volatile uint32_t iceland_audio_dev_dp_running;          /* IcelandAudioDevice.cpp: macOS runs IO on the DP device */
+extern volatile uint64_t iceland_audio_dev_dp_starts;
+#endif
+
+static bool
+dpd_io(void)
+{
+#if XNU_TARGET_OS_OSX
+	return iceland_audio_dev_dp_running != 0;
+#else
+	return false;
+#endif
+}
+
+static uint32_t
+dpd_start_no(void)
+{
+#if XNU_TARGET_OS_OSX
+	return (uint32_t)iceland_audio_dev_dp_starts;
+#else
+	return 0;
+#endif
+}
+
+/* macOS plays to the device, and its IO start is not one whose open already failed */
+static bool
+dpd_can_open(void)
+{
+	return dpd_io() && dpd_start_no() != dpd_fail_start;
+}
+
+/* the DP device's engine (IcelandAudioDevice.cpp) gives each period here: never waits; what the ring cannot take is lost */
+uint32_t hakios_iceland_dpa_sink(const int16_t *frames, uint32_t count);
+uint32_t
+hakios_iceland_dpa_sink(const int16_t *frames, uint32_t count)
+{
+	uint32_t taken = 0;
+
+	lck_mtx_lock(&dpd_lock);
+	while (dpd_ring != NULL && taken < count && dpd_head - dpd_tail < DPD_RING_FRAMES) {
+		uint32_t at = (uint32_t)(dpd_head % DPD_RING_FRAMES);
+
+		dpd_ring[2 * at] = frames[2 * taken];
+		dpd_ring[2 * at + 1] = frames[2 * taken + 1];
+		dpd_head++;
+		taken++;
+	}
+	dpd_lost += count - taken;
+	lck_mtx_unlock(&dpd_lock);
+	if (taken != 0 && hakios_iceland_dpt_state != 2 && hakios_iceland_dpt_go != 0) {
+		hakios_iceland_ipcc_dsp_kick();         /* a sound service asleep on the doorbell opens the stream at once */
+	}
+	return taken;
+}
+
+static uint64_t
+dpd_fill(void)
+{
+	uint64_t n;
+
+	lck_mtx_lock(&dpd_lock);
+	n = dpd_head - dpd_tail;
+	lck_mtx_unlock(&dpd_lock);
+	return n;
+}
+
+/* at an open: at most DPD_START_MS of what waited (the newest), then its leading silence dropped; returns the frames dropped */
+static uint64_t
+dpd_trim(void)
+{
+	uint64_t drop = 0, keep = (uint64_t)DPD_START_MS * (TONE_RATE / 1000u);
+
+	lck_mtx_lock(&dpd_lock);
+	if (dpd_head - dpd_tail > keep) {
+		drop = dpd_head - dpd_tail - keep;
+		dpd_tail = dpd_head - keep;
+	}
+	while (dpd_ring != NULL && dpd_tail != dpd_head) {
+		uint32_t at = (uint32_t)(dpd_tail % DPD_RING_FRAMES);
+		int32_t l = dpd_ring[2 * at], r = dpd_ring[2 * at + 1];
+
+		if (l < -DPD_SILENCE || l > DPD_SILENCE || r < -DPD_SILENCE || r > DPD_SILENCE) {
+			break;
+		}
+		dpd_tail++;
+		drop++;
+	}
+	lck_mtx_unlock(&dpd_lock);
+	return drop;
+}
+
+static void
+dpd_close(struct gchan *apps, const char *why, uint32_t state_after)
+{
+	g_quiet = false;
+	dpt_set(3);
+	say("DP dev: closing (%s), open %u: %llu frames from macOS, %llu zero frames padded, %llu underrun(s), ring %llu ms, %llu "
+	    "frames lost at the ring in all\n", why, dpd_opens, dpd_from_mac, dpd_padded, dpd_underruns,
+	    dpd_fill() * 1000 / TONE_RATE, dpd_lost);
+	dpt_down(apps, why);
+	if (state_after == 5) {
+		dpd_fail_start = dpd_start_no();        /* no new try before macOS's next IO start */
+	}
+	dpt_set(state_after);
+}
+
+/* one pass of the sound service's loop for macOS's DisplayPort device (dpt_step's DPA3 form) */
+static void
+dpd_step(struct gchan *apps, bool ending)
+{
+	uint32_t s = hakios_iceland_dpt_state;
+	bool io = dpd_io();
+
+	if ((s == 0 || s == 4 || s == 5) && hakios_iceland_dpt_go != 0 && !ending && dpd_can_open()) {
+		uint64_t t0 = now_us(), waited, dropped;
+
+		dpt_set(1);
+		if (hakios_iceland_dpt_go == 0) {       /* icedp's stop crossed the start (dpt_stop's barrier pairs with ours) */
+			dpt_set(s);
+			return;
+		}
+		dpt_sent = dpt_done = dpt_bad_seen = 0;
+		dpt_done_in = dpt_done_bad = 0;
+		dpt_frames = 0;
+		dpd_from_mac = dpd_from_mac_line = dpd_padded = dpd_underruns = 0;
+		dpd_idle_at = 0;
+		dpd_primed = false;
+		dpd_opens++;
+		dpt_t0 = t0;
+		waited = dpd_fill();
+		dropped = dpd_trim();
+		g_quiet = false;
+		say("DP dev: macOS plays to the DisplayPort device (IO start %u, open %u): the DISPLAY_PORT_RX_0 graphs open now; "
+		    "%llu ms waited in the ring, %llu ms dropped (older than %u ms or leading silence); C2 slots %u-%u; no PRM message\n",
+		    dpd_start_no(), dpd_opens, waited * 1000 / TONE_RATE, dropped * 1000 / TONE_RATE, DPD_START_MS, DPT_SLOT0,
+		    DPT_SLOT0 + DPT_SLOTS - 1);
+		if (!dpt_be_up(apps) || !dpt_fe_open_graph(apps) || !dpt_fe_up(apps)) {
+			say("DP dev: FAIL: a graph step was refused or not answered (above): everything opened is closed again; no new "
+			    "try before macOS's next IO start\n");
+			dpt_down(apps, "a step failed");
+			dpd_fail_start = dpd_start_no();
+			dpt_set(5);
+			g_quiet = true;
+			return;
+		}
+		say("DP dev: THE DP GRAPHS RUN (back end 0x4010 and stream 0x400b started) after %llu ms: macOS's audio goes out\n",
+		    (now_us() - t0) / 1000);
+		g_quiet = true;
+		dpt_prog = dpd_last_line = now_us();
+		dpt_set(2);
+		s = 2;
+	}
+	if (s != 2) {
+		return;
+	}
+	while (dpt_done != dpt_done_in) {
+		dpt_done++;
+		dpt_prog = now_us();
+	}
+	if (dpt_sent != dpt_done && now_us() - dpt_prog > 2000000ull && hakios_iceland_dpt_go != 0 && !ending) {
+		say("DP dev: the DSP took no DP buffer for 2 s (%u sent, %u done): the DP sink is not consuming\n", dpt_sent, dpt_done);
+		dpd_close(apps, "the DSP took no DP buffer for 2 s", 5);
+		return;
+	}
+	if (dpt_done_bad != dpt_bad_seen) {
+		g_quiet = false;
+		say("DP dev: %u buffer(s) came back with a status not 0 (piece %u)\n", dpt_done_bad - dpt_bad_seen, dpt_done);
+		g_quiet = true;
+		dpt_bad_seen = dpt_done_bad;
+	}
+	if (ending || hakios_iceland_dpt_go == 0) {
+		dpd_close(apps, ending ? "the sound service ends" : "icedp asked the stop: the device goes and the engine is off next",
+		    4);
+		return;
+	}
+	if (io) {
+		dpd_idle_at = 0;
+	} else if (dpd_idle_at == 0) {
+		dpd_idle_at = now_us();
+	}
+	if (!io && now_us() - dpd_idle_at > (uint64_t)DPD_IDLE_MS * 1000ull && dpd_fill() == 0 && dpt_sent == dpt_done) {
+		dpd_close(apps, "idle: macOS's IO stopped 3 s ago, everything sent came back", 4);
+		return;
+	}
+	if (!dpd_primed && (dpd_fill() >= 3u * DPD_PIECE_FRAMES || now_us() - dpt_t0 > 150000ull || !io)) {
+		dpd_primed = true;
+	}
+	while (dpd_primed && dpt_sent - dpt_done < DPT_SLOTS) {
+		uint32_t slot = DPT_SLOT0 + dpt_sent % DPT_SLOTS, fsr, take;
+		int16_t *pcm = (int16_t *)(c2.buf + (vm_offset_t)slot * TONE_PIECE);
+		uint64_t avail = dpd_fill();
+
+		if (avail < DPD_PIECE_FRAMES && (io ? dpt_sent - dpt_done >= 2 : avail == 0)) {
+			break;          /* IO on: a whole piece later; IO off: what is left went out, then nothing (the DSP drains) */
+		}
+		fsr = rd(c2.cb + 0x58);
+		if (fsr != 0 && fsr != c2_fsr_found) {
+			g_quiet = false;
+			say("DP dev: bank %u FSR %#x (FAR %#x_%08x): a DSP access faulted -- no further piece\n", c2.bank, fsr,
+			    rd(c2.cb + 0x64), rd(c2.cb + 0x60));
+			dpd_close(apps, "an SMMU fault on bank 7", 5);
+			return;
+		}
+		take = (uint32_t)LESSER(avail, (uint64_t)DPD_PIECE_FRAMES);
+		lck_mtx_lock(&dpd_lock);
+		for (uint32_t f = 0; f < take && dpd_ring != NULL; f++) {
+			uint32_t at = (uint32_t)((dpd_tail + f) % DPD_RING_FRAMES);
+
+			pcm[2 * f] = dpd_ring[2 * at];
+			pcm[2 * f + 1] = dpd_ring[2 * at + 1];
+		}
+		dpd_tail += take;
+		lck_mtx_unlock(&dpd_lock);
+		if (take < DPD_PIECE_FRAMES) {
+			bzero(pcm + 2 * take, (DPD_PIECE_FRAMES - take) * 4u);
+			dpd_padded += DPD_PIECE_FRAMES - take;
+			if (io && now_us() - dpt_t0 > 500000ull) {
+				dpd_underruns++;
+			}
+		}
+		c2_clean(c2.buf + (vm_offset_t)slot * TONE_PIECE, TONE_PIECE);
+		if (!dpt_send(apps, slot)) {
+			dpd_close(apps, "a DP buffer could not be sent", 5);
+			return;
+		}
+		dpt_sent++;
+		dpt_frames += DPD_PIECE_FRAMES;
+		dpd_from_mac += take;
+		if (dpt_sent == 1) {
+			g_quiet = false;
+			say("DP dev: the first piece is out (slot %u, map handle %#x, %u frames from macOS)\n", slot, tone_handle, take);
+			g_quiet = true;
+		}
+	}
+	if (now_us() - dpd_last_line >= 10000000ull) {
+		dpd_last_line = now_us();
+		g_quiet = false;
+		say("DP dev: %llu s: %u pieces sent, %u done (%u status not 0); %llu frames from macOS (%llu/s in the last 10 s), %llu zero "
+		    "frames padded, %llu underrun(s); ring %llu ms, %llu frames lost at the ring in all; macOS IO %s\n",
+		    (now_us() - dpt_t0) / 1000000ull, dpt_sent, dpt_done, dpt_done_bad, dpd_from_mac,
+		    (dpd_from_mac - dpd_from_mac_line) / 10, dpd_padded, dpd_underruns, dpd_fill() * 1000 / TONE_RATE, dpd_lost,
+		    io ? "running" : "stopped");
+		dpd_from_mac_line = dpd_from_mac;
+		g_quiet = true;
+	}
+}
+
 /* one amplifier bus taken (pins to GPIO, lines idle) / given back as found */
 static uint32_t amp_bus_found[2];
 
@@ -10107,6 +11012,51 @@ static uint32_t snd_wanted, snd_secs = 60, snd_selftest, snd_cap = SND_CAP_DEFAU
  */
 static uint32_t snd_iogate = 1;
 static uint32_t snd_feed = 1;
+/*
+ * CH2 item 3 (30 Nov, owner "Go for 1, 2, 3"), boot-arg icesnd_clkfirst=1 (default 0: as before): the TDM clock before the
+ * amplifiers leave power-down, and still running when they go down. UniXNU-caihong 9977d5de package/PadAudio.cpp:713 and
+ * PadAw882xx.h:62 (BSD-2-Clause-Patent; its AW88261 need the TDM bit clock / frame sync live for their PLL) for our six
+ * TFA9865. Sheng (CS35L43) and Linux tfa9865.c (DAPM: the DAI's clock is up before the POWER widget's event) have the same
+ * order. Ours already has it for playback (C1's PRI_TDM_IBIT request and back end GRAPH_START before the service, the
+ * amplifiers up with the first IO / sound, down before the graphs stop; the guard's NOCLK note was never on a tablet run),
+ * but level B (amp_init: power down 0 on the amplifiers' own oscillator for the variant reads) runs before any clock. With
+ * the word: (1) level B runs in C1 after the back end's GRAPH_START (tone_play), not before C2 (stage 2 / 3 only);
+ * (2) each power-up and power-down (snd_amps) samples the bit clock / frame sync pads first (gpio122 / gpio125 input bits,
+ * au_sample's read): no clock at an up -> they stay down (the up fails as a failed up does: the service ends); no clock
+ * at a down -> said, and they still go down. No new kind of write; reads of the TLMM's input bits only.
+ */
+static uint32_t snd_clkfirst;
+static bool snd_clk_late;               /* level B waits for C1's clock (audio_tone sets it, tone_play runs it) */
+
+static bool
+au_clock_runs(void)
+{
+	unsigned sck = 0, ws = 0, n = 1000;
+
+	if (amp_tlmm == 0) {
+		amp_tlmm = ml_io_map(AMP_TLMM_PHYS, AMP_TLMM_SIZE);
+	}
+	if (amp_tlmm == 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		sck += rd(AMP_IO(au_pins_n[0])) & 1;
+		ws += rd(AMP_IO(au_pins_n[3])) & 1;
+	}
+	return sck > 0 && sck < n && ws > 0 && ws < n;
+}
+
+static bool
+snd_amps(bool up)
+{
+	if (snd_clkfirst != 0 && !au_clock_runs()) {
+		say("snd: icesnd_clkfirst=1: no TDM clock at the amplifiers' %s\n", up ? "up: they stay down" : "down");
+		if (up) {
+			return false;
+		}
+	}
+	return tone_amps_power(up);
+}
 #if XNU_TARGET_OS_OSX
 extern volatile uint32_t iceland_audio_dev_running;     /* bit 0: the audio server runs the speaker engine */
 #endif
@@ -10181,6 +11131,7 @@ snd_sink(const int16_t *frames, uint32_t count)
 	}
 	snd_lost += count - taken;
 	lck_mtx_unlock(&snd_lock);
+	hakios_iceland_ipcc_dsp_kick();         /* DSP1: a sleeping sound service looks at once (nothing without icedsp_irq) */
 	return taken;
 }
 
@@ -10245,6 +11196,7 @@ static void
 snd_args(void)
 {
 	PE_parse_boot_argn("icesnd_hp", &snd_hp_on, sizeof(snd_hp_on));
+	PE_parse_boot_argn("icesnd_clkfirst", &snd_clkfirst, sizeof(snd_clkfirst));      /* CH2 item 3 */
 	PE_parse_boot_argn("icesnd_trill", &snd_trill, sizeof(snd_trill));
 	PE_parse_boot_argn("icesnd_preroll", &snd_preroll, sizeof(snd_preroll));
 	snd_preroll = LESSER(snd_preroll, 1000u);
@@ -10290,7 +11242,34 @@ snd_service(struct gchan *apps)
 	bool io = false;
 	uint64_t amps_at = 0;
 	const char *why = NULL;
+	uint32_t spk_slots = TONE_SLOTS, spk_ahead = TONE_AHEAD, dpa_w = 0;
 
+	(void)PE_parse_boot_argn("icedpa", &dpa_w, sizeof(dpa_w));      /* DPA2: bit 0x20, the DP tone (absent: as before) */
+	dpt_word = dpa_w & 0x60u;
+	dpd_on = (dpa_w & 0x40u) != 0;                                  /* DPA3: bit 0x40, macOS's DisplayPort device */
+	if (dpd_on) {
+		int16_t *r = (int16_t *)kalloc_data(DPD_RING_FRAMES * 4, Z_WAITOK | Z_ZERO);
+
+		lck_mtx_lock(&dpd_lock);
+		dpd_ring = r;
+		dpd_head = dpd_tail = dpd_lost = 0;
+		lck_mtx_unlock(&dpd_lock);
+		dpd_fail_start = ~0u;
+		if (r == NULL) {
+			dpd_on = false;
+			dpt_word = 0;
+			say("snd: icedpa 0x40 (DPA3): no memory for the DP ring: the DP device's path is OFF\n");
+		}
+	}
+	if (dpt_word != 0) {
+		spk_slots = DPT_SLOT0;
+		spk_ahead = DPT_SLOT0;
+		say("snd: icedpa %#x (%s): the DP %s path is armed: the speakers keep C2 slots 0-%u (%u ahead), the DP stream "
+		    "slots %u-%u (%u ahead); %s\n", dpt_word, dpd_on ? "DPA3" : "DPA2", dpd_on ? "device's" : "tone", DPT_SLOT0 - 1,
+		    spk_ahead, DPT_SLOT0, DPT_SLOT0 + DPT_SLOTS - 1, DPT_SLOTS, dpd_on ? "macOS's DisplayPort device fills a 2 s ring; "
+		    "the DP graphs open while macOS plays to it and icedp's engine runs, close 3 s after its IO stops; no PRM message" :
+		    "it starts when icedp's audio engine runs");
+	}
 	snd_ring = (int16_t *)kalloc_data(SND_RING_FRAMES * 4, Z_WAITOK | Z_ZERO);
 	if (snd_ring == NULL) {
 		say("snd: no memory for the ring\n");
@@ -10409,6 +11388,7 @@ snd_service(struct gchan *apps)
 			tone_done_out++;
 			done++;
 		}
+		dpt_step(apps, false);          /* DPA2 (icedpa 0x20): the DP tone's pass (nothing without the word) */
 		io = snd_io_running();
 		if (io) {
 			last_io = now;
@@ -10428,7 +11408,7 @@ snd_service(struct gchan *apps)
 			amps_at = now;
 			mid_done = false;
 			last_loud = now;
-			if (!tone_amps_power(true)) {
+			if (!snd_amps(true)) {          /* CH2: icesnd_clkfirst's clock check first */
 				ok = false;
 				why = "the amplifiers did not all come up as wanted";
 			} else {
@@ -10468,9 +11448,9 @@ snd_service(struct gchan *apps)
 				why = "GUARD: an amplifier alarm";
 			}
 		}
-		while (ok && sent - done < TONE_AHEAD) {
+		while (ok && sent - done < spk_ahead) {
 			uint64_t avail;
-			uint32_t take, slot = sent % TONE_SLOTS, fsr, loudest = 0;
+			uint32_t take, slot = sent % spk_slots, fsr, loudest = 0;      /* DPA2: 0..9 with the DP tone's word */
 			int16_t *pcm = (int16_t *)(c2.buf + (vm_offset_t)slot * TONE_PIECE);
 
 			lck_mtx_lock(&snd_lock);
@@ -10551,7 +11531,7 @@ snd_service(struct gchan *apps)
 					ups++;
 					amps_at = now;
 					mid_done = false;
-					if (!tone_amps_power(true)) {
+					if (!snd_amps(true)) {  /* CH2: icesnd_clkfirst */
 						ok = false;
 						why = "the amplifiers did not all come up as wanted";
 						break;
@@ -10589,16 +11569,36 @@ snd_service(struct gchan *apps)
 			g_quiet = false;
 			say("snd: %u ms without sound or IO at %llu ms: amplifiers down\n", SND_QUIET_MS, (now - t0) / 1000);
 			amps = false;
-			(void)tone_amps_power(false);
+			(void)snd_amps(false);          /* CH2: icesnd_clkfirst */
 			g_quiet = true;
 		}
-		sleep_ms(1);
+		/*
+		 * DSP1 (icedsp_irq=1): with the amplifiers down, no IO, nothing in the ring or at the DSP and no self-test, the pass
+		 * waits for a doorbell, a write into the ring (snd_sink kicks) or the safety timeout; while sound is about, 1 ms as
+		 * before
+		 */
+		hakios_iceland_ipcc_dsp_wait(1, !amps && !io && snd_selftest == 0 && sent == done && snd_head == snd_tail &&
+		    !dpt_busy(), dsp_glink_waiting);
 	}
 	g_quiet = false;
+	dpt_step(apps, true);                   /* DPA2: the DP graphs closed with the service (never left to the DSP's stop) */
+	if (dpd_on) {                           /* DPA3: the DP device's ring gone (its sink takes nothing from now on) */
+		int16_t *r;
+
+		lck_mtx_lock(&dpd_lock);
+		r = dpd_ring;
+		dpd_ring = NULL;
+		lck_mtx_unlock(&dpd_lock);
+		if (r != NULL) {
+			kfree_data(r, DPD_RING_FRAMES * 4);
+		}
+		say("DP dev: the sound service ends: %u open(s) of the DP stream in all, %llu frames lost at the ring\n", dpd_opens,
+		    dpd_lost);
+	}
 	redwood_audio_set_sink("nothing (iceland icesnd ended)", NULL);
 	ice_snd_live = 0;
 	if (amps) {
-		(void)tone_amps_power(false);
+		(void)snd_amps(false);                  /* CH2: icesnd_clkfirst */
 	}
 	for (int i = 0; i < 300 && done != sent; i++) {    /* what the DSP still holds */
 		g_pump();
@@ -10634,6 +11634,14 @@ tone_play(struct gchan *apps, vm_offset_t tlmm, uint32_t mode)
 	bool ok, amps_up = false, played;
 	const char *why = NULL;
 
+	if (snd_clk_late) {                     /* CH2 item 3, icesnd_clkfirst=1: level B now, the back end's clock running */
+		snd_clk_late = false;
+		say("snd: icesnd_clkfirst=1: level B after the TDM clock (%s)\n", au_clock_runs() ? "running" : "NOT running");
+		if (!tone_amps_prepare()) {
+			say("tone: FAIL: %s\n", "the six amplifiers are not all ready");
+			return false;
+		}
+	}
 	ok = mode == 2 ? tone_fe_opened : tone_fe_open(apps, true);
 	if (!ok) {
 		why = "the stream graph did not open";
@@ -10654,7 +11662,7 @@ tone_play(struct gchan *apps, vm_offset_t tlmm, uint32_t mode)
 		say("tone: the stream graph runs, no data yet (the back end still sends zeros); amplifiers up next\n");
 		au_sample(tlmm, "stream graph started");
 		amps_up = true;
-		if (!tone_amps_power(true)) {
+		if (!snd_amps(true)) {                  /* CH2: icesnd_clkfirst */
 			ok = false;
 			why = "the amplifiers did not all come up as wanted";
 		}
@@ -10751,7 +11759,7 @@ tone_play(struct gchan *apps, vm_offset_t tlmm, uint32_t mode)
 		}
 	}
 	if (amps_up) {
-		bool down = tone_amps_power(false);
+		bool down = snd_amps(false);            /* CH2: icesnd_clkfirst */
 
 		say("tone: amplifiers %s\n", down ? "MUTED AND POWERED DOWN" : "NOT ALL CONFIRMED MUTED AND POWERED DOWN (above)");
 	}
@@ -10814,7 +11822,8 @@ audio_tone(struct gchan *apps, uint32_t mode, uint32_t audio, uint32_t smmu)
 	say("tone: STAGE %u of 3 (icetone_stage): %s\n", tone_stage, tone_stage == 1 ? "the amplifiers only, up 200 ms and "
 	    "down: no SMMU, no stream graph, no back end, no TDM" : tone_stage == 2 ? "+ C2, the back end and the stream graph "
 	    "with no sample, the amplifiers up 1 s" : "+ the samples (the whole tone)");
-	if (!tone_amps_prepare()) {
+	snd_clk_late = snd_clkfirst != 0 && tone_stage >= 2;   /* CH2 item 3: level B in tone_play, after C1's clock */
+	if (!snd_clk_late && !tone_amps_prepare()) {
 		say("tone: REFUSED: the six amplifiers are not all ready (powered down and muted as found): no SMMU write, no "
 		    "graph\n");
 		mark(M_AUDIO, MARK_FAIL);
@@ -11137,6 +12146,7 @@ svc_down(bool crashed)
 		}
 		svc_busy = NULL;
 	}
+	dsp_fwatch_look("clients stopped");     /* STAB3 (S-1) */
 	if (!crashed && q_ch != NULL && !g_broken) {
 		for (unsigned i = 0; i < SVC_REGS; i++) {
 			if (svc_reg[i].c != NULL) {
@@ -11147,6 +12157,7 @@ svc_down(bool crashed)
 			g_pump();
 			sleep_ms(2);
 		}
+		dsp_fwatch_look("ports back");  /* STAB3 (S-1) */
 		dsp_stop_first();               /* STAB (B-S2): with icedsp_stopfirst=1 the stop bit first */
 		g_closing = true;
 		for (unsigned i = 0; i < g_nchan; i++) {
@@ -11269,6 +12280,9 @@ svc_shared_no_frpc(void)
 static void
 svc_shared_poll(struct gchan *ipcrtr)
 {
+	if (SVC_SHARED) {
+		dsp_fwatch_tick();              /* STAB3 (S-1): the share's own 100 ms fatal look (read only) */
+	}
 	if (!SVC_SHARED || adsp_stop_req || g_broken) {
 		return;
 	}
@@ -11311,6 +12325,7 @@ svc_shared_end(bool crashed)
 		}
 		svc_busy = NULL;
 	}
+	dsp_fwatch_look("clients stopped");     /* STAB3 (S-1): the sensors off */
 	if (!crashed && q_ch != NULL && !g_broken) {
 		for (unsigned i = 0; i < SVC_REGS; i++) {
 			if (svc_reg[i].c != NULL) {
@@ -11321,6 +12336,7 @@ svc_shared_end(bool crashed)
 			g_pump();
 			sleep_ms(2);
 		}
+		dsp_fwatch_look(g_broken ? "ports back (GLINK broke)" : "ports back");  /* STAB3 (S-1) */
 	}
 	svc_ready = false;
 	q_ch = NULL;
@@ -11382,13 +12398,13 @@ svc_life(void)
 
 			checked = now_us();
 			if (their_words(&w) && (slave_kernel(&w) & DSP_FATAL)) {
-				say("service: THE ADSP HAS GIVEN UP\n");
+				say("service: THE ADSP HAS GIVEN UP at %llu ms\n", now_us() / 1000);   /* (STAB3: its time) */
 				crash_reason();
 				svc_down(true);
 				return 1;
 			}
 		}
-		sleep_ms(2);
+		hakios_iceland_ipcc_dsp_wait(2, svc_ready, dsp_glink_waiting);  /* DSP1: icedsp_irq=1, once ready */
 	}
 	say("service: %s: stopping the DSP\n", adsp_stop_req ? "the run ends" : "no users left");
 	svc_down(false);
@@ -11411,6 +12427,7 @@ svc_start(void)
 		say("service: PSCI is over hvc here: QEMU, not the Pad: the DSP's blocks are not touched\n");
 		return false;
 	}
+	hakios_iceland_llcc_island("the ADSP service, before the DSP starts");  /* DSP1: icellcc_island= (once a boot) */
 	if (!adsp_reads() || !adsp_prepare(true)) {
 		finish(false);
 		return false;
@@ -11441,6 +12458,7 @@ svc_main(__unused void *parameter, __unused wait_result_t result)
 		thread_block(THREAD_CONTINUE_NULL);
 	}
 	say("service: up on cpu %d, waiting for the first user\n", cpu_number());
+	(void)hakios_iceland_ipcc_start();      /* DSP1: icedsp_irq=1 (the SPI routed to this bound CPU) */
 	while (!adsp_stop_req) {
 		bool failed;
 

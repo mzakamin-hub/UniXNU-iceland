@@ -32,3 +32,33 @@ on through icebl; disp-sleep-test=S). gen_abi.py names slot 419 and binds slot 3
 identified by its diversity. Without the boot-arg the display behaves as before.
 Changed here (wave 4, w4-scale): NativeGopDisplayProbe.cpp gives the nub this panel's dot-pitch (315, icedisp_dpi=) under icedisp_scale=2 and says so in one "disp: scale:" line.
 Changed here (wave 4, w4-scale): icedisp_scale=2 built in (pexpert/arm/pe_builtin_args.c; the line wins), so the 2x mode is WindowServer's default with no boot-arg.
+Changed here (GL4 A6, 01 Dec): icegl4_log=1 attributes each shown buffer the scan-write check finds written on the screen (gl4Latch / gl4Write / gl4Release / gl4Flip: the fences at its flip, latch, release and check; bsd/dev/hakios_iceland_dpu.c hakios_iceland_dpu_scanw_totals). Default off.
+
+Added here (DP2, DP stage S0): DpFake.h = lenzhang/UniXNU-xiaomipad8pro (piano) 5ba8df86 package/PianoDp/DpFake.h (last changed in
+17e3afcc), BSD-2-Clause-Patent (package/PianoDp/LICENSE, Copyright (c) 2026, Leo Zhang), unchanged but for its provenance block.
+Changed here (DP2): boot-arg icedpfake=1|2|3 (default absent: nothing changes) makes a second NativeLegacyDisplay, a fake external
+1920x1080@60 display backed by kernel RAM, after piano's D6 design (docs/drivers/displayport.md 8.1, NativeGopDisplay.cpp's
+setupRamSurface / plugFired / logThumbnail; BSD-2-Clause-Patent; written here for this class): NativeGopDisplayProbe.cpp
+startDpFake (its nub, /arm-io dpfake-display), NativeLegacyDisplay.cpp startFake / publishFakeContainer / fakeRun / fakeReport /
+fakeThumb, the fake member and scans() / scanVideo() where the panel's instance alone ran, and observers of the same names as the
+board's so the fake's counts stay its own. containerID() takes its label (the panel's default unchanged).
+Changed here (DP3): with icedpfake=1|2|3 the fake display also takes Core Animation's 10-bit 'b3a8' framebuffer (two planes: 32-bit
+XR10 colour words + 8-bit alpha) and converts it into its BGRA RAM surface: DpFakeB3a8.h (ours, plain C, host-tested in
+build/runs/dp3/test), NativeLegacyDisplay.cpp fakeXrLayout / fakeXrFrame, the validateSwap and kickOnce branches (fake only), the
+report's b3a8 counters. Seven more collection bindings in native_gop_{stubs,addresses}_26C5035r.s, written by
+build/runs/dp3/scripts/s08-bind-planes.py the way gen_abi.py writes the fixture's after checking each accessor's bytes in the
+collection: IOSurface's per-plane width, height, the two offset words, bytes per row, size and bytes per element (26C5035r
+addresses not published: docs/excluded.md). Without icedpfake nothing changes.
+Changed here (DP5): with icedpfake=1|2|3 the fake display publishes IOMFBSupportsICC = false (NativeLegacyDisplay.cpp startFake), so
+Core Animation does not treat it as ICC-managed and does not give it the 'b3a8' framebuffer SkyLight's compositor aborts on; and
+says, once per connection, the format of the first surface WindowServer swaps to it (fakeFormatSeen). The panel is unchanged.
+Changed here (DP5): the fake display's colour element names Colorimetry 0 instead of 16 (boot-arg icedpfake_cm=N gives N), so
+QuartzCore classes its mode as 8-bit SDR (class 1) instead of class 13, which set the display flag that picks 'b3a8'.
+Changed here (DP10): boot-arg icedp_out bit 0 (default absent: nothing changes) makes the second display as icedpfake=4, the
+DP-out display: NativeGopDisplayProbe.cpp starts it unplugged; bsd/dev/hakios_iceland_dpu.c's DP-out thread calls its dpoPrep at
+each link up / mode change (the RAM surface resized to the link's chosen mode and handed to the DPU as its framebuffer, every
+mode of the link that one layer mixer takes published as timing elements 2000 + k, the chosen one scoring highest, the sink's
+EDID / maker / name / size), then hot plug 1 (dpoPlugCb); setDigitalOutMode on another published timing asks the link for it
+(hakios_iceland_dpout_set_mode), and the link's change unplugs / resizes / plugs. Each copied frame is cleaned to memory
+(dpoClean). The DP-out display claims no layer scaling (RGBLayer 1/1): WindowServer scales HiDPI modes, the DPU scans 1:1.
+NativeLegacyDisplay.cpp calls hakios_iceland_dpout_start() at the panel's start (nothing without icedp_out).

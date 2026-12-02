@@ -650,6 +650,12 @@ hakios_iceland_net_output(mbuf_t packet)
 		return !net_up || net_tx_frame == NULL ? ENETDOWN : EMSGSIZE;
 	}
 	lck_mtx_lock(&net_tx_lock);
+	if (!net_up) {
+		/* WIFI1: the link went down while this send waited for the lock (the run's end: the station goes next) */
+		lck_mtx_unlock(&net_tx_lock);
+		nc.out_drop++;
+		return ENETDOWN;
+	}
 	if (mbuf_copydata(packet, 0, length, net_tx_frame) == 0) {
 		net_note(net_tx_frame, length, true);
 		if (net_lan && net_leaves(net_tx_frame, length)) {
@@ -1128,6 +1134,10 @@ hakios_iceland_net_stop(void)
 		net_pending = false;
 		net_status("at the run's end (the link never went up)");
 	}
+	/* WIFI1: a send that passed the link check before it went down finishes here, before nw_wifi_stop() (en0's output
+	 * re-checks the link under the lock) */
+	lck_mtx_lock(&net_tx_lock);
+	lck_mtx_unlock(&net_tx_lock);
 }
 
 /* icewifi_net=2: the played network instead of the station, on a thread of its own */

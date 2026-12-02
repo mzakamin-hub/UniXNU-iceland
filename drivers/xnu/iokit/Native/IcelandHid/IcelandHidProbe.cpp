@@ -1121,6 +1121,7 @@ touchTestThread(void *, wait_result_t)
 // and the stop are "icegesture:" lines with the uptime, so a console can be cut into idle and move phases. No state outside
 // the thread (its stack); it is only started with the word on the line.
 extern "C" volatile uint64_t hakios_ui_touch_at;
+extern "C" void hakios_ft_input(unsigned kind);   // FT1 (osfmk/arm64/hakios_frametime.c, iceft=1): what the player does now
 
 uint64_t
 gestureUptime(void)
@@ -1147,20 +1148,48 @@ gestureWait(uint32_t ms, uint64_t touch0)
 bool
 gestureKey(const char *down, uint64_t touch0)
 {
+	hakios_ft_input(1);                     // FT1: a key chord
 	iceland_hid_line(down);
 	const bool ok = gestureWait(80, touch0);
 	iceland_hid_line("K 0");
 	return ok;
 }
 
-// FINGERS fingers (1..3, 0x600 apart across) from (x0, y0) to (x1, y1) in STEPS frames 16 ms apart, then lifted
+// WS1 (01 Dec), icegesture_hz=N: sleeps until DEADLINE (mach time), so a drag's frames keep their cadence however long a sleep
+// overran (IOSleep(16) steps ran ~16.9 ms in fps1a: each 120-s idle phase took 125-127 s); false as soon as a real finger came
+// down since the player began (TOUCH0)
+static bool
+gestureWaitUntil(uint64_t deadline, uint64_t touch0)
+{
+	if (hakios_ui_touch_at != touch0) {
+		return false;
+	}
+	if (deadline > mach_absolute_time()) {
+		clock_delay_until(deadline);
+	}
+	return hakios_ui_touch_at == touch0;
+}
+
+// FINGERS fingers (1..3, 0x600 apart across) from (x0, y0) to (x1, y1) in STEPS frames 16 ms apart, then lifted.
+// WS1 (01 Dec), HZ (boot-arg icegesture_hz=N, 61..240; 60 or absent: exactly as before): STEPS x HZ / 60 frames on absolute
+// deadlines 1/HZ s apart, so the same path in the same time with HZ touch reports a second (fps1a: 60 Hz drags, while the panel
+// runs at 120 Hz; a window that follows the finger can only move as often as the finger reports). The lift and its 300 ms after
+// are as before.
 bool
-gestureDrag(unsigned fingers, int x0, int y0, int x1, int y1, unsigned steps, uint64_t touch0, unsigned *frames)
+gestureDrag(unsigned fingers, int x0, int y0, int x1, int y1, unsigned steps, uint64_t touch0, unsigned *frames, uint32_t hz)
 {
 	uint16_t xs[kTouchFingers] = {}, ys[kTouchFingers] = {};
 	const uint32_t mask = (1u << fingers) - 1;
-	for (unsigned i = 0; i <= steps; i++) {
-		const int x = x0 + (x1 - x0) * (int)i / (int)steps, y = y0 + (y1 - y0) * (int)i / (int)steps;
+	const bool paced = hz > 60;
+	const unsigned n = paced ? steps * hz / 60 : steps;
+	uint64_t period = 0, next = 0;
+	if (paced) {
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
+		next = mach_absolute_time();
+	}
+	hakios_ft_input(1 + fingers);           // FT1: a drag of FINGERS fingers
+	for (unsigned i = 0; i <= n; i++) {
+		const int x = x0 + (x1 - x0) * (int)i / (int)n, y = y0 + (y1 - y0) * (int)i / (int)n;
 		for (unsigned f = 0; f < fingers; f++) {
 			const int fx = x + (int)f * 0x600;
 			xs[f] = uint16_t(fx < 0 ? 0 : fx > 0x7fff ? 0x7fff : fx);
@@ -1168,7 +1197,8 @@ gestureDrag(unsigned fingers, int x0, int y0, int x1, int y1, unsigned steps, ui
 		}
 		iceland_hid_touch(mask, xs, ys);
 		(*frames)++;
-		if (!gestureWait(16, touch0)) {
+		next += period;
+		if (!(paced ? gestureWaitUntil(next, touch0) : gestureWait(16, touch0))) {
 			iceland_hid_touch(0, xs, ys);
 			return false;
 		}
@@ -1178,9 +1208,23 @@ gestureDrag(unsigned fingers, int x0, int y0, int x1, int y1, unsigned steps, ui
 	return gestureWait(300, touch0);
 }
 
-// one move block of SECONDS: the ~10-s cycle until the time is up; false when a real touch ended it
+// FPS1 (01 Dec), icegesture_wait=N with no digitizer at its end (DRAGS false): a drag's time passes without touches (marked
+// "nothing" for the frame-time probe), so the cycle keeps its length and its key chords their times; DRAGS true: gestureDrag
 bool
-gestureMove(uint32_t seconds, uint64_t touch0, unsigned *frames, unsigned *cycles)
+gestureDragOr(bool drags, unsigned fingers, int x0, int y0, int x1, int y1, unsigned steps, uint64_t touch0, unsigned *frames,
+    uint32_t hz)
+{
+	if (drags) {
+		return gestureDrag(fingers, x0, y0, x1, y1, steps, touch0, frames, hz);
+	}
+	hakios_ft_input(0);
+	return gestureWait((steps + 1) * 16 + 300, touch0);
+}
+
+// one move block of SECONDS: the ~10-s cycle until the time is up; false when a real touch ended it. DRAGS: see gestureDragOr
+// (always true without icegesture_wait: the drags go to iceland_hid_touch as before). HZ: the drags' rate (gestureDrag)
+bool
+gestureMove(uint32_t seconds, uint64_t touch0, unsigned *frames, unsigned *cycles, bool drags, uint32_t hz)
 {
 	const uint64_t until = gestureUptime() + seconds;
 	while (gestureUptime() < until) {
@@ -1190,15 +1234,15 @@ gestureMove(uint32_t seconds, uint64_t touch0, unsigned *frames, unsigned *cycle
 		}
 		for (unsigned k = 0; k < 3; k++) {                                       // drags across the upper middle and back
 			const int y = 0x1400 + (int)k * 0x700;
-			if (!gestureDrag(1, 0x4000, y, 0x2000, y, 40, touch0, frames) ||
-			    !gestureDrag(1, 0x2000, y, 0x4000, y, 40, touch0, frames)) {
+			if (!gestureDragOr(drags, 1, 0x4000, y, 0x2000, y, 40, touch0, frames, hz) ||
+			    !gestureDragOr(drags, 1, 0x2000, y, 0x4000, y, 40, touch0, frames, hz)) {
 				return false;
 			}
 		}
-		if (!gestureDrag(2, 0x3800, 0x5000, 0x3800, 0x3000, 40, touch0, frames) ||  // two-finger scroll up, then down
-		    !gestureDrag(2, 0x3800, 0x3000, 0x3800, 0x5000, 40, touch0, frames) ||
-		    !gestureDrag(3, 0x5000, 0x4000, 0x2000, 0x4000, 30, touch0, frames) ||  // three-finger swipe left, then right
-		    !gestureDrag(3, 0x2000, 0x4000, 0x5000, 0x4000, 30, touch0, frames)) {
+		if (!gestureDragOr(drags, 2, 0x3800, 0x5000, 0x3800, 0x3000, 40, touch0, frames, hz) ||  // two-finger scroll up, then down
+		    !gestureDragOr(drags, 2, 0x3800, 0x3000, 0x3800, 0x5000, 40, touch0, frames, hz) ||
+		    !gestureDragOr(drags, 3, 0x5000, 0x4000, 0x2000, 0x4000, 30, touch0, frames, hz) ||  // three-finger swipe left, then right
+		    !gestureDragOr(drags, 3, 0x2000, 0x4000, 0x5000, 0x4000, 30, touch0, frames, hz)) {
 			return false;
 		}
 		if (!gestureKey("K 01 51", touch0) || !gestureWait(1500, touch0) ||       // App Expose (Control-Down) in ...
@@ -1215,9 +1259,47 @@ gestureThread(void *arg, wait_result_t)
 {
 	const uint32_t start = (uint32_t)(uintptr_t)arg;
 	unsigned frames = 0, cycles = 0;
+	// FPS1 (01 Dec), boot-arg icegesture_wait=N (default 0: as before, the drags go to iceland_hid_touch whatever the "armed"
+	// line said): this thread is started before the touch digitizer (IcelandHidProbe's start: icegst, then startTouch), so the
+	// "armed" line read gTouch ~60 ms too early (final1: "ABSENT" at 107.154 s, the digitizer at 107.216 s; its drags ran:
+	// 3200 touch reports a move phase). With the word the player first waits for the digitizer (open and started), at most
+	// 30 s (N=1) or N s (2..120), then chooses: drags and key chords, or key chords only (each drag's time passes untouched),
+	// and says which. Waiting here (at the arming, ~107 s, before icegst's start) moves no phase: the wait also ends 1 s before
+	// the start (short runs: icegst=240), so the schedule (and reset-after's margin) never moves.
+	uint32_t waitWord = 0;
+	bool drags = true;
+	if (PE_parse_boot_argn("icegesture_wait", &waitWord, sizeof(waitWord)) && waitWord != 0) {
+		uint32_t limitMs = (waitWord == 1 ? 30u : waitWord > 120 ? 120u : waitWord) * 1000u;
+		const uint64_t now = gestureUptime();
+		const uint32_t before = now + 1 < start ? (uint32_t)(start - now - 1) * 1000u : 0u;
+		limitMs = limitMs < before ? limitMs : before;
+		uint32_t waited = 0;
+		while (waited < limitMs && !(__atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) && __atomic_load_n(&gOpen, __ATOMIC_ACQUIRE))) {
+			IOSleep(100);
+			waited += 100;
+		}
+		drags = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) && __atomic_load_n(&gOpen, __ATOMIC_ACQUIRE);
+		IOLog("icegesture: icegesture_wait=%u: digitizer %s after %u ms (limit %u ms): the player plays %s\n", waitWord,
+		    drags ? "present" : "ABSENT", waited, limitMs, drags ? "drags and key chords" : "key chords only (no touches)");
+	}
+	// FPS1 (01 Dec), boot-arg icegst_phase=<s> (default 120, as before; 10..600): each of the four phases' length, so a short
+	// run can play 60-s phases. Without the word nothing changes.
+	uint32_t phaseS = 120;
+	if (PE_parse_boot_argn("icegst_phase", &phaseS, sizeof(phaseS))) {
+		phaseS = phaseS < 10 ? 10 : phaseS > 600 ? 600 : phaseS;
+	}
 
-	IOLog("icegesture: armed: from %u s after boot: idle 120 s, move 120 s, idle 120 s, move 120 s (digitizer %s); a real touch "
-	    "stops it\n", start, __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) ? "present" : "ABSENT: key chords only");
+	// WS1 (01 Dec), boot-arg icegesture_hz=N (61..240; absent or 60: the 16-ms steps as before): the drags' touch reports N a
+	// second on absolute deadlines (gestureDrag). Without the word nothing changes.
+	uint32_t hz = 60;
+	if (PE_parse_boot_argn("icegesture_hz", &hz, sizeof(hz))) {
+		hz = hz < 60 ? 60 : hz > 240 ? 240 : hz;
+		IOLog("icegesture: icegesture_hz=%u: drags at %u touch reports a second (%s)\n", hz, hz,
+		    hz > 60 ? "absolute deadlines, the same paths in the same time" : "the 16-ms steps as before");
+	}
+
+	IOLog("icegesture: armed: from %u s after boot: idle %u s, move %u s, idle %u s, move %u s (digitizer %s); a real touch "
+	    "stops it\n", start, phaseS, phaseS, phaseS, phaseS, __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) ? "present" : "ABSENT: key chords only");
 	while (gestureUptime() < start) {
 		IOSleep(1000);
 	}
@@ -1229,9 +1311,11 @@ gestureThread(void *arg, wait_result_t)
 		bool ok;
 
 		IOLog("icegesture: t=%llu %s start\n", gestureUptime(), phase);
-		ok = (p & 1) ? gestureMove(120, touch0, &frames, &cycles) : gestureWait(120 * 1000, touch0);
+		hakios_ft_input(0);                     // FT1: nothing yet
+		ok = (p & 1) ? gestureMove(phaseS, touch0, &frames, &cycles, drags, hz) : gestureWait(phaseS * 1000, touch0);
 		IOLog("icegesture: t=%llu %s end: %u frames, %u cycles, %u touch reports, %u keyboard commands\n", gestureUptime(), phase,
 		    frames - f0, cycles - c0, gC.touchReports - before.touchReports, gC.commands - before.commands);
+		hakios_ft_input(0);                     // FT1: the phase is over
 		if (!ok) {
 			uint16_t xs[kTouchFingers] = {}, ys[kTouchFingers] = {};
 			iceland_hid_touch(0, xs, ys);
@@ -1649,11 +1733,24 @@ iceland_hid_pointer(uint32_t buttons, uint32_t x, uint32_t y)
 // The digitizer (the touch screen's thread, the self-test): one report's finger set. Bit n of mask = slot n (0..9) is down,
 // at xs[n], ys[n] in 0..0x7fff over the display. Queued for the report thread; returns at once without a digitizer device.
 // When the ring is full the newest frame is replaced: the last state always arrives, so no finger stays down.
+// ELD1 (30 Nov): every finger-down frame that reaches macOS -- the digitizer's and the gesture player's -- stamps
+// hakios_ui_htouch_at (bsd/dev/hakios_iceland_cpu.c), which the elden-route touch rules read beside hakios_ui_touch_at.
+// hakios_ui_touch_at itself stays the real digitizer's alone: the player stops on a change of it.
+extern "C" volatile uint64_t hakios_ui_htouch_at;
+// WS1 (01 Dec), iceramp=1 (bsd/dev/hakios_iceland_cpu.c): the first finger-down frame after a quiet spell runs the CPU governor's
+// and the GPU DCVS's tick at once (nothing without the word)
+extern "C" void hakios_ui_kick(uint64_t before);
+
 void
 iceland_hid_touch(uint32_t mask, const uint16_t *xs, const uint16_t *ys)
 {
 	if (!__atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE) || !xs || !ys) {
 		return;
+	}
+	if (mask != 0) {
+		const uint64_t before = hakios_ui_htouch_at;
+		hakios_ui_htouch_at = mach_absolute_time();
+		hakios_ui_kick(before);          // WS1 iceramp=1 (returns at once without it)
 	}
 	TouchFrame frame = {};
 	frame.mask = uint16_t(mask & ((1u << icelandhid::kTouchFingers) - 1));

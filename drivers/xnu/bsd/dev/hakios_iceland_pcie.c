@@ -68,6 +68,11 @@ void hakios_iceland_pcie_driver_done(void);
 const uint8_t *hakios_iceland_wifi_blob(const char *name, uint64_t *size);
 const uint8_t *iceland_ath12k_fw(const char *name, uint32_t *len);
 void iceland_smmu_fault_read(void);
+int hakios_iceland_pcie_imsi_on(uint32_t bits);
+uint32_t hakios_iceland_pcie_imsi_take(void);
+void hakios_iceland_pcie_imsi_unmask(void);
+uint32_t hakios_iceland_pcie_imsi_pending(void);
+void hakios_iceland_pcie_imsi_off(const char *why);
 
 #include "hakios_iceland_pcie_tbl.h"
 
@@ -533,6 +538,143 @@ sid_off(void)
 }
 
 /*
+ * ---- WIFI1 (01 Dec 2026): PCIe0's own MSI receiver, for icewifi_irq=1 (hakios_iceland_ath12k.c wifi1_*) ----
+ * The endpoint's MSIs already go to the sink (iceland_ath12k_msi = buf_pa + 0xf0000, in SMMU bank 9, IOVA == PA). With the
+ * receiver's address set to that sink, the controller takes those writes itself instead of memory: bit <data> of its
+ * controller 0's status is set, and PCIe0's "msi0" line (SPI 141 = INTID 173, level high) is up while an unmasked status
+ * bit is set. Facts: kaanapali.dtsi pcie@1c00000 interrupts / interrupt-names (msi0..msi7 = SPI 141..148, global 140);
+ * Linux pcie-designware.h PCIE_MSI_ADDR_LO 0x820, ADDR_HI 0x824, INTR0_ENABLE 0x828, INTR0_MASK 0x82c, INTR0_STATUS 0x830
+ * (write one to clear). The way is sheng's (UniXNU-sheng main 9a69dc2 package/WifiProbe.cpp msiIrq / msiAttach,
+ * SPDX-License-Identifier: BSD-2-Clause-Patent, ported with attribution): the receiver's address is the target the endpoint
+ * was already given, so nothing changes for the driver. elden's Msi.c is GPL-2.0-only: its checks are taken as facts only
+ * (a receiver found running is not ours; each write read back; only the bits observed are cleared).
+ * A new hardware-write kind: the DBI's five iMSI registers only, while the controller's clocks are on. Every write is
+ * logged (pw: before, value, read-back); ENABLE holds only the endpoint's vectors; a read-back that is not the value written
+ * puts everything back and refuses; the undo (hakios_iceland_pcie_imsi_off: from the driver's thread before the driver
+ * stops, and again as pcie_down's first step) puts the five registers back as found. The handler side
+ * (hakios_iceland_pcie_imsi_take, interrupt context) touches the DBI only while imsi_live, which the undo clears first.
+ */
+#define IMSI_ADDR_LO    0x820u
+#define IMSI_ADDR_HI    0x824u
+#define IMSI_ENABLE     0x828u
+#define IMSI_MASK       0x82cu
+#define IMSI_STATUS     0x830u
+static struct { uint32_t lo, hi, en, mask; } imsi_found;
+static volatile uint32_t imsi_state;            /* 0 never programmed, 1 programmed (the undo is due), 2 undone */
+static volatile uint32_t imsi_live;             /* 1: the interrupt side may touch the DBI */
+static uint32_t imsi_bits;                      /* the endpoint's vectors (status bit = MSI data) */
+
+void
+hakios_iceland_pcie_imsi_off(const char *why)
+{
+	if (!__sync_bool_compare_and_swap(&imsi_state, 1, 2)) {
+		return;
+	}
+	imsi_live = 0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	pw(dbi, "imsi mask", IMSI_MASK, 0xffffffffu);
+	pw(dbi, "imsi enable (as found)", IMSI_ENABLE, imsi_found.en);
+	pw(dbi, "imsi status (cleared)", IMSI_STATUS, 0xffffffffu);
+	pw(dbi, "imsi addr lo (as found)", IMSI_ADDR_LO, imsi_found.lo);
+	pw(dbi, "imsi addr hi (as found)", IMSI_ADDR_HI, imsi_found.hi);
+	pw(dbi, "imsi mask (as found)", IMSI_MASK, imsi_found.mask);
+	printf("icepcie: imsi off (%s): addr %08x_%08x enable %08x mask %08x status %08x%s\n", why, rd(dbi, IMSI_ADDR_HI),
+	    rd(dbi, IMSI_ADDR_LO), rd(dbi, IMSI_ENABLE), rd(dbi, IMSI_MASK), rd(dbi, IMSI_STATUS),
+	    rd(dbi, IMSI_ENABLE) == imsi_found.en && rd(dbi, IMSI_ADDR_LO) == imsi_found.lo && rd(dbi, IMSI_ADDR_HI) == imsi_found.hi &&
+	    rd(dbi, IMSI_MASK) == imsi_found.mask ? " (as found)" : " (NOT as found)");
+}
+
+/* thread context, after the driver programmed the endpoint's MSI capability: BITS = the status bits of its vectors */
+int
+hakios_iceland_pcie_imsi_on(uint32_t bits)
+{
+	const uint32_t lo = (uint32_t)iceland_ath12k_msi, hi = (uint32_t)(iceland_ath12k_msi >> 32);
+	uint32_t st;
+
+	if (dbi == 0 || iceland_ath12k_msi == 0 || bits == 0 || stop_req || imsi_state != 0 || !link_is_up() ||
+	    (iceland_ath12k_msi & 3)) {
+		printf("icepcie: imsi REFUSED: %s\n", dbi == 0 || iceland_ath12k_msi == 0 ? "no controller or no sink" : bits == 0 ?
+		    "no vectors" : stop_req ? "the run's end has begun" : imsi_state != 0 ? "once per boot" : !link_is_up() ?
+		    "the link is down" : "the sink is not word aligned");
+		return -1;
+	}
+	imsi_found.lo = rd(dbi, IMSI_ADDR_LO);
+	imsi_found.hi = rd(dbi, IMSI_ADDR_HI);
+	imsi_found.en = rd(dbi, IMSI_ENABLE);
+	imsi_found.mask = rd(dbi, IMSI_MASK);
+	st = rd(dbi, IMSI_STATUS);
+	printf("icepcie: imsi as found: addr %08x_%08x enable %08x mask %08x status %08x; asked: addr %08x_%08x (the sink) "
+	    "enable %08x\n", imsi_found.hi, imsi_found.lo, imsi_found.en, imsi_found.mask, st, hi, lo, bits);
+	if (imsi_found.en == 0xffffffffu && imsi_found.mask == 0xffffffffu && imsi_found.lo == 0xffffffffu) {
+		printf("icepcie: imsi REFUSED: the DBI reads all-ones: nothing written\n");
+		return -2;
+	}
+	if (imsi_found.en & ~imsi_found.mask) {
+		printf("icepcie: imsi REFUSED: a receiver runs (enable %08x unmasked): not ours, nothing written\n",
+		    imsi_found.en & ~imsi_found.mask);
+		return -2;
+	}
+	imsi_state = 1;
+	pw(dbi, "imsi mask", IMSI_MASK, 0xffffffffu);
+	pw(dbi, "imsi enable", IMSI_ENABLE, 0);
+	pw(dbi, "imsi addr lo (the sink)", IMSI_ADDR_LO, lo);
+	pw(dbi, "imsi addr hi (the sink)", IMSI_ADDR_HI, hi);
+	pw(dbi, "imsi enable", IMSI_ENABLE, bits);
+	if (rd(dbi, IMSI_MASK) != 0xffffffffu || rd(dbi, IMSI_ADDR_LO) != lo || rd(dbi, IMSI_ADDR_HI) != hi ||
+	    rd(dbi, IMSI_ENABLE) != bits) {
+		printf("icepcie: imsi REFUSED: a read-back is not the value written (mask %08x addr %08x_%08x enable %08x)\n",
+		    rd(dbi, IMSI_MASK), rd(dbi, IMSI_ADDR_HI), rd(dbi, IMSI_ADDR_LO), rd(dbi, IMSI_ENABLE));
+		hakios_iceland_pcie_imsi_off("refused");
+		return -3;
+	}
+	pw(dbi, "imsi status (cleared)", IMSI_STATUS, 0xffffffffu);
+	imsi_bits = bits;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	imsi_live = 1;
+	return 0;
+}
+
+/*
+ * interrupt context (iceirq's primary handler, CPU0): the status bits of the endpoint's vectors, 0 = not ours (nothing
+ * touched). Ours: the receiver is masked (the device-side mask: an MSI that comes now still sets its status bit) and the
+ * bits read are cleared, so the level line drops before the end of interrupt; the driver's thread unmasks before it sleeps.
+ */
+uint32_t
+hakios_iceland_pcie_imsi_take(void)
+{
+	uint32_t st;
+
+	if (!imsi_live) {
+		return 0;
+	}
+	st = rd(dbi, IMSI_STATUS) & imsi_bits;
+	if (st == 0) {
+		return 0;
+	}
+	*(volatile uint32_t *)(dbi + IMSI_MASK) = 0xffffffffu;
+	*(volatile uint32_t *)(dbi + IMSI_STATUS) = st;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return st;
+}
+
+/* thread context, before the driver's thread sleeps: what came while masked is latched and raises the line at once */
+void
+hakios_iceland_pcie_imsi_unmask(void)
+{
+	if (imsi_live) {
+		*(volatile uint32_t *)(dbi + IMSI_MASK) = ~imsi_bits;
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+}
+
+/* thread context: the endpoint's status bits now (the miss guard's question after a timed-out sleep) */
+uint32_t
+hakios_iceland_pcie_imsi_pending(void)
+{
+	return imsi_live ? rd(dbi, IMSI_STATUS) & imsi_bits : 0;
+}
+
+/*
  * ---- the WCN7860 PMU's inputs, shared with the Bluetooth half (hakios_iceland_bt.c), counted ----
  * The DT's wcn7860-pmu supplies and RPMH_RF_CLK1. Each half takes them before its own enable pin goes high
  * (WLAN_EN gpio16 here, bt-enable PMIC GPIO 5 there) and gives them back after that pin is low again. Every take
@@ -856,6 +998,7 @@ pcie_down(const char *why)
 	}
 	up = (d & D_LTSSM) && link_is_up();
 	printf("icepcie: undo (%s): done %#x, link %s\n", why, d, up ? "up" : "down");
+	hakios_iceland_pcie_imsi_off(why);      /* WIFI1: the iMSI receiver as found first, the controller still clocked (once) */
 	if ((d & D_BM) && up && rd(cfg, 0) == EP_ID) {
 		pw(cfg, "ep", 0x04, rd(cfg, 0x04) & 0xfffbu);  /* bus master off first: no DMA from here on */
 	}

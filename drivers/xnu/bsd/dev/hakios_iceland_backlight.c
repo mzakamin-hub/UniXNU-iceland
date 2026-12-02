@@ -723,6 +723,14 @@ hakios_iceland_backlight_input(void)
 	return 1;
 }
 
+/* PWR EL-P5 (30 Nov): the panel is dark by this driver's idle timer or the system's display sleep (read only; for the battery's icebatt_dark) */
+int hakios_iceland_backlight_dark(void);
+int
+hakios_iceland_backlight_dark(void)
+{
+	return ready && (idle_dark || sleep_dark);
+}
+
 static void
 idle_on(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 {
