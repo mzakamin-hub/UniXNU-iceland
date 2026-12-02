@@ -4,7 +4,10 @@
 | --- | --- | --- |
 | Firmware (GPU GMU / SQE / ZAP, audio DSP, Wi-Fi and Bluetooth, touch, camera tuning) | Qualcomm / OnePlus property | `proprietary-files.txt` (paths), `configs/gpu-firmware.pins` (hashes) |
 | Apple's kernel collection, OS volumes, trust caches, metallibs, shader corpus, SDK stubs (e.g. an IOGPU `.tbd`) | Apple property | build steps in `docs/building.md` |
-| `iokit/Native/*/native_*_{addresses,stubs}_26C5035r.s` (10 files) | generated from Apple's 26C5035r kernel collection: they hold its symbol addresses | the generators (`gen_abi.py`, `gen_bindings.py`) beside each driver |
+| `iokit/Native/*/native_*_{addresses,stubs}_26C5035r.s` (12 files, `IcelandWatchdog` new since 30 Nov) | generated from Apple's 26C5035r kernel collection: they hold its symbol addresses | the generators (`gen_abi.py`, `gen_bindings.py`) beside each driver |
+| Seven IOSurface accessor addresses of the 26C5035r collection quoted in `GopFramebuffer/UPSTREAM` (DP3) | addresses in Apple's kernel collection | the text says where they come from; the generator makes them |
+| The kaanapali half of the QcomIris video driver (`tools/qcomiris-kaanapali/`: the VPU platform, the video clock controller, its host test, the buffer calculator and the video gains script; `tools/mk-qcomiris.sh`), including the video interrupt and poll-park changes of 1 Dec | GPL-2.0-only (it extends sheng's GPL-2.0 QcomIris core and follows Linux's iris and videocc drivers); the build recipe edits GPL sources | the kernel side (`drivers/xnu/bsd/dev/hakios_iceland_video.c` and the iceirq hooks); the upstreams are UniXNU-sheng's `drivers/QcomIris` and Linux's `drivers/media/platform/qcom/iris` |
+| EDID and DPCD dumps of the test monitor and dock | they identify one person's equipment (the logs redact the serial) | the parsed facts in `docs/changelog.md` |
 | The kernel tree's committed `BUILD/obj` (5,424 files of build output) | build products of Apple's sources | none needed |
 | A stray editor backup of `hakios_iceland_harvest.c` | not source | the file itself |
 | The Wi-Fi driver object, its fetched Linux sources and the build recipe that edits Linux's MHI / QMI files | GPL-2.0 | `docs/wifi-ath12k.md` (upstream revisions) |

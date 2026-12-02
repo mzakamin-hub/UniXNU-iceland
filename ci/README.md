@@ -12,7 +12,10 @@ mirror with UniXNU's recorded patches and ours; the metal2vulkan bridge):
 1. Turnip, Mesa's Vulkan driver for Adreno, with UniXNU's Darwin kernel back end, for `arm64e-apple-macos27.0`.
 2. The Metal plugin bundle (`NativeAdrenoMetal.bundle`), the `adrenoprobed` daemon and `Shader Cache.app`.
 
-Our patches there are few, hash-pinned in `pins/inputs.json` and re-checked on every run.
+Our patches there are few, hash-pinned in `pins/inputs.json` and re-checked on every run. The add-on of installs
+7.0b to 7.2 is `nm2-1`: the shader-cache fix (the cache settles after the first boot), elden's texture-layout fix, a
+fail signal for refused command buffers and cross-process shared events (after UniXNU NativeMetal, MIT, credited in
+the NOTICE of that repository's `kit2-nm2` branch).
 
 ## How it plugs in
 

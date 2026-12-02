@@ -13,7 +13,7 @@ under BSD-2-Clause-Patent (the licence the UniXNU device repositories use). This
 
 | Path | Changes | Licence |
 | --- | --- | --- |
-| `patches/xnu-12377/`, `patches/xnu-12377-next/` | Apple's xnu-12377.121.6 and the hakios-arm64e-dada kernel layer | APSL-2.0, the licence of the files they change ([LICENSES/APSL-2.0.txt](LICENSES/APSL-2.0.txt)) |
+| `patches/xnu-12377/` | Apple's xnu-12377.121.6 and the hakios-arm64e-dada kernel layer | APSL-2.0, the licence of the files they change ([LICENSES/APSL-2.0.txt](LICENSES/APSL-2.0.txt)) |
 | `patches/hakios/` | HakiOS (`base/` of hakios-arm64e-dada: EFI loader, build environment) | APSL-2.0, as HakiOS |
 | `tools/host/iig-port-member-function-cast.patch` | Apple's iig | APSL-2.0 |
 
@@ -22,7 +22,11 @@ under BSD-2-Clause-Patent (the licence the UniXNU device repositories use). This
 | Files | Origin | Licence |
 | --- | --- | --- |
 | `drivers/xnu/iokit/Native/GopFramebuffer/` | UniXNU GopFramebuffer (ArmVirtPlatform contributors), see its `UPSTREAM` and `LICENSE` | BSD-2-Clause-Patent; `NativeGpuTrace.h` MIT |
-| `drivers/xnu/iokit/Native/IcelandAudio/` | after UniXNU-piano (lenzhang/UniXNU-xiaomipad8pro) | BSD-2-Clause-Patent, copyright UniXNU-piano contributors |
+| `drivers/xnu/iokit/Native/GopFramebuffer/DpFake.h` | UniXNU-piano's PianoDp fake display (lenzhang/UniXNU-xiaomipad8pro 5ba8df86), unchanged below its header | BSD-2-Clause-Patent, copyright its author as marked |
+| `drivers/xnu/iokit/Native/IcelandAudio/` | after UniXNU-piano (lenzhang/UniXNU-xiaomipad8pro); `IcelandAudioVolume.h` after UniXNU-sheng PR #162 | BSD-2-Clause-Patent, copyright UniXNU-piano / UniXNU-sheng contributors |
+| `drivers/xnu/iokit/Native/IcelandWatchdog/` | written our way after UniXNU-caihong's PadWatchdog (9977d5de) | BSD-2-Clause-Patent |
+| `drivers/xnu/osfmk/arm64/iceirq.h`, `iceirq.c`, `iceirq_tlmm.c`, `iceirq_spmi.c` | a port of UniXNU-piano's `PianoIrq.h` (5ba8df86), with UniXNU ArmCpu's shared-line handling and UniXNU-sheng's ButtonProbe arbiter walk | BSD-2-Clause-Patent, copyright the UniXNU-piano authors and UniXNU contributors |
+| `drivers/xnu/osfmk/kern/boot_callout_probe.h` | after CrossDarwin/UniXNU_macOS test_27's callout probe | BSD-2-Clause-Patent, copyright UniXNU contributors |
 | `drivers/xnu/bsd/dev/hakios_iceland_usbcon.c` | parts after UniXNU-piano | BSD-2-Clause-Patent, copyright UniXNU-piano contributors |
 | `drivers/xnu/bsd/dev/hakios_iceland_ucsi.h` | UniXNU | BSD-2-Clause-Patent |
 | `drivers/xnu/bsd/dev/hakios_iceland_ath12k.c`, `hakios_iceland_bt.c`, `hakios_iceland_pcie.c` | board glue for the ath12k driver and the WCN7860 | BSD-3-Clause-Clear, as marked in each file |
@@ -30,9 +34,26 @@ under BSD-2-Clause-Patent (the licence the UniXNU device repositories use). This
 | `tools/iceland/*` marked `SPDX-License-Identifier: MIT` | ours, written under the MIT convention of hakios-arm64e-dada's `tools/` | MIT |
 | `drivers/storage/` | after UniXNU storage components (RamBlock, SourceStorage, sheng's ShengUfs design) | as marked in each file, BSD-2-Clause-Patent |
 
-Code ported from sheng (UniXNU-sheng), piano, caihong (breezeczz/UniXNU-caihong), elden (Thxsry/unixnu-elden), pudding
-(the APSL parts of SiLeDeAnSha/hakios-xnu-kernel-pudding) and UniXNU is named at the place it is used, with the
-upstream commit, as our commits did.
+Code ported from the projects below is named at the place it is used, with the upstream commit and file, as our
+commits did.
+
+## Credits
+
+| Project | Licence | What this port took |
+| --- | --- | --- |
+| [UniXNU](https://github.com/UniXNU) (core, ArmCpu, GopFramebuffer, RamBlock, SourceStorage) | BSD-2-Clause-Patent; AdrenoMetal and metal2vulkan MIT | the boot chain, device-repository layout, GIC line sharing, storage, the display and GPU user-space route (the GPU user space is built in [iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland)) |
+| [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) (SM8550) | BSD-2-Clause-Patent | the hardware reference for every hardware change: audio DSP / GPR / AudioReach, IPCC interrupts, the PMIC arbiter walk, the volume curve and stream ownership (PR #162), the macOS audio transports, ABI fixtures |
+| piano, [lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro) (SM8750) | BSD-2-Clause-Patent | the interrupt helper (PianoIrq), the DisplayPort survey order and fake second display, the audio device ABI, USB poll tiers, the soft Metal plugin |
+| caihong, [breezeczz/UniXNU-caihong](https://github.com/breezeczz/UniXNU-caihong) (SM8650) | BSD-2-Clause-Patent | the IOWatchdog for watchdogd, DPU vblank and scan-out timing, the TLMM summary handler shape, NVRAM / SysCfg |
+| elden, [Thxsry/unixnu-elden](https://github.com/Thxsry/unixnu-elden) (A830) | BSD-2-Clause-Patent (its GPL-2.0-only files: facts only) | the SE-DMA I2C engine, the VSync sequence lock, the GPU user client without default locking, the texture fix in the GPU user space |
+| [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (SM8750) | original code BSD-2-Clause-Patent (XNU patches APSL-2.0; Linux-derived files GPL-2.0-only: facts only) | the KIT3 gains: the TDM clock held across graph closes (the DSP stop fix), 64 GPU address spaces, per-thread CPU utilisation, display ordering at the latch, the coherence probe; "never stop the audio DSP" |
+| CrossDarwin/UniXNU_macOS | BSD-2-Clause-Patent | the callout / timer probe |
+| pudding, SiLeDeAnSha/hakios-xnu-kernel-pudding | APSL-2.0 parts only | GPU restart and ECO facts |
+| [hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) | APSL-2.0 (libdeflate MIT) | the kernel base and the HakiOS loader and build environment |
+| Linaro audioreach-topology | BSD-3-Clause | the DisplayPort playback graph and module identifiers |
+| [joonhoekim/tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux) (Linux on the Lenovo TB323FU, same SoC) | Linux code GPL-2.0 | facts only: the DisplayPort audio path (DISPLAY_PORT_RX_0), GPR reply sizes and service ids, "never stop the audio DSP at runtime", Bluetooth bring-up order |
+| mainline Linux, Qualcomm downstream, Reixo0/nx809j-mainline | GPL-2.0 | facts only (register offsets, values, order), see below |
+| Apple IOAudioFamily | APSL-2.0 | facts only (transport type codes) |
 
 ## Hardware facts from GPL sources
 
@@ -44,4 +65,6 @@ offsets, values and bring-up order. Those are facts; no GPL code is copied into 
 
 - The Wi-Fi driver object (Linux ath12k with its MHI host and QMI code, built for xnu): it contains GPL-2.0 code and
   is not part of this repository. [docs/wifi-ath12k.md](docs/wifi-ath12k.md) names the upstream revisions.
+- The kaanapali half of the QcomIris video driver (its platform, video clock controller and build recipe are
+  GPL-2.0-only, like the QcomIris core they extend), see [docs/excluded.md](docs/excluded.md).
 - Firmware, Apple binaries and Apple-derived data, see [docs/excluded.md](docs/excluded.md).

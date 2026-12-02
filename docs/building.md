@@ -6,13 +6,12 @@ ships in binary form is in this repository; each build takes those inputs from y
 ## 1. Kernel sources
 
 ```sh
-scripts/apply-xnu.sh ../xnu-iceland            # install-6.9 kernel
-scripts/apply-xnu.sh ../xnu-iceland --next     # plus the next-kernel lanes (untested on hardware)
+scripts/apply-xnu.sh ../xnu-iceland            # the install-7.2 kernel (kit2-dpa3 83ad67cd)
 ```
 
 The script fetches xnu-12377.121.6, applies the hakios-arm64e-dada kernel patch (commit 85896d8, SHA-256 pinned),
 copies `drivers/xnu/` in and applies `patches/xnu-12377/series` with `git apply`. The patches are independent of
-each other (each file belongs to exactly one patch); the next-kernel series is ordered.
+each other (each file belongs to exactly one patch); some of them remove base files the kernel no longer uses.
 
 ## 2. Build environment
 
@@ -26,7 +25,7 @@ records the exact flags.
 ## 3. Generated driver bindings
 
 The native drivers that replace or extend classes of Apple's kernel collection (`iokit/Native/GopFramebuffer`,
-`IcelandHid`, `IcelandUsbHost`, `NullEthernet`, `SoftwareAES`) need two generated assembly files each,
+`IcelandHid`, `IcelandUsbHost`, `IcelandWatchdog`, `NullEthernet`, `SoftwareAES`) need two generated assembly files each,
 `native_*_addresses_26C5035r.s` and `native_*_stubs_26C5035r.s`. They hold symbol addresses of Apple's macOS 27.3
 (26C5035r) kernel collection and are therefore not published. Make them with the driver's own generator, from your
 own kernel collection and the UniXNU ABI fixture it names (each generator checks the kernel collection's SHA-256
@@ -42,7 +41,7 @@ python3 drivers/xnu/iokit/Native/GopFramebuffer/gen_abi.py bindings FIXTURE.json
 - XnuPrelink places the built kernel into Apple's 26C5035r kernel collection (`board.toml` `[prelink]`;
   `tools/host/prelink-promote.sh`).
 - The EFI loader is HakiOS's `xnuloader` with `patches/hakios/0001-xnuloader-iceland-macos.patch`: it builds the
-  device tree (ADT) for the Mac identity and the board (`configs/install-6.9-adt-variant.toml`).
+  device tree (ADT) for the Mac identity and the board (`configs/install-7.2-adt-variant.toml`).
 - `tools/iceland/mk-xnu-image.sh`, `mk-userdata.py` and the install kit (`scripts/install/`) make the boot image, the
   payload and the Data store.
 - The GPU user space (Turnip, the Metal plugin, the shader cache app) is built by the public CI repository
@@ -64,6 +63,6 @@ tablet's values (`lsblk -o NAME,PARTUUID` on the tablet's Linux; `sgdisk -p` for
 
 ## 7. Boot line
 
-`configs/install-6.9-kernel-args.toml` is the installed line. The loader limit is `len(kernel_args joined) + 18 <= 970`
+`configs/install-7.2-kernel-args.toml` is the newest install line (58 words, 850 bytes). The loader limit is `len(kernel_args joined) + 18 <= 970`
 bytes on this port (the owner's rule; xnu's own limit is 1024). Most defaults are built into the kernel
 (`pexpert/arm/pe_builtin_args.c`), so the line stays short.

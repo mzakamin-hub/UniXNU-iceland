@@ -1,0 +1,94 @@
+# Changelog
+
+## 2 December 2026: the install-7.2 kernel
+
+The published kernel moves from install 6.9's (642f4b87, 30 Nov) to install 7.2's (`kit2-dpa3` 83ad67cd).
+`patches/xnu-12377/` and `drivers/xnu/` are regenerated from it against the same base; the first publication's
+next-kernel series is part of it now and is no longer a separate series.
+
+### Installs since the first publication
+
+| Install | Date | Kernel | GPU add-on | Line |
+| --- | --- | --- | --- | --- |
+| 6.10 | 30 Nov | `kit2-final1` 650e6fef (6.9 + the next-kernel lanes + FINAL1) | gpu3-1 | the tested final1 line without the Wi-Fi power-save words |
+| 7.0b | 1 Dec | `kit2-all` b5294060 (the merge below) | nm2-1 | + the gains set (`iceset=10`), DisplayPort out at HBR2 first |
+| 7.1 | 2 Dec | `kit2-g3` e49591f0 (+ KIT3) | nm2-1 | + `icekit3=59` |
+| 7.2 (kit built, this repository's kernel) | 2 Dec | `kit2-dpa3` 83ad67cd (+ DisplayPort audio) | nm2-1 | + `icedpa=79` (`configs/install-7.2-kernel-args.toml`) |
+
+Each install writes one range (the macOS boot slot) with the owner's approval, reads it back and re-arms the storage
+write protection; each has its rollback to the previous one.
+
+### What works now that did not on 30 Nov
+
+- **External display.** DisplayPort alt mode over USB-C through a DP-to-HDMI dock: the PD notification decode
+  (the SVID is in the high half of Linux's word), the SBU mux on the WCD9395 over the SE-DMA I2C engine, AUX in Linux's
+  order and retry policy, EDID and CTA-861 parsing, the mode pick within the link and TMDS budgets, the QMP PHY and
+  link training with fallback, the DPU's second pipe (SSPP DMA -> LM -> PINGPONG -> INTF_0) from a RAM framebuffer,
+  and macOS's second display with the link's real mode list. Proven with the owner present: 1920x1080 at 60 Hz at
+  2.7 and at 5.4 Gbit/s a lane (HBR2) x 2 lanes, the macOS desktop extended onto the monitor, both plug orientations,
+  re-plug and unplug (runs dp9s2, all1dp, all1dp2).
+- **DisplayPort / HDMI audio.** The sink's CTA audio capabilities, the DP controller's audio SDPs, ACR and engine
+  (DPA1); the ADSP's DISPLAY_PORT_RX_0 graph fed from the kernel (DPA2: a test tone on the TV at both plugs); a
+  macOS output device "DisplayPort" in Sound settings fed by macOS's own audio (DPA3, run dpa3s: plays on the TV,
+  switching to the speakers works, unplugging while playing moves the sound to the speakers, re-plugging brings the
+  device back). 2-channel LPCM at 48 kHz. No PRM release and never an ADSP stop on this path.
+- **The audio DSP stop crash is fixed.** At the end of a timed sound the DSP went fatal ("Island SCID 12 is not
+  configured"): the LLCC island slice cannot be programmed under the hypervisor (its per-bank pages abort), so the TDM
+  clock vote is now held across graph closes while the island is not set up (`icedsp_holdclk`, after yzddmr6's
+  ErhaiAudio). The stop is acknowledged after ~98 ms (runs g3dsp, g3all).
+- **Interrupts instead of polling.** A shared interrupt helper (`osfmk/arm64/iceirq*`, a port of piano's PianoIrq)
+  with every GIC line routed to CPU0, shared level lines, the TLMM summary line and the PMIC arbiter's summary line.
+  Converted on the tablet: the audio DSP and battery doorbells (IPCC; the DSP thread from ~800-870 to ~26-33 wakes a
+  second, the battery thread from ~95 to ~1.2), Wi-Fi (PCIe iMSI; the pump from ~760-800 to ~34 a second),
+  USB (DWC3 with piano's poll tiers; ~210 to ~65 passes a second), Bluetooth (UART and RX wake; ~90 to ~5),
+  the thermal sensors' thresholds (all seven TSENS controllers), the video interrupt and a parked video poll, and the
+  GPU frequency governor parked while idle. They are built in as argument set 2 (`iceset=10`).
+- **Wi-Fi teardown.** The kernel data abort at the end of every test run (the Wi-Fi status call after the driver had
+  stopped) is gone (run wifi1, allg1).
+- **Drawing speed.** The governor and the GPU frequency wake at once on the first swap, touch or key after a quiet
+  period, and drags are sampled at 120 Hz (WS1): ~95-99 fps while drawing (was ~89-95). The VSync edge is read under a
+  sequence lock (after elden): ~1.4 ms less from flip to latch.
+- **KIT3 gains** (`icekit3=59` on the line): the TDM clock hold (above), 64 GPU address spaces instead of 32, per-thread
+  CPU utilisation that follows threads across cores, the display's write-back cleaning and ordering at the latch, the
+  GPU user client without default locking.
+- **GPU user space** (built in iceland-gpu-userland, add-on nm2-1): the shader cache now settles after the first boot
+  (no rebuild worker on later boots), elden's texture-layout fix, a fail signal for refused command buffers, and
+  cross-process shared events (after UniXNU NativeMetal, MIT).
+- The first publication's next-kernel lanes, now tested and installed: SIZE1 (linked firmware and big buffers in
+  `__BOOTDATA`, dead dada and redwood drivers removed, built-in argument sets, the boot line toward 1023 bytes; the
+  touch and GPU firmware proven loading from `__BOOTDATA`), STAB3, AUD2 (per-stream audio ownership and volume),
+  PWR, SGN (off by default), ELD1. FINAL1: the hypervisor watchdog on test runs only, and an IOWatchdog for watchdogd.
+
+### In the kernel but off by default
+
+| Word | Why it is off |
+| --- | --- |
+| `icellcc_island` | the LLCC island cannot be programmed under the hypervisor (the AND view and the per-bank pages abort; refused safely, nothing written); `icedsp_holdclk` is the fix in use |
+| `iceagx_rwsnoop` (KIT3 G3) | its coherence probe does not pass on this SoC, so it never acts |
+| `icetouch_irq`, `icebtn_irq` | proven idle and attached; taps and key presses need an attended test |
+| `icep2`, `icegl4_log` | the display waits for the swap's own GPU fence: harmless, no measured gain |
+| `icegpu_uifloor`, `icecpu_floor0`, `icecpu_keyboost` | small fps gain for ~1-2 W while animating (owner: not on the line) |
+| the FT1 / FPS1 frame-time probes, `icecallout`, `icedp_census`, `icedp_i2ctest` | measurement only |
+
+### Known issues
+
+- **WindowServer crash at the end of a test run.** WindowServer exits with signal 11 about 0.2 s after the run's
+  reset-after timer fires and the DisplayPort output stops (runs g3dsp, g3all, dpa2s). It happens only in the test
+  teardown (normal use has no reset-after); open, low priority.
+- The external display is tested with one dock, whose converter offers a placeholder EDID (1360x768 preferred; the
+  CTA block gives 1080p60). Other sinks, higher modes and multichannel or compressed audio are untested.
+- Frame pacing: frames are late on WindowServer's side (its frame is one serial chain per refresh), not the
+  display's, so display-side changes (a deeper pipe, the VSync lock) do not raise the gesture test's rate (~27-29 fps
+  across a whole motion).
+- Not changed since 30 Nov: system sleep, the APFS volume keybag (password changes, keychain), the Photo Booth
+  viewfinder fix (not on the line), Wi-Fi HT40, the light and motion sensors on the line.
+
+### Tried and not merged
+
+The 100 ms touch idle poll as a doze replacement (deferred), sheng's temperature-gated CPU boost (no fps gain), an
+idle memory-pressure release (no power gain), the display-side pipe depth (frames are WindowServer-late), the second
+P2 variant, and the Wi-Fi power-save words.
+
+## 30 November 2026: first publication
+
+The install-6.9 kernel (642f4b87) and the next-kernel lanes on kit2-int3 (d54d5da9), commit 0d9d074.
