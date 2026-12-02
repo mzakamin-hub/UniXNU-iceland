@@ -17,6 +17,11 @@ Our patches there are few, hash-pinned in `pins/inputs.json` and re-checked on e
 fail signal for refused command buffers and cross-process shared events (after UniXNU NativeMetal, MIT, credited in
 the NOTICE of that repository's `kit2-nm2` branch).
 
+Install 7.3 uses `addon-kit2-g3-1`, built from branch
+[`kit2-g3`](https://github.com/mzakamin-hub/iceland-gpu-userland/tree/kit2-g3) at 7ca67e82 by CI run
+[46836621099](https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/46836621099), with KIT3 G-1: the compositor worker QoS after AdrenoMetal #84 (MIT) and UniXNU #346 (BSD-2-Clause-Patent). Its SHA-256s
+are in `configs/gpu-addon.pins`; the files themselves are not in this repository.
+
 ## How it plugs in
 
 1. A kernel lane that needs a user-space change pushes a branch to iceland-gpu-userland.

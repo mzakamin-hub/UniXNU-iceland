@@ -42,7 +42,7 @@ commits did.
 
 | Project | Licence | What this port took |
 | --- | --- | --- |
-| [UniXNU](https://github.com/UniXNU) (core, ArmCpu, GopFramebuffer, RamBlock, SourceStorage) | BSD-2-Clause-Patent; AdrenoMetal and metal2vulkan MIT | the boot chain, device-repository layout, GIC line sharing, storage, the display and GPU user-space route (the GPU user space is built in [iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland)) |
+| [UniXNU](https://github.com/UniXNU) (core, ArmCpu, GopFramebuffer, RamBlock, SourceStorage) | BSD-2-Clause-Patent; AdrenoMetal and metal2vulkan MIT | the boot chain, device-repository layout, GIC line sharing, storage, the display and GPU user-space route, the compositor worker QoS of install 7.3 (AdrenoMetal #84, UniXNU #346) (the GPU user space is built in [iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland)) |
 | [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) (SM8550) | BSD-2-Clause-Patent | the hardware reference for every hardware change: audio DSP / GPR / AudioReach, IPCC interrupts, the PMIC arbiter walk, the volume curve and stream ownership (PR #162), the macOS audio transports, ABI fixtures |
 | piano, [lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro) (SM8750) | BSD-2-Clause-Patent | the interrupt helper (PianoIrq), the DisplayPort survey order and fake second display, the audio device ABI, USB poll tiers, the soft Metal plugin |
 | caihong, [breezeczz/UniXNU-caihong](https://github.com/breezeczz/UniXNU-caihong) (SM8650) | BSD-2-Clause-Patent | the IOWatchdog for watchdogd, DPU vblank and scan-out timing, the TLMM summary handler shape, NVRAM / SysCfg |

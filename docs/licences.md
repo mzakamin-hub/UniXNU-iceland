@@ -5,9 +5,10 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 
 | File | Licence line | Copyright line |
 | --- | --- | --- |
+| `configs/gpu-addon.pins` | (ours) |  |
 | `configs/gpu-firmware.pins` | (ours) |  |
-| `configs/install-7.2-adt-variant.toml` | (ours) |  |
-| `configs/install-7.2-kernel-args.toml` | (ours) |  |
+| `configs/install-7.3-adt-variant.toml` | (ours) |  |
+| `configs/install-7.3-kernel-args.toml` | (ours) |  |
 | `configs/macos-qemu.config` | (ours) |  |
 | `configs/sm8850-README.md` | (ours) |  |
 | `configs/sm8850-soc.toml` | (ours) |  |
@@ -324,6 +325,13 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `scripts/install/7.2/ip72-payload.sh` | (ours) |  |
 | `scripts/install/7.2/s4-slot-i711back-local.sh` | (ours) |  |
 | `scripts/install/7.2/s4-slot-i720-local.sh` | (ours) |  |
+| `scripts/install/7.3/b73.sh` | (ours) |  |
+| `scripts/install/7.3/e01-mk-line73.py` | (ours) |  |
+| `scripts/install/7.3/e02-mk-ip73.sh` | (ours) |  |
+| `scripts/install/7.3/e03-mk-slots73.sh` | (ours) |  |
+| `scripts/install/7.3/ip73-payload.sh` | (ours) |  |
+| `scripts/install/7.3/s4-slot-i720back-local.sh` | (ours) |  |
+| `scripts/install/7.3/s4-slot-i730-local.sh` | (ours) |  |
 | `scripts/install/b01-build.sh` | (ours) |  |
 | `scripts/install/b02-twin.sh` | (ours) |  |
 | `scripts/install/d01-dryrun-pc.sh` | (ours) |  |

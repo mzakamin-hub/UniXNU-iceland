@@ -41,11 +41,12 @@ python3 drivers/xnu/iokit/Native/GopFramebuffer/gen_abi.py bindings FIXTURE.json
 - XnuPrelink places the built kernel into Apple's 26C5035r kernel collection (`board.toml` `[prelink]`;
   `tools/host/prelink-promote.sh`).
 - The EFI loader is HakiOS's `xnuloader` with `patches/hakios/0001-xnuloader-iceland-macos.patch`: it builds the
-  device tree (ADT) for the Mac identity and the board (`configs/install-7.2-adt-variant.toml`).
+  device tree (ADT) for the Mac identity and the board (`configs/install-7.3-adt-variant.toml`).
 - `tools/iceland/mk-xnu-image.sh`, `mk-userdata.py` and the install kit (`scripts/install/`) make the boot image, the
   payload and the Data store.
 - The GPU user space (Turnip, the Metal plugin, the shader cache app) is built by the public CI repository
-  [iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland), see `ci/`.
+  [iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland), see `ci/`; the install kit pins the
+  add-on by SHA-256 (`configs/gpu-addon.pins`).
 
 ## 5. Inputs from your own device and IPSW
 
@@ -63,6 +64,6 @@ tablet's values (`lsblk -o NAME,PARTUUID` on the tablet's Linux; `sgdisk -p` for
 
 ## 7. Boot line
 
-`configs/install-7.2-kernel-args.toml` is the newest install line (58 words, 850 bytes). The loader limit is `len(kernel_args joined) + 18 <= 970`
+`configs/install-7.3-kernel-args.toml` is the newest install line (59 words, 870 bytes). The loader limit is `len(kernel_args joined) + 18 <= 970`
 bytes on this port (the owner's rule; xnu's own limit is 1024). Most defaults are built into the kernel
 (`pexpert/arm/pe_builtin_args.c`), so the line stays short.

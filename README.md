@@ -10,13 +10,16 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (2 December 2026)
 
-Installed system on the test tablet: **install 7.2** (written 2 Dec 2026 and read back; not yet booted from storage):
-the kernel of `patches/xnu-12377/` (source commit 83ad67cd, `kit2-dpa3`: install 7.1's kernel plus DisplayPort
-audio), the GPU user-space add-on `nm2-1` built by
-[iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland), the storage drivers of `drivers/storage/`
-and the boot line in `configs/install-7.2-kernel-args.toml` (install 7.1's line plus `icedpa=79`). The kernel was
-RAM-booted on the tablet with a USB-C dock and a TV before the write (runs `dpa2s`, `dpa3s`). What changed since the
-first publication is in [docs/changelog.md](docs/changelog.md).
+Installed system on the test tablet: **install 7.3** (written 2 Dec 2026 ~10:26 and read back; not yet booted from
+storage): the kernel of `patches/xnu-12377/` (source commit 83ad67cd, `kit2-dpa3`: install 7.1's kernel plus
+DisplayPort audio, the same kernel as install 7.2), the GPU user-space add-on `addon-kit2-g3-1` built by
+[iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland) (branch `kit2-g3` 7ca67e82, the
+compositor worker QoS of KIT3 G-1; hashes in `configs/gpu-addon.pins`), the storage drivers of `drivers/storage/`
+and the boot line in `configs/install-7.3-kernel-args.toml` (install 7.2's line plus `icegpu_uifloor=1000`, the GPU UI
+floor at 1000 MHz). Neither 7.3 change (the add-on, the floor) was run on the tablet before the write (the owner's
+call), and the first boot re-primes the shader caches for the new GPU binaries. Install 7.2 is kept as the rollback.
+The kernel was RAM-booted on the tablet with a USB-C dock and a TV before install 7.2 (runs `dpa2s`, `dpa3s`). What
+changed since the first publication is in [docs/changelog.md](docs/changelog.md).
 
 | Area | Works | Does not work yet |
 | --- | --- | --- |
@@ -39,10 +42,10 @@ Known issues are listed in [docs/changelog.md](docs/changelog.md#known-issues). 
 | `porting.toml` | Areas, status, findings and evidence (the porting record) |
 | `board.toml`, `feeds.toml` | Device configuration and pinned component sources |
 | `proprietary-files.txt` | Firmware and Apple inputs a build needs (paths only: none of them is in this repository) |
-| `configs/` | SoC description, the install-7.2 boot line and ADT variant, firmware pins |
+| `configs/` | SoC description, the install-7.3 boot line and ADT variant, firmware and GPU add-on pins |
 | `drivers/xnu/` | Board drivers added to the xnu tree (`bsd/dev/hakios_iceland_*`, `iokit/Native/*`, `iokit/Kernel/*`, `osfmk/arm64/*`, tests) |
 | `drivers/storage/`, `drivers/softmetal/` | Storage drivers and the soft Metal plugin built outside xnu |
-| `patches/xnu-12377/` | The install-7.2 kernel: changes to existing xnu and dada files, one patch per area |
+| `patches/xnu-12377/` | The install-7.2 / 7.3 kernel: changes to existing xnu and dada files, one patch per area |
 | `patches/hakios/` | Changes to the HakiOS EFI loader and build environment |
 | `tools/` | Host and tablet tools (image building, storage, test runners) |
 | `scripts/` | Tree assembly, the test automation, the install kits, the publish check |
@@ -55,7 +58,7 @@ The kernel is Apple's [xnu-12377.121.6](https://github.com/apple-oss-distributio
 [hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) kernel patch (commit 85896d8) as its base:
 
 ```sh
-scripts/apply-xnu.sh ../xnu-iceland          # the install-7.2 kernel
+scripts/apply-xnu.sh ../xnu-iceland          # the install-7.2 / 7.3 kernel
 ```
 
 See [docs/building.md](docs/building.md) for the toolchain, the inputs that must come from your own device and IPSW,

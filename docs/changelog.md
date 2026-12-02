@@ -1,5 +1,28 @@
 # Changelog
 
+## 2 December 2026, later: install 7.3
+
+Install 7.3 = install 7.2 with two changes, written on 2 Dec 2026 ~10:26 (owner approved; read back a294439a, the
+rest of the storage unchanged, write protection re-armed), not yet booted from storage:
+
+- the GPU user-space add-on `addon-kit2-g3-1` (built by iceland-gpu-userland branch `kit2-g3` 7ca67e82, CI run
+  [46836621099](https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/46836621099); hashes in
+  `configs/gpu-addon.pins`): KIT3 G-1, the compositor worker QoS after AdrenoMetal #84 and UniXNU #346 (MIT /
+  BSD-2-Clause-Patent): the render server's runtime workers at user-interactive QoS, the encoder's real-time policy,
+  Turnip's fence watcher at its caller's QoS;
+- the GPU UI floor at 1000 MHz on the line (`icegpu_uifloor=1000`; the built-in default stays 726 MHz):
+  `configs/install-7.3-kernel-args.toml` (59 words, 870 bytes).
+
+The kernel is unchanged (83ad67cd, the same `patches/xnu-12377/`). Neither change was run on the tablet before the
+write (the owner's call: the baseline run b72 was aborted when the owner restarted the tablet, and the floor run gfl1
+and the add-on run g1u were not run). The first boot re-primes the shader caches for the new GPU binaries. Install 7.2
+is kept on the PC and the tablet as the rollback (`scripts/install/7.3/s4-slot-i720back-local.sh`, with its own owner
+word). `configs/` carries the 7.3 line now; 7.2's line is in this repository's history.
+
+| Install | Date | Kernel | GPU add-on | Line |
+| --- | --- | --- | --- | --- |
+| 7.3 (installed) | 2 Dec, ~10:26 | `kit2-dpa3` 83ad67cd (as 7.2) | g3-1 | 7.2's + `icegpu_uifloor=1000` |
+
 ## 2 December 2026: the install-7.2 kernel
 
 The published kernel moves from install 6.9's (642f4b87, 30 Nov) to install 7.2's (`kit2-dpa3` 83ad67cd).
@@ -17,12 +40,12 @@ change as a patch (`drivers/storage/ramblock/`); the first publication carried a
 | 6.10 | 30 Nov | `kit2-final1` 650e6fef (6.9 + the next-kernel lanes + FINAL1) | gpu3-1 | the tested final1 line without the Wi-Fi power-save words |
 | 7.0b | 1 Dec | `kit2-all` b5294060 (the merge below) | nm2-1 | + the gains set (`iceset=10`), DisplayPort out at HBR2 first |
 | 7.1 | 2 Dec | `kit2-g3` e49591f0 (+ KIT3) | nm2-1 | + `icekit3=59` |
-| 7.2 (installed, this repository's kernel) | 2 Dec, 09:29 | `kit2-dpa3` 83ad67cd (+ DisplayPort audio) | nm2-1 | + `icedpa=79` (`configs/install-7.2-kernel-args.toml`) |
+| 7.2 (this repository's kernel; now the rollback of 7.3) | 2 Dec, 09:29 | `kit2-dpa3` 83ad67cd (+ DisplayPort audio) | nm2-1 | + `icedpa=79` |
 
 Each install writes one range (the macOS boot slot) with the owner's approval, reads it back and re-arms the storage
 write protection; the rest of the tablet's storage is checked unchanged. Install 7.2 was written and read back on
-2 Dec 2026 and has not been booted from storage yet. The owner has since deleted the older install images and
-backups, so no rollback image is kept (the rollback script in `scripts/install/7.2/` has nothing to write back).
+2 Dec 2026. The owner then deleted the older install images and backups (6.9 to 7.1), so the 7.2 kit's rollback
+script (`scripts/install/7.2/`, to 7.1) has nothing to write back; install 7.2 itself is kept as 7.3's rollback.
 
 ### What works now that did not on 30 Nov
 
@@ -77,7 +100,7 @@ backups, so no rollback image is kept (the rollback script in `scripts/install/7
 | `iceagx_rwsnoop` (KIT3 G3) | its coherence probe does not pass on this SoC, so it never acts |
 | `icetouch_irq`, `icebtn_irq` | proven idle and attached; taps and key presses need an attended test |
 | `icep2`, `icegl4_log` | the display waits for the swap's own GPU fence: harmless, no measured gain |
-| `icegpu_uifloor`, `icecpu_floor0`, `icecpu_keyboost` | small fps gain for ~1-2 W while animating (owner: not on the line) |
+| `icecpu_floor0`, `icecpu_keyboost` (and `icegpu_uifloor` above 1000 MHz) | small fps gain for ~1-2 W while animating (owner: not on the line; install 7.3 puts the GPU floor at 1000 MHz) |
 | the FT1 / FPS1 frame-time probes, `icecallout`, `icedp_census`, `icedp_i2ctest` | measurement only |
 
 ### Known issues
@@ -90,7 +113,8 @@ backups, so no rollback image is kept (the rollback script in `scripts/install/7
 - **DisplayPort audio is only partly proven** (dpa3s): continuous play, mute, unplug while playing, the second plug
   and the speaker switch are not in the log; the DisplayPort and speaker volumes moved together in the run (to be
   checked); the run's automatic `say -a` test crashed inside `say` itself (its own exception), so it gave no result.
-- Install 7.2 has not been booted from storage yet, and no rollback image is kept.
+- Install 7.3 has not been booted from storage yet, and its two changes (the G-1 add-on, the 1000 MHz GPU floor)
+  have no tablet run; install 7.2 (not booted from storage either) is its rollback.
 - Frame pacing: frames are late on WindowServer's side (its frame is one serial chain per refresh), not the
   display's, so display-side changes (a deeper pipe, the VSync lock) do not raise the gesture test's rate (~27-29 fps
   across a whole motion).
