@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.2 (written 2 Dec 2026, not yet booted from storage), this repository's kernel (kit2-dpa3, DisplayPort audio added). Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.3 (written 2 Dec 2026, not yet booted from storage): this repository's kernel (kit2-dpa3, DisplayPort audio added), the GPU add-on addon-kit2-g3-1 and the GPU UI floor at 1000 MHz. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
@@ -32,7 +32,7 @@ next_action = "Find the flaky ABL fastboot hang"
 [[area.evidence]]
 kind = "device"
 feature = "boot-storage"
-result = "install 7.2 written 2 Dec 2026 09:29 (owner approved; kernel kit2-dpa3 83ad67cd, GPU add-on nm2-1): one range at the macOS boot slot, read back equal, the rest of the storage unchanged; storage write protection re-armed; not yet booted from storage; no rollback image kept (the owner deleted the older images). Before it 7.1 and 7.0b (1-2 Dec) and 6.10 (30 Nov). Earlier: install-6.8.8 written 27 Nov 10:27 (0z341): macos-boot 01991690 = kit2-fix7 0077b846 + addon-kit2-cam2 + line 62721de3; 6.8.4 desktop proven, 6.8.8 not yet booted"
+result = "install 7.3 written 2 Dec 2026 ~10:26 (owner approved; kernel kit2-dpa3 83ad67cd as 7.2, GPU add-on addon-kit2-g3-1, line = 7.2 + icegpu_uifloor=1000): one range at the macOS boot slot, read back equal (a294439a), the rest of the storage unchanged; storage write protection re-armed; not yet booted from storage; install 7.2 kept as the rollback. Before it 7.2 (09:29), 7.1 and 7.0b (1-2 Dec) and 6.10 (30 Nov). Earlier: install-6.8.8 written 27 Nov 10:27 (0z341): macos-boot 01991690 = kit2-fix7 0077b846 + addon-kit2-cam2 + line 62721de3; 6.8.4 desktop proven, 6.8.8 not yet booted"
 
 [[area.evidence]]
 kind = "device"
@@ -172,12 +172,13 @@ features = [
     { id = "glitch", feature = "No picture glitches while moving windows", status = "in-progress", estimate_pct = 25 },
     { id = "retina", feature = "Retina 2x (looks like 1696x1200)", status = "device-verified", estimate_pct = 100 },
     { id = "scaling", feature = "Other resolutions (scaled modes)", status = "deferred", estimate_pct = 30 },
-    { id = "gpu", feature = "A840 GPU service with Turnip and speed scaling", status = "device-verified", estimate_pct = 100 },
+    { id = "gpu", feature = "A840 GPU service with Turnip and speed scaling", status = "device-verified", estimate_pct = 95 },
     { id = "wallpaper", feature = "Still wallpaper (no Aerial video using RAM)", status = "device-verified", estimate_pct = 85 },
     { id = "icons", feature = "Icon cache refresh after GPU updates", status = "device-verified", estimate_pct = 95 },
     { id = "video-hw", feature = "Hardware video decode (QcomIris)", status = "in-progress", estimate_pct = 60 },
     { id = "transparency", feature = "Reduce Transparency (fewer blur waits)", status = "device-verified", estimate_pct = 95 },
     { id = "dp-out", feature = "External display over USB-C (DisplayPort alt mode)", status = "device-verified", estimate_pct = 80 },
+    { id = "compositor-qos", feature = "Compositor worker QoS (KIT3 G-1)", status = "in-progress", estimate_pct = 40 },
 ]
 
 [[area.evidence]]
@@ -236,7 +237,7 @@ next_action = "Parked by owner (keep 2x); notes in w4-scale PARKED.md"
 [[area.evidence]]
 kind = "device"
 feature = "gpu"
-result = "DCVS 160-1200 MHz, UI floor 726 MHz (merge6 default)"
+result = "install 7.3 (2 Dec 2026): the GPU UI floor raised to 1000 MHz on the line (icegpu_uifloor=1000; the built-in default stays 726 MHz). Not run on the tablet before the install (owner's call); ws1 measured a 1200 MHz floor: a small fps gain for ~1-2 W while animating. Earlier: DCVS 160-1200 MHz, UI floor 726 MHz (merge6 default)"
 next_action = "-"
 
 [[area.evidence]]
@@ -268,6 +269,12 @@ kind = "device"
 feature = "dp-out"
 result = "dp9s2 (1 Dec 2026, owner): link trained, the controller's test pattern on the monitor. all1dp / all1dp2 (1 Dec, owner, DP-to-HDMI dock): the macOS desktop extended to the monitor at 1920x1080 60 Hz, 2.7 and 5.4 Gbit/s (HBR2) x 2 lanes, both plug orientations, re-plug and unplug; no panic, no WindowServer crash. icedp_rate_try=hbr2 on the install line since 7.0b."
 next_action = "Other docks and sinks with a real EDID; higher modes."
+
+[[area.evidence]]
+kind = "device"
+feature = "compositor-qos"
+result = "GPU add-on addon-kit2-g3-1 (iceland-gpu-userland kit2-g3 7ca67e82, CI run 46836621099, after AdrenoMetal #84 and UniXNU #346, MIT / BSD-2-Clause-Patent): the render server's runtime workers at user-interactive QoS, the encoder's real-time policy, Turnip's fence watcher at its caller's QoS. In install 7.3 (2 Dec 2026) without a tablet run (owner's call; gfl1 / g1u not run); the first boot re-primes the shader caches."
+next_action = "First boot of install 7.3: shader cache settle, gesture fps and power against 7.2."
 
 [[area]]
 id = "input"
@@ -405,7 +412,7 @@ next_action = "-"
 [[area.evidence]]
 kind = "device"
 feature = "dp-audio"
-result = "dpa1s: the sink offers 2-channel LPCM 48 kHz, the audio engine on and off cleanly. dpa2s (2 Dec 2026, owner, TV): PASS, a kernel tone (10 beeps) through the ADSP DISPLAY_PORT_RX_0 graph at both plugs. dpa3s (2 Dec, owner): PARTIAL, in the log: macOS's \"DisplayPort\" device published as the default output, two playbacks on plug 1 (3.3 s / 3.9 s, 47-48 k frames/s, 0 late, 0 lost), the volume slider drives it (-16 .. -39.75 dB), clean unpublish at HPD low, no ADSP stop / PRM release, 0 panics. icedpa=79 on the install-7.2 line."
+result = "dpa1s: the sink offers 2-channel LPCM 48 kHz, the audio engine on and off cleanly. dpa2s (2 Dec 2026, owner, TV): PASS, a kernel tone (10 beeps) through the ADSP DISPLAY_PORT_RX_0 graph at both plugs. dpa3s (2 Dec, owner): PARTIAL, in the log: macOS's \"DisplayPort\" device published as the default output, two playbacks on plug 1 (3.3 s / 3.9 s, 47-48 k frames/s, 0 late, 0 lost), the volume slider drives it (-16 .. -39.75 dB), clean unpublish at HPD low, no ADSP stop / PRM release, 0 panics. icedpa=79 on the install line since 7.2."
 next_action = "Log continuous play >= 10 s, mute, unplug while playing, plug 2 playback and the speaker switch; check that the DisplayPort and speaker volumes are separate; then multichannel formats and more sinks."
 
 [[area.evidence]]

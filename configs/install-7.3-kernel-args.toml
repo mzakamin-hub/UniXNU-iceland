@@ -1,0 +1,7 @@
+# INSTALL73 lane (02 Dec 2026): the install-7.3 line = install7-2/install-7.2-args-tablet.toml 98e2e512 + ONE added
+# word: icegpu_uifloor=1000 (GPU UI floor 1000 MHz; the line wins over the built-in 726; owner 02 Dec, no own run). Nothing
+# else changed. Kernel kit2-dpa3 83ad67cd (kernel-dc d8d64e6b); add-on addon-kit2-g3-1 63de8aab / a70bb083.
+# 59 words, 870 B (len + 18 = 888). Made by install-s0/install7-3/scripts/e01-mk-line73.py.
+[payload]
+size_mib = 240
+kernel_args = ["native-source-storage=1", "gpu-addon=1", "exec-log=0", "stderr-log=0", "iceusb=1", "icegpu=6", "icegpu_persist=1", "icegpu_metal=1", "iceagx_client=1", "gpu-addon-daemons=1", "agx-mac-profile=1", "ci-mps=0", "offline-legacy-gop=1", "iceset=10", "rtc-wait=1", "icehid=1", "icetouch=3", "icewl_root=8", "icessh=1", "iceautofix=1", "launchd-disable=2", "metal-flow=2", "ca-free-wakeup=1", "ca-triple-buffer=1", "iceidle_lock=0", "iceufs=4", "native-ufs-root=1", "iceufs_write=1", "data-persist=2", "iceufs_part=userdata", "icesnd_loud=1", "icetouch_doze=3", "agx-set=1", "agx-bindcache=0", "agx-cbsched=0", "m2v-discard-uncommitted=1", "iceeld=511", "icewi_ops=1", "icedpu_vblirq=2", "icesnd_clkfirst=1", "icewdt_apple=1", "-wdt-no-iokit", "icedsp_stopfirst=1", "icedsp_fwatch=3", "icepanic_owner=1", "icesysctl_eagain=1", "icesnd_volctl=1", "iceufs_ah8=2", "icebatt_dark=30", "icedp=191", "iceusbh=469237683", "icedp_s3=1", "icedp_out=3", "icedp_rate_try=hbr2", "agx-xpevent=1", "agx-failsignal=1", "icekit3=59", "icedpa=79", "icegpu_uifloor=1000"]
