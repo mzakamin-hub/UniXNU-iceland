@@ -179,20 +179,22 @@ bool NativeIcelandUfs::start(IOService *provider)
 }
 
 // ---- S8-5: the Data store ------------------------------------------------------------------------------------------
-// RamBlock's six persistent-store hooks (UniXNU RamBlock 4be2d7e NativeRamBlock.cpp:33-40, the archive's pin) the way
+// RamBlock's persistent-store hooks (UniXNU RamBlock 4be2d7e NativeRamBlock.cpp:33-40; 737f6da adds a seventh,
+// native_ufs_store_write_cached, NativeRamBlock.cpp:45-46 there, served below since k1) the way
 // sheng's NativeUfs serves them (ShengUfs 99d8bcd NativeUfs.cpp:1229-1339), bound by LBA as piano's data-store-lba: the
 // store's window is the kernel's data window (hakios_iceland_ufs_win_data: LUN 0 block 45587712, where W1 wrote the
 // SHNGDATA version 1 header and the empty presence bitmap), never a place computed here. The format and its crash rules
-// are RamBlock's PersistOverlay.h (the same at 60a54ce, whose write back is not taken: this store offers no
-// native_ufs_store_write_cached): block 0 the header, blocks 1..B the presence bitmap, page i at block 1 + B + i, valid
-// only when its bit is set; write through: a run of pages goes to the medium (WRITE(10) FUA), then the bitmap blocks that
-// gained a bit (FUA), both before the system's write completes, so a bit on the medium never names a page that is not.
+// are RamBlock's PersistOverlay.h (the same at 60a54ce and 737f6da): block 0 the header, blocks 1..B the presence bitmap,
+// page i at block 1 + B + i, valid only when its bit is set. Write through (data-fua=1, or before k1): a run of pages goes to
+// the medium (WRITE(10) FUA), then the bitmap blocks that gained a bit (FUA), both before the system's write completes. Write
+// back (k1, RamBlock 737f6da's default: this store offers native_ufs_store_write_cached, below): the bitmap blocks wait for
+// the next synchronize or 5 s idle, after a sync. Either way a bit on the medium never names a page that is not.
 //   data-persist=2  read-write (RamBlock's direct mode: changed pages live in the window only), when the kernel's windows
 //                   are armed (iceufs_write=1, its checks and self-test passed); otherwise as 1
 //   data-persist=1  read only: this seed's overlay applied (its pages read into RAM), nothing written
 //   absent, 0       off: the Data volume runs from the seed in RAM, as before S8-5
-// A window that holds no overlay of this seed is kept as it is, unless sheng-data-reset=1 (RamBlock 4be2d7e's Install
-// and boot) asks for it to be made anew. Reports: "NativeIcelandUfs: Data ..." after the open (from the GPT check
+// A window that holds no overlay of this seed is kept as it is, unless data-reset=1 (RamBlock 737f6da's Install and boot;
+// before 8c83f51 sheng-data-reset=1, which our ice2 copy still reads when data-reset= is absent) asks for it to be made anew. Reports: "NativeIcelandUfs: Data ..." after the open (from the GPT check
 // RamBlock makes right after it) and every 30 s while the counters change.
 namespace {
 uint64_t storeFirst = 0, storeBlocks = 0;
@@ -262,6 +264,24 @@ extern "C" int native_ufs_store_write(uint64_t rel, uint32_t blocks, const void 
 {
   return storeOpened == 2 && src && blocks && rel < storeBlocks && blocks <= storeBlocks - rel &&
          !hakios_iceland_ufs_win_write(storeFirst + rel, blocks, src);
+}
+
+// k1 (25 Nov 2026), sheng's write back (RamBlock aad2a16/525abe5, at 737f6da in this archive; ShengUfs 16b
+// NativeUfs.cpp:1616-1627): a store that offers native_ufs_store_write_cached runs RamBlock's direct mode write back
+// (data-fua=1 on the line turns it off): the bitmap bits of new pages stay in memory until a synchronize, or the 5 s idle
+// timer, which syncs, writes the changed bitmap blocks and syncs again, so a bit on the medium never names a page that is not.
+// Sheng's cached write is WRITE(10) without FUA. Ours goes through hakios_iceland_ufs_win_write_cached: the weak default
+// below is the kernel's FUA window write (pages durable at once, only the bitmap deferred); a kernel that defines the
+// symbol strongly (a WRITE(10) without FUA in bsd/dev/hakios_iceland_ufs.c, the same window whitelist) takes its place at link.
+extern "C" __attribute__((weak)) int hakios_iceland_ufs_win_write_cached(uint64_t lba, uint32_t blocks, const void *src)
+{
+  return hakios_iceland_ufs_win_write(lba, blocks, src);
+}
+
+extern "C" int native_ufs_store_write_cached(uint64_t rel, uint32_t blocks, const void *src)
+{
+  return storeOpened == 2 && src && blocks && rel < storeBlocks && blocks <= storeBlocks - rel &&
+         !hakios_iceland_ufs_win_write_cached(storeFirst + rel, blocks, src);
 }
 
 extern "C" int native_ufs_store_sync(void)

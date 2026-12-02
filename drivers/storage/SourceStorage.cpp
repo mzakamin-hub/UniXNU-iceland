@@ -21,6 +21,9 @@
  *     wait either way, so the two logs differ in the one line that matters.
  *   - iceland's root windows (S8-1, RootWindows.cpp) come over VirtIO (a disk no policy covers whole) or, with
  *     native-ufs-root=1, over UFS (NativeIcelandUfs.cpp, on the platform root as sheng's NativeUfs is): read only.
+ *     icess_ufswait=<ms> sets how long that transport's whole-disk IOMedia is waited for (default 4000 sheng's
+ *     page uses; 0 does not wait: the tablet publishes it at ~24.5 s, with the Data disk's, after this page
+ *     returns, so the wait only ever timed out there, 91 of 91 runs).
  *   - the UFS Data store is NativeIcelandUfs.cpp's (S8-5), the boot log the UFS path's own (xnu
  *     hakios_iceland_ufs.c), no bench: the rest of sheng's page is S9's. The
  *     root policies are authenticated by the archive's own native_source_root_policies_load(),
@@ -513,6 +516,13 @@ native_source_storage_start(void)
 	    count == 1 ? "" : "s", native_virtio_verified_devices);
 	// iceland's UFS (S8-1): the root windows of userdata on LUN 0, through the kernel's read-only UFS path.
 	unsigned ufsRoot = 0;
+	// icess_ufswait=<ms>: how long the UFS root windows' whole-disk IOMedia is waited for, default 4000 as
+	// before. On the tablet it is never published inside that window (91 of 91 runs, "no IOMedia for
+	// NativeIcelandUfs after 4 s"): the media is registered at ~24.5 s, with the Data disk's, after this
+	// page has returned, so 0 skips the wait and the 4 s of boot time it cost.
+	unsigned ufsWait = 4000;
+	PE_parse_boot_argn("icess_ufswait", &ufsWait, sizeof(ufsWait));
+	IOService *ufsStarted = nullptr;
 	if (PE_parse_boot_argn("native-ufs-root", &ufsRoot, sizeof(ufsRoot)) && ufsRoot == 1) {
 		IOService *ufs = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeIcelandUfs"));
 		const char *step = !ufs ? "class" : !ufs->init() ? "init" : !ufs->attach(provider) ? "attach" : nullptr;
@@ -529,6 +539,7 @@ native_source_storage_start(void)
 			    native_root_windows, (unsigned long long)native_iceland_ufs_read_bytes);
 			if (count < 4) {
 				started[count] = ufs;
+				ufsStarted = ufs;
 			}
 			++count;
 			ufs->release();         // (the registry keeps it)
@@ -536,11 +547,19 @@ native_source_storage_start(void)
 	}
 	for (unsigned index = 0; index < count && index < 4; ++index) {
 		reportChildren(started[index], "after-start");
-		IOService *media = waitForMediaOf(started[index], 4000);
+		const bool ufsTransport = ufsStarted && started[index] == ufsStarted;
+		if (ufsTransport && ufsWait == 0) {
+			kprintf("SourceStorage: icess_ufswait=0: not waiting for the UFS root windows' IOMedia (reported after the Data disk)\n");
+			continue;
+		}
+		const unsigned milliseconds = ufsTransport ? ufsWait : 4000;
+		IOService *media = waitForMediaOf(started[index], milliseconds);
 		if (media) {
 			logMedia(media);
-		} else {
+		} else if (milliseconds == 4000) {
 			kprintf("SourceStorage: no IOMedia for %s after 4 s\n", started[index]->getName());
+		} else {
+			kprintf("SourceStorage: no IOMedia for %s after %u ms\n", started[index]->getName(), milliseconds);
 		}
 	}
 	// q33c: the packed Data seed, after the verified transports (sheng starts UFS, then the Data disk).
