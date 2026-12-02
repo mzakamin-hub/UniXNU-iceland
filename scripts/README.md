@@ -8,6 +8,7 @@
 | `auto/` | the automated tablet test loop: queue, collector, judge, rules per case, pulls, the GPU CI dispatcher |
 | `install/` | the install-6.9 kit: build, QEMU twin and rehearsal, PC dry run, the one-range write and its rollback |
 | `install/7.2/` | the install-7.2 kit (2 Dec 2026): the line maker, the payload and boot-image build, the one-range write with its owner-yes gate (used on 2 Dec 2026), and the rollback to 7.1 (kept as written; the 7.1 image it needs no longer exists) |
+| `install/7.3/` | the install-7.3 kit (2 Dec 2026), as 7.2's: `b73.sh` builds and checks the kit (7.2's line + `icegpu_uifloor=1000`, the add-on of `configs/gpu-addon.pins`), the one-range write (`--owner-yes-install-7.3`, used on 2 Dec 2026) and the rollback to 7.2 (`--owner-yes-rollback-7.2`) |
 | `q7/q7-oc.sh` | the tablet test runner: one case per boot, battery and lock gates, boot over fastboot, console capture, return to Linux; the case table at its end is the one the runs in `docs/test-results.md` used |
 
 These scripts are the project's working automation, published as they ran, with host paths replaced by placeholders:
