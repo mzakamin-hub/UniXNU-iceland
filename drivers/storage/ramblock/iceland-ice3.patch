@@ -1,0 +1,481 @@
+
+--- a/DirectUnmap.h
++++ b/DirectUnmap.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Unmap (TRIM) of the direct Data disk (DirectDisk.h): the store-window blocks an extent APFS freed lets go of.
++// Page i of the disk (4096 bytes, eight of its 512-byte sectors) is the window's block persist::pageBlock(pages, i) (PersistOverlay.h),
++// so an extent maps to one run of page-area blocks: the pages wholly inside it. A page only partly inside keeps its block (the rest
++// of the page may be live data), and no extent maps to the header or the bitmap (window blocks 0 .. bitmapBlocks).
++// The bits stay as they are, so unmap writes neither the header nor the bitmap: a page whose bit is set reads from its unmapped block
++// (zeros, or what the device returns for an unmapped block) and APFS never reads a block it freed. Its next write rewrites the whole
++// page, or merges a partial write into what the block now reads, whose other sectors were freed with it.
++#include <stdint.h>
++#include "PersistOverlay.h"
++
++struct DirectRun {
++  uint64_t block;   // the first window block (page area)
++  uint64_t count;   // whole pages
++};
++
++// sectors: the disk's size in 512-byte sectors; pages: the store's page count. Returns true with the run when the extent
++// [first, first + count) is inside the disk and holds at least one whole page; false when it holds none or leaves the disk.
++inline bool directUnmapRun (uint64_t sectors, uint64_t pages, uint64_t first, uint64_t count, DirectRun *run)
++{
++  if (!count || first >= sectors || count > sectors - first) return false;
++  const uint64_t begin = (first + 7) / 8;
++  uint64_t end = (first + count) / 8;
++  if (end > pages) end = pages;
++  if (begin >= end) return false;
++  run->block = persist::pageBlock (pages, begin);
++  run->count = end - begin;
++  return true;
++}
+
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -1,6 +1,32 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++// Modified for iceland (RamBlock-737f6da-ice2, 25 Nov 2026; upstream UniXNU RamBlock 737f6da, origin/feat/macos):
++//  - ice1 (15 Nov, RamBlock-4be2d7e-ice1): the sparse disk's pages come from 1 MiB kmem runs (RamPagePool below) instead of one
++//    kalloc-zone IOMallocZero(4096) each, with an opt-in cap on the pages writes add (ramblock_volatile_mb);
++//  - ice2 (25 Nov, kit k1): data-ssd=0 leaves the solid-state Device Characteristics (8732b3e) out, the bisect switch sheng does
++//    not have; the old word sheng-data-reset=1|2 is still read when data-reset= is absent (8c83f51 renamed it; our install lines
++//    and the kit guards name the old word).
++//  - ice3 (6 Dec 2026, lane STOR; RamBlock-737f6da-ice3): the storage transfer shape and UNMAP on the Data disk. THE DATA DISK
++//    CARRIES WRITES: both are STORAGE WRITE paths.
++//      icestor_lim   (on unless it, or icestor, is 0) the disk publishes IOMaximumByteCountRead/Write and
++//                    IOMaximumBlockCountRead/Write = native_ufs_xfer_most() (iceland's NativeIcelandUfs.cpp: our UFS host's
++//                    1 MiB a command, or LUN 0's MAXIMUM TRANSFER LENGTH when less; 1 MiB without it); without them the block
++//                    layer's default is 64 MiB a request. Method: UniXNU-caihong 881a079 / e529d5d (breezecz,
++//                    BSD-2-Clause-Patent: advertised transfer limits); the value is ours.
++//      icestor_wave  (on unless it, or icestor, is 0) a direct request's stage is 256 pages (1 MiB) instead of 32: one call of
++//                    the store per MiB, which the UFS path sends as a wave of four 256 KiB commands. The pool of eight stages
++//                    then holds 8 MiB instead of 1 MiB.
++//      iceufs_trim=1 (OFF by default; it discards blocks) the disk advertises unmap and, in direct mode, unmaps the whole pages
++//                    of each extent APFS frees on the medium (doUnmap, DirectUnmap.h): yzddmr6/onepluspad-2pro-macos c7c8bc3
++//                    "storage: unmap the Data store's freed pages on UFS" (yzddmr6, BSD-2-Clause-Patent), written for this
++//                    older RamBlock (no ordered I/O section, no power hold: a request counts in `inflight` and holds its page
++//                    range). The feature is published in start(), before the disk is registered (IOStorage copies the features
++//                    when it starts; our store is attached later); until the store is open read-write and the UFS path says
++//                    its LU takes UNMAP, an unmap does nothing and succeeds. The header, the bitmap and the bits are never
++//                    touched; a failed unmap is not a disk error.
+ #include <IOKit/IOLib.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
++#include <IOKit/storage/IOStorage.h>
++#include <IOKit/IOKitKeys.h>
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSData.h>
+@@ -20,11 +46,10 @@
+ #include "SparseDisk.h"
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
++#include "DirectUnmap.h"
+ 
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+-// The kernel's release of loader memory (payload-addon-release.patch); absent in a kernel without it.
+-bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) __attribute__((weak_import));
+ void IODTFreeLoaderInfo(const char *, void *, int);
+ int native_ram_block_volume_device(const char *, dev_t *, char *, size_t);
+ volatile uint32_t native_ram_block_ready = 0;
+@@ -46,6 +71,11 @@
+ int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+ int native_ufs_store_sync(void) __attribute__((weak_import));
+ unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
++// iceland ice3: unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command.
++int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **) __attribute__((weak_import));
++int native_ufs_store_unmap(uint64_t, uint64_t) __attribute__((weak_import));
++// iceland ice3: the transfer limit icestor_lim publishes (NativeIcelandUfs.cpp).
++uint32_t native_ufs_xfer_most(void) __attribute__((weak_import));
+ // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
+ // error, 6 resumed read-only (probe), 7 kept: the store holds no Data of this seed and no reset was asked, so it is left untouched and
+ // this boot's Data runs from the seed alone (header: why). header: persist::checkHeader result.
+@@ -62,7 +92,63 @@
+ volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
+                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
+                   native_data_persist_present = 0;
++// iceland ice3 (yzddmr6 c7c8bc3): doUnmap calls, pages unmapped on the medium, extents with no whole page in them (or past the
++// disk, or while the store cannot unmap), extents whose UNMAP failed (their pages hold what they held: APFS reads none of them).
++volatile uint64_t native_data_persist_unmap_calls = 0, native_data_persist_unmap_pages = 0, native_data_persist_unmap_skipped = 0,
++                  native_data_persist_unmap_failures = 0;
+ }
++// The kernel's release of loader memory (payload-addon-release.patch). iceland ice2: our kernels do not have it, and a weak
++// import the kernel does not define fails the static kernel link, so boot-payload-release=1 (737f6da) is off here; it does not
++// apply to a storage boot anyway (no packed seed held in a RAM payload worth returning).
++static bool (*const ml_static_mfree_prepare)(vm_offset_t, vm_size_t) = nullptr;
++
++// iceland (w2-zleak): the pages of a sparse (volatile) disk come from 1 MiB runs of the kernel's data range (IOMallocZeroData of a
++// size above every kalloc zone, i.e. kmem), not one IOMallocZero(4096) each from a kalloc zone: run w2-stack-2 filled its RAM-held
++// Data disk to 1.8 GiB of 4 KiB elements and died "zone map exhausted ... kalloc.type.var4.4096". A sparse disk never gives a page
++// back before free(), so a run is carved front to back and released whole. Opt-in cap (boot-arg ramblock_volatile_mb, default 0:
++// none, the disk's own size bounds it): past it a page a write adds is refused (that write fails kIOReturnNoMemory, said once).
++// Seed and store-restored pages are never counted. No lock of its own: every caller holds NativeRamBlock's gate, or runs in
++// start() before registerService() (nothing can reach the disk yet).
++extern "C" volatile uint64_t native_ram_block_volatile_pages = 0, native_ram_block_volatile_refused = 0;
++struct RamPagePool {
++  static constexpr uint64_t kRunPages = 256, kRunBytes = kRunPages * 4096;
++  uint8_t **runs = nullptr;
++  uint64_t runCap = 0, runCount = 0, used = kRunPages, capPages = 0, added = 0;
++  bool said = false;
++  // idempotent: every path that hands out pages calls it first with the disk's page count
++  bool ensure(uint64_t diskPages) {
++    if (runs) return true;
++    uint32_t mb = 0;
++    PE_parse_boot_argn("ramblock_volatile_mb", &mb, sizeof mb);
++    capPages = (uint64_t)mb * 256;
++    runCap = (diskPages + kRunPages - 1) / kRunPages + 1;
++    runs = static_cast<uint8_t **>(IOMallocZero(runCap * sizeof(uint8_t *)));
++    return runs != nullptr;
++  }
++  uint8_t *page(bool counted) {
++    if (!runs) return nullptr;
++    if (counted && capPages && added >= capPages) {
++      __atomic_fetch_add(&native_ram_block_volatile_refused, 1, __ATOMIC_RELAXED);
++      if (!said) { said = true; IOLog("NativeRamBlock: the volatile disk reached its cap of %llu MB of written pages "
++                                      "(ramblock_volatile_mb): new pages are refused\n", capPages / 256); }
++      return nullptr;
++    }
++    if (used == kRunPages) {
++      if (runCount == runCap) return nullptr;
++      uint8_t *run = static_cast<uint8_t *>(IOMallocZeroData(kRunBytes));
++      if (!run) return nullptr;
++      runs[runCount++] = run;
++      used = 0;
++    }
++    if (counted) { ++added; native_ram_block_volatile_pages = added; }
++    return runs[runCount - 1] + 4096 * used++;
++  }
++  void release() {
++    for (uint64_t i = 0; i < runCount; ++i) IOFreeData(runs[i], kRunBytes);
++    if (runs) IOFree(runs, runCap * sizeof(uint8_t *));
++    runs = nullptr; runCap = runCount = 0; used = kRunPages;
++  }
++};
+ 
+ class NativeRamBlock : public IOBlockStorageDevice {
+   OSDeclareDefaultStructors(NativeRamBlock)
+@@ -71,6 +157,7 @@
+   uint64_t capacity = 0;
+   bool online = false;
+   RamSparseDisk sparse = {};
++  RamPagePool pool;                                     // the sparse disk's pages (not big's); every use under gate or in start()
+   // A disk above 2 GiB keeps only the nonzero pages of its seed (SeedDisk.h), in memory proportional to the content, and is served by the
+   // direct (store-backed) path alone: it needs the persistent store open read-write, or its requests fail.
+   SeedDisk big = {};
+@@ -79,6 +166,24 @@
+   persist::Overlay overlay;
+   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
+   static constexpr uint32_t kStagePages = 32;
++  // iceland ice3: the stage's pages, set once in attachStore before any stage is allocated: kStagePages, or kWaveStagePages
++  // (icestor_wave). kMaxTransfer: the transfer limit the disk publishes (icestor_lim) when the UFS side cannot say.
++  static constexpr uint32_t kWaveStagePages = 256;
++  static constexpr uint64_t kMaxTransfer = 1024 * 1024;
++  uint32_t stagePages = kStagePages;
++  // A part of the storage transfer shape is on unless its word, or icestor, is 0 on the line (the kernel builds icestor=1 in).
++  static bool storWord(const char *name) {
++    uint32_t on = 1;
++    if (!PE_parse_boot_argn(name, &on, sizeof on)) PE_parse_boot_argn("icestor", &on, sizeof on);
++    return on != 0;
++  }
++  // Unmap (iceufs_trim=1). unmapAdvertised: start() published the feature. storeUnmap: the store is open read-write and the UFS
++  // LU takes UNMAP for its page area (storeUnmapOpen); only then does doUnmap send anything. unmapTicks: time spent in UFS
++  // unmaps; unmapShownAt: the last status line.
++  bool unmapAdvertised = false, storeUnmap = false;
++  uint64_t unmapTicks = 0, unmapShownAt = 0;
++  void storeUnmapOpen();
++  void storeUnmapStatus();
+   // Direct mode runs requests concurrently; only a request's own state is unshared:
+   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
+   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the
+@@ -210,12 +315,18 @@
+   // data-reset=1 or 2 (the boot menu's Install and boot) starts the overlay over (the old pages are dropped, not applied); 2 also
+   // asks for Setup (BootWatchdogPolicy.c). It is the only way the store is made anew: a store of another seed, a blank or a damaged one
+   // is kept as it is on any other boot.
+-  static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2); }
++  static bool discardRequested() {
++    uint32_t v = 0;
++    // iceland ice2: the pre-8c83f51 name, only when the new one is absent (the new word wins)
++    if (!PE_parse_boot_argn("data-reset", &v, sizeof v) && !PE_parse_boot_argn("sheng-data-reset", &v, sizeof v)) return false;
++    return v == 1 || v == 2;
++  }
+   void attachStore() {
+     if (!gate) return;
+     IOLockLock(gate);
+     if (storeAttached) { IOLockUnlock(gate); return; }
+     storeAttached = true;
++    stagePages = storWord("icestor_wave") ? kWaveStagePages : kStagePages;
+     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
+     if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
+@@ -230,7 +341,7 @@
+         native_data_persist_first_lba = first;
+         uint64_t bb = persist::bitmapBlocks(pages);
+         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
+-        stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
++        stage = static_cast<uint8_t *>(IOMallocZero(stagePages * persist::kBlock));
+         StoreOps ops;
+         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+                                                           : persist::Open::Failed;
+@@ -258,7 +369,7 @@
+             bool operator()(uint64_t i, const uint8_t *page) {
+               if (i >= self->sparse.bytes / 4096) return false;
+               if (!self->sparse.pages[i]) {
+-                uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));
++                uint8_t *fresh = self->pool.page(false);
+                 if (!fresh) return false;
+                 self->sparse.pages[i] = fresh;
+                 self->sparse.resident += 4096;
+@@ -268,7 +379,7 @@
+               return true;
+             }
+           } load = { this };
+-          if (overlay.forEachPresent(ops, load, stage, kStagePages)) {
++          if (pool.ensure(sparse.bytes / 4096) && overlay.forEachPresent(ops, load, stage, stagePages)) {
+             native_data_persist_state = mode == 1 ? 6 : 2;
+             native_ram_block_resident_bytes = sparse.resident;
+           } else {
+@@ -298,7 +409,7 @@
+         if (direct) {
+           stagePool[0] = stage; stageCount = 1;
+           while (stageCount < kStagePool) {
+-            uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
++            uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(stagePages * persist::kBlock));
+             if (!buffer) break;
+             stagePool[stageCount++] = buffer;
+           }
+@@ -306,6 +417,7 @@
+         }
+         native_data_persist_present = overlay.present;
+         native_data_persist_gpt_after = native_ufs_store_gpt_check();
++        if (direct && !directFailed && overlay.active && !overlay.readOnly) storeUnmapOpen();
+       }
+     }
+     IOLockUnlock(gate);
+@@ -347,6 +459,7 @@
+   IOReturn getWriteCacheState(bool *value) override { *value = writeBack; return kIOReturnSuccess; }
+   IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+   IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
++  IOReturn doUnmap(IOBlockStorageDeviceExtent *, UInt32, IOStorageUnmapOptions = 0) override;
+ };
+ OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
+ 
+@@ -387,7 +500,8 @@
+     }else{
+       sparse.bytes=logical;
+       sparse.pages=static_cast<uint8_t **>(IOMallocZero((logical/4096)*sizeof(uint8_t *)));
+-      if(!ramSparseImport(sparse,memory,bytes,ops))return false;
++      struct PoolImportOps {RamPagePool *pool; uint8_t *allocate(){return pool->page(false);}} pops={&pool};
++      if(!sparse.pages||!pool.ensure(logical/4096)||!ramSparseImport(sparse,memory,bytes,pops))return false;
+     }
+   }
+   capacity = logical / 512;
+@@ -421,13 +535,35 @@
+   // The medium is memory or, with the persistent store, flash: neither seeks. IOMediaBSDClient answers DKIOCISSOLIDSTATE from this
+   // dictionary, found from any media above this device; without it XNU treats the disk as rotating (the swap thresholds of a hard
+   // disk when the swap files live here, throttle periods, read-ahead and page-in cluster sizes, the mount's MNTK_SSD).
+-  OSDictionary *characteristics = OSDictionary::withCapacity(1);
+-  OSString *medium = OSString::withCString(kIOPropertyMediumTypeSolidStateKey);
++  // iceland ice2: data-ssd=0 leaves the dictionary out (the disk reads as rotating again, as before 8732b3e): k1's bisect switch.
++  uint32_t ssd = 1;
++  PE_parse_boot_argn("data-ssd", &ssd, sizeof ssd);
++  OSDictionary *characteristics = ssd ? OSDictionary::withCapacity(1) : nullptr;
++  OSString *medium = ssd ? OSString::withCString(kIOPropertyMediumTypeSolidStateKey) : nullptr;
+   if (characteristics && medium && characteristics->setObject(kIOPropertyMediumTypeKey, medium)) {
+     setProperty(kIOPropertyDeviceCharacteristicsKey, characteristics);
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
++  // iceland ice3, icestor_lim: the transfer limits (see the head of this file).
++  if (storWord("icestor_lim")) {
++    const uint64_t most = (&native_ufs_xfer_most ? native_ufs_xfer_most() : kMaxTransfer) & ~uint64_t(persist::kBlock - 1);
++    if (most) {
++      setProperty(kIOMaximumByteCountReadKey, most, 64);
++      setProperty(kIOMaximumByteCountWriteKey, most, 64);
++      setProperty(kIOMaximumBlockCountReadKey, most / 512, 64);
++      setProperty(kIOMaximumBlockCountWriteKey, most / 512, 64);
++    }
++  }
++  // iceland ice3, iceufs_trim=1 (OFF by default): the unmap feature, published before the disk is registered. Whether an unmap
++  // reaches the medium is decided later (storeUnmapOpen).
++  uint32_t trim = 0;
++  if (PE_parse_boot_argn("iceufs_trim", &trim, sizeof trim) && trim == 1 && &native_ufs_store_unmap_open && &native_ufs_store_unmap) {
++    if (OSDictionary *features = OSDictionary::withCapacity(1)) {
++      unmapAdvertised = features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue) && setProperty(kIOStorageFeaturesKey, features);
++      features->release();
++    }
++  }
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
+@@ -497,20 +633,21 @@
+   if(sparse.pages||isBig){
+     struct Operations {
+       IOMemoryDescriptor *buffer;
+-      uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}
++      RamPagePool *pool;
++      uint8_t *allocate(){return pool->page(true);}
+       uint64_t read(uint64_t at,void *p,uint64_t n){return buffer->readBytes(at,p,n);}
+       uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(at,p,n);}
+-    } ops={buffer};
++    } ops={buffer,&pool};
+     bool write=buffer->getDirection()==kIODirectionOut;
+     {
+-    actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
++    actual=pool.ensure(sparse.bytes/4096)?ramSparseIO(sparse,write,block*512,bytes,ops,noMemory):0;
+     }
+     if(!direct && write && actual==bytes && overlay.active && !overlay.readOnly){
+       StoreOps store;
+       uint64_t firstPage=block*512/4096,lastPage=(block*512+bytes-1)/4096;
+       for(uint64_t i=firstPage;i<=lastPage && overlay.active;){
+         uint32_t n=0;
+-        while(n<kStagePages && i+n<=lastPage && sparse.pages[i+n]){memcpy(stage+(uint64_t)n*persist::kBlock,sparse.pages[i+n],persist::kBlock);++n;}
++        while(n<stagePages && i+n<=lastPage && sparse.pages[i+n]){memcpy(stage+(uint64_t)n*persist::kBlock,sparse.pages[i+n],persist::kBlock);++n;}
+         if(!n || !overlay.writeRun(store,i,n,stage)){persistFailed();break;}
+         __atomic_fetch_add(&native_data_persist_writes,n,__ATOMIC_RELAXED);
+         __atomic_fetch_add(&native_data_persist_syncs,1,__ATOMIC_RELAXED);   // one run = one durable commit
+@@ -568,8 +705,8 @@
+   StoreOps store; store.cached = writeBack;
+   BitCommit commit = {this, store};
+   bool storeError = false;
+-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit)
+-                  : directDiskIO(sparse, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit);
++  *actual = isBig ? directDiskIO(big, overlay, store, buf, stagePages, write, offset, bytes, bops, &storeError, commit)
++                  : directDiskIO(sparse, overlay, store, buf, stagePages, write, offset, bytes, bops, &storeError, commit);
+   if (storeError) {
+     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+     native_data_persist_state = 5;
+@@ -587,6 +724,80 @@
+   return *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
+ }
+ 
++// iceland ice3, iceufs_trim=1 (yzddmr6 c7c8bc3 storeUnmapOpen). Direct mode, the store open read-write (attachStore, the gate
++// held): ask the UFS side whether LUN 0 takes UNMAP for the store's page area; only then does doUnmap send anything.
++void NativeRamBlock::storeUnmapOpen()
++{
++  if (!unmapAdvertised) return;
++  uint32_t perCommand = 0;
++  const char *why = "";
++  const uint64_t floor = persist::pageBlock(overlay.pages, 0);
++  if (!native_ufs_store_unmap_open(floor, &perCommand, &why)) {
++    IOLog("NativeRamBlock: Data unmap off: %s; freed pages stay on the medium\n", why);
++    return;
++  }
++  storeUnmap = true;
++  IOLog("NativeRamBlock: Data unmap on (iceufs_trim=1): a freed page's block (window block %llu and up, %u blocks per UFS command) "
++        "is unmapped on the medium; the header, the bitmap and the bits are never touched\n", floor, perCommand);
++}
++
++// "NativeRamBlock: Data unmap: ..." after the first unmap, then at most once a minute while unmaps come (yzddmr6 c7c8bc3). Without
++// any lock: a line never holds up I/O.
++void NativeRamBlock::storeUnmapStatus()
++{
++  const uint64_t now = mach_absolute_time();
++  uint64_t shown = __atomic_load_n(&unmapShownAt, __ATOMIC_RELAXED), interval = 0;
++  nanoseconds_to_absolutetime(60ULL * NSEC_PER_SEC, &interval);
++  if (shown && now - shown < interval) return;
++  if (!__atomic_compare_exchange_n(&unmapShownAt, &shown, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
++  uint64_t ns = 0;
++  absolutetime_to_nanoseconds(__atomic_load_n(&unmapTicks, __ATOMIC_RELAXED), &ns);
++  const uint64_t pages = native_data_persist_unmap_pages;
++  IOLog("NativeRamBlock: Data unmap: %llu calls, %llu pages (%llu MiB) unmapped on UFS in %llu ms, %llu extents with no whole page "
++        "(or skipped), %llu failed\n", native_data_persist_unmap_calls, pages, pages / 256, ns / 1000000,
++        native_data_persist_unmap_skipped, native_data_persist_unmap_failures);
++}
++
++// iceland ice3, iceufs_trim=1: unmap (TRIM). Direct mode, when storeUnmap: the whole pages of each extent APFS freed are unmapped
++// on the medium (DirectUnmap.h: page i is window block persist::pageBlock(pages, i); a page only partly inside an extent keeps its
++// block). The run's page range is held as a write holds it, so no write to those pages runs beside their unmap; the request counts
++// in `inflight`, so stop() waits for it. The bits stay as they are: a freed page whose bit is set reads from its unmapped block,
++// and APFS reads no block it freed. A failure is not the disk's error (those pages hold what they held, or zeros): doUnmap
++// succeeds. Before the store can unmap (not attached yet, not direct, read only, a store error, the LU without UNMAP) the extents
++// are only counted.
++IOReturn NativeRamBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
++{
++  if (!unmapAdvertised) return kIOReturnUnsupported;
++  if (!extents && extentsCount) return kIOReturnBadArgument;
++  if (!gate) return kIOReturnNotReady;
++  IOLockLock(gate);
++  if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
++  const bool usable = storeUnmap && direct && !__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE) && overlay.active && !overlay.readOnly;
++  ++inflight;
++  IOLockUnlock(gate);
++  const uint64_t t0 = mach_absolute_time();
++  for (UInt32 k = 0; k < extentsCount; ++k) {
++    DirectRun run;
++    if (!usable || !directUnmapRun(capacity, overlay.pages, extents[k].blockStart, extents[k].blockCount, &run)) {
++      __atomic_fetch_add(&native_data_persist_unmap_skipped, 1, __ATOMIC_RELAXED);
++      continue;
++    }
++    const uint64_t first = (extents[k].blockStart + 7) / 8, last = first + run.count - 1;   // the run's pages (directUnmapRun's begin)
++    takeRange(first, last);
++    const bool done = native_ufs_store_unmap(run.block, run.count);
++    giveRange(first, last);
++    if (done) __atomic_fetch_add(&native_data_persist_unmap_pages, run.count, __ATOMIC_RELAXED);
++    else __atomic_fetch_add(&native_data_persist_unmap_failures, 1, __ATOMIC_RELAXED);
++  }
++  __atomic_fetch_add(&unmapTicks, mach_absolute_time() - t0, __ATOMIC_RELAXED);
++  __atomic_fetch_add(&native_data_persist_unmap_calls, 1, __ATOMIC_RELAXED);
++  IOLockLock(gate);
++  if (!--inflight && !online) IOLockWakeup(gate, &inflight, false);
++  IOLockUnlock(gate);
++  if (usable) storeUnmapStatus();
++  return kIOReturnSuccess;
++}
++
+ void NativeRamBlock::stop(IOService *provider)
+ {
+   if (flushCall) thread_call_cancel_wait(flushCall);
+@@ -606,9 +817,9 @@
+   if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }
+   if (dirtyBits) { IOFree(dirtyBits, dirtyBytes); dirtyBits = nullptr; dirtyBytes = 0; overlay.dirty = nullptr; }
+   if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
+-  for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], kStagePages * persist::kBlock); stagePool[k] = nullptr; }
++  for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], stagePages * persist::kBlock); stagePool[k] = nullptr; }
+   stageCount = 0;
+-  if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
++  if (stage) { IOFree(stage, stagePages * persist::kBlock); stage = nullptr; }
+   if (isBig) {
+     for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);
+     if (big.index) IOFree(big.index, (big.capacity ? big.capacity : 1) * sizeof(uint64_t));
+@@ -622,8 +833,8 @@
+   if (flushMutex) { IOLockFree(flushMutex); flushMutex = nullptr; }
+   if (flushRw) { IORWLockFree(flushRw); flushRw = nullptr; }
+   if(sparse.pages){
+-    for(uint64_t i=0;i<sparse.bytes/4096;++i)if(sparse.pages[i])IOFree(sparse.pages[i],4096);
+     IOFree(sparse.pages,(sparse.bytes/4096)*sizeof(uint8_t *));sparse={};
++    pool.release();
+   }
+   // Dense boot allocation and packed input remain owned until reboot.
+   IOBlockStorageDevice::free();
+
+--- a/README.md
++++ b/README.md
+@@ -28,3 +28,25 @@
+ `Test/concurrent.cpp` runs readers, writers, a flusher and power-loss snapshots
+ with the same lock structure in write-back and write-through modes; build it
+ with `-fsanitize=thread` as well. `Test/writeback.cpp` covers flush failures.
++
++## iceland ice2 (25 Nov 2026, kit k1)
++This copy is UniXNU RamBlock 737f6da (origin/feat/macos: write back aad2a16, concurrent direct requests 525abe5, the reset in
++one bitmap write 60a54ce, solid state 8732b3e, words without the sheng- prefix 8c83f51) with one local change,
++`iceland-ice2.patch` (NativeRamBlock.cpp only):
++- ice1 (15 Nov) carried over: the sparse disk's pages from 1 MiB kmem runs (RamPagePool), opt-in cap ramblock_volatile_mb;
++- data-ssd=0 leaves the solid-state Device Characteristics out (k1's bisect switch; sheng has none);
++- sheng-data-reset=1|2 still read when data-reset= is absent (our install lines and kit guards name the old word);
++- boot-payload-release=1 is off: our kernels have no ml_static_mfree_prepare (a weak import the kernel does not define fails the
++  static kernel link), and a storage boot holds no packed seed worth returning.
++Licence unchanged (BSD-2-Clause-Patent, LICENSE). Host tests: Test/*.cpp (headers unchanged from 737f6da).
++
++## iceland ice3 (6 Dec 2026, lane STOR)
++This copy is ice2 (above) with `iceland-ice3.patch` (NativeRamBlock.cpp only, against ice2's) and one new file:
++- `DirectUnmap.h`: the extent-to-page-run mapping of yzddmr6/onepluspad-2pro-macos c7c8bc3 "storage: unmap the Data store's
++  freed pages on UFS" (yzddmr6, BSD-2-Clause-Patent), byte for byte as that commit has it;
++- icestor_lim (on unless it or icestor is 0): IOMaximumByteCount/BlockCount Read/Write = native_ufs_xfer_most() (our UFS host: 1 MiB a command, or LUN 0 VPD B0h MAXIMUM TRANSFER LENGTH when less);
++- icestor_wave (on unless it or icestor is 0): 1 MiB stages instead of 128 KiB (8 MiB of stages instead of 1 MiB);
++- iceufs_trim=1 (OFF by default; STORAGE WRITE, it discards blocks): the disk advertises unmap, and in direct mode doUnmap
++  unmaps the whole pages of each freed extent on the medium through native_ufs_store_unmap_open / native_ufs_store_unmap
++  (yzddmr6 c7c8bc3's doUnmap, written for this older RamBlock).
++Licence unchanged (BSD-2-Clause-Patent, LICENSE). The host tests of Test/ are 737f6da's and do not cover ice3.

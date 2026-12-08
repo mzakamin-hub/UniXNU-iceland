@@ -17,7 +17,7 @@
 #   UniXNUBlockStorageDevice.cpp          Apple's IOBlockStorageDevice.cpp, compiled unmodified
 #                                         apart from TARGET_OS_OSX=1 and the UniXNUBlockStorageDevice
 #                                         metaclass (IOStorageFamily 337.100.1, APSL-2.0)
-#   NativeRamBlock.cpp                    the RAM-backed Data seed disk        (UniXNU RamBlock 4be2d7e + iceland ice1)
+#   NativeRamBlock.cpp                    the RAM-backed Data seed disk        (UniXNU RamBlock 737f6da + iceland ice2)
 #   base/storage/SourceStorage.cpp        the late start after vfsinit        (UniXNU-sheng c5ffb46)
 # and S8-1's:
 #   base/storage/NativeVirtioBlock.cpp    VirtioMmioBlock 4e1013e in the tree, with the root-window hooks
@@ -39,7 +39,7 @@
 #   --anchor PATH        the public anchor source (default ${ICELAND_ROOT}/build/verified-root/RootAnchor.c)
 #   --storage-source DIR the pinned IOStorageFamily source (default <out>/src)
 #   --virtio DIR         the pinned VirtioMmioBlock component (default ${ICELAND_ROOT}/build/unixnu-org/VirtioMmioBlock)
-#   --ramblock DIR       the pinned RamBlock component (default ${ICELAND_ROOT}/build/source-storage/RamBlock-4be2d7e-ice1)
+#   --ramblock DIR       the pinned RamBlock component (default ${ICELAND_ROOT}/build/runs/stor/RamBlock-737f6da-ice3)
 #   --check              verify the inputs, the pins and the existing archive, compile nothing
 set -euo pipefail
 
@@ -51,26 +51,33 @@ VERIFIED_ROOT="${VERIFIED_ROOT:-${ICELAND_ROOT}/build/unixnu-org/VerifiedRoot}"
 ANCHOR="${ANCHOR:-${ICELAND_ROOT}/build/verified-root/RootAnchor.c}"
 STORAGE_SOURCE=""
 VIRTIO="${VIRTIO:-${ICELAND_ROOT}/build/unixnu-org/VirtioMmioBlock}"
-RAMBLOCK="${RAMBLOCK:-${ICELAND_ROOT}/build/source-storage/RamBlock-4be2d7e-ice1}"
+RAMBLOCK="${RAMBLOCK:-${ICELAND_ROOT}/build/runs/stor/RamBlock-737f6da-ice3}"
 CHECK=0
 # The IOStorageFamily revision sheng's scripts/build-sheng-source-storage.py pins (c5ffb46:
 # prepare-storage-headers.py call, IOStorageFamily-337.100.1) and the VirtioMmioBlock commit.
 IOSTORAGE_PIN=7edb88fbae296fb7c8ce2f64e115e116e566d51c
 VIRTIO_PIN=4e1013eb8c45077b57f8d38d61b389fe899ea1c3
-# UniXNU's RamBlock pin (components.toml: RamBlock = 4be2d7e, the ancestor of our local clone 737f6da);
-# its sources are unpacked from the clone at that commit into a work copy under --out, never modified.
-RAMBLOCK_PIN=4be2d7eb05ef5a98126c91e0302c149140c0e3e1
+# UniXNU's RamBlock: k1 (25 Nov 2026) takes sheng's RamBlock 737f6da (origin/feat/macos; UniXNU's components.toml
+# still pins 4be2d7e, its ancestor): write back (aad2a16, data-fua=1 opts out), concurrent direct requests (525abe5),
+# the reset in one bitmap write (60a54ce), solid state (8732b3e), the words without sheng- (8c83f51). Unpacked from the
+# local refs/ramblock-2026-11-16b clone at that commit into a work copy, never modified apart from the patch below.
+RAMBLOCK_PIN=737f6dae119ef11990e77dc06bcead945098865e
 # The pin's files, by content (the work copy is not a git checkout): NativeRamBlock.cpp and the four
-# headers it includes, as `git show 4be2d7e:<file>` has them in the UniXNU/RamBlock clone, except
-# NativeRamBlock.cpp, which is 4be2d7e's (17dcb4ba...) with iceland's ice1 patch applied
-# (RamBlock-4be2d7e-ice1/iceland-ice1-ramblock-pool.patch: the sparse pages from 1 MiB kmem runs, not
-# a kalloc zone each; w2-stack-2's "zone map exhausted ... kalloc.type.var4.4096").
+# headers it includes, as `git show 737f6da:<file>` has them in the UniXNU/RamBlock clone, except
+# NativeRamBlock.cpp, which is 737f6da's (772d47a0...) with iceland's ice2 patch applied
+# (RamBlock-737f6da-ice2/iceland-ice2.patch: ice1's sparse pages from 1 MiB kmem runs, w2-stack-2's
+# "zone map exhausted ... kalloc.type.var4.4096"; data-ssd=0; the old sheng-data-reset name; no
+# boot-payload-release, whose ml_static_mfree_prepare our kernels lack).
+# STOR (6 Dec 2026): the work copy is RamBlock-737f6da-ice3 = ice2 + iceland-ice3.patch (NativeRamBlock.cpp: icestor_lim's
+# transfer limits, icestor_wave's 1 MiB stages, and with iceufs_trim=1 the direct disk's doUnmap) + DirectUnmap.h, the
+# extent-to-page-run mapping of yzddmr6/onepluspad-2pro-macos c7c8bc3 (BSD-2-Clause-Patent), as that commit has it.
 RAMBLOCK_FILES="
-61bbb118318fbc2e19f6ce1d24d40b35c04c5800f3467867bcca061f339cd6e1 NativeRamBlock.cpp
+0f35350c7ce5bb9078cce16509c458290b9f2374af9ebdcfc7fc1a130bbcaee8 NativeRamBlock.cpp
+ef05ad1c4106544b65efceb14af53ebb803fd0a8df988ad0fe3a7bc9ef28631c DirectUnmap.h
 5ab6516488b7daaef88e788fffef17195e7d2f74746da2206c6d9ed3a63c8c74 SparseDisk.h
 d8a654529b5d56703bcf491c3834b407590995eebcb7a26004448990c200e4a0 SeedDisk.h
-5ff2dd31787553182dc02ff7b8ff3478c8a268c2979763b52b72ca206a9d3f8c DirectDisk.h
-d3de39a34bfeae5b2235a7bdde8653b658b395cd869300190c690e8b4f13616b PersistOverlay.h
+c6c8b18abc2c9db7a247da8178f7d43d4c21e6333cdcb40086734f2419273ff2 DirectDisk.h
+090b8e97cfc056619ab8621d8f4b5e7e20025753d29f958a42a4cdaf0b832b2d PersistOverlay.h
 "
 OBJCOPY=llvm-objcopy-22
 
@@ -109,7 +116,7 @@ for f in "$CPP_RECORD" "$C_RECORD" "$STORAGE/verified_root_policies.cpp" "$STORA
          "$STORAGE/NativeVirtioBlock.cpp" "$STORAGE/RootWindows.cpp" "$STORAGE/RootWindows.h" \
          "$STORAGE/NativeIcelandUfs.cpp" "$VIRTIO/VerifiedBlockPolicy.h" \
          "$RAMBLOCK/NativeRamBlock.cpp" "$RAMBLOCK/SparseDisk.h" "$RAMBLOCK/SeedDisk.h" \
-         "$RAMBLOCK/DirectDisk.h" "$RAMBLOCK/PersistOverlay.h"; do
+         "$RAMBLOCK/DirectDisk.h" "$RAMBLOCK/PersistOverlay.h" "$RAMBLOCK/DirectUnmap.h"; do
 	[ -f "$f" ] || die "missing input: $f (run the kernel build first for the records, or fix the path)"
 done
 # VerifiedRoot is pinned (the brief's 974f043); an unpinned checkout is not a build input.
@@ -460,7 +467,8 @@ report = {
              'RamBlock': {'path': str(ramblock), 'pin': ramblock_pin, 'head': ramblock_pin,
                           'licence': 'BSD-2-Clause-Patent',
                           'files': {name: sha(ramblock / name) for name in
-                                    ('NativeRamBlock.cpp', 'SparseDisk.h', 'SeedDisk.h', 'DirectDisk.h', 'PersistOverlay.h')}}},
+                                    ('NativeRamBlock.cpp', 'SparseDisk.h', 'SeedDisk.h', 'DirectDisk.h', 'PersistOverlay.h',
+                                     'DirectUnmap.h')}}},
     'anchor': {'path': str(anchor), 'sha256': sha(anchor), 'key_sha256': anchor_key_sha(anchor)},
     'toolchain': {'objcopy': subprocess.run([objcopy, '--version'], capture_output=True, text=True)
                   .stdout.splitlines()[0]},

@@ -289,6 +289,72 @@ extern "C" int native_ufs_store_sync(void)
   return storeOpened == 2 && !hakios_iceland_ufs_win_sync();
 }
 
+// STOR (6 Dec 2026), icestor_lim: the bytes one request may carry, which RootWindows.cpp and RamBlock ice3 publish as
+// IOMaximumByteCountRead/Write. The kernel's hakios_iceland_ufs_xfer_most (xnu stor-1) answers with our UFS host's 1 MiB a
+// command, or LUN 0's MAXIMUM TRANSFER LENGTH (VPD B0h) when that is less; the weak default (a kernel without it) is 1 MiB.
+extern "C" __attribute__((weak)) uint32_t hakios_iceland_ufs_xfer_most(void)
+{
+  return 1024 * 1024;
+}
+
+extern "C" uint32_t native_ufs_xfer_most(void)
+{
+  return hakios_iceland_ufs_xfer_most();
+}
+
+// STOR (6 Dec 2026): UNMAP of the store's freed pages. STORAGE WRITE: IT DISCARDS BLOCKS; nothing of it acts without
+// iceufs_trim=1 on the line (the kernel reads the word; not built in). RamBlock ice3's hooks (NativeRamBlock.cpp doUnmap,
+// DirectUnmap.h) the way yzddmr6/onepluspad-2pro-macos c7c8bc3 "storage: unmap the Data store's freed pages on UFS"
+// (yzddmr6, BSD-2-Clause-Patent; drivers/soc/ufs/NativeUfs.cpp native_ufs_store_unmap_open / _unmap, RootUnmap.h
+// ufsUnmapWindowRun) serves them, over the kernel's hakios_iceland_ufs_win_unmap_open / _unmap (xnu
+// bsd/dev/hakios_iceland_ufs.c "UNMAP of the Data store's freed pages": the probe, the command, and the whitelist that
+// holds every UNMAP to the page area inside the data window). The weak defaults below answer for a kernel without them.
+//   native_ufs_store_unmap_open(floor, &max, &why)  `floor` is the window block of the store's page 0
+//       (persist::pageBlock(pages, 0) = 1 + the bitmap blocks). Once, and only read-write. The kernel is handed the page
+//       area as LUN 0 blocks [storeFirst + floor, storeFirst + storeBlocks): never the header, never the bitmap.
+//   native_ufs_store_unmap(rel, blocks)  the window's blocks [rel, rel + blocks), only inside [floor, storeBlocks).
+extern "C" __attribute__((weak)) int hakios_iceland_ufs_win_unmap_open(uint64_t, uint64_t, uint32_t *most)
+{
+  *most = 0;
+  return ENOTSUP;
+}
+
+extern "C" __attribute__((weak)) int hakios_iceland_ufs_win_unmap(uint64_t, uint64_t)
+{
+  return ENOTSUP;
+}
+
+namespace {
+uint64_t storeUnmapFloor = 0;
+}
+
+extern "C" int native_ufs_store_unmap_open(uint64_t floor, uint32_t *maxBlocks, const char **why)
+{
+  const char *reason = nullptr;
+  uint32_t most = 0;
+  *maxBlocks = 0;
+  if (storeOpened != 2) reason = "the store is not read-write";
+  else if (storeUnmapFloor) reason = "already open";
+  else if (floor < 2 || floor >= storeBlocks) reason = "no page area in the window";
+  else {
+    const int error = hakios_iceland_ufs_win_unmap_open(storeFirst + floor, storeBlocks - floor, &most);
+    if (error == ENOTSUP) reason = "no iceufs_trim=1 on the line";
+    else if (error || !most) reason = "the UFS path refused (its \"iceufs: trim:\" line says why)";
+  }
+  if (!reason) {
+    storeUnmapFloor = floor;
+    *maxBlocks = most;
+  }
+  if (why) *why = reason ? reason : "";
+  return !reason;
+}
+
+extern "C" int native_ufs_store_unmap(uint64_t rel, uint64_t blocks)
+{
+  return storeOpened == 2 && storeUnmapFloor && blocks && rel >= storeUnmapFloor && rel < storeBlocks &&
+         blocks <= storeBlocks - rel && !hakios_iceland_ufs_win_unmap(storeFirst + rel, blocks);
+}
+
 // RamBlock asks before and right after it opens the overlay; after the open, its result is reported once.
 extern "C" unsigned native_ufs_store_gpt_check(void)
 {

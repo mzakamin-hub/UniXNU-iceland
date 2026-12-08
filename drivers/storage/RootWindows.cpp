@@ -32,6 +32,7 @@
 // heap or per-window: the kernel's __DATA sits at its 2637824-byte ceiling, so icewl adds no file-scope static.
 //
 // First written into NativeVirtioBlock.cpp (hakios-macos 1bb5936); moved here so that UFS can carry the same windows.
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
@@ -53,6 +54,7 @@
 extern "C" {
 extern const struct vr_crypto vr_xnu_crypto;
 extern const uint8_t verified_root_key[];
+uint32_t native_ufs_xfer_most(void);   // NativeIcelandUfs.cpp (STOR icestor_lim)
 volatile uint32_t native_root_windows = 0;
 volatile uint32_t native_root_window_ambiguous_policies = 0;
 volatile uint32_t native_root_window_integrity_failures = 0;
@@ -64,6 +66,29 @@ volatile uint64_t native_root_window_requests = 0;
 namespace {
 constexpr uint64_t kBlock = 4096;
 constexpr uint32_t kChunk = 256 * 1024;       // bytes a window reads and verifies at a time
+// STOR (6 Dec 2026), the storage transfer shape on the windows' side (the kernel's side: xnu bsd/dev/hakios_iceland_ufs.c
+// "the native path's transfer shape"; method UniXNU-caihong 881a079 "v110" / e529d5d "v111", breezecz, BSD-2-Clause-Patent:
+// advertised transfer limits, requests cut into 256 KiB commands sent as a wave). Each part is on unless its word, or
+// icestor, is 0 on the line (the kernel builds icestor=1 in). The values are this driver's, not caihong's:
+//   icestor_wave  a window reads and verifies kWaveChunk (1 MiB) at a time instead of kChunk: one call of the transport,
+//                 which the UFS path sends as one wave of four 256 KiB READ(16) (256 KiB = one UFSHCI PRDT entry). A
+//                 window's snapshot buffer grows by 768 KiB.
+//   icestor_lim   a window publishes IOMaximumByteCountRead/Write and IOMaximumBlockCountRead/Write =
+//                 native_ufs_xfer_most() (NativeIcelandUfs.cpp, from the kernel's hakios_iceland_ufs_xfer_most: our UFS
+//                 host's 1 MiB a command, as the owner's Linux drives this controller, or LUN 0's MAXIMUM TRANSFER LENGTH
+//                 (VPD B0h) when that is less; 1 MiB on a host without the UFS unit). Without them the block layer's
+//                 default is 64 MiB a request (xnu vfs_init_io_attributes: MAX_UPL_SIZE_BYTES), and one request holds this
+//                 window's lock, and every other reader of the window, until all of it is read and verified. No segment
+//                 or alignment limit is published: a window copies out of its snapshot (IOMemoryDescriptor::writeBytes),
+//                 any buffer shape is fine.
+// The windows are read-only; the same words act on the Data disk (RamBlock ice3), which carries writes too.
+constexpr uint32_t kWaveChunk = 4 * kChunk;
+bool storWord(const char *name)
+{
+  uint32_t on = 1;
+  if (!PE_parse_boot_argn(name, &on, sizeof(on))) PE_parse_boot_argn("icestor", &on, sizeof(on));
+  return on != 0;
+}
 
 uint32_t crc32Le(const uint8_t *p, size_t n)
 {
@@ -204,7 +229,8 @@ class NativeRootWindow : public IOBlockStorageDevice {
   uint64_t tableAt = 0;                  // the .vroot object's byte offset in the image
   mutable uint8_t envelopeDigest[48] = {};   // SHA-384 of header + table, from a fresh re-authenticated read
   mutable volatile bool envelopeDigestReady = false;
-  unsigned char *snapshot = nullptr;    // kChunk + one block: a request's bytes, read, verified, then copied out
+  unsigned char *snapshot = nullptr;    // chunk + one block: a request's bytes, read, verified, then copied out
+  uint32_t chunk = kChunk;              // kChunk, or kWaveChunk (icestor_wave)
   IOLock *lock = nullptr;
   bool online() const { return source.online && source.online(source.context); }
   IOReturn readVerified(uint64_t sector, uint32_t bytes);
@@ -342,8 +368,18 @@ bool NativeRootWindow::configure(const NativeRootSource &from, const char *name,
     OSSafeReleaseNULL(medium);
     OSSafeReleaseNULL(characteristics);
   }
+  if (storWord("icestor_lim")) {
+    const uint64_t most = native_ufs_xfer_most() & ~uint64_t(kBlock - 1);
+    if (most) {
+      setProperty(kIOMaximumByteCountReadKey, most, 64);
+      setProperty(kIOMaximumByteCountWriteKey, most, 64);
+      setProperty(kIOMaximumBlockCountReadKey, most / 512, 64);
+      setProperty(kIOMaximumBlockCountWriteKey, most / 512, 64);
+    }
+  }
+  chunk = storWord("icestor_wave") ? kWaveChunk : kChunk;
   lock = IOLockAlloc();
-  snapshot = static_cast<unsigned char *>(IOMalloc(kChunk + kBlock));
+  snapshot = static_cast<unsigned char *>(IOMalloc(chunk + kBlock));
   return lock && snapshot;
 }
 
@@ -523,7 +559,7 @@ bool NativeRootWindow::cachedEnvelopeDigest(uint8_t out[48]) const
 // The caller holds `lock`.
 IOReturn NativeRootWindow::readVerified(uint64_t sector, uint32_t bytes)
 {
-  if (!bytes || bytes > kChunk || (bytes & 511) || sector >= capacity || bytes / 512 > capacity - sector)
+  if (!bytes || bytes > chunk || (bytes & 511) || sector >= capacity || bytes / 512 > capacity - sector)
     return kIOReturnBadArgument;
   // cached mode without its shared cache cannot happen (configure pairs them), but never dereference on trust
   if (!verified.hashes && !shared) return kIOReturnNotReady;
@@ -566,7 +602,7 @@ IOReturn NativeRootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
   IOLockLock(lock);
   __atomic_fetch_add(&native_root_window_requests, 1, __ATOMIC_RELAXED);
   while (online() && actual < count * 512) {
-    uint32_t bytes = static_cast<uint32_t>(count * 512 - actual > kChunk ? kChunk : count * 512 - actual);
+    uint32_t bytes = static_cast<uint32_t>(count * 512 - actual > chunk ? chunk : count * 512 - actual);
     result = readVerified(block + actual / 512, bytes);
     if (result) break;
     if (buffer->writeBytes(actual, snapshot, bytes) != bytes) {
@@ -587,7 +623,7 @@ void NativeRootWindow::free()
     VrootWindowOps ops = { shared, source.context, source.read, source.imageBytes };
     vrootTableDrop(shared->cache, ops, table);
   }
-  if (snapshot) { IOFree(snapshot, kChunk + kBlock); snapshot = nullptr; }
+  if (snapshot) { IOFree(snapshot, chunk + kBlock); snapshot = nullptr; }
   if (lock) { IOLockFree(lock); lock = nullptr; }
   if (tableHashStorage) { kmem_free(kernel_map, tableHashStorage, tableHashBytes); tableHashStorage = 0; }
   if (tableIndexStorage) { kmem_free(kernel_map, tableIndexStorage, tableIndexBytes); tableIndexStorage = 0; }
@@ -612,7 +648,7 @@ extern "C" unsigned native_root_windows_start(const NativeRootSource *source)
   auto *root = static_cast<uint8_t *>(IOMallocZero(kBlock));
   const char *why = nullptr;
   unsigned published = 0;
-  Partition osPart, systemPart, vrootPart;
+  Partition osPart, systemPart, vrootPart, appPart;   // app-a (APP1): optional, the App cryptex's window
   RootEntry list[8] = {};
   unsigned count = 0;
   do {
@@ -632,7 +668,7 @@ extern "C" unsigned native_root_windows_start(const NativeRootSource *source)
     for (unsigned i = 0; i < 128; ++i) {
       const uint8_t *e = entries + 128 * i;
       Partition *p = nameIs(e + 56, "os-a") ? &osPart : nameIs(e + 56, "systemos-a") ? &systemPart :
-                     nameIs(e + 56, "vroot-a") ? &vrootPart : nullptr;
+                     nameIs(e + 56, "vroot-a") ? &vrootPart : nameIs(e + 56, "app-a") ? &appPart : nullptr;
       if (!p) continue;
       p->first = le64(e + 32);
       p->last = le64(e + 40);
@@ -674,7 +710,10 @@ extern "C" unsigned native_root_windows_start(const NativeRootSource *source)
           (unsigned long long)systemPart.last, (unsigned long long)vrootPart.first, (unsigned long long)vrootPart.last, count);
     for (unsigned i = 0; i < count; ++i) {
       if (list[i].flags != 1 || list[i].block != 512) continue;
-      const Partition *part = !strcmp(list[i].name, "OS") ? &osPart : !strcmp(list[i].name, "SystemOS") ? &systemPart : nullptr;
+      // App: Cryptex1,AppOS (Safari) in app-a, UniXNU's third userdata window (profile [userdata] windows, "App");
+      // without an app-a partition (every image before install-7.4) it is refused here like any misplaced window
+      const Partition *part = !strcmp(list[i].name, "OS") ? &osPart : !strcmp(list[i].name, "SystemOS") ? &systemPart :
+                              !strcmp(list[i].name, "App") ? &appPart : nullptr;
       if (!part || !inside(*part, list[i].offset, list[i].size) || (list[i].offset & (kBlock - 1)) ||
           (list[i].size & (kBlock - 1))) {
         IOLog("RootWindows: %s: window %s refused: not inside its partition\n", who, list[i].name);

@@ -115,6 +115,21 @@ def up(value, unit):
 
 
 # ---------------------------------------------------------------------------------------------------------- the layout
+# app-a (APP1, install-7.4): the App cryptex (Cryptex1,AppOS: Safari) window, UniXNU's third userdata window. It is carved
+# from the END of os-b (reserved, 14 GiB; the OS image is 13.5 GiB), so every other partition keeps its first block and
+# size, and it is the NINTH GPT entry, so entries 0..7 keep their slots (only os-b's last LBA changes).
+APP_PART_BYTES = 128 * MIB
+
+
+def layout_app(parts):
+    """`parts` with app-a carved from the end of os-b (appended last: the ninth GPT entry)."""
+    osb = next(p for p in parts if p[0] == 'os-b')
+    blocks = APP_PART_BYTES // BLOCK
+    osb[3] -= blocks
+    parts.append(['app-a', 'apfs', osb[2] + osb[3], blocks])
+    return parts
+
+
 def layout(os_bytes, systemos_bytes, total_blocks):
     """The partitions in order, MiB aligned: (name, type, first block, blocks)."""
     first_usable = 2 + GPT_ENTRY_BLOCKS
@@ -297,6 +312,22 @@ def build(a):
            'SystemOS': read_policy(src['systemos_policy'], src['systemos'], sys_bytes)}
     if pol['OS']['image_sha256'] != os_sha or pol['SystemOS']['image_sha256'] != sys_sha:
         raise Fail('an image does not match its signed policy (image SHA-256)')
+    app = None
+    if bool(a.app) != bool(a.app_policy):
+        raise Fail('--app and --app-policy go together')
+    if a.app:
+        app_path = Path(os.path.expanduser(a.app)).resolve()
+        if not app_path.is_file():
+            raise Fail(f'--app: no {app_path}')
+        app_bytes = app_path.stat().st_size
+        if app_bytes % BLOCK or app_bytes > APP_PART_BYTES:
+            raise Fail(f'the App image ({app_bytes} B) is not whole 4096-byte blocks or does not fit app-a')
+        print(f'mk-userdata: hashing the App image ({app_bytes} B)', flush=True)
+        app_sha = sha256_file(app_path)
+        pol['App'] = read_policy(Path(os.path.expanduser(a.app_policy)).resolve(), app_path, app_bytes)
+        if pol['App']['image_sha256'] != app_sha:
+            raise Fail('the App image does not match its signed policy (image SHA-256)')
+        app = {'path': app_path, 'bytes': app_bytes, 'sha256': app_sha}
     seed_bytes = src['seed_raw'].stat().st_size
     if seed_bytes % BLOCK or seed_bytes > 0x80000000:
         raise Fail('the seed identity here is the plain SHA-256 of a disk of at most 2 GiB (SeedDisk.h)')
@@ -304,6 +335,8 @@ def build(a):
     seed_pages = seed_bytes // BLOCK
 
     parts, first_usable, last_usable = layout(os_bytes, sys_bytes, total_blocks)
+    if app:
+        parts = layout_app(parts)
     P = {p[0]: {'name': p[0], 'type': TYPES[p[1]], 'kind': p[1], 'guid': part_guid(p[0]), 'first': p[2], 'blocks': p[3]}
          for p in parts}
     primary, backup, disk_guid, entries_crc = gpt_blocks(parts, total_blocks, first_usable, last_usable)
@@ -321,7 +354,7 @@ def build(a):
         f.truncate(total_blocks * BLOCK)
         put(f, 'gpt', 0, primary)
         # macos-boot: the whole region is a range (zeros included: the FAT's free entries are zeros)
-        bundle = header_only_bundle([pol['OS']['header_only'], pol['SystemOS']['header_only']])
+        bundle = header_only_bundle([pol[r]['header_only'] for r in pol])   # OS, SystemOS[, App]
         (out / 'root-policies-header-only.bin').write_bytes(bundle)
         mb = P['macos-boot']
         fat, listing = make_macos_boot(Path(tmp), payload, out / 'root-policies-header-only.bin' if a.pack_policies else None,
@@ -343,7 +376,10 @@ def build(a):
         ranges.append({'name': 'macos-boot', 'offset': mb['first'] * BLOCK, 'bytes': mb['blocks'] * BLOCK,
                        'sha256': h.hexdigest(), 'source': {'file': 'userdata.img', 'offset': mb['first'] * BLOCK}})
         # the windows: from their source images, not copied
-        for name, path, nbytes, sha in (('os-a', src['os'], os_bytes, os_sha), ('systemos-a', src['systemos'], sys_bytes, sys_sha)):
+        sources = [('os-a', src['os'], os_bytes, os_sha), ('systemos-a', src['systemos'], sys_bytes, sys_sha)]
+        if app:
+            sources.append(('app-a', app['path'], app['bytes'], app['sha256']))
+        for name, path, nbytes, sha in sources:
             ranges.append({'name': name, 'offset': P[name]['first'] * BLOCK, 'bytes': nbytes, 'sha256': sha,
                            'source': {'file': str(path), 'offset': 0}})
         # vroot-a: the root manifest, then the two tables
@@ -351,7 +387,7 @@ def build(a):
         base = vr['first'] * BLOCK
         cursor = MIB
         objects = []
-        for role in ('OS', 'SystemOS'):
+        for role in pol:   # OS, SystemOS[, App]: App.vroot after SystemOS.vroot, the first two where they were
             t = pol[role]['table']
             put(f, f'vroot-a:{role}.vroot', base + cursor, t)
             objects.append((f'{role}.vroot', base + cursor, len(t), BLOCK, 3, hashlib.sha256(t).hexdigest()))
@@ -360,7 +396,10 @@ def build(a):
             raise Fail('the hash tables do not fit vroot-a')
         windows = [('OS', P['os-a']['first'] * BLOCK, os_bytes, 512, 1, os_sha),
                    ('SystemOS', P['systemos-a']['first'] * BLOCK, sys_bytes, 512, 1, sys_sha)]
-        root_manifest = shngroot(windows + objects, total_blocks * BLOCK)
+        entries = windows + objects[:2]
+        if app:   # appended: the first four entries are the ones every earlier image carries
+            entries += [('App', P['app-a']['first'] * BLOCK, app['bytes'], 512, 1, app['sha256']), objects[2]]
+        root_manifest = shngroot(entries, total_blocks * BLOCK)
         put(f, 'vroot-a:SHNGROOT', base, root_manifest)
         # data: the store header for this seed and an all-zero bitmap
         bitmap_blocks = (seed_pages + 8 * BLOCK - 1) // (8 * BLOCK)
@@ -388,7 +427,9 @@ def build(a):
         'windows': {'OS': {'partition': 'os-a', 'image': str(src['os']), 'bytes': os_bytes, 'sha256': os_sha,
                            'volume_uuid': pol['OS']['volume_uuid']},
                     'SystemOS': {'partition': 'systemos-a', 'image': str(src['systemos']), 'bytes': sys_bytes,
-                                 'sha256': sys_sha, 'volume_uuid': pol['SystemOS']['volume_uuid']}},
+                                 'sha256': sys_sha, 'volume_uuid': pol['SystemOS']['volume_uuid']},
+                    **({'App': {'partition': 'app-a', 'image': str(app['path']), 'bytes': app['bytes'],
+                                'sha256': app['sha256'], 'volume_uuid': pol['App']['volume_uuid']}} if app else {})},
         'policies': {r: {k: v for k, v in pol[r].items() if k not in ('header_only', 'table')} for r in pol},
         'root_policies_header_only': {'file': 'root-policies-header-only.bin', 'bytes': len(bundle),
                                       'sha256': hashlib.sha256(bundle).hexdigest(), 'in_pack': bool(a.pack_policies)},
@@ -497,6 +538,8 @@ def main():
     b.add_argument('--out', required=True)
     b.add_argument('--payload-volume', required=True, help='a UniXNU payload volume (FAT image with EFI/UniXNU)')
     b.add_argument('--pack-policies', action='store_true', help='put the header-only root policies in the pack')
+    b.add_argument('--app', default=None, help='the App cryptex image (Cryptex1,AppOS): adds the app-a window (APP1)')
+    b.add_argument('--app-policy', default=None, help="the App image's owner policy (manifest.bin)")
     for k, v in DEFAULTS.items():
         b.add_argument('--' + k.replace('_', '-'), dest=k, default=v)
     c = sub.add_parser('check')
