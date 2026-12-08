@@ -8,29 +8,42 @@ an ordered xnu patch series, tools, scripts and documentation.
 The port runs from the tablet's own storage beside Linux (dual boot). It boots Apple's unmodified macOS 27.3 user
 space with an xnu kernel built from Apple's open source release plus the changes in this repository.
 
-## Status (2 December 2026)
+## Status (8 December 2026)
 
-Installed system on the test tablet: **install 7.3** (written 2 Dec 2026 ~10:26 and read back; not yet booted from
-storage): the kernel of `patches/xnu-12377/` (source commit 83ad67cd, `kit2-dpa3`: install 7.1's kernel plus
-DisplayPort audio, the same kernel as install 7.2), the GPU user-space add-on `addon-kit2-g3-1` built by
-[iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland) (branch `kit2-g3` 7ca67e82, the
-compositor worker QoS of KIT3 G-1; hashes in `configs/gpu-addon.pins`), the storage drivers of `drivers/storage/`
-and the boot line in `configs/install-7.3-kernel-args.toml` (install 7.2's line plus `icegpu_uifloor=1000`, the GPU UI
-floor at 1000 MHz). Neither 7.3 change (the add-on, the floor) was run on the tablet before the write (the owner's
-call), and the first boot re-primes the shader caches for the new GPU binaries. Install 7.2 is kept as the rollback.
-The kernel was RAM-booted on the tablet with a USB-C dock and a TV before install 7.2 (runs `dpa2s`, `dpa3s`). What
-changed since the first publication is in [docs/changelog.md](docs/changelog.md).
+Installed system on the test tablet: **install 7.6k** (written 8 Dec 2026 with the owner's approval and read back):
+the kernel of `patches/xnu-12377/` (source commit f0c52b1b, `kern-4`), the GPU user-space add-on `addon-kit2-fast-1`
+built by [iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland) (branch `nm-a840-fast`
+8e51fc4235b4, CI run [47951210986](https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/47951210986);
+hashes in `configs/gpu-addon.pins`), the storage drivers of `drivers/storage/` and the boot line in
+`configs/install-7.6k-kernel-args.toml` (65 words, 952 bytes). Install 7.5 is kept as the rollback.
+
+What 7.6k brings since the last publication (install 7.3), each part proven in RAM boots on the tablet first:
+
+- **The picture glitches are fixed.** The Adreno 840's shader immediates were loaded the wrong way; NativeMetal patch
+  0044 loads them through the shader preamble (as Mesa does). With it the trails, dark backgrounds and leftovers while
+  moving windows are gone (runs imp1, imps1 9 of 9 clean; with 0044 off, imp0 brings them back).
+- **WindowServer runs on NativeMetal** by default, with its render targets in system memory (0045) and FastSync (0046);
+  the kernel's import cache walks are off on the line (+31 % frames while drawing).
+- **Storage**: WriteBooster on by default, TRIM of the Data store's freed space built in (`iceufs_trim=1`; ~8-10 s at
+  each Data mount, `iceufs_trim=0` turns it off), the transfer limit from our UFS host.
+- **Safari** launches (the union lookup fixes and the App cryptex volume), a BLE mouse pairs, Wi-Fi joins, rejoins and
+  run ends are fixed, the installed system is quiet (no debug output), and the code no longer carries the POCO X5 Pro
+  drivers or any LLCC write.
+
+The details, the speed figures and the known issues (among them a WCN7860 firmware hang in 3 of 203 runs) are in
+[docs/changelog.md](docs/changelog.md).
 
 | Area | Works | Does not work yet |
 | --- | --- | --- |
-| Boot | RAM boot and boot from the tablet's storage (dual boot with Linux), 8 CPU cores with governor and idle, built-in boot arguments and argument sets, safe run end, GPU restart after a hang, interrupt-driven drivers instead of polling loops (audio DSP, battery, Wi-Fi, USB, Bluetooth, thermal sensors, video) | system sleep; boot takes ~130 s to the Finder |
-| Storage | system disk read, a Data store that keeps changes, WriteBooster | APFS volume keybag (password changes, keychain) |
-| Display and GPU | desktop on the 120 Hz panel at Retina 2x, Adreno 840 with Turnip and Metal for the system UI, direct scan-out, brightness and auto-brightness, hardware H.264 decode, a shader cache that settles after the first boot, 64 GPU address spaces; **external display over USB-C** (DisplayPort alt mode through a DP-to-HDMI dock: link trained at HBR2, 5.4 Gbit/s x 2 lanes, 1920x1080 at 60 Hz as a second macOS display, both plug orientations, hot plug) | rare picture glitches while moving windows, scaled modes, some Core Image paths; only one dock and its converter's placeholder EDID tested |
+| Boot | RAM boot and boot from the tablet's storage (dual boot with Linux), 8 CPU cores with governor and idle, built-in boot arguments and argument sets, safe run end, GPU restart after a hang, interrupt-driven drivers instead of polling loops (audio DSP, battery, Wi-Fi, USB, Bluetooth, thermal sensors, video), a quiet installed system | system sleep; boot takes ~130 s to the Finder |
+| Storage | system disk read, a Data store that keeps changes, WriteBooster, TRIM of the Data store's freed space | APFS volume keybag (password changes, keychain) |
+| Display and GPU | desktop on the 120 Hz panel at Retina 2x, Adreno 840 with NativeMetal (WindowServer and every app) and Turnip, no picture glitches while moving windows, direct scan-out, brightness and auto-brightness, hardware H.264 decode, a shader cache that settles after the first boot, 64 GPU address spaces; **external display over USB-C** (DisplayPort alt mode through a DP-to-HDMI dock: link trained at HBR2, 5.4 Gbit/s x 2 lanes, 1920x1080 at 60 Hz as a second macOS display, both plug orientations, hot plug) | scaled modes, some Core Image paths; only one dock and its converter's placeholder EDID tested |
 | Input | touchscreen, keyboard, power and volume keys | touch doze; touch and button interrupts proven idle only (off on the line until an attended test) |
-| Connectivity | Wi-Fi (2.4 GHz; 5 GHz joins at HT20) with the macOS Wi-Fi menu, SSH over Wi-Fi, Bluetooth classic and LE (keyboard, mouse, phone), USB device mode, USB host (USB 2 and USB 3 storage, keyboards) | Wi-Fi HT40 |
+| Apps | Finder, System Settings, QuickTime Player, Photo Booth capture, Safari launches (RAM-boot proof) | Safari page loads over Wi-Fi not tested yet |
+| Connectivity | Wi-Fi (2.4 GHz; 5 GHz joins at HT20) with the macOS Wi-Fi menu, SSH over Wi-Fi, Bluetooth classic and LE (keyboard, mouse, phone), USB device mode, USB host (USB 2 and USB 3 storage, keyboards) | Wi-Fi HT40; a WCN7860 firmware hang in 3 of 203 runs |
 | Audio | speakers, microphone (bottom), 24 MHz timebase, the audio DSP stops cleanly at the run's end (the DSP stop crash is fixed); **DisplayPort / HDMI audio**: a kernel test tone on the TV at both plugs; macOS's "DisplayPort" output device (2-channel LPCM 48 kHz) published as the default output, short playbacks and its volume slider proven in the log, clean removal at unplug | DisplayPort audio partly proven: continuous play, mute, unplug while playing, the second plug and the switch to the speakers are not in the log yet; the DisplayPort and speaker volumes may move together; multichannel and compressed formats |
 | Camera | both sensors, frames through CoreMediaIO, QuickTime Player live preview and recording, Photo Booth capture | Photo Booth live viewfinder (fix written, not installed), FaceTime (needs an Apple ID sign-in) |
-| Sensors and power | thermals and performance limits (threshold interrupts), battery reading | light and motion sensors off on the installed line (they share the audio DSP), charging under macOS partial |
+| Sensors and power | thermals and performance limits (threshold interrupts), battery reading, battery health and cycle count | light and motion sensors off on the installed line (they share the audio DSP), charging under macOS partial |
 
 Known issues are listed in [docs/changelog.md](docs/changelog.md#known-issues). Each row has its evidence in
 [porting.toml](porting.toml) and [docs/test-results.md](docs/test-results.md).
@@ -42,10 +55,10 @@ Known issues are listed in [docs/changelog.md](docs/changelog.md#known-issues). 
 | `porting.toml` | Areas, status, findings and evidence (the porting record) |
 | `board.toml`, `feeds.toml` | Device configuration and pinned component sources |
 | `proprietary-files.txt` | Firmware and Apple inputs a build needs (paths only: none of them is in this repository) |
-| `configs/` | SoC description, the install-7.3 boot line and ADT variant, firmware and GPU add-on pins |
-| `drivers/xnu/` | Board drivers added to the xnu tree (`bsd/dev/hakios_iceland_*`, `iokit/Native/*`, `iokit/Kernel/*`, `osfmk/arm64/*`, tests) |
+| `configs/` | SoC description, the install-7.6k boot line and ADT variant, firmware and GPU add-on pins |
+| `drivers/xnu/` | Board drivers added to the xnu tree (`bsd/dev/hakios_iceland_*`, `iokit/Native/*`, `iokit/Kernel/*`, `osfmk/arm64/*`, `config/MASTER.arm64.iceland`, tests) |
 | `drivers/storage/`, `drivers/softmetal/` | Storage drivers and the soft Metal plugin built outside xnu |
-| `patches/xnu-12377/` | The install-7.2 / 7.3 kernel: changes to existing xnu and dada files, one patch per area |
+| `patches/xnu-12377/` | The install-7.6k kernel: changes to existing xnu and dada files, one patch per area |
 | `patches/hakios/` | Changes to the HakiOS EFI loader and build environment |
 | `tools/` | Host and tablet tools (image building, storage, test runners) |
 | `scripts/` | Tree assembly, the test automation, the install kits, the publish check |
@@ -58,12 +71,12 @@ The kernel is Apple's [xnu-12377.121.6](https://github.com/apple-oss-distributio
 [hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) kernel patch (commit 85896d8) as its base:
 
 ```sh
-scripts/apply-xnu.sh ../xnu-iceland          # the install-7.2 / 7.3 kernel
+scripts/apply-xnu.sh ../xnu-iceland          # the install-7.6k kernel
 ```
 
 See [docs/building.md](docs/building.md) for the toolchain, the inputs that must come from your own device and IPSW,
-and the generated driver bindings. The first publication's series (the install-6.9 kernel and the next-kernel lanes
-of 30 Nov 2026) stays in this repository's history at commit 0d9d074.
+and the generated driver bindings. The earlier series stay in this repository's history: the install-6.9 kernel and
+the next-kernel lanes of 30 Nov 2026 at commit 0d9d074, the install-7.2 / 7.3 kernel (83ad67cd) at commit 7b1c951.
 
 ## Not in this repository
 

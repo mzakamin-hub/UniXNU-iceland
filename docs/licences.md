@@ -7,8 +7,8 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | --- | --- | --- |
 | `configs/gpu-addon.pins` | (ours) |  |
 | `configs/gpu-firmware.pins` | (ours) |  |
-| `configs/install-7.3-adt-variant.toml` | (ours) |  |
-| `configs/install-7.3-kernel-args.toml` | (ours) |  |
+| `configs/install-7.6k-adt-variant.toml` | (ours) |  |
+| `configs/install-7.6k-kernel-args.toml` | (ours) |  |
 | `configs/macos-qemu.config` | (ours) |  |
 | `configs/sm8850-README.md` | (ours) |  |
 | `configs/sm8850-soc.toml` | (ours) |  |
@@ -23,11 +23,10 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/storage/VrootTableCache.h` | BSD-2-Clause-Patent |  |
 | `drivers/storage/native_verified_policy.h` | BSD-2-Clause-Patent |  |
 | `drivers/storage/ramblock/README.md` | (ours) |  |
-| `drivers/storage/ramblock/iceland-ice2.patch` | BSD-2-Clause-Patent |  |
+| `drivers/storage/ramblock/iceland-ice3.patch` | BSD-2-Clause-Patent |  |
 | `drivers/storage/verified_root_policies.cpp` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_adsp.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_adsp.h` | (ours) |  |
-| `drivers/xnu/bsd/dev/hakios_iceland_amp.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_ath12k.c` | BSD-3-Clause-Clear |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_backlight.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_battery.c` | (ours) |  |
@@ -44,7 +43,6 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/bsd/dev/hakios_iceland_dpu.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_dsi.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_gpu.c` | (ours) |  |
-| `drivers/xnu/bsd/dev/hakios_iceland_harvest.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_ipcc.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_kdpframe.h` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_llcc.c` | (ours) |  |
@@ -66,8 +64,8 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/bsd/dev/hakios_iceland_wifimenu.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_wlan.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/redwood_focaltech_fw.h` | (ours) |  |
+| `drivers/xnu/config/MASTER.arm64.iceland` | (ours) | Copyright (c) 1986 Carnegie-Mellon University |
 | `drivers/xnu/iokit/Kernel/AGXAccelerator.cpp` | (ours) |  |
-| `drivers/xnu/iokit/Kernel/HakiosIcelandAMFI.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/HakiosIcelandBacklightUI.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/HakiosIcelandThermalLevel.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/HakiosIcelandWifiMenu.cpp` | (ours) |  |
@@ -110,6 +108,8 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/osfmk/arm64/hakios_frametime.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_memtel.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_memtel.h` | (ours) |  |
+| `drivers/xnu/osfmk/arm64/hakios_touchlat.c` | (ours) |  |
+| `drivers/xnu/osfmk/arm64/hakios_wsmt.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/iceirq.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/iceirq.h` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/iceirq_spmi.c` | (ours) |  |
@@ -332,6 +332,13 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `scripts/install/7.3/ip73-payload.sh` | (ours) |  |
 | `scripts/install/7.3/s4-slot-i720back-local.sh` | (ours) |  |
 | `scripts/install/7.3/s4-slot-i730-local.sh` | (ours) |  |
+| `scripts/install/7.6k/b76k.sh` | (ours) |  |
+| `scripts/install/7.6k/c76k-copy.sh` | (ours) |  |
+| `scripts/install/7.6k/e03-mk-slots76k.sh` | (ours) |  |
+| `scripts/install/7.6k/ip76k-payload.sh` | (ours) |  |
+| `scripts/install/7.6k/mk-ip76k.py` | (ours) |  |
+| `scripts/install/7.6k/s4-slot-i76k-local.sh` | (ours) |  |
+| `scripts/install/7.6k/s4-slot-i76kback-local.sh` | (ours) |  |
 | `scripts/install/b01-build.sh` | (ours) |  |
 | `scripts/install/b02-twin.sh` | (ours) |  |
 | `scripts/install/d01-dryrun-pc.sh` | (ours) |  |

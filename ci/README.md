@@ -22,6 +22,15 @@ Install 7.3 uses `addon-kit2-g3-1`, built from branch
 [46836621099](https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/46836621099), with KIT3 G-1: the compositor worker QoS after AdrenoMetal #84 (MIT) and UniXNU #346 (BSD-2-Clause-Patent). Its SHA-256s
 are in `configs/gpu-addon.pins`; the files themselves are not in this repository.
 
+Install 7.6k uses `addon-kit2-fast-1`: 7.3's add-on with NativeMetal's `NMAdrenoMetal.bundle` built from branch
+[`nm-a840-fast`](https://github.com/mzakamin-hub/iceland-gpu-userland/tree/nm-a840-fast) at 8e51fc4235b4 by CI run
+[47951210986](https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/47951210986) (bundle tag
+bbc9d8a9de97). NativeMetal (UniXNU, MIT) is WindowServer's and every process's Metal plug-in since the 7.6 kernels;
+the branch's own patches for the Adreno 840 are listed in that repository, the newest three in this install:
+0044 (shader immediates through the shader preamble, after Mesa's `load_shader_consts_via_preamble`: the picture
+glitch fix), 0045 (WindowServer's render targets in system memory) and 0046 (FastSync on, after NativeMetal PR #69).
+The add-on's SHA-256s are in `configs/gpu-addon.pins`.
+
 ## How it plugs in
 
 1. A kernel lane that needs a user-space change pushes a branch to iceland-gpu-userland.

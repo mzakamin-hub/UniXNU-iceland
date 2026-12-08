@@ -6,7 +6,7 @@ ships in binary form is in this repository; each build takes those inputs from y
 ## 1. Kernel sources
 
 ```sh
-scripts/apply-xnu.sh ../xnu-iceland            # the install-7.2 kernel (kit2-dpa3 83ad67cd)
+scripts/apply-xnu.sh ../xnu-iceland            # the install-7.6k kernel (kern-4 f0c52b1b)
 ```
 
 The script fetches xnu-12377.121.6, applies the hakios-arm64e-dada kernel patch (commit 85896d8, SHA-256 pinned),
@@ -18,9 +18,14 @@ each other (each file belongs to exactly one patch); some of them remove base fi
 The build environment is HakiOS's (`base/` of [hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada))
 with `patches/hakios/` applied: `xnu-build.sh` (macOS target: `ICELAND_OS=macos`), the toolchain wrappers
 (`tools/host/xnu-clang-ld956`, `tools/host/xnu-clang++-ld956`), the source-built corecrypto (`tools/corecrypto/`) and
-the arm64e libpthread kext archive (`tools/host/build-pthread-macos.sh`). The macOS kernel is configured as
-`MACHINE=BCM2837 ARCH_CONFIGS=ARM64 KERNEL_CONFIGS=DEVELOPMENT` with `-DXNU_TARGET_OS_OSX`; `board.toml` `[kernel]`
-records the exact flags.
+the arm64e libpthread kext archive (`tools/host/build-pthread-macos.sh`). Since K5 (5 Dec 2026) the macOS kernel has
+its own machine config, `ICELAND` (`drivers/xnu/config/MASTER.arm64.iceland`: Mac sizing and the MacOSX code-signing
+options; it was BCM2837 before), built as `ARCH_CONFIGS=ARM64 KERNEL_CONFIGS=DEVELOPMENT` with `-DXNU_TARGET_OS_OSX`;
+`board.toml` `[kernel]` records the flags of the first publication.
+
+The storage drivers (`drivers/storage/`) are linked through the source storage archive that
+`tools/host/build-source-storage.sh` makes, with the RamBlock copy of `drivers/storage/ramblock/` (UniXNU RamBlock
+737f6da + `iceland-ice3.patch`).
 
 ## 3. Generated driver bindings
 
@@ -41,7 +46,7 @@ python3 drivers/xnu/iokit/Native/GopFramebuffer/gen_abi.py bindings FIXTURE.json
 - XnuPrelink places the built kernel into Apple's 26C5035r kernel collection (`board.toml` `[prelink]`;
   `tools/host/prelink-promote.sh`).
 - The EFI loader is HakiOS's `xnuloader` with `patches/hakios/0001-xnuloader-iceland-macos.patch`: it builds the
-  device tree (ADT) for the Mac identity and the board (`configs/install-7.3-adt-variant.toml`).
+  device tree (ADT) for the Mac identity and the board (`configs/install-7.6k-adt-variant.toml`).
 - `tools/iceland/mk-xnu-image.sh`, `mk-userdata.py` and the install kit (`scripts/install/`) make the boot image, the
   payload and the Data store.
 - The GPU user space (Turnip, the Metal plugin, the shader cache app) is built by the public CI repository
@@ -64,6 +69,6 @@ tablet's values (`lsblk -o NAME,PARTUUID` on the tablet's Linux; `sgdisk -p` for
 
 ## 7. Boot line
 
-`configs/install-7.3-kernel-args.toml` is the newest install line (59 words, 870 bytes). The loader limit is `len(kernel_args joined) + 18 <= 970`
+`configs/install-7.6k-kernel-args.toml` is the newest install line (65 words, 952 bytes). The loader limit is `len(kernel_args joined) + 18 <= 970`
 bytes on this port (the owner's rule; xnu's own limit is 1024). Most defaults are built into the kernel
 (`pexpert/arm/pe_builtin_args.c`), so the line stays short.
