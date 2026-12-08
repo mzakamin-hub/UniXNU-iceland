@@ -9,3 +9,5 @@ bssid ff:ff:ff:ff:ff:ff
 02:06:05:c1:00:01 and :02 (loader.c
 # A log folder on the tablet's Linux, not a user's home.
 "$f"/home/iceland-xnu-logs/
+# A template placeholder (@TAG@) in a temporary file name of the install-7.6k slot script, not an address.
+mktemp /tmp/s4-@TAG@-dry.
