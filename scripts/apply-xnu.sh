@@ -5,7 +5,7 @@
 #   1. Apple's xnu-12377.121.6 (apple-oss-distributions/xnu, tag xnu-12377.121.6)
 #   2. the hakios-arm64e-dada kernel patch at 85896d8 (superboyyy/hakios-arm64e-dada, APSL-2.0)
 #   3. drivers/xnu/ of this repository copied in (new files only)
-#   4. patches/xnu-12377/series (the install-7.2 kernel, kit2-dpa3 83ad67cd, tested on hardware)
+#   4. patches/xnu-12377/series (the install-7.6k kernel, kern-4 f0c52b1b, tested on hardware)
 #
 # usage: scripts/apply-xnu.sh OUT_DIR
 # The generated address and stub files of the native drivers (iokit/Native/*/native_*_{addresses,stubs}_26C5035r.s)

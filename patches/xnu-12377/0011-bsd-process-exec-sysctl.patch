@@ -319,11 +319,49 @@ index ebcb79dc7a1152669181bc3112c852184ced5459..00000000000000000000000000000000
 -	}
 -	return (int)(log2 * 30103 / 65536 / 1000);
 -}
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index ec19ee79e2209f89647a245107170854741494bd..8c233f6d2380da661ce953da0d084aa9bc1c7fce 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -169,7 +169,21 @@ bsd_startupearly(void)
+ 	buf_headers = (struct buf *)bufferhdr_range.min_address;
+ 
+ 	if (vnodes_sized == 0) {
+-		if (!PE_get_default("kern.maxvnodes", &desiredvnodes, sizeof(desiredvnodes))) {
++		/*
++		 * MPOL (6 Dec, owner: fewer vnode records), icevnodes=<N>, BUILT IN 32768; icevnodes=0 is the off word
++		 * (the sizing below, as before). The number is UniXNU-sheng's (cf36bb5d board.toml, 78848 -> 32768:
++		 * "~4 KiB wired/vnode; saves ~110-180 MiB wired", BSD-2-Clause-Patent), NOT yet ours: on the tablet the
++		 * ADT's /defaults kern.maxvnodes = 164864 wins over the built-in def.kern.maxvnodes=78848 (S8-8), and
++		 * under it kern.num_vnodes read 58595..73374 a few minutes after boot (runs/auto/results app5a..int4q):
++		 * a table of 32768 will recycle. A word of the kernel's own, read before the tree, because the kernel
++		 * cannot change the ADT. A value under 1024 is ignored. kern.maxvnodes shows what was taken.
++		 */
++		uint32_t ice_vnodes = 32768;
++
++		(void)PE_parse_boot_argn("icevnodes", &ice_vnodes, sizeof(ice_vnodes));
++		if (ice_vnodes >= 1024) {
++			desiredvnodes = (int)ice_vnodes;
++		} else if (!PE_get_default("kern.maxvnodes", &desiredvnodes, sizeof(desiredvnodes))) {
+ 			/*
+ 			 * Size vnodes based on memory
+ 			 * Number vnodes  is (memsize/64k) + 1024
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..9273240f65168c40cce24131ffe9dd9b89df95d2 100644
+index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..d2d2f257f8b2770d9baeaf4a1e838cbb348a66d9 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -708,6 +708,22 @@ bsd_init(void)
+@@ -149,10 +149,6 @@
+ #include <sys/redwood_input.h>
+ #include <sys/redwood_audio.h>
+ #include <sys/redwood_virtio_blk.h>
+-#include <sys/redwood_sparse.h>
+-#if APFS
+-#include <sys/redwood_apfs_check.h>
+-#endif
+ #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
+ #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
+ #include <netinet/flow_divert.h>        /* flow_divert_init() */
+@@ -708,6 +704,22 @@ bsd_init(void)
  	bsd_init_kprintf("calling vfsinit\n");
  	vfsinit();
  
@@ -346,7 +384,7 @@ index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..9273240f65168c40cce24131ffe9dd9b
  #if CONFIG_PROC_UUID_POLICY
  	/* Initial proc_uuid_policy subsystem */
  	bsd_init_kprintf("calling proc_uuid_policy_init()\n");
-@@ -810,6 +826,15 @@ bsd_init(void)
+@@ -810,6 +822,15 @@ bsd_init(void)
  
  	bsd_init_kprintf("calling sysctl_mib_init\n");
  	sysctl_mib_init();
@@ -362,7 +400,7 @@ index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..9273240f65168c40cce24131ffe9dd9b
  
  	bsd_init_kprintf("calling bsd_autoconf\n");
  	bsd_autoconf();
-@@ -954,9 +979,41 @@ bsd_init(void)
+@@ -954,9 +975,41 @@ bsd_init(void)
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
@@ -405,17 +443,19 @@ index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..9273240f65168c40cce24131ffe9dd9b
  		}
  	}
  
-@@ -1015,7 +1072,9 @@ bsd_init(void)
- 		redwood_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
- #if APFS
- 		/* mounts and walks /dev/rvblk0 once userland has /private/var up */
-+#if !defined(XNU_TARGET_OS_OSX)
- 		redwood_apfs_check_init();
-+#endif
- #endif
+@@ -1012,11 +1065,6 @@ bsd_init(void)
+ 		redwood_input_init();           /* /dev/redwood-touch */
+ 		redwood_audio_init();           /* /dev/redwood-audio */
+ 		redwood_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
+-		redwood_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
+-#if APFS
+-		/* mounts and walks /dev/rvblk0 once userland has /private/var up */
+-		redwood_apfs_check_init();
+-#endif
  	}
  #endif /* DEVFS */
-@@ -1094,6 +1153,41 @@ bsd_init(void)
+ 
+@@ -1094,6 +1142,41 @@ bsd_init(void)
  	bsd_init_kprintf("done\n");
  }
  
@@ -801,7 +841,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..4ea68d61e84239a6a338da6ec7c4d306
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e108141778c249 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472e97b06da 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -838,10 +878,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  #if CONFIG_DTRACE
  	dtrace_proc_exec(p);
  #endif
-@@ -2928,6 +2948,44 @@ struct execsw {
+@@ -2928,6 +2948,46 @@ struct execsw {
  };
  
  
++/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet family 0x20 = no "hakios: posix_spawn" lines for an exec_deny refusal */
++extern uint32_t hakios_icequiet(uint32_t family);
 +static bool native_exec_denied(struct vnode *vp);
 +/* The stand-in for a daemon on the deny-exec list: see native_exec_denied. */
 +static TUNABLE_STR(native_exec_stand_in, 128, "exec-stand-in", "/private/var/ngpu/bin/unixnu-absentd");
@@ -883,7 +925,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  /*
   * exec_activate_image
   *
-@@ -2956,6 +3014,65 @@ struct execsw {
+@@ -2956,6 +3016,65 @@ struct execsw {
   *	<ex_imgact>:???			[anything an imgact can return]
   *	EDEADLK				Process is being terminated
   */
@@ -949,7 +991,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  static int
  exec_activate_image(struct image_params *imgp)
  {
-@@ -2964,6 +3081,7 @@ exec_activate_image(struct image_params *imgp)
+@@ -2964,6 +3083,7 @@ exec_activate_image(struct image_params *imgp)
  	int error;
  	int resid;
  	int once = 1;   /* save SGUID-ness for interpreted files */
@@ -957,7 +999,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  	int i;
  	int itercount = 0;
  	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
-@@ -3030,6 +3148,24 @@ again:
+@@ -3030,6 +3150,24 @@ again:
  	imgp->ip_ndp = ndp;     /* successful namei(); call nameidone() later */
  	imgp->ip_vp = ndp->ni_vp;       /* if set, need to vnode_put() at some point */
  
@@ -982,7 +1024,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  	/*
  	 * Before we start the transition from binary A to binary B, make
  	 * sure another thread hasn't started exiting the process.  We grab
-@@ -3160,6 +3296,7 @@ bad:
+@@ -3160,6 +3298,7 @@ bad:
  	proc_transend(p, 0);
  
  bad_notrans:
@@ -990,7 +1032,15 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -4545,6 +4682,19 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -4435,6 +4574,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ {
+ 	proc_t p = ap;
+ 	int hk_stage = 0;       /* hakios: which step a failed spawn stopped at (see bad:) */
++	bool hk_denied = false; /* QUIET8: the exec_deny list refused it and icequiet says not to print that */
+ 	user_addr_t pid = uap->pid;
+ 	int ival[2];            /* dummy retval for setpgid() */
+ 	char *subsystem_root_path = NULL;
+@@ -4545,6 +4685,19 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		}
  
  		if (px_args.attr_size != 0) {
@@ -1010,7 +1060,31 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  			/*
  			 * We are not copying the port_actions pointer,
  			 * because we already have it from px_args.
-@@ -6909,12 +7059,13 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+@@ -5327,7 +5480,13 @@ bad_px_sa:
+ 	}
+ 
+ bad:
+-	if (error == EACCES || error == EPERM) {
++	/*
++	 * QUIET8: a program on the exec_deny list is refused on purpose ("exec: NAME refused", the first 8 said), and launchd
++	 * starts locationd again every 3.3 s for ever: two lines each time (int3a: 312 lines in 500 s). With icequiet's family
++	 * 0x20 those two are not printed; any other EACCES / EPERM is.
++	 */
++	hk_denied = imgp != NULL && (imgp->ip_flags & IMGPF_ICE_DENIED) != 0 && hakios_icequiet(0x20u) != 0;
++	if ((error == EACCES || error == EPERM) && !hk_denied) {
+ 		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn %s: error %d at stage %d (uid %d)\n",
+ 		    imgp && imgp->ip_strings ? imgp->ip_strings : "?", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
+ 	}
+@@ -5882,7 +6041,7 @@ bad:
+ #endif
+ 
+ 	assert(spawn_no_exec || exec_failure_reason == NULL);
+-	if (error == EACCES || error == EPERM) {
++	if ((error == EACCES || error == EPERM) && !hk_denied) {
+ 		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn returns %d, last stage %d (uid %d)\n", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
+ 	}
+ 	return error;
+@@ -6909,12 +7068,13 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
  }
  
  /*
@@ -1029,7 +1103,15 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  
  static bool
  exec_denied(struct image_params *imgp)
-@@ -7736,6 +7887,194 @@ bad:
+@@ -6978,6 +7138,7 @@ exec_extract_strings(struct image_params *imgp)
+ 	user_addr_t     envv = imgp->ip_user_envv;
+ 
+ 	if (exec_denied(imgp)) {
++		imgp->ip_flags |= IMGPF_ICE_DENIED;     /* QUIET8: posix_spawn's two lines know it */
+ 		return EPERM;
+ 	}
+ 
+@@ -7736,6 +7897,241 @@ bad:
   *	vnode_getattr:???
   *	vnode_authorize:???
   */
@@ -1160,6 +1242,51 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	}
 +	return true;
 +}
++/*
++ * MPOL (6 Dec, owner: the diagnostic jobs off), icelite=1 BUILT IN; icelite=0 on a line lets them run: the programs of
++ * launchd's com.apple.spindump, com.apple.tailspind and com.apple.ReportMemoryException (file names spindump, tailspind,
++ * ReportMemoryException, in any directory) are refused like a deny-exec entry, so each job runs as the stand-in
++ * (unixnu-absentd: it takes the job's Mach services and answers every client "connection invalid" at once) when the board
++ * has it. UniXNU-sheng disables the same three by default (CrossDarwin/UniXNU-sheng d0df3176 package/BootWatchdogPolicy.c,
++ * BSD-2-Clause-Patent: disable-jobs=...,com.apple.spindump,com.apple.tailspind,com.apple.ReportMemoryException,
++ * "background churn"; method only). sheng does it in launchd's override database; here launchd ignores that database for
++ * these labels ("Ignoring enabled state due to rootless restrictions", QEMU bar 20261206-180901 of the parked mpol-1-jobs
++ * 15add767, SIP stays on), and a plain refusal has launchd respawn the job every ~10 s (PerfPowerServices, w2), so the
++ * stand-in route of the deny-exec default is used. Kept apart from that default so a line's deny-exec= list does not drop
++ * them (as icewifip2p_deny). Nothing is written to storage. zus12873/unixnu-huanmeng 9a9783f (facts): on their tablet
++ * ReportMemoryException ran three times in one boot, 30-64 s each at ~62 % of a core. Each refusal is said ("icelite:",
++ * the first 3). Read with PE_parse_boot_argn() only when a name matches.
++ */
++static bool
++native_lite_denied(const char *path)
++{
++	static const char names[] = "spindump\0tailspind\0ReportMemoryException\0";
++	static uint32_t said;
++	const char *base = path;
++	uint32_t on = 1;
++	bool match = false;
++
++	for (const char *c = path; *c; c++) {
++		if (*c == '/') {
++			base = c + 1;
++		}
++	}
++	for (const char *n = names; *n != 0 && !match; n += strlen(n) + 1) {
++		match = strcmp(base, n) == 0;
++	}
++	if (!match) {
++		return false;
++	}
++	(void)PE_parse_boot_argn("icelite", &on, sizeof(on));
++	if (on == 0) {
++		return false;
++	}
++	if (os_atomic_inc_orig(&said, relaxed) < 3) {
++		printf("icelite: %s refused for %s[%d] (icelite=1: a diagnostic job, the stand-in answers)\n", path,
++		    proc_best_name(current_proc()), proc_pid(current_proc()));
++	}
++	return true;
++}
 +#endif /* XNU_TARGET_OS_OSX */
 +static bool
 +native_exec_denied(struct vnode *vp)
@@ -1174,6 +1301,8 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +#if XNU_TARGET_OS_OSX
 +		/* BUNDLE-687: wifip2pd (icewifip2p_deny=1), likewise independent of the deny-exec list */
 +		aerial = aerial || (have && native_wifip2p_denied(apath));
++		/* MPOL: spindump, tailspind, ReportMemoryException (icelite=1), likewise independent of the deny-exec list */
++		aerial = aerial || (have && native_lite_denied(apath));
 +#endif
 +		zfree(ZV_NAMEI, apath);
 +		if (aerial) {
@@ -1224,7 +1353,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  static int
  exec_check_permissions(struct image_params *imgp)
  {
-@@ -7749,6 +8088,9 @@ exec_check_permissions(struct image_params *imgp)
+@@ -7749,6 +8145,9 @@ exec_check_permissions(struct image_params *imgp)
  	if (!vnode_isreg(vp)) {
  		return EACCES;
  	}
@@ -1234,10 +1363,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,92 +8636,2355 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,112 +8693,2530 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
+-static int
+-load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
 +#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
 +#if !DEVELOPMENT && !DEBUG
 +#error The offline owner cache mount is a development instrument
@@ -1267,10 +1398,60 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +void native_owner_cache_checkpoint(int, int);
 +__attribute__((noinline)) void
 +native_owner_cache_checkpoint(int status, int authorized)
-+{
+ {
+-	int retval[2];
+-	int error;
+-	struct execve_args init_exec_args;
+-	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
+-
+-	/*
+-	 * Validate inputs and pre-conditions
+-	 */
+-	assert(p);
+-	assert(scratch_addr);
+-	assert(path);
+-
+-	/*
+-	 * Copy out program name.
+-	 */
+-	size_t path_length = strlen(path) + 1;
+-	argv0 = scratch_addr;
+-	error = copyout(path, argv0, path_length);
+-	if (error) {
+-		return error;
+-	}
+-
+-	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
+-
+-	/*
+-	 * Put out first (and only) argument, similarly.
+-	 * Assumes everything fits in a page as allocated above.
+-	 */
+-	if (boothowto & RB_SINGLE) {
+-		const char *init_args = "-s";
+-		size_t init_args_length = strlen(init_args) + 1;
+-
+-		argv1 = scratch_addr;
+-		error = copyout(init_args, argv1, init_args_length);
+-		if (error) {
+-			return error;
+-		}
+-
+-		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
+-	}
+-
+-	if (proc_is64bit(p)) {
+-		user64_addr_t argv64bit[3] = {};
+-
+-		argv64bit[0] = argv0;
+-		argv64bit[1] = argv1;
+-		argv64bit[2] = USER_ADDR_NULL;
 +	__asm__ volatile("" : : "r"(status), "r"(authorized) : "memory");
 +}
-+
+ 
+-		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
+-		if (error) {
+-			return error;
 +/*
 + * The SystemOS volume is the APFS volume of a verified window of its own. IOKit's matching threads publish its IOMedia and
 + * the BSD node; nothing in bsd_init waits for them (IOFindBSDRoot waits for the root volume only), and
@@ -1281,14 +1462,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 + * owner-volume-wait ms (default 30000; 0 = the one look, as before), and the log names the wait. A volume that never comes
 + * still ends in the caller's panic.
 + */
- static int
--load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
++static int
 +native_owner_volume_device_wait(const char *name, const char *uuid, dev_t *device, char *path, size_t size)
- {
--	int retval[2];
--	int error;
--	struct execve_args init_exec_args;
--	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
++{
 +	extern void IOSleep(unsigned int);
 +	uint32_t limit_ms = 30000, looks = 1;
 +	uint64_t start = mach_absolute_time(), waited_ns = 0;
@@ -1299,34 +1475,60 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +			printf("offline owner: the %s volume %s did not come in %llu ms (%u looks)\n", name, uuid,
 +			    waited_ns / NSEC_PER_MSEC, looks);
 +			return 0;
-+		}
+ 		}
+-	} else {
+-		user32_addr_t argv32bit[3] = {};
+-
+-		argv32bit[0] = (user32_addr_t)argv0;
+-		argv32bit[1] = (user32_addr_t)argv1;
+-		argv32bit[2] = USER_ADDR_NULL;
+-
+-		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
+-		if (error) {
+-			return error;
 +		if (looks == 1) {
 +			printf("offline owner: waiting for the %s volume %s (not published yet; at most %u ms)\n", name, uuid,
 +			    limit_ms);
-+		}
+ 		}
 +		IOSleep(50);
 +		looks++;
-+	}
+ 	}
+-
+-	/*
+-	 * Set up argument block for fake call to execve.
+-	 */
+-	init_exec_args.fname = argv0;
+-	init_exec_args.argp = scratch_addr;
+-	init_exec_args.envp = USER_ADDR_NULL;
+-
+-	/*
+-	 * So that init task is set with uid,gid 0 token
+-	 *
+-	 * The access to the cred is safe:
+-	 * the proc isn't running yet, it's stable.
+-	 */
+-	set_security_token(p, proc_ucred_unsafe(p));
+-
+-	return execve(p, &init_exec_args, retval);
 +	if (looks > 1) {
 +		absolutetime_to_nanoseconds(mach_absolute_time() - start, &waited_ns);
 +		printf("offline owner: the %s volume %s came after %llu ms (%u looks): %s\n", name, uuid,
 +		    waited_ns / NSEC_PER_MSEC, looks, path);
 +	}
 +	return 1;
-+}
+ }
  
--	/*
--	 * Validate inputs and pre-conditions
--	 */
--	assert(p);
--	assert(scratch_addr);
--	assert(path);
+-static const char * init_programs[] = {
+-#if DEBUG
+-	"/usr/appleinternal/sbin/launchd.debug",
 +static int
 +native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
 +{
 +#ifndef XNU_OWNER_CACHE_VOLUME_UUID
 +#define XNU_OWNER_CACHE_VOLUME_UUID "7A23BAC7-E86D-4DF4-B181-E6D80F212AE5"
-+#endif
+ #endif
+-#if DEVELOPMENT || DEBUG
+-	"/usr/appleinternal/sbin/launchd.development",
 +	const char *volume = XNU_OWNER_CACHE_VOLUME_UUID;
 +#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
 +#if !CONFIG_UNION_MOUNTS
@@ -1450,14 +1652,20 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	native_owner_cache_checkpoint(error, cache_authorized);
 +	return error;
 +}
-+#endif
+ #endif
+-	"/sbin/launchd",
+-};
  
--	/*
--	 * Copy out program name.
--	 */
--	size_t path_length = strlen(path) + 1;
--	argv0 = scratch_addr;
--	error = copyout(path, argv0, path_length);
+-/*
+- * load_init_program
+- *
+- * Description:	Load the "init" program; in most cases, this will be "launchd"
+- *
+- * Parameters:	p			Process to call execve() to create
+- *					the "init" program
+- *
+- * Returns:	(void)
+- *
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
 +#if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
 +#error Scratch Data mounting requires the authenticated original OS startup path
@@ -1499,29 +1707,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	int error;
 +	*stage = 1;
 +	error = vnode_lookup(source, 0, &probe, vfs_context_current());
- 	if (error) {
--		return error;
++	if (error) {
 +		*status = error;
 +		return;
- 	}
--
--	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
--
--	/*
--	 * Put out first (and only) argument, similarly.
--	 * Assumes everything fits in a page as allocated above.
--	 */
--	if (boothowto & RB_SINGLE) {
--		const char *init_args = "-s";
--		size_t init_args_length = strlen(init_args) + 1;
--
--		argv1 = scratch_addr;
--		error = copyout(init_args, argv1, init_args_length);
--		if (error) {
--			return error;
--		}
--
--		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
++	}
 +	vnode_put(probe);
 +	probe = NULLVP;
 +	*stage = 2;
@@ -1532,18 +1721,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	    (error = copyout(source, request.data, source_size))) {
 +		*status = error;
 +		return;
- 	}
--
--	if (proc_is64bit(p)) {
--		user64_addr_t argv64bit[3] = {};
--
--		argv64bit[0] = argv0;
--		argv64bit[1] = argv1;
--		argv64bit[2] = USER_ADDR_NULL;
--
--		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
--		if (error) {
--			return error;
++	}
 +	native_bindfs_boot_mount = 1;
 +	error = mount(p, &request, &result);
 +	native_bindfs_boot_mount = 0;
@@ -1564,17 +1742,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +			vnode_put(probe);
 +			probe = NULLVP;
 +			*stage = 5;
- 		}
--	} else {
--		user32_addr_t argv32bit[3] = {};
--
--		argv32bit[0] = (user32_addr_t)argv0;
--		argv32bit[1] = (user32_addr_t)argv1;
--		argv32bit[2] = USER_ADDR_NULL;
--
--		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
--		if (error) {
--			return error;
++		}
 +	}
 +	*status = error;
 +}
@@ -1630,6 +1798,14 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +volatile int native_gpu_addon_error = 0;
 +/* bt4: members under bt4/ in THIS boot's addon (native_owner_macos_addon_sbin shows bt4/sbin and bt4/lib only then) */
 +static int native_gpu_addon_bt4 = 0;
++/*
++ * NMP2 (6 Dec; NMWAY items 1, 2c, 5a): the NativeMetal plug-in THIS boot's addon carries, from its member names (read by
++ * AGXAccelerator.cpp agx_nm_route: the image decides who draws, as UniXNU's gpu_backend): -1 no addon read yet, 0 none (an
++ * AdrenoMetal image), 1 GPUBundles/NMAdrenoMetal.bundle (NM 0008's coexistence name), 2 NativeAdrenoMetal.bundle's executable
++ * and no libvulkan_freedreno.dylib in it: NativeMetal under upstream's name (huanmeng / UniXNU 9d2934ee's own test,
++ * saw_native_metal_bin && !saw_vulkan_dylib).
++ */
++volatile int native_gpu_nm_kind = -1;
 +static int
 +native_gpu_addon_equal(vnode_t vp, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
 +{
@@ -1651,29 +1827,11 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +		if (vn_rdwr(UIO_READ, vp, (caddr_t)buffer, length, (off_t)at, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
 +		    vfs_context_proc(ctx)) || resid || memcmp(buffer, data + at, length)) {
 +			equal = 0;
- 		}
- 	}
--
--	/*
--	 * Set up argument block for fake call to execve.
--	 */
--	init_exec_args.fname = argv0;
--	init_exec_args.argp = scratch_addr;
--	init_exec_args.envp = USER_ADDR_NULL;
--
--	/*
--	 * So that init task is set with uid,gid 0 token
--	 *
--	 * The access to the cred is safe:
--	 * the proc isn't running yet, it's stable.
--	 */
--	set_security_token(p, proc_ucred_unsafe(p));
--
--	return execve(p, &init_exec_args, retval);
++		}
++	}
 +	kfree_data(buffer, chunk);
 +	return equal;
- }
--
++}
 +static int
 +native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
 +{
@@ -1832,6 +1990,97 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	int error = native_gpu_bundle_protect_one(part);
 +	return first ? first : error;
 +}
++/*
++ * NMP2 C (6 Dec), gpu-nm-stale=1 (default 0: nothing is removed): when THIS boot's addon carries NativeMetal under upstream's
++ * name (native_gpu_nm_kind 2), what an earlier addon left in the Data volume's /Library/GPUBundles and the new one does not
++ * ship is removed before its files are written: AdrenoMetal's Vulkan library and build record inside the same
++ * NativeAdrenoMetal.bundle (unsealed extra files in a bundle NativeMetal's signature covers) and the coexistence bundle
++ * NMAdrenoMetal.bundle with its cache mount point. Method of huanmeng / UniXNU 9d2934ee macos-gpu-bundle-stale-dylib-cleanup.patch
++ * (native_gpu_addon_install, XNU_TARGET_OS_OSX; zus12873/unixnu-huanmeng docs/archive/HANDOFF-2026-11-17-to-12-02.md:2641;
++ * the patch itself is not public, so written fresh from that record): kernel context, com.apple.rootless and SF_RESTRICTED
++ * taken off the file and its directory, unlink1; a directory (trailing '/') removed when empty; the writes that follow protect
++ * NativeMetal's own directories again. A Data-volume delete: only with the owner's word. Once per boot, one line.
++ */
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++static void
++native_gpu_nm_unprotect(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	if (strcmp(path, "/Library/GPUBundles") == 0 || vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		return;
++	}
++	(void)vn_removexattr(vp, "com.apple.rootless", XATTR_NOSECURITY, ctx);
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	if (!vnode_getattr(vp, &va, ctx) && (va.va_flags & SF_RESTRICTED)) {
++		uint32_t flags = va.va_flags & ~SF_RESTRICTED;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_flags, flags);
++		(void)vnode_setattr(vp, &va, ctx);
++	}
++	vnode_put(vp);
++}
++static void
++native_gpu_nm_stale(proc_t p, user_addr_t scratch)
++{
++	static const char *const stale[] = {
++		"NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib",
++		"NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json", "NativeAdrenoMetal.bundle/Contents/Resources/",
++		"NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal", "NMAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources",
++		"NMAdrenoMetal.bundle/Contents/Info.plist", "NMAdrenoMetal.bundle/Contents/MacOS/",
++		"NMAdrenoMetal.bundle/Contents/_CodeSignature/", "NMAdrenoMetal.bundle/Contents/", "NMAdrenoMetal.bundle/",
++		"NMAdrenoMetal.cache/",
++	};
++	static int done;
++	uint32_t asked = 0;
++	int removed = 0, absent = 0, failed = 0, first = 0;
++	vfs_context_t ctx = vfs_context_kernel();
++	char path[128], parent[128];
++	if (done || !PE_parse_boot_argn("gpu-nm-stale", &asked, sizeof(asked)) || asked != 1) {
++		return;
++	}
++	done = 1;
++	for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); ++i) {
++		size_t n = (size_t)snprintf(path, sizeof(path), "/Library/GPUBundles/%s", stale[i]);
++		const bool directory = path[n - 1] == '/';
++		vnode_t vp = NULLVP;
++		int error;
++		if (directory) {
++			path[--n] = 0;
++		}
++		if ((error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) == 0) {
++			vnode_put(vp);
++			size_t k = n;
++			strlcpy(parent, path, sizeof(parent));
++			while (k > 0 && parent[k - 1] != '/') {
++				k--;
++			}
++			parent[k > 0 ? k - 1 : 0] = 0;          /* the directory that holds it */
++			native_gpu_nm_unprotect(path, ctx);
++			native_gpu_nm_unprotect(parent, ctx);
++			if (directory) {
++				struct rmdir_args request = {.path = scratch + 0xc00};
++				int32_t result = 0;
++				if (!(error = copyout(path, request.path, n + 1))) {
++					error = rmdir(p, &request, &result);
++				}
++			} else {
++				error = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++			}
++		}
++		if (error == ENOENT) {
++			absent++;
++		} else if (error == 0) {
++			removed++;
++		} else if (!(directory && error == ENOTEMPTY)) {
++			failed++;
++			first = first ? first : error;
++		}
++	}
++	printf("gpu-addon: gpu-nm-stale=1: NativeMetal image: %d stale GPUBundles entries removed, %d absent, %d failed (%d)\n",
++	    removed, absent, failed, first);
++}
 +#endif /* XNU_TARGET_OS_OSX */
 +static void
 +native_gpu_addon_install(proc_t p, user_addr_t scratch)
@@ -1871,7 +2120,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	}
 +	/* Validate the whole addon before writing anything. */
 +	uint64_t at = 24;
-+	int bt4 = 0;
++	int bt4 = 0, nm_bin = 0;
 +	for (uint32_t i = 0; i < count; ++i) {
 +		uint32_t name_bytes = 0, mode = 0;
 +		uint64_t size = 0, packed = 0;
@@ -1898,6 +2147,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +			}
 +		}
 +		bt4 += !strncmp(name, "bt4/", 4);
++		/* NMP2: 1 NMAdrenoMetal's executable, 2 NativeAdrenoMetal's, 4 the Vulkan library beside it (AdrenoMetal) */
++		nm_bin |= !strcmp(name, "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal") ? 1 :
++		    !strcmp(name, "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal") ? 2 :
++		    !strcmp(name, "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib") ? 4 : 0;
 +		at += name_padded + size_padded;
 +	}
 +	if (at != bytes) {
@@ -1906,6 +2159,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	}
 +	native_gpu_addon_files = (int)count;
 +	native_gpu_addon_bt4 = bt4;
++	native_gpu_nm_kind = (nm_bin & 1) ? 1 : (nm_bin & 6) == 2 ? 2 : 0;
++#if XNU_TARGET_OS_OSX
++	if (native_gpu_nm_kind == 2) {
++		native_gpu_nm_stale(p, scratch);        /* gpu-nm-stale=1 only */
++	}
++#endif
 +	vfs_context_t ctx = vfs_context_current();
 +	char path[192];
 +	at = 24;
@@ -2869,22 +3128,32 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 + * boot, and the mount point must be a directory too. Not made with gpu-prime-system=0; without it the plugin keeps its per-process
 + * caches. No status word (the collection's __DATA has no room): one line, step 1 the directory, 2 its attributes, 3 the mount point,
 + * 4 the mount, and the errno. The mkdir path goes at scratch + 0xc00, as native_gpu_addon_parents' (the bind's arguments end at 0xb29).
++ * NMPREP P4: one view per plug-in name (<name>.cache): NativeAdrenoMetal (our AdrenoMetal plug-in) and, with agx-nmv2, NativeMetal's
++ * renamed NMAdrenoMetal, so NativeMetal never reads AdrenoMetal's cache (NMPORT B4). error != 0: not made (step 0, that errno).
 + */
-+static int
-+native_owner_macos_gpu_shader_cache(proc_t p, user_addr_t scratch)
++static void
++native_gpu_plugin_path(char path[80], unsigned int kind, const char *name)
 +{
-+	static const char cache[] = "/private/var/tmp/NativeAdrenoMetal.cache";
-+	static const char point[] = "/Library/GPUBundles/NativeAdrenoMetal.cache";
++	/* kind 0: the cache directory, 1: its mount point, 2: the mount point on gpu-bundle-system's cover, 3: the bundle's plist */
++	snprintf(path, 80, kind == 0 ? "/private/var/tmp/%s.cache" : kind == 1 ? "/Library/GPUBundles/%s.cache" :
++	    kind == 2 ? "/private/var/ngpu/no-bundles/%s.cache/" : "/Library/GPUBundles/%s.bundle/Contents/Info.plist", name);
++}
++
++static int
++native_owner_macos_gpu_shader_cache(proc_t p, user_addr_t scratch, const char *name, int error)
++{
++	char cache[80], point[80];
 +	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
 +	vfs_context_t ctx = vfs_context_kernel();
 +	int32_t result = 0;
 +	uint32_t asked = 1;
-+	int error = 0;
 +	int step = 0;
 +
 +	if (PE_parse_boot_argn("gpu-prime-system", &asked, sizeof(asked)) && asked == 0) {
 +		return -1;
 +	}
++	native_gpu_plugin_path(cache, 0, name);
++	native_gpu_plugin_path(point, 1, name);
 +	while (!error && ++step <= 3) {
 +		/* 1: the cache directory, 2: its owner and mode, 3: the mount point; 1 and 3 each made if missing, then checked. */
 +		const char *path = step == 3 ? point : cache;
@@ -2923,16 +3192,18 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 + * /Library/GPUBundles first and /System/Library/Extensions second, and the sandbox profiles of the WebKit GPU process and of
 + * replayd map code only from the second, so with the bundle in the first both are refused the mapping and get no Metal device
 + * (Safari's offscreen opacity / filters / masks drawn blank: DroidVM 524d27b gpu-bundles-sandbox-map.patch's finding, SURVEY4
-+ * G7). The files and their protection stay the same ones. Ours beyond UniXNU's: the shc1 shader cache view (above), when this
-+ * boot made it, is shown again on the cover at the same path, so its readers keep it. OFF by default: the owner decides (it
-+ * changes what sandboxed processes find where). Never fatal; one line with each step's errno (-1: not tried).
++ * G7). The files and their protection stay the same ones. Ours beyond UniXNU's: the shc1 shader cache views (above: caches bit 0
++ * NativeAdrenoMetal, bit 1 NMAdrenoMetal), when this boot made them, are shown again on the cover at the same path, so their
++ * readers keep them. OFF by default: the owner decides (it changes what sandboxed processes find where). Never fatal; one line
++ * with each step's errno (-1: not tried).
 + */
 +static void
-+native_gpu_bundle_system_view(proc_t p, user_addr_t scratch, bool cache)
++native_gpu_bundle_system_view(proc_t p, user_addr_t scratch, unsigned int caches)
 +{
 +	static const char empty[] = "/private/var/ngpu/no-bundles";
 +	uint32_t asked = 0;
 +	int error, cover = -1, again = -1;
++	char cache[80], point[80];
 +
 +	if (!PE_parse_boot_argn("gpu-bundle-system", &asked, sizeof(asked)) || asked != 1) {
 +		return;
@@ -2947,13 +3218,25 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	 */
 +	error = native_bindfs_boot_bind(p, scratch, "/Library/GPUBundles", "/System/Library/Extensions", MNT_UNION, 2);
 +	if (!error) {
-+		cover = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/no-bundles/NativeAdrenoMetal.cache/");
++		/* (bit 0: NativeAdrenoMetal's view was made, bit 1: NMAdrenoMetal's; NativeAdrenoMetal's mount point is made always) */
++		cover = 0;
++		for (unsigned int i = 0; !cover && i < 2; i++) {
++			if (i == 0 || (caches & 2)) {
++				native_gpu_plugin_path(point, 2, i ? "NMAdrenoMetal" : "NativeAdrenoMetal");
++				cover = native_gpu_addon_parents(p, scratch, point);
++			}
++		}
 +		if (!cover) {
 +			cover = native_cryptex_os_bind(p, scratch, empty, "/Library/GPUBundles", 0);
 +		}
-+		if (!cover && cache) {
-+			again = native_cryptex_os_bind(p, scratch, "/private/var/tmp/NativeAdrenoMetal.cache",
-+			    "/Library/GPUBundles/NativeAdrenoMetal.cache", 0);
++		/* (again = the first error) */
++		for (unsigned int i = 0; !cover && i < 2; i++) {
++			if (caches & (1u << i)) {
++				native_gpu_plugin_path(cache, 0, i ? "NMAdrenoMetal" : "NativeAdrenoMetal");
++				native_gpu_plugin_path(point, 1, i ? "NMAdrenoMetal" : "NativeAdrenoMetal");
++				int e = native_cryptex_os_bind(p, scratch, cache, point, 0);
++				again = again > 0 ? again : e;
++			}
 +		}
 +	}
 +	printf("owner Data: gpu-bundle-system=1: GPU bundles over /System/Library/Extensions %d, /Library/GPUBundles covered %d, "
@@ -2970,18 +3253,40 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	native_gpu_addon_install(p, scratch);
 +	/* The plugin is a file of the Data volume's /Library/GPUBundles (GPUBundles/ files of the addon), not a union view. */
 +	vnode_t probe = NULLVP;
++	char path[80], nmv2[2];
++	unsigned int caches = 0;
 +	native_gpu_addon_stage = 1;
-+	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
-+	    vfs_context_current());
++	native_gpu_plugin_path(path, 3, "NativeAdrenoMetal");
++	native_gpu_addon_status = vnode_lookup(path, 0, &probe, vfs_context_current());
 +	if (!native_gpu_addon_status) {
 +		vnode_put(probe);
 +		native_gpu_addon_stage = 5;
 +		/* This boot's addon installed the bundle (its GPUBundles/ files protected): the system shader cache next to it. */
-+		bool cache = false;
 +		if (native_gpu_bundle_protected > 0) {
-+			cache = native_owner_macos_gpu_shader_cache(p, scratch) == 0;
++			caches = native_owner_macos_gpu_shader_cache(p, scratch, "NativeAdrenoMetal", 0) == 0;
 +		}
-+		native_gpu_bundle_system_view(p, scratch, cache);      /* kit2 g-gpu K9: gpu-bundle-system=1 only */
++	}
++	/*
++	 * NMPREP P4: with agx-nmv2 on the line (AGXAccelerator.cpp: NativeMetal's plug-in for the processes it names), NativeMetal's
++	 * own view by the same rule, when this boot's addon installed NMAdrenoMetal.bundle; else its line says step 0 and why
++	 * (the bundle's lookup errno, or EPERM: no GPUBundles/ file protected in this boot).
++	 * NMP2: with agx-nmone on (the default) the image decides instead: the view when this boot's addon carries
++	 * NMAdrenoMetal.bundle (native_gpu_nm_kind 1; kind 2 is NativeMetal named NativeAdrenoMetal, whose view is made above);
++	 * agx-nmone=0: the agx-nmv2 test as before.
++	 */
++	uint32_t nmone = 1;
++	(void)PE_parse_boot_argn("agx-nmone", &nmone, sizeof(nmone));
++	if (nmone != 0 ? native_gpu_nm_kind == 1 : PE_parse_boot_arg_str("agx-nmv2", nmv2, sizeof(nmv2)) && nmv2[0] != '\0') {
++		native_gpu_plugin_path(path, 3, "NMAdrenoMetal");
++		int error = vnode_lookup(path, 0, &probe, vfs_context_current());
++		if (!error) {
++			vnode_put(probe);
++			error = native_gpu_bundle_protected > 0 ? 0 : EPERM;
++		}
++		caches |= (native_owner_macos_gpu_shader_cache(p, scratch, "NMAdrenoMetal", error) == 0) << 1;
++	}
++	if (!native_gpu_addon_status) {
++		native_gpu_bundle_system_view(p, scratch, caches);      /* kit2 g-gpu K9: gpu-bundle-system=1 only */
 +	}
 +	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
 +	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
@@ -3662,10 +3967,30 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
 +	return execve(p, &init_exec_args, retval);
 +}
 +
- static const char * init_programs[] = {
- #if DEBUG
- 	"/usr/appleinternal/sbin/launchd.debug",
-@@ -8435,6 +11040,20 @@ load_init_program(proc_t p)
++static const char * init_programs[] = {
++#if DEBUG
++	"/usr/appleinternal/sbin/launchd.debug",
++#endif
++#if DEVELOPMENT || DEBUG
++	"/usr/appleinternal/sbin/launchd.development",
++#endif
++	"/sbin/launchd",
++};
++
++/*
++ * load_init_program
++ *
++ * Description:	Load the "init" program; in most cases, this will be "launchd"
++ *
++ * Parameters:	p			Process to call execve() to create
++ *					the "init" program
++ *
++ * Returns:	(void)
++ *
+  * Notes:	The process that is passed in is the first manufactured
+  *		process on the system, and gets here via bsd_ast() firing
+  *		for the first time.  This is done to ensure that bsd_init()
+@@ -8435,6 +11252,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -3686,7 +4011,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +11068,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +11280,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -3695,7 +4020,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +11079,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +11291,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -3704,7 +4029,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +11092,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +11304,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -3713,7 +4038,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +11440,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +11652,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  
@@ -3756,13 +4081,24 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..85383cbb999ef431b2cf1cf556e10814
   * __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL__
   *
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 9272977f0dd9e9defbc052c9d4d594bae98c5960..a3cfb624484eda8cd78274cbe723a4296f73c73c 100644
+index 9272977f0dd9e9defbc052c9d4d594bae98c5960..50b0cbc1ea8b095fe4796021598a4531f764b5d4 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1670,6 +1670,31 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1670,6 +1670,42 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  		    (void *)VM_KERNEL_UNSLIDE(__builtin_return_address(0)));
  		loader_log_line(line);
  	}
++#if XNU_TARGET_OS_OSX
++	/*
++	 * iceland NMR (b): the render server that was told NativeMetal's names has ended (iokit/Kernel/AGXAccelerator.cpp,
++	 * agx-nmfb: two ends before a first swap turn agx-nmv2 off for this boot). One compare for any other process.
++	 */
++	{
++		extern void agx_nm_left(int pid);
++
++		agx_nm_left(proc_getpid(p));
++	}
++#endif /* XNU_TARGET_OS_OSX */
 +	/*
 +	 * iceland (scan49, kits 23bt4 / 23bt4s): every end of bluetoothd and wifid, whatever its kind -- 23bt3's bluetoothd
 +	 * restarted every 15.6 s with no line saying how (no abort, no signal with a reason; launchd's own log had stopped)
@@ -3791,7 +4127,7 @@ index 9272977f0dd9e9defbc052c9d4d594bae98c5960..a3cfb624484eda8cd78274cbe723a429
  
  #if DEVELOPMENT || DEBUG
  	/*
-@@ -2375,6 +2400,25 @@ proc_exit(proc_t p)
+@@ -2375,6 +2411,25 @@ proc_exit(proc_t p)
  	proc_unlock(p);
  	pid = proc_getpid(p);
  	exitval = p->p_xstat;
@@ -3818,7 +4154,7 @@ index 9272977f0dd9e9defbc052c9d4d594bae98c5960..a3cfb624484eda8cd78274cbe723a429
  	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
  	    pid, exitval, 0, 0, 0);
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1bc3b1ae06 100644
+index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..cba7adb22b802658174eee41c6aba202202b29af 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
 @@ -72,6 +72,7 @@
@@ -3829,7 +4165,47 @@ index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1b
  
  #include <IOKit/IOBSD.h>
  
-@@ -1988,6 +1989,8 @@ initialize_entitled_max_task_limit()
+@@ -443,6 +444,39 @@ TUNABLE_DT_WRITEABLE(int32_t, memorystatus_entitled_bincompat_max_task_footprint
+ TUNABLE(bool, memstat_ignore_task_limit_increase, "memstat_no_task_limit_increase", false);
+ #endif /* DEBUG || DEVELOPMENT */
+ 
++/* kit2 APP2 #8 (below, _memstat_queue_idle_warn_locked): icemem_iwarn=1 built in (pexpert/arm/pe_builtin_args.c) */
++TUNABLE(bool, memstat_icemem_iwarn, "icemem_iwarn", false);
++
++/*
++ * MSO (6 Dec 2026, memory + storage lane), icemem_cwarn=1 (built in, pexpert/arm/pe_builtin_args.c; icemem_cwarn=0 on a
++ * line: nothing of this). The step BEFORE icemem_iwarn: a dirty-tracked daemon that goes clean keeps its active memory
++ * limit while it ages towards idle, and only the demotion, minutes later, puts it on the (smaller) inactive limit --
++ * where icemem_iwarn warns it if it is already above. With icemem_cwarn the daemon is warned at the dirty -> clean
++ * transition itself, once its footprint is at or above 80 % of the inactive limit it is about to get (80 % is the
++ * ledger's own warning share, PHYS_FOOTPRINT_WARNING_LEVEL in osfmk/kern/task.c), so the frameworks and the GPU stack
++ * drop their idle pools while the daemon still runs, instead of holding them until the demotion or a jetsam kill.
++ * One warning per crossing: P_MEMSTAT_CLEAN_WARNED stays until a later clean transition finds the footprint below
++ * 75 % of the limit. Only the process itself (memorystatus_dirty_set from its own thread), only with an inactive limit,
++ * never one that is being killed. The warning is the existing memorystatus_warn_process_ref(inactive), nothing new on
++ * the user side.
++ * Method: UniXNU 400dbbb (profiles/os/macos-27.3-26C5035r/patches/xnu-12377/switch-memorystatus-clean-warn.patch, the
++ * base under sheng's port), which ports brunostjohn/ios-on-switch-lmao 86fca608 + 6d451577. That patch carries a
++ * GPL-2.0-only header, so only its facts were used (when: the clean transition; what: 80 % of the inactive limit; who:
++ * a process still on its active limit) and this is written fresh, on our own state bit instead of their per-process
++ * footprint mark (no struct proc field, a 75 % re-arm instead of their +5 % growth step). No value of another device.
++ * Named counters: kern.icemem_cwarn_seen (clean transitions looked at), kern.icemem_cwarn_warned (warnings delivered).
++ */
++TUNABLE(bool, memstat_icemem_cwarn, "icemem_cwarn", false);
++#define MEMSTAT_CWARN_LEVEL_PCT 80      /* warn at this share of the inactive limit */
++#define MEMSTAT_CWARN_REARM_PCT 75      /* below this share at a clean transition: may be warned again */
++static uint32_t memstat_icemem_cwarn_seen;
++static uint32_t memstat_icemem_cwarn_warned;
++extern uint32_t hakios_icequiet(uint32_t family);       /* osfmk/arm64/loader_return.c: 0x02 = the statistics family */
++SYSCTL_UINT(_kern, OID_AUTO, icemem_cwarn_seen, CTLFLAG_RD | CTLFLAG_LOCKED, &memstat_icemem_cwarn_seen, 0,
++    "icemem_cwarn: dirty -> clean transitions of processes with an inactive memory limit");
++SYSCTL_UINT(_kern, OID_AUTO, icemem_cwarn_warned, CTLFLAG_RD | CTLFLAG_LOCKED, &memstat_icemem_cwarn_warned, 0,
++    "icemem_cwarn: warnings delivered at 80 % of the inactive memory limit");
++
+ #if __arm64__
+ #if DEVELOPMENT || DEBUG
+ SYSCTL_INT(_kern, OID_AUTO, ios13extended_footprint_limit_mb,
+@@ -1988,6 +2022,8 @@ initialize_entitled_max_task_limit()
  #endif /* CONFIG_JETSAM */
  
  
@@ -3838,7 +4214,7 @@ index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1b
  __private_extern__ void
  memorystatus_init(void)
  {
-@@ -2275,6 +2278,7 @@ memorystatus_init(void)
+@@ -2275,6 +2311,7 @@ memorystatus_init(void)
  #if VM_PRESSURE_EVENTS
  	memorystatus_notify_init();
  #endif /* VM_PRESSURE_EVENTS */
@@ -3846,7 +4222,7 @@ index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1b
  
  #if JETSAM_ZPRINT_SNAPSHOT
  	size_t jzs_names_size, jzs_info_size, jzs_meminfo_size;
-@@ -2296,6 +2300,97 @@ memorystatus_init(void)
+@@ -2296,6 +2333,97 @@ memorystatus_init(void)
  	bzero(memorystatus_kill_counts, sizeof(memorystatus_kill_counts));
  }
  
@@ -3944,7 +4320,182 @@ index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1b
  #if CONFIG_JETSAM
  bool
  memorystatus_disable_swap(void)
-@@ -4078,10 +4173,21 @@ memorystatus_thread_wake()
+@@ -2551,8 +2679,49 @@ _memstat_proc_has_importance_assertion(proc_t p)
+ 	return (p->p_memstat_state & P_MEMSTAT_TEST_IMP_ASSERTION) || task_has_assertions(proc_task(p));
+ }
+ 
++/*
++ * kit2 APP2 #8 (UniXNU 06e5e42 arm64-memorystatus-idle-warn, BSD-2-Clause-Patent; sheng: the UniXNU arm64e series, #348):
++ * a sysproc aged to the idle band above its inactive memory limit is warned once (NOTE_MEMORYSTATUS_PRESSURE_WARN for
++ * those that listen only for the system's pressure, kern_memorystatus_notify.c), so the GPU stack and the frameworks free
++ * their pools before jetsam kills them. Up to 32 per demotion pass, collected under proc_list_lock with a proc_ref each
++ * and warned after it is dropped; P_MEMSTAT_INACTIVE_WARNED keeps it to one warning until the footprint falls below 80 %
++ * of the limit. Applications are not warned here. icemem_iwarn=0 on a line: nothing of this (warns == NULL).
++ */
++#define MEMSTAT_IDLE_DEMOTION_WARN_MAX 32
++
++struct memstat_idle_demotion_warns {
++	proc_t procs[MEMSTAT_IDLE_DEMOTION_WARN_MAX];
++	boolean_t fatal[MEMSTAT_IDLE_DEMOTION_WARN_MAX];
++	unsigned int count;
++};
++
++static void
++_memstat_queue_idle_warn_locked(proc_t p, struct memstat_idle_demotion_warns *warns)
++{
++	if (warns == NULL || warns->count >= MEMSTAT_IDLE_DEMOTION_WARN_MAX || p->p_memstat_memlimit_inactive <= 0) {
++		return;
++	}
++	task_t t = proc_task(p);
++	if (t == TASK_NULL) {
++		return;
++	}
++	const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
++	const uint64_t footprint = get_task_phys_footprint(t);
++	if (footprint < (limit - (limit / 5))) {
++		p->p_memstat_state &= ~P_MEMSTAT_INACTIVE_WARNED;
++		return;
++	}
++	if (footprint >= limit && !(p->p_memstat_state & P_MEMSTAT_INACTIVE_WARNED) &&
++	    proc_ref(p, true) == p) {
++		p->p_memstat_state |= P_MEMSTAT_INACTIVE_WARNED;
++		warns->procs[warns->count] = p;
++		warns->fatal[warns->count] = _memstat_proc_inactive_memlimit_is_fatal(p);
++		warns->count++;
++	}
++}
++
+ static void
+-_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
++_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band, struct memstat_idle_demotion_warns *warns)
+ {
+ 	proc_t p;
+ 	uint64_t current_time = 0, idle_delay_time = 0;
+@@ -2589,9 +2758,11 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
+ 						idle_delay_time = _memstat_sysprocs_aging_stuck_delay_time(p);
+ 						KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
+ 						    proc_pid(p), JETSAM_PRIORITY_AGING_BAND1_STUCK, p->p_memstat_idledeadline + idle_delay_time);
++						_memstat_queue_idle_warn_locked(p, warns);      /* APP2 #8: before the stuck timeout */
+ 					} else {
+ 						memorystatus_log("memorystatus_perform_idle_demotion() timed out stuck process %d [%s], moving to idle band\n",
+ 						    proc_getpid(p), proc_best_name(p));
++						_memstat_queue_idle_warn_locked(p, warns);
+ 						memstat_update_priority_locked(p, JETSAM_PRIORITY_IDLE, MEMSTAT_PRIORITY_NO_AGING);
+ 						KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
+ 						    proc_pid(p), JETSAM_PRIORITY_IDLE, p->p_memstat_idledeadline);
+@@ -2601,6 +2772,7 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
+ 
+ 				p->p_memstat_idledeadline += idle_delay_time;
+ 			} else {
++				_memstat_queue_idle_warn_locked(p, warns);
+ 				memstat_update_priority_locked(p, JETSAM_PRIORITY_IDLE, MEMSTAT_PRIORITY_NO_AGING);
+ 				KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
+ 				    proc_pid(p), JETSAM_PRIORITY_IDLE, p->p_memstat_idledeadline);
+@@ -2616,6 +2788,9 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
+ static void
+ memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)
+ {
++	struct memstat_idle_demotion_warns warns = { .count = 0 };
++	struct memstat_idle_demotion_warns *w = memstat_icemem_iwarn ? &warns : NULL;      /* APP2 #8 */
++
+ 	memorystatus_log_debug("memorystatus_perform_idle_demotion()\n");
+ 
+ 	if (!system_procs_aging_band && !system_procs_aging_band_stuck && !applications_aging_band) {
+@@ -2626,14 +2801,27 @@ memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)
+ 
+ 	proc_list_lock();
+ 
+-	_memstat_perform_idle_demotion_for_band(system_procs_aging_band);
+-	_memstat_perform_idle_demotion_for_band(system_procs_aging_band_stuck);
+-	_memstat_perform_idle_demotion_for_band(applications_aging_band);
++	_memstat_perform_idle_demotion_for_band(system_procs_aging_band, w);
++	_memstat_perform_idle_demotion_for_band(system_procs_aging_band_stuck, w);
++	_memstat_perform_idle_demotion_for_band(applications_aging_band, NULL);
+ 
+ 	_memstat_reschedule_idle_demotion_locked();
+ 
+ 	proc_list_unlock();
+ 
++	for (unsigned int i = 0; i < warns.count; i++) {
++		boolean_t delivered = FALSE;
++#if VM_PRESSURE_EVENTS
++		delivered = memorystatus_warn_process_ref(warns.procs[i], FALSE, warns.fatal[i], FALSE);
++#endif /* VM_PRESSURE_EVENTS */
++		if (!delivered) {
++			proc_list_lock();
++			warns.procs[i]->p_memstat_state &= ~P_MEMSTAT_INACTIVE_WARNED;
++			proc_list_unlock();
++		}
++		proc_rele(warns.procs[i]);
++	}
++
+ 	KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_END);
+ }
+ 
+@@ -3631,6 +3819,10 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
+ 	bool now_dirty = false;
+ 	int priority;
+ 	task_t t = proc_task(p);
++	bool cwarn = false;                     /* MSO icemem_cwarn */
++	boolean_t cwarn_fatal = FALSE;
++	uint64_t cwarn_footprint = 0;
++	int32_t cwarn_limit_mb = 0;
+ 
+ 	memorystatus_log_debug("memorystatus_dirty_set(): %d %d 0x%x 0x%x\n", self, proc_getpid(p), pcontrol, p->p_memstat_dirty);
+ 	KDBG(MEMSTAT_CODE(BSD_MEMSTAT_DIRTY_SET), proc_getpid(p), self, pcontrol);
+@@ -3720,6 +3912,24 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
+ 
+ 	memstat_update_priority_locked(p, priority, MEMSTAT_PRIORITY_OPTIONS_NONE);
+ 
++	/* MSO icemem_cwarn (the comment at the TUNABLE): going clean, still on the active limit, an inactive limit to come */
++	if (memstat_icemem_cwarn && was_dirty && !now_dirty && !kill && p == current_proc() && t != TASK_NULL &&
++	    p->p_memstat_memlimit_inactive > 0 && memstat_proc_is_active_locked(p)) {
++		const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
++		const uint64_t footprint = get_task_phys_footprint(t);
++
++		os_atomic_inc(&memstat_icemem_cwarn_seen, relaxed);
++		if (footprint < (limit / 100) * MEMSTAT_CWARN_REARM_PCT) {
++			p->p_memstat_state &= ~P_MEMSTAT_CLEAN_WARNED;
++		} else if (footprint >= (limit / 100) * MEMSTAT_CWARN_LEVEL_PCT && !(p->p_memstat_state & P_MEMSTAT_CLEAN_WARNED)) {
++			p->p_memstat_state |= P_MEMSTAT_CLEAN_WARNED;
++			cwarn = true;
++			cwarn_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
++			cwarn_footprint = footprint;
++			cwarn_limit_mb = p->p_memstat_memlimit_inactive;
++		}
++	}
++
+ exit:
+ 	if (kill && proc_ref(p, true) == p) {
+ 		proc_list_unlock();
+@@ -3727,6 +3937,26 @@ exit:
+ 		proc_rele(p);
+ 	} else {
+ 		proc_list_unlock();
++		if (cwarn) {
++			/* p is the current process (checked above): no reference needed, no list lock held */
++			boolean_t delivered = FALSE;
++#if VM_PRESSURE_EVENTS
++			delivered = memorystatus_warn_process_ref(p, FALSE, cwarn_fatal, FALSE);
++#endif /* VM_PRESSURE_EVENTS */
++			if (delivered) {
++				const uint32_t nth = os_atomic_inc(&memstat_icemem_cwarn_warned, relaxed);
++
++				if (nth <= 16 && !hakios_icequiet(0x02u)) {
++					printf("icemem_cwarn: %s[%d] went clean at %llu MB of its %d MB inactive limit: warned (%u so far)\n",
++					    proc_best_name(p), proc_getpid(p), (unsigned long long)(cwarn_footprint >> 20), cwarn_limit_mb, nth);
++				}
++			} else {
++				/* nobody listens (or no pressure events): the next crossing may try again */
++				proc_list_lock();
++				p->p_memstat_state &= ~P_MEMSTAT_CLEAN_WARNED;
++				proc_list_unlock();
++			}
++		}
+ 	}
+ 
+ 	return ret;
+@@ -4078,10 +4308,21 @@ memorystatus_thread_wake()
  	int thr_id = 0;
  	int active_thr = atomic_load(&active_jetsam_threads);
  
@@ -3967,7 +4518,7 @@ index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1b
  	}
  }
  
-@@ -5163,12 +5269,19 @@ memorystatus_on_ledger_footprint_exceeded(boolean_t warning, boolean_t memlimit_
+@@ -5163,12 +5404,19 @@ memorystatus_on_ledger_footprint_exceeded(boolean_t warning, boolean_t memlimit_
  			memorystatus_log_error("task_exceeded_footprint: failed to kill the current task (exiting?).\n");
  		}
  	} else {
@@ -3987,6 +4538,51 @@ index da0bb708f3c7a0a8e7c07dc888fc5584b369b47b..3305281015bafa8dbe712d7cd7730c1b
  
  #if VM_PRESSURE_EVENTS
  		/*
+diff --git a/bsd/kern/kern_memorystatus_notify.c b/bsd/kern/kern_memorystatus_notify.c
+index 296aa22251f865b3aec7ab84c4f8caf413027bb0..1e3b3b8fe72ac79ea7914719033136451bb8ab41 100644
+--- a/bsd/kern/kern_memorystatus_notify.c
++++ b/bsd/kern/kern_memorystatus_notify.c
+@@ -470,12 +470,27 @@ memorystatus_send_note(int event_code, void *data, uint32_t data_length)
+ }
+ 
+ boolean_t
+-memorystatus_warn_process(const proc_t p, __unused boolean_t is_active, __unused boolean_t is_fatal, boolean_t limit_exceeded)
++memorystatus_warn_process(const proc_t p, boolean_t is_active, boolean_t is_fatal, boolean_t limit_exceeded)
+ {
+ 	/*
+ 	 * This function doesn't take a reference to p or lock it. So it better be the current process.
+ 	 */
+ 	assert(p == current_proc());
++	return memorystatus_warn_process_ref(p, is_active, is_fatal, limit_exceeded);
++}
++
++/*
++ * kit2 APP2 #8 (UniXNU 06e5e42 arm64-memorystatus-idle-warn, BSD-2-Clause-Patent): the body of memorystatus_warn_process()
++ * for a process the caller holds a proc_ref on (or the current one), without proc_list_lock: the idle demotion warns the
++ * sysprocs it ages to idle above their inactive limit (kern_memorystatus.c). With icemem_iwarn=1 an inactive warning also
++ * reaches a macOS process that listens only for the system's pressure (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE: the frameworks'
++ * and the GPU stack's caches), so it frees its pools before jetsam has to act.
++ */
++extern bool memstat_icemem_iwarn;
++
++boolean_t
++memorystatus_warn_process_ref(const proc_t p, __unused boolean_t is_active, __unused boolean_t is_fatal, boolean_t limit_exceeded)
++{
+ 	pid_t pid = proc_getpid(p);
+ 	boolean_t ret = FALSE;
+ 	boolean_t found_knote = FALSE;
+@@ -568,6 +583,11 @@ memorystatus_warn_process(const proc_t p, __unused boolean_t is_active, __unused
+ 							kn->kn_fflags = NOTE_MEMORYSTATUS_PROC_LIMIT_WARN;
+ 							send_knote_count++;
+ 						}
++					} else if (memstat_icemem_iwarn && !is_active && (kn->kn_sfflags & NOTE_MEMORYSTATUS_PRESSURE_WARN)) {
++						/* APP2 #8: an idle-aging macOS process that listens for the system's pressure only */
++						found_knote = TRUE;
++						kn->kn_fflags |= NOTE_MEMORYSTATUS_PRESSURE_WARN;
++						send_knote_count++;
+ 					}
+ 				} else {
+ 					/*
 diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
 index 486a6828f8d2e3dbc825f0b22e053c3d0150a41b..2811a747d4e4b62e1a8a9070371d9f2669fc0fd5 100644
 --- a/bsd/kern/kern_memorystatus_policy.c
@@ -4033,28 +4629,26 @@ index 486a6828f8d2e3dbc825f0b22e053c3d0150a41b..2811a747d4e4b62e1a8a9070371d9f26
  
  	if (status.msh_available_pages_below_idle &&
 diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
-index d3d99936e8335389fba4f29b4925306ae99070b9..32d27c9244b020959c8ef16826038d56fb0956ed 100644
+index d3d99936e8335389fba4f29b4925306ae99070b9..dd8e31949232669fd5ebf4ec3e088bf987a5a2ab 100644
 --- a/bsd/kern/kern_mman.c
 +++ b/bsd/kern/kern_mman.c
-@@ -773,6 +773,17 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+@@ -773,6 +773,15 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
  	}
  #endif
  
-+#if defined(__arm64__) && !__ARM_16K_PG__
 +	/*
 +	 * A 4K kernel under arm64 macOS user space, which takes pages for 16K: Chromium's PartitionAlloc and V8 round with a
 +	 * constant 16K mask (an aligned reservation maps size + alignment and trims both ends at 16K bounds), so a placed mapping
 +	 * starts on a 16K boundary, as on Apple's 16K kernels. MAP_FIXED keeps the address it is given.
++	 * M16: the map does this for every non-fixed placement now (vm_map_locate_space_anywhere, icevm16=1 built in), so
++	 * the mask here is 0; with icevm16=0 it is the 16K mask as before (osfmk/vm/vm_map.c vm_map_ice16_mmap_mask).
 +	 */
-+	const mach_vm_offset_t anywhere_mask = (flags & MAP_FIXED) ? 0 : (mach_vm_offset_t)0x3fff;
-+#else
-+	const mach_vm_offset_t anywhere_mask = 0;
-+#endif
++	const mach_vm_offset_t anywhere_mask = (flags & MAP_FIXED) ? 0 : (mach_vm_offset_t)vm_map_ice16_mmap_mask();
 +
  	/*
  	 * Lookup/allocate object.
  	 */
-@@ -802,7 +813,7 @@ map_anon_retry:
+@@ -802,7 +811,7 @@ map_anon_retry:
  
  		result = mach_vm_map_kernel(user_map,
  		    vm_sanitize_wrap_addr_ref(&user_addr), user_size,
@@ -4063,7 +4657,7 @@ index d3d99936e8335389fba4f29b4925306ae99070b9..32d27c9244b020959c8ef16826038d56
  		    IPC_PORT_NULL, 0, FALSE,
  		    prot, maxprot,
  		    (flags & MAP_SHARED) ?
-@@ -898,7 +909,7 @@ map_file_retry:
+@@ -898,7 +907,7 @@ map_file_retry:
  
  		result = vm_map_enter_mem_object_control(user_map,
  		    vm_sanitize_wrap_addr_ref(&user_addr), user_size,
@@ -4073,10 +4667,10 @@ index d3d99936e8335389fba4f29b4925306ae99070b9..32d27c9244b020959c8ef16826038d56
  		    docow, prot, maxprot,
  		    (flags & MAP_SHARED) ?
 diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
-index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..298c69aa6da924a6d18b379c16476e9453286e6a 100644
+index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..ca97b104b1ed1dc491a477047229c0231a5346c7 100644
 --- a/bsd/kern/kern_newsysctl.c
 +++ b/bsd/kern/kern_newsysctl.c
-@@ -1732,6 +1732,35 @@ can_write_legacy_experiment_factors(__unused struct sysctl_req *req)
+@@ -1732,6 +1732,47 @@ can_write_legacy_experiment_factors(__unused struct sysctl_req *req)
   * at, and return the resulting error code.
   */
  
@@ -4109,10 +4703,22 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..298c69aa6da924a6d18b379c16476e94
 +}
 +#endif /* XNU_TARGET_OS_OSX */
 +
++/*
++ * kit2 APP2 #2, icepgsz_ro=1 (built in): a READ of the page size - hw.pagesize, hw.pagesize32 and the numbered CTL_HW /
++ * HW_PAGESIZE (getpagesize(), sysconf(_SC_PAGESIZE); hw.pagesize_compat in kern_mib.c) - is not put to the MAC policies
++ * (mac_system_check_sysctlbyname), as sheng's zzzz-sheng-ipados27-bringup.patch kern_newsysctl.c hunk does for CTL_HW /
++ * HW_PAGESIZE (UniXNU-sheng, BSD-2-Clause-Patent; OS-neutral, this macOS line has the two named OIDs as well): the GPU's
++ * userspace sizes its mappings by it inside WebKit's GPU process, whose sandbox may refuse the read, and a page size of -1
++ * refuses every IOSurface. Writes (none of these are writable) and every other name still go to the policies.
++ * icepgsz_ro=0 on a line: every read asked as before.
++ */
++TUNABLE(bool, icepgsz_ro, "icepgsz_ro", false);
++extern struct sysctl_oid sysctl__hw_pagesize, sysctl__hw_pagesize32, sysctl__hw_pagesize_compat;
++
  int
  sysctl_root(boolean_t from_kernel, boolean_t string_is_canonical,
      char *namestring, size_t namestringlen,
-@@ -1907,6 +1936,14 @@ found:
+@@ -1907,6 +1948,14 @@ found:
  		goto err;
  	}
  
@@ -4127,7 +4733,17 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..298c69aa6da924a6d18b379c16476e94
  	/*
  	 * Reference the OID and drop the geometry lock; this prevents the
  	 * OID from being deleted out from under the handler call, but does
-@@ -2178,6 +2215,31 @@ sys_sysctlbyname(proc_t p, struct sysctlbyname_args *uap, __unused int32_t *retv
+@@ -1920,7 +1969,8 @@ found:
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
+ #if CONFIG_MACF
+-	if (!from_kernel) {
++	if (!from_kernel && !(icepgsz_ro && req->newptr == USER_ADDR_NULL &&
++	    (oid == &sysctl__hw_pagesize || oid == &sysctl__hw_pagesize32 || oid == &sysctl__hw_pagesize_compat))) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,
+@@ -2178,6 +2228,31 @@ sys_sysctlbyname(proc_t p, struct sysctlbyname_args *uap, __unused int32_t *retv
  	return error;
  }
  
@@ -4159,7 +4775,7 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..298c69aa6da924a6d18b379c16476e94
  /*
   * This is used from various compatibility syscalls too.  That's why name
   * must be in kernel space.
-@@ -2188,8 +2250,9 @@ userland_sysctl(boolean_t string_is_canonical,
+@@ -2188,8 +2263,9 @@ userland_sysctl(boolean_t string_is_canonical,
      int *name, u_int namelen, struct sysctl_req *req,
      size_t *retval)
  {
@@ -4170,7 +4786,7 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..298c69aa6da924a6d18b379c16476e94
  
  	do {
  		/* if EAGAIN, reset output cursor */
-@@ -2199,6 +2262,11 @@ userland_sysctl(boolean_t string_is_canonical,
+@@ -2199,6 +2275,11 @@ userland_sysctl(boolean_t string_is_canonical,
  		}
  
  		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
@@ -4243,20 +4859,25 @@ index dfb3a45064614be24b7fed96d0a05e0dbdb36d41..4d8b2522f7324c8e74cf6d9e5da7f46c
  	kqworkloop_check_limit_exceeded(fdp);
  
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
-index 7f7a00ed5d0b51e1f93beaec0627c7c1155a5462..493608c865d5dbbc456b8e9119710e8984890caf 100644
+index 7f7a00ed5d0b51e1f93beaec0627c7c1155a5462..109c7e7460ea3aa9caaf8d165d204bc85100eb07 100644
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c
-@@ -1108,7 +1108,7 @@ __pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
+@@ -1108,13 +1108,6 @@ __pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
  	int error = 0;
  	int signum = uap->sig;
  
 -#if defined(__arm64__)
-+#if defined(__arm64__) && !defined(XNU_TARGET_OS_OSX)
- 	if (signum == SIGABRT) {
- 		extern void user_abort_trace(void);
+-	if (signum == SIGABRT) {
+-		extern void user_abort_trace(void);
+-
+-		user_abort_trace();             /* no crash reporter here: this is where an abort() gets recorded */
+-	}
+-#endif
+ 	struct uthread *uth;
  
+ 	target_act = (thread_t)port_name_to_thread(uap->thread_port,
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d26d9fa2131021f159c0fa71f7869dd9cecb15f 100644
+index 94a949b572cc652d4dbc66e8987d3dad7e816564..e188a63937c8c72f12eed33f86e312070ff332cc 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
 @@ -2361,6 +2361,8 @@ sysctl_sysctl_bootargs
@@ -4268,7 +4889,23 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d26d9fa2131021f159c0fa71f7869dd
  	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
  	return error;
  }
-@@ -7150,3 +7152,32 @@ SCALABLE_COUNTER_DEFINE(mach_eventlink_handoff_success_count);
+@@ -4565,6 +4567,15 @@ sysctl_add_wire_count_over_user_limit(__unused struct sysctl_oid *oidp, __unused
+ SYSCTL_PROC(_vm, OID_AUTO, add_wire_count_over_global_limit, CTLTYPE_QUAD | CTLFLAG_RD |  CTLFLAG_LOCKED, 0, 0, &sysctl_add_wire_count_over_global_limit, "Q", "");
+ SYSCTL_PROC(_vm, OID_AUTO, add_wire_count_over_user_limit, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, &sysctl_add_wire_count_over_user_limit, "Q", "");
+ 
++/*
++ * MSO (6 Dec 2026): vm.kmem_alloc_failures, read only: the count osfmk/vm/vm_kern.c keeps of the kernel memory allocations
++ * that failed since boot (UniXNU 5d81d62 kmem-alloc-failure-report, BSD-2-Clause-Patent, in this tree since the memory
++ * window work; its lines go to the console only). A named number for the memory test cases: no behaviour changes.
++ */
++extern uint32_t kmem_alloc_failures;
++SYSCTL_UINT(_vm, OID_AUTO, kmem_alloc_failures, CTLFLAG_RD | CTLFLAG_LOCKED, &kmem_alloc_failures, 0,
++    "kernel memory allocations that failed since boot");
++
+ #if DEVELOPMENT || DEBUG
+ /* These sysctls are used to test the wired limit. */
+ SYSCTL_INT(_vm, OID_AUTO, page_wire_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_wire_count, 0,
+@@ -7150,3 +7161,32 @@ SCALABLE_COUNTER_DEFINE(mach_eventlink_handoff_success_count);
  SYSCTL_SCALABLE_COUNTER(_kern, mach_eventlink_handoff_success_count,
      mach_eventlink_handoff_success_count, "Number of successful handoffs");
  #endif /* DEBUG || DEVELOPMENT*/
@@ -4302,7 +4939,7 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d26d9fa2131021f159c0fa71f7869dd
 +    0, 0, sysctl_boot_payload_memory, "A", "memory of the loader's image by piece, and what was given back");
 +#endif /* defined(__arm64__) */
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
-index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..8da63eaadb90d8b14c2df364f5578f895fe9c754 100644
+index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..259bff1178f48ec1cc6201ea8966389053ee061a 100644
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
 @@ -800,8 +800,12 @@ load_machfile(
@@ -4318,7 +4955,46 @@ index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..8da63eaadb90d8b14c2df364f5578f89
  	} else {
  		vm_map_pageshift = (int)page_shift_user32;
  	}
-@@ -1791,6 +1795,15 @@ parse_machfile(
+@@ -844,14 +848,23 @@ load_machfile(
+ 		vm_map_get_max_aslr_slide_section(map, &aslr_section_offset, &aslr_section_size);
+ 		aslr_section_offset = (random() % aslr_section_offset) * aslr_section_size;
+ 
++		/*
++		 * iceland M16: the two slides in 16 KiB steps for a 64-bit user map of the 4 KiB kernel (icevm16=1), over
++		 * the same 16 MiB / 4 MiB windows: the slot count is the page count scaled down by the step. An arm64 image
++		 * is linked on 16 KiB, so its base stays on it. With icevm16=0 (or any other map) the step is the map's
++		 * page and this is the arithmetic it was. Method: yzddmr6 15621aeb local/0107 (load_machfile).
++		 */
++		const int slide_shift = vm_map_ice16_slide_shift(map);
++		const int slide_scale = slide_shift - vm_map_page_shift(map);
++
+ 		aslr_page_offset = random();
+-		aslr_page_offset = (aslr_page_offset % (vm_map_get_max_aslr_slide_pages(map) - 1)) + 1;
+-		aslr_page_offset <<= vm_map_page_shift(map);
++		aslr_page_offset = (aslr_page_offset % ((vm_map_get_max_aslr_slide_pages(map) >> slide_scale) - 1)) + 1;
++		aslr_page_offset <<= slide_shift;
+ 
+ 		dyld_aslr_page_offset = random();
+ 		dyld_aslr_page_offset = (dyld_aslr_page_offset %
+-		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		dyld_aslr_page_offset <<= vm_map_page_shift(map);
++		    ((vm_map_get_max_loader_aslr_slide_pages(map) >> slide_scale) - 1)) + 1;
++		dyld_aslr_page_offset <<= slide_shift;
+ 
+ 		aslr_page_offset += aslr_section_offset;
+ 	}
+@@ -1480,7 +1493,9 @@ parse_machfile(
+ 				 * directly to the given slide.
+ 				 */
+ 				mach_vm_address_t max_vm_addr = binresult->max_vm_addr;
+-				slide = vm_map_round_page(slide + max_vm_addr, effective_page_mask);
++				/* iceland M16: dyld's base on 16 KiB too, whatever the main binary's end (0 added with icevm16=0) */
++				slide = vm_map_round_page(slide + max_vm_addr,
++				    effective_page_mask | vm_map_ice16_mask(map));
+ 			}
+ 		}
+ 
+@@ -1791,6 +1806,15 @@ parse_machfile(
  						printf("validating initial pages of %s\n", vp->v_name);
  					}
  
@@ -6395,6 +7071,45 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  		    pager,
  		    page_offset + offset_in_page,
  		    (const void *)((const char *)data + offset_in_page),
+diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
+index c5028e4bc6379df85ddf24d7d491c22ae0307937..79a9649e761f055a83508548ab58da744b755bd1 100644
+--- a/bsd/sys/imgact.h
++++ b/bsd/sys/imgact.h
+@@ -157,6 +157,7 @@ struct image_params {
+ #define IMGPF_PLUGIN_HOST_DISABLE_A_KEYS  0x00002000     /* process hosts plugins, disable ptr auth A keys */
+ #define IMGPF_HW_TPRO           0x00004000      /* HW support for read-only/read-write trusted paths  */
+ #define IMGPF_HARDENED_HEAP     0x00008000      /* enable hardened-heap for the process */
++#define IMGPF_ICE_DENIED        0x00010000      /* iceland: refused by the exec_deny list (said there; not an error) */
+ #define IMGPF_ROSETTA           0x10000000      /* load rosetta runtime */
+ #define IMGPF_ALT_ROSETTA       0x20000000      /* load alternative rosetta runtime */
+ #define IMGPF_NOJOP             0x80000000
+diff --git a/bsd/sys/kern_memorystatus.h b/bsd/sys/kern_memorystatus.h
+index 9596b87c4c5e19f91ad2d2cc2930a564ea137f9f..cf10236199e73bb23391393e6c5acd4da57cc68d 100644
+--- a/bsd/sys/kern_memorystatus.h
++++ b/bsd/sys/kern_memorystatus.h
+@@ -565,6 +565,8 @@ __options_closed_decl(memstat_get_kill_counts_options_t, int, {
+ #define P_MEMSTAT_TEST_IMP_ASSERTION              0x00400000 /* Used for testing to pretend a process has an importance assertion. */
+ #define P_MEMSTAT_NEEDS_DEMOTION                  0x00800000 /* Needs to be demoted from freezer band */
+ #define P_MEMSTAT_INTERNAL_RANGE                  0x01000000 /* Has private memstat range entitlement */
++#define P_MEMSTAT_CLEAN_WARNED                    0x04000000 /* MSO icemem_cwarn: warned going clean at 80 % of its inactive limit */
++#define P_MEMSTAT_INACTIVE_WARNED                 0x02000000 /* kit2 APP2 #8: warned above its inactive limit while aging to idle */
+ 
+ /*
+  * p_memstat_relaunch_flags holds
+diff --git a/bsd/sys/kern_memorystatus_notify.h b/bsd/sys/kern_memorystatus_notify.h
+index 24ee6177e9bcf9d9fe6c0720baea1fb3753043de..1371581e3490c7f54304612c6217e36362257a0b 100644
+--- a/bsd/sys/kern_memorystatus_notify.h
++++ b/bsd/sys/kern_memorystatus_notify.h
+@@ -43,6 +43,9 @@ extern unsigned int memstat_sustained_pressure_max_pri;
+ 
+ boolean_t memorystatus_warn_process(const proc_t p, boolean_t is_active,
+     boolean_t is_fatal, boolean_t exceeded);
++/* kit2 APP2 #8: the same for a process the caller holds a proc_ref on (no proc_list_lock held) */
++boolean_t memorystatus_warn_process_ref(const proc_t p, boolean_t is_active,
++    boolean_t is_fatal, boolean_t exceeded);
+ int memorystatus_send_note(int event_code, void *data, uint32_t data_length);
+ void memorystatus_send_low_swap_note(void);
+ void consider_vm_pressure_events(void);
 diff --git a/bsd/sys/mman.h b/bsd/sys/mman.h
 index 25e577e9fa28cc7107a9ca3c51f71401045ea93c..a82ada05d522f0286b2eb1223757cf373e7bd40f 100644
 --- a/bsd/sys/mman.h
@@ -6421,26 +7136,93 @@ index 0bbd8118ac78b1f2cfcecf24fb96521641c76c57..b8a6596a6974d1665c5999ee94fd921b
  /*!
   *  @function    proc_pidbackgrounded
 diff --git a/bsd/sys/redwood_input.h b/bsd/sys/redwood_input.h
-index 56ccf93ea3f82d6fc5adb6af492a071096b72cca..99674e3c8e2b1b60aa7079f297dbee1fec4911ce 100644
+index 56ccf93ea3f82d6fc5adb6af492a071096b72cca..1004d9f5ef7e1aa4a220f2d1bd054eaa61880ab2 100644
 --- a/bsd/sys/redwood_input.h
 +++ b/bsd/sys/redwood_input.h
-@@ -41,8 +41,6 @@ void redwood_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+@@ -39,23 +39,14 @@ struct redwood_touch {
+ /* For drivers; not from interrupt context. */
+ void redwood_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
  void redwood_input_init(void);
- void redwood_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
- void redwood_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+-void redwood_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+-void redwood_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
 -void hakios_dada_touch_init(void);    /* boot-arg dadatouch=1: the Xiaomi 15's Synaptics touch screen */
 -void hakios_dada_gpu_init(void);      /* boot-arg dadagpu=N: steps of the Xiaomi 15's Adreno 830 bring-up */
- void redwood_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
- void redwood_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
- void redwood_ufs_report(const char *when); /* where reading the storage has spent its time so far */
-@@ -79,7 +77,6 @@ void redwood_adreno_quiesce(void);      /* on the way back to the loader: the GP
+-void redwood_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+-void redwood_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+-void redwood_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+-bool redwood_ufs_dev(dev_t dev);           /* one of the storage's devices */
+-void redwood_battery_init(void);        /* boot-arg battery=1: Qualcomm UEFI charger state shared by xnuloader */
+ int redwood_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
+ /* one transfer at a time through the PMIC arbiter for this system (bsd/dev/redwood_buttons.c) */
+ void redwood_spmi_lock(void);
+ void redwood_spmi_unlock(void);
+ /*
+- * How the battery is, as the audio DSP's battery manager says (bsd/dev/redwood_adsp.c, with adsp=1):
++ * How the battery is, as the Pad 4's battery driver says (bsd/dev/hakios_iceland_battery.c, icebatt=):
+  * handed to bsd/dev/redwood_battery.c, which keeps it for the sysctls kern.redwood.battery_* and
+- * passes it on to iokit/Kernel/RedwoodBattery.cpp, the power source that iOS reads. The structure
++ * passes it on to iokit/Kernel/RedwoodBattery.cpp, the power source that macOS reads. The structure
+  * is repeated there (this header is not seen from iokit/), and `size` tells whether the two agree.
+  */
+ struct redwood_battery_state {
+@@ -70,41 +61,20 @@ struct redwood_battery_state {
+ 	int32_t charge_uah, full_uah, design_uah, cycles;      /* 0 when not known (yet) */
+ 	int32_t usb_type;               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 a computer's port, 2 a charger, ... */
+ 	int32_t usb_voltage_uv, usb_current_ua;                 /* what the port gives */
++	/* K3 (5 Dec): 0 = not given (the words off): iokit/Kernel/RedwoodBattery.cpp then behaves as before */
++	int32_t health_pct;             /* icebat_hlth=1: the gauge's own health %, 1..100, sanity-checked */
++	int32_t avg_ua, avg_n;          /* icebat_avg=1: the mean current of the last ~60 s and its sample count */
+ };
+ void redwood_battery_report(const struct redwood_battery_state *state);
+ void redwood_net_init(void);            /* en0, if there is something to carry its frames: sys/redwood_net.h */
+-void redwood_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
+-void redwood_adreno_init(void);         /* boot-arg adreno=N: the first N steps of waking the phone's GPU */
++void redwood_adreno_init(void);         /* (nothing to do on the Pad 4: bsd/dev/redwood_adreno.c) */
+ void redwood_adreno_quiesce(void);      /* on the way back to the loader: the GPU block stopped, out of our memory */
  void redwood_adreno_stop(void);         /* before that, where the ending is no panic's: the GPU given back in order */
- void redwood_adreno_minute(void);       /* once a minute: a line about how warm the GPU is, if it is in use */
- void redwood_wifi_init(void);           /* boot-arg wifi=1: the phone's Wi-Fi; wifi_step=N: the first N steps of it */
+-void redwood_adreno_minute(void);       /* once a minute: a line about how warm the GPU is, if it is in use */
+-void redwood_wifi_init(void);           /* boot-arg wifi=1: the phone's Wi-Fi; wifi_step=N: the first N steps of it */
 -void redwood_adsp_init(void);           /* boot-arg adsp=1: the phone's audio DSP started and linked; adsp_step=N: the first N steps */
- void redwood_wifi_stop(void);           /* where a run ends in order: the Wi-Fi DSP, if it was started, shut down */
- int redwood_wifi_say(const char *format, ...) __printflike(1, 2);      /* a line of the Wi-Fi steps' log */
- int redwood_wifi_tell(const char *format, ...) __printflike(1, 2);     /* ... one that is said even with wifi=1 */
+-void redwood_wifi_stop(void);           /* where a run ends in order: the Wi-Fi DSP, if it was started, shut down */
+-int redwood_wifi_say(const char *format, ...) __printflike(1, 2);      /* a line of the Wi-Fi steps' log */
+-int redwood_wifi_tell(const char *format, ...) __printflike(1, 2);     /* ... one that is said even with wifi=1 */
+-uint32_t redwood_wifi_option(const char *name);                         /* a boot-arg's number, or what wifi=1 stands for */
+-const uint8_t *redwood_wifi_file(const char *name, uint64_t *size);     /* a file of fw/ in the small image, in place */
+-bool redwood_wlfw_exchange(uint32_t step);                              /* step 15 of wifi_step=N: redwood_wlfw.c */
+-bool redwood_wlfw_registers(uint64_t *address, uint32_t *size, bool *mission); /* ... and what it learnt for step 16 */
+-void redwood_wlfw_stop(uint32_t step);                                  /* ... and its end, before the DSP is stopped */
+-void redwood_wifi_quiesce(void);        /* on the way back to the loader: the Wi-Fi DSP, if it still runs, shut down */
+-/* ath11k's object and the kernel's side of it (bsd/dev/redwood_lx.c), and what that asks of the phone's radio */
+-int redwood_lx_start(void);             /* the driver brought up on the radio as far as it is built: 0 or an errno */
+-void redwood_lx_stop(void);             /* ... and down again, if it stayed up (a network joined) */
+-int redwood_lx_prepare(void);           /* before all that: the memory the radio will be shown, taken; 0 or an errno */
+-void redwood_lx_net_early(void);        /* ... and en0 made on the radio now, if the kernel was given its address */
+-bool redwood_wifi_dsp_is_up(void);      /* the DSP that runs the radio's firmware has been started and has a link */
+-const uint8_t *redwood_wifi_driver_file(const char *name, uint64_t *size);     /* a file by the name Linux has for it */
+-bool redwood_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address); /* memory shown to the radio */
+-bool redwood_wifi_radio_msi(unsigned long long *address, uint32_t *data, uint32_t *first_spi); /* where the radio raises its interrupts */
+-bool redwood_wifi_radio_address(uint8_t *address);      /* the radio's own address (boot-arg wifi_mac), if one was given */
+-/* the network to join (fw/network of the small image): name and passphrase, buffer sizes in and lengths out */
+-bool redwood_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length);
++void redwood_adreno_minute(void);       /* once a minute (nothing to do on the Pad 4) */
+ 
+ /*
+- * The GPU kept on (boot-arg adreno_keep=1), for iokit/Kernel/RedwoodGPU.cpp: see "the GPU kept on"
+- * in bsd/dev/redwood_adreno.c. One caller at a time.
++ * The GPU for iokit/Kernel/RedwoodGPU.cpp: the Pad 4's Adreno 840 (bsd/dev/redwood_adreno.c, which
++ * hands every call to bsd/dev/hakios_iceland_gpu.c). One caller at a time.
+  */
+ bool redwood_gpu_ready(void);
+ bool redwood_gpu_parameter(uint32_t which, uint64_t *value);
+@@ -112,7 +82,7 @@ uint64_t redwood_gpu_address(uint64_t size);
+ void redwood_gpu_address_free(uint64_t address, uint64_t size);
+ void redwood_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
+     uint64_t *lost, uint32_t *refused);
+-extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
++extern uint32_t gpu_va;                 /* 0 (its word is gone with the POCO bring-up): the addresses not described */
+ bool redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+ void redwood_gpu_mapped(void);
+ void redwood_gpu_unmap(uint64_t address, uint64_t size);
 diff --git a/bsd/sys/ubc.h b/bsd/sys/ubc.h
 index ea7199e1cc9c04bc2c726accf37f833989e25133..8d75d1c4d7a3053869279cbbb0d0059cf0a78233 100644
 --- a/bsd/sys/ubc.h
@@ -6515,11 +7297,138 @@ index 2f622719b8aaa75b09cceb8931e1c5da0ee823fa..cc3203312f0fe12030259ae1c975c908
  	}
  }
 +#endif /* !defined(XNU_TARGET_OS_OSX) */
+diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_file.c
+index c936022992f9f9f08f795f26df1978db6c429c4f..6a875659dca64cb8d1d287e0bc74312cf04796de 100644
+--- a/bsd/vm/vm_compressor_backing_file.c
++++ b/bsd/vm/vm_compressor_backing_file.c
+@@ -89,6 +89,29 @@ vm_swapfile_get_transfer_size(vnode_t vp)
+ 	return (uint64_t)vp->v_mount->mnt_vfsstat.f_iosize;
+ }
+ 
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++/*
++ * MPOL (6 Dec, iceswap=1, osfmk/vm/vm_compressor_backing_store.c vm_swap_create_file): the swap files' floor on the
++ * volume they live on (/System/Volumes/VM is the firmlink to /private/var/vm of the owner Data store, kern_exec.c
++ * native_owner_macos_vm_volume). A new swap file of SIZE bytes is made only when, after it, the volume still has an
++ * eighth of its own size free; read from the mounted volume each time, so the numbers are this tablet's store
++ * (61 GiB: a floor of 7.6 GiB), and a small or volatile Data volume gets no swap file at all. A statfs that fails
++ * counts as no room.
++ */
++bool vm_swapfile_room(vnode_t vp, uint64_t size);
++bool
++vm_swapfile_room(vnode_t vp, uint64_t size)
++{
++	mount_t mp = vp->v_mount;
++	struct vfsstatfs *sp = &mp->mnt_vfsstat;
++
++	if (vfs_update_vfsstat(mp, vfs_context_kernel(), VFS_KERNEL_EVENT) != 0 || sp->f_bsize == 0) {
++		return false;
++	}
++	return sp->f_bavail >= size / sp->f_bsize + sp->f_blocks / 8;
++}
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
++
+ int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
+ 
+ void
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..044c24a65a906360561ee0bdb2fbc0e19ca4f644 100644
+index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..2e3a4ccda956ce11a386340e9e1d6237677a6a4e 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -695,6 +695,13 @@ SYSCTL_SCALABLE_COUNTER(_vm, page_worker_inheritor_sleeps, page_worker_inheritor
+@@ -139,6 +139,92 @@
+ #include <libkern/amfi/amfi.h>
+ #include <IOKit/IOBSD.h>
+ 
++/*
++ * GSR (6 Dec 2026), icesr_count: vm.icesr_unnest, one line of the counter in osfmk/vm/vm_map.c (vm_map_icesr_unnest_note):
++ *   calls / bytes / maps / max   range-lock unnests of the nested shared region: how many, their sum, how many maps
++ *                                had one, the largest sum of one map
++ *   del                          bytes unnested where a live map deleted a nested entry
++ *   pid / pidbytes               the sum of one process: vm.icesr_unnest_pid=<pid> chooses it (0, the default: the
++ *                                reader itself, i.e. what a plain dyld-launched program such as sysctl(8) gave up);
++ *                                pidbytes=-1: no such process
++ */
++extern void vm_map_icesr_unnest_read(vm_map_t map, uint64_t out[6]);
++static int icesr_unnest_pid;
++
++static int
++sysctl_icesr_unnest SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint64_t s[6];
++	char buf[160];
++	const int pid = icesr_unnest_pid;
++	vm_map_t map = VM_MAP_NULL;
++
++	if (pid > 0) {
++		proc_t p = proc_find(pid);
++
++		if (p != PROC_NULL) {
++			task_t t = proc_task(p);
++
++			map = (t != TASK_NULL) ? get_task_map_reference(t) : VM_MAP_NULL;
++			proc_rele(p);
++		}
++	}
++	vm_map_icesr_unnest_read(pid > 0 ? map : current_map(), s);
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
++	}
++	snprintf(buf, sizeof(buf), "calls=%llu bytes=%llu maps=%llu max=%llu del=%llu pid=%d pidbytes=%lld",
++	    s[0], s[1], s[2], s[3], s[4], pid, (long long)s[5]);
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_PROC(_vm, OID_AUTO, icesr_unnest, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, &sysctl_icesr_unnest, "A", "");
++/* CTLFLAG_ANYBODY: the test pulls run as the ssh user without sudo; the word chooses a number to read, nothing else */
++SYSCTL_INT(_vm, OID_AUTO, icesr_unnest_pid, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &icesr_unnest_pid, 0, "");
++
++/*
++ * GSR (6 Dec 2026), icesr_count: the same numbers one by one, each a 64-bit integer by name (vm.icesr_unnest_<name>):
++ *   calls bytes maps max del   all maps, as in vm.icesr_unnest
++ *   self                       the reader's own map (what a plain dyld-launched program such as sysctl(8) gave up)
++ *   pidbytes                   the process vm.icesr_unnest_pid chooses (0: the reader itself); -1: no such process
++ * arg2 is the index into vm_map_icesr_unnest_read()'s out[] (ICESR_UNNEST_SELF: index 5 of the reader's own map).
++ */
++#define ICESR_UNNEST_SELF       100
++static int
++sysctl_icesr_unnest_one SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1)
++	uint64_t s[16] = { 0 };         /* the reader fills the first 6 (gpl-src-1: more) */
++	const int pid = (arg2 == 5) ? icesr_unnest_pid : 0;
++	vm_map_t map = VM_MAP_NULL;
++
++	if (pid > 0) {
++		proc_t p = proc_find(pid);
++
++		if (p != PROC_NULL) {
++			task_t t = proc_task(p);
++
++			map = (t != TASK_NULL) ? get_task_map_reference(t) : VM_MAP_NULL;
++			proc_rele(p);
++		}
++	}
++	vm_map_icesr_unnest_read(pid > 0 ? map : current_map(), s);
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
++	}
++	const uint64_t v = s[(arg2 == ICESR_UNNEST_SELF) ? 5 : (arg2 >= 0 && arg2 < 16 ? arg2 : 0)];
++	return SYSCTL_OUT(req, &v, sizeof(v));
++}
++#define ICESR_UNNEST_OID(name, idx) \
++	SYSCTL_PROC(_vm, OID_AUTO, icesr_unnest_##name, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, idx, &sysctl_icesr_unnest_one, "Q", "")
++ICESR_UNNEST_OID(calls, 0);
++ICESR_UNNEST_OID(bytes, 1);
++ICESR_UNNEST_OID(maps, 2);
++ICESR_UNNEST_OID(max, 3);
++ICESR_UNNEST_OID(del, 4);
++ICESR_UNNEST_OID(pidbytes, 5);
++ICESR_UNNEST_OID(self, ICESR_UNNEST_SELF);
++
+ #if VM_MAP_DEBUG_APPLE_PROTECT
+ SYSCTL_INT(_vm, OID_AUTO, map_debug_apple_protect, CTLFLAG_RW | CTLFLAG_LOCKED, &vm_map_debug_apple_protect, 0, "");
+ #endif /* VM_MAP_DEBUG_APPLE_PROTECT */
+@@ -695,6 +781,13 @@ SYSCTL_SCALABLE_COUNTER(_vm, page_worker_inheritor_sleeps, page_worker_inheritor
  extern uint32_t vm_cheads;
  extern vm_chead_select_t vm_chead_select;
  extern boolean_t vm_chead_rehint;
@@ -6533,7 +7442,7 @@ index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..044c24a65a906360561ee0bdb2fbc0e1
  #if DEVELOPMENT || DEBUG
  SYSCTL_UINT(_vm, OID_AUTO, compressor_heads, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_cheads, 0, "");
  SYSCTL_UINT(_vm, OID_AUTO, compressor_head_select, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_chead_select, 0, "");
-@@ -2288,6 +2295,25 @@ shared_region_map_and_slide_2_np(
+@@ -2288,6 +2381,25 @@ shared_region_map_and_slide_2_np(
  	uint32_t random_val;
  	uint32_t slide_amount;
  
@@ -6559,7 +7468,7 @@ index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..044c24a65a906360561ee0bdb2fbc0e1
  	if (max_slide != 0) {
  		read_random(&random_val, sizeof random_val);
  		slide_amount = ((random_val % max_slide) & SLIDE_AMOUNT_MASK);
-@@ -3376,6 +3402,10 @@ SYSCTL_ULONG(_vm, OID_AUTO, vm_max_kernel_address, CTLFLAG_RD, (unsigned long *)
+@@ -3376,6 +3488,10 @@ SYSCTL_ULONG(_vm, OID_AUTO, vm_max_kernel_address, CTLFLAG_RD, (unsigned long *)
  extern uint32_t vm_page_pages;
  SYSCTL_UINT(_vm, OID_AUTO, pages, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_pages, 0, "");
  

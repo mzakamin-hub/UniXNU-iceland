@@ -46,7 +46,7 @@ index cb6b015eb63e9d64fa0e122d21472739deb8fbe6..a2789a0172f4e6222dbb599c13ba4f3c
  #define LOCALHOST				IIG_LOCALHOST
  #define INVOKEREPLY				IIG_INVOKEREPLY
 diff --git a/iokit/Kernel/GenericARMPE.cpp b/iokit/Kernel/GenericARMPE.cpp
-index da265697b599ccabcfabdffd9f39d262bffc4306..e87705be24b6b743e986c71bb5ad99a284ed1c95 100644
+index da265697b599ccabcfabdffd9f39d262bffc4306..c0494cb03ba9f6bf56d8819ae0823dacfc25e919 100644
 --- a/iokit/Kernel/GenericARMPE.cpp
 +++ b/iokit/Kernel/GenericARMPE.cpp
 @@ -10,9 +10,11 @@
@@ -388,7 +388,7 @@ index da265697b599ccabcfabdffd9f39d262bffc4306..e87705be24b6b743e986c71bb5ad99a2
  					}
  				}
  				IOLog("GenericARMPE: the slower cores started too: %u processors running\n", processor_avail_count);
-@@ -294,17 +375,133 @@ GenericARMPE::start(IOService * provider)
+@@ -294,17 +375,124 @@ GenericARMPE::start(IOService * provider)
  		}
  		if (count > 1) {
  			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
@@ -495,6 +495,8 @@ index da265697b599ccabcfabdffd9f39d262bffc4306..e87705be24b6b743e986c71bb5ad99a2
 +		uint32_t rtc_pub = 0;
  
 -	/* Stand-ins for the closed graphics drivers that the iOS window server talks to. */
+-	MiniIOSurfaceStart(this);
+-	MiniIOMobileFramebufferStart(this);
 +		if (PE_parse_boot_argn("icertc_pub", &rtc_pub, sizeof(rtc_pub)) && rtc_pub != 0) {
 +			publishResource("IORTC", this);
 +			IOLog("GenericARMPE: icertc_pub=1: IORTC published (the clock is this platform expert's)\n");
@@ -507,19 +509,11 @@ index da265697b599ccabcfabdffd9f39d262bffc4306..e87705be24b6b743e986c71bb5ad99a2
 +	 * IONetworkingFamily, AppleMobileFileIntegrity and AppleARMPlatform, and a stand-in would make those
 +	 * kexts fail on the duplicate class. The key store stays in both: no SEP answers for it either way.
 +	 */
-+#if !defined(XNU_TARGET_OS_OSX)
- 	MiniIOSurfaceStart(this);
- 	MiniIOMobileFramebufferStart(this);
-+	HakiosIcelandBacklightUIStart(this);    /* boot-arg icebl_ui=1: iPadOS's brightness to the Pad's backlight */
-+#endif
 +#if defined(XNU_TARGET_OS_OSX)
 +	HakiosIcelandBacklightUIStart(this);    /* w3-keys, boot-arg icebl_ui=1: macOS's brightness (corebrightnessd) to the Pad's backlight */
 +#endif
  	MiniAppleKeyStoreStart();
-+#if !defined(XNU_TARGET_OS_OSX)
-+	HakiosIcelandAMFIStart();      /* boot-arg iceamfi=1: AppleMobileFileIntegrity for user space (kit 29hot1) */
- 	MiniIONetworkStackStart();
-+#endif
+-	MiniIONetworkStackStart();
  	return true;
  }
  
@@ -1126,7 +1120,7 @@ index 0ee1fe90653d0babb85e71c84d35ad8db8160fdf..189424a2d2d727b23a05f882e7b77daa
  #if CONFIG_DTRACE
  	DTRACE_TMR3(iotescallout__expire, Action, address, OSObject, _owner, void, _workLoop);
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 1cd1f538462793530214bd3b4f54d6ec0c0b2283..84cbcd65c7b2c920be7240ec772f8bd6be72a9f9 100644
+index 1cd1f538462793530214bd3b4f54d6ec0c0b2283..7c024e3e8dcfaa17d03a2d1f670504e1f74d61d3 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -4125,6 +4125,95 @@ is_io_registry_entry_get_property_bin(
@@ -1302,7 +1296,35 @@ index 1cd1f538462793530214bd3b4f54d6ec0c0b2283..84cbcd65c7b2c920be7240ec772f8bd6
  					} else {
  						IOLog("IOUC %s failed sandbox in process %s\n",
  						    client->getMetaClass()->getClassName(), creatorNameCStr);
-@@ -6598,11 +6714,72 @@ is_io_device_tree_entry_exists_with_name(
+@@ -5152,6 +5268,13 @@ is_io_connect_method_var_output
+ 	return ret;
+ }
+ 
++/*
++ * FPAC (06 Dec), icewsmt=1 (osfmk/arm64/hakios_wsmt.c; a RAM-boot probe): while a sampler run is on, the watched task's
++ * synchronous method calls are timed by user client class and selector. Without the word: one NULL test a call.
++ */
++extern "C" uint64_t hakios_wsmt_ioc0(void);
++extern "C" void hakios_wsmt_ioc1(uint64_t t0, const char *cls, uint32_t selector);
++
+ /* Routine io_user_client_method */
+ kern_return_t
+ is_io_connect_method
+@@ -5238,7 +5361,12 @@ is_io_connect_method
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
+ 	}
+ 	if (kIOReturnSuccess == ret) {
+-		ret = client->callExternalMethod( selector, &args );
++		const uint64_t wsmt0 = hakios_wsmt_ioc0();
++
++		ret = client->callExternalMethod(selector, &args);
++		if (wsmt0 != 0) {
++			hakios_wsmt_ioc1(wsmt0, client->getMetaClass()->getClassName(), selector);
++		}
+ 	}
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+@@ -6598,11 +6726,72 @@ is_io_device_tree_entry_exists_with_name(
  		*exists = FALSE;
  	}
  	OSSafeReleaseNULL(iter);
@@ -1375,7 +1397,7 @@ index 1cd1f538462793530214bd3b4f54d6ec0c0b2283..84cbcd65c7b2c920be7240ec772f8bd6
  IOReturn
  IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments * args)
  {
-@@ -6616,6 +6793,7 @@ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments *
+@@ -6616,6 +6805,7 @@ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments *
  	}
  	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
  
@@ -1523,22 +1545,28 @@ index 1d93f463c39d7bb688d7311ef411ed5ef916a147..3bddf8017136287039e006324378cb2c
  	}
  
 diff --git a/iokit/Kernel/MiniDrivers.h b/iokit/Kernel/MiniDrivers.h
-index 1a35381fc1752035520b5688dd82b1c60ba7a970..05bf05c9d282e468d08d4bdd4d69f3f364638a60 100644
+index 1a35381fc1752035520b5688dd82b1c60ba7a970..6346e8cd11fffac7901eb240d76990aa110c7bee 100644
 --- a/iokit/Kernel/MiniDrivers.h
 +++ b/iokit/Kernel/MiniDrivers.h
-@@ -7,6 +7,7 @@
-  *   MiniIOMobileFramebuffer.cpp    IOMobileFramebuffer: the display (the boot framebuffer)
+@@ -3,19 +3,15 @@
+  * user space to work on a machine without Apple hardware. The platform expert
+  * (GenericARMPE) starts them once the registry is up.
+  *
+- *   MiniIOSurface.cpp              IOSurface: pixel buffers shared between processes
+- *   MiniIOMobileFramebuffer.cpp    IOMobileFramebuffer: the display (the boot framebuffer)
   *   MiniAppleKeyStore.cpp          AppleKeyStore: the keybag of a device without a passcode
-  *   MiniIONetworkStack.cpp         IONetworkStack: what configd's interface namer waits for
-+ *   HakiosIcelandAMFI.cpp          AppleMobileFileIntegrity: the trust-cache query answered (iceamfi=1)
+- *   MiniIONetworkStack.cpp         IONetworkStack: what configd's interface namer waits for
++ *   HakiosIcelandBacklightUI.cpp   the brightness of the system to the Pad's backlight (icebl_ui=1)
   */
  #ifndef _IOKIT_MINIDRIVERS_H
  #define _IOKIT_MINIDRIVERS_H
-@@ -17,5 +18,7 @@ void MiniIOSurfaceStart(IOService * provider);
- void MiniIOMobileFramebufferStart(IOService * provider);
+ 
+ #include <IOKit/IOService.h>
+ 
+-void MiniIOSurfaceStart(IOService * provider);
+-void MiniIOMobileFramebufferStart(IOService * provider);
  void MiniAppleKeyStoreStart(void);
- void MiniIONetworkStackStart(void);
-+void HakiosIcelandAMFIStart(void);          /* HakiosIcelandAMFI.cpp, boot-arg iceamfi=1 (kit 29hot1) */
+-void MiniIONetworkStackStart(void);
 +void HakiosIcelandBacklightUIStart(IOService * provider);    /* HakiosIcelandBacklightUI.cpp, boot-arg icebl_ui=1 */
  
  #endif /* _IOKIT_MINIDRIVERS_H */

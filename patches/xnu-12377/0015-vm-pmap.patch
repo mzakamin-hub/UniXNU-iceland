@@ -878,7 +878,7 @@ index 67ebd6a47d5326bc3256083750bb56a762137aaf..df2378b076a8c5c2c25748280e4e4b0f
  #if HAS_MTE
  extern bool pmap_is_tagged_page(ppnum_t);
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
-index 147488f36ea49f222b3b2d52a1a68c2158b2400f..a578db38f8bd302223ef4105aee07a2db39b320d 100644
+index 147488f36ea49f222b3b2d52a1a68c2158b2400f..14d09f08bafcf05b671f77ed2b3ac4b560f05375 100644
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
 @@ -173,6 +173,8 @@ struct  freezer_context freezer_context_global;
@@ -916,13 +916,13 @@ index 147488f36ea49f222b3b2d52a1a68c2158b2400f..a578db38f8bd302223ef4105aee07a2d
  #if RECORD_THE_COMPRESSED_DATA
  	vm_size_t       c_compressed_record_sbuf_size = 0;
  #endif /* RECORD_THE_COMPRESSED_DATA */
-@@ -2840,6 +2852,20 @@ vm_compressor_swapout_conditions_met(void)
+@@ -2840,6 +2852,68 @@ vm_compressor_swapout_conditions_met(void)
  	return should_swap;
  }
  
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
 +/*
-+ * GAINS-28 F (28 Nov), iceswap=1 (OFF by default): yukingai/UniXNU-sheng zus-plus-swapfix e17dbabb
++ * GAINS-28 F (28 Nov), iceswap=1 (off by default until MPOL, below): yukingai/UniXNU-sheng zus-plus-swapfix e17dbabb
 + * (patches/xnu-12377/sheng-macos-compressor-swap.patch; a BSD fork carrying an APSL patch to this APSL file).
 + * With CONFIG_JETSAM (our embedded-derived configuration, config/MASTER:380) compressor_needs_to_swap() drops
 + * the swap decision as soon as the compressor nears its limit and wakes the jetsam thread instead; under macOS
@@ -930,14 +930,72 @@ index 147488f36ea49f222b3b2d52a1a68c2158b2400f..a578db38f8bd302223ef4105aee07a2d
 + * iceswap=1, while swap is active and not out of space, the decision is kept (swap); with swap exhausted the
 + * jetsam path runs as before. iceswap=0 (default): exactly as before. kern.swap_all_apps=1 (6efa3cd6, its own
 + * existing boot-arg) is a separate switch. Measure first with iceswap_stat= (bsd/kern/kern_memorystatus.c).
++ *
++ * MPOL (6 Dec, owner: swap on by default): iceswap=1 is BUILT IN; iceswap=0 on the line is the off word (exactly as
++ * before GAINS-28 F). What "on" adds, each only with iceswap=1:
++ * - a watermark: once the compressor holds iceswap_pct % (default 60, 0 = no watermark) of the pages it may hold
++ *   (vm.compressor.pages_compressed_incore against vm.compressor.pages_compressed_limit, which is max_mem in pages:
++ *   OUR RAM), aged segments go to the swap file. Without it jetsam frees memory long before XNU's own swap
++ *   threshold is met, and swap never runs. The method and the 60 are UniXNU/UniXNU 96ca3401
++ *   (macos-jetsam-swap-policy.patch, vm_swap_high_pct, BSD-2-Clause-Patent repository), written here; not ported
++ *   from it: the wake-up in c_current_seg_filled(), the swap-out thread's earlier unthrottling and urgent (85 %)
++ *   tier, the 98 % nearing-limit change (the swap-out thread keeps XNU's own throttle steps).
++ * - no swap decision is forced while the last attempt to make a swap file failed (EROFS without the firmlink, or
++ *   the Data store's floor of bsd/vm/vm_compressor_backing_file.c vm_swapfile_room()): the jetsam path then runs
++ *   as before, instead of the swap threads spinning on a file that cannot be made (96ca3401's fix to
++ *   vm_swap_low_on_space() for the same case, done at the decision here).
++ * Limits (osfmk/vm/vm_compressor_backing_store.c): 1 GiB files, at most half of max_mem and never above the five of
++ * this address layout; no new file unless the Data store keeps an eighth of its size free after it.
++ *
++ * ICESWAP_BUILTIN is the one place the default lives (1 on mpol-1). A merged kernel that must keep swap OFF unless the
++ * line asks (ALL1) sets it to 0 here (or -DICESWAP_BUILTIN=0): then only "iceswap=1" on the line turns everything above
++ * on, and without it every addition is inert (iceswap_pct, the file budget and the Data floor all test iceswap_keep).
 + */
-+TUNABLE(uint32_t, iceswap_keep, "iceswap", 0);
++/*
++ * ALL1 (6 Dec, the one-for-all integration): in all-1 / all-2 ICESWAP_BUILTIN is 0. Swap files are writes to the Data
++ * store; a storage-writing behaviour is on in the integration only when its word is on the line (iceswap=1), so the one
++ * RAM case of every lane writes nothing. mpol-1 itself keeps MPOL's built-in 1.
++ */
++#ifndef ICESWAP_BUILTIN
++#define ICESWAP_BUILTIN 0
++#endif
++TUNABLE(uint32_t, iceswap_keep, "iceswap", ICESWAP_BUILTIN);
++TUNABLE(uint32_t, iceswap_pct, "iceswap_pct", 60);
++extern uint64_t vm_swapfile_last_failed_to_create_ts, vm_swapfile_last_successful_create_ts;
++
++/* iceswap=1 and a swap file can be had: swap is active, not exhausted, and the last file creation did not fail */
++static bool
++iceswap_usable(void)
++{
++	return iceswap_keep == 1 && VM_CONFIG_SWAP_IS_ACTIVE && !vm_swap_out_of_space() &&
++	       vm_swapfile_last_failed_to_create_ts <= vm_swapfile_last_successful_create_ts;
++}
++
++/* the watermark: the compressor holds iceswap_pct % of its page limit in memory (swapped-out pages do not count) */
++static bool
++vm_iceswap_pool_high(void)
++{
++	int32_t incore = os_atomic_load(&c_segment_pages_compressed_incore, relaxed);
++
++	return iceswap_pct != 0 && incore > 0 &&
++	       (uint64_t)incore * 100 >= (uint64_t)c_segment_pages_compressed_limit * iceswap_pct && iceswap_usable();
++}
 +#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
 +
  static bool
  compressor_needs_to_swap()
  {
-@@ -2860,6 +2886,9 @@ compressor_needs_to_swap()
+@@ -2851,6 +2925,9 @@ compressor_needs_to_swap()
+ 
+ 	if (VM_CONFIG_SWAP_IS_ACTIVE) {
+ 		should_swap =  vm_compressor_swapout_conditions_met();
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++		should_swap = should_swap || vm_iceswap_pool_high();   /* MPOL: the iceswap_pct watermark */
++#endif
+ 		if (should_swap) {
+ 			goto check_if_low_space;
+ 		}
+@@ -2860,6 +2937,9 @@ compressor_needs_to_swap()
  	/*
  	 * Thrashing detection disabled.
  	 */
@@ -947,14 +1005,13 @@ index 147488f36ea49f222b3b2d52a1a68c2158b2400f..a578db38f8bd302223ef4105aee07a2d
  #else /* (XNU_TARGET_OS_OSX && __arm64__) */
  
  	bool compressor_is_thrashing = vm_compressor_is_thrashing();
-@@ -2881,6 +2910,18 @@ compressor_needs_to_swap()
+@@ -2881,6 +2961,17 @@ compressor_needs_to_swap()
  
  check_if_low_space:
  
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
 +	/* GAINS-28 F (iceswap=1): while a swap file can still be had, swap (e17dbabb) */
-+	if (iceswap_keep == 1 && VM_CONFIG_SWAP_IS_ACTIVE && !vm_swap_out_of_space() &&
-+	    (should_swap || vm_compressor_low_on_space())) {
++	if (iceswap_usable() && (should_swap || vm_compressor_low_on_space())) {
 +		should_swap = true;
 +		if (vm_swap_low_on_space()) {
 +			memorystatus_respond_to_swap_exhaustion();
@@ -966,7 +1023,7 @@ index 147488f36ea49f222b3b2d52a1a68c2158b2400f..a578db38f8bd302223ef4105aee07a2d
  #if CONFIG_JETSAM
  	if (compressor_is_thrashing || vm_compressor_low_on_space()) {
  		if (vm_compressor_thrashing_detected == FALSE) {
-@@ -2917,6 +2958,9 @@ check_if_low_space:
+@@ -2917,6 +3008,9 @@ check_if_low_space:
  		memorystatus_respond_to_swap_exhaustion();
  	}
  #endif /* CONFIG_JETSAM */
@@ -976,7 +1033,7 @@ index 147488f36ea49f222b3b2d52a1a68c2158b2400f..a578db38f8bd302223ef4105aee07a2d
  
  	if (should_swap == false) {
  		/*
-@@ -4858,6 +4902,12 @@ c_seg_swapin(c_segment_t c_seg, boolean_t force_minor_compaction, boolean_t age_
+@@ -4858,6 +4952,12 @@ c_seg_swapin(c_segment_t c_seg, boolean_t force_minor_compaction, boolean_t age_
  	kernel_memory_populate(addr, io_size, KMA_NOFAIL | KMA_COMPRESSOR,
  	    VM_KERN_MEMORY_COMPRESSOR);
  
@@ -990,7 +1047,7 @@ index 147488f36ea49f222b3b2d52a1a68c2158b2400f..a578db38f8bd302223ef4105aee07a2d
  	if (kr == KERN_SUCCESS) {
  #if ENCRYPTED_SWAP
 diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
-index 96f36cc8444976d3c2bad3277553754619271a4a..02c6dded98870ed75aa402bc51d34ed4a81f995b 100644
+index 96f36cc8444976d3c2bad3277553754619271a4a..bf3a217695e28dd5afb9797b40aee7b123ac0b6b 100644
 --- a/osfmk/vm/vm_compressor_backing_store.c
 +++ b/osfmk/vm/vm_compressor_backing_store.c
 @@ -172,7 +172,19 @@ boolean_t vm_swap_force_defrag = FALSE, vm_swap_force_reclaim = FALSE;
@@ -1013,6 +1070,48 @@ index 96f36cc8444976d3c2bad3277553754619271a4a..02c6dded98870ed75aa402bc51d34ed4
  #define VM_SWAPFILE_DELAYED_TRIM_MAX    128
  
  #define VM_SWAP_SHOULD_DEFRAGMENT()     (((vm_swap_force_defrag == TRUE) || (c_swappedout_sparse_count > (vm_swapfile_total_segs_used / 4))) ? 1 : 0)
+@@ -537,6 +549,11 @@ vm_swapout_create_threads(void)
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, vm_swapout_create_threads);
+ 
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++extern uint32_t iceswap_keep;                           /* osfmk/vm/vm_compressor.c (MPOL) */
++extern bool vm_swapfile_room(struct vnode *vp, uint64_t size);   /* bsd/vm/vm_compressor_backing_file.c */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
++
+ int vm_swap_enabled = 0;
+ void
+ vm_compressor_swap_init(void)
+@@ -565,6 +582,16 @@ vm_compressor_swap_init(void)
+ 	thread_start(vm_swapfile_gc_thread);
+ 	thread_mtx_unlock(vm_swapfile_gc_thread);
+ 
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++	/*
++	 * MPOL (iceswap=1): the swap budget from the RAM here, at most half of max_mem in 1 GiB files, and never above
++	 * what the layout allowed (vm_compressor_swap_init_swap_file_limit: 5). Here, not there: max_mem is final only
++	 * after the memory outside the span was adopted. 10478 MiB gives 5 files, so the tablet keeps its 5 GiB.
++	 */
++	if (iceswap_keep == 1 && max_mem / (2 * MAX_SWAP_FILE_SIZE) < (uint64_t)vm_num_swap_files_config) {
++		vm_num_swap_files_config = MAX((int)(max_mem / (2 * MAX_SWAP_FILE_SIZE)), 1);
++	}
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 	vm_swap_enabled = 1;
+ 	printf("VM Swap Subsystem is ON\n");
+ }
+@@ -1621,6 +1648,12 @@ vm_swap_create_file()
+ 	vm_swapfile_can_be_created = true;
+ 
+ 	size = MAX_SWAP_FILE_SIZE;
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++	/* MPOL (iceswap=1): only a file the Data store has room for above its floor; none: a failed creation */
++	while (iceswap_keep == 1 && size >= MIN_SWAP_FILE_SIZE && !vm_swapfile_room(swf->swp_vp, size)) {
++		size = size / 2;
++	}
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 
+ 	while (size >= MIN_SWAP_FILE_SIZE) {
+ 		swap_file_pin = VM_SWAP_SHOULD_PIN(size);
 diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 index c166c9b7ad754b52b53eca6678f31f5e6ae3ff5e..068f74ae6da468a682f4e0bd7657b981d9b873c7 100644
 --- a/osfmk/vm/vm_dyld_pager.c
@@ -1698,6 +1797,277 @@ index 34de1af716dae316baa5883e0108222b6b27ad96..e1b098196994b7e4dab3bb2afad1c58b
  }
  
  #define KMEM_MAX_CLAIMS 50
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108e2ba1450969d55fb00f9e2c69ba7c0b3e..c9c44c5811b596916bc31e0d0e12087f8841f97e 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -2660,6 +2660,12 @@ vm_map_locate_space_anywhere(
+ 	assert(!vmk_flags.vmf_fixed);
+ 	assert(!vmk_flags.vmkf_beyond_max);
+ 
++	/*
++	 * iceland M16: every non-fixed placement in a 64-bit user map starts on a 16 KiB boundary (0 for any other map,
++	 * and with icevm16=0). The guard-object slabs, the hole lookups and the random placement below all take the mask.
++	 */
++	mask |= vm_map_ice16_mask(map);
++
+ 	if (__improbable(map->wait_for_space)) {
+ 		/*
+ 		 * support for "wait_for_space" is minimal,
+@@ -8573,6 +8579,7 @@ vm_map_delete_handle_entry(
+ 			entry->use_pmap = false;
+ 		} else {
+ 			pmap_unnest(map->pmap, e_start, e_end - e_start);
++			vm_map_icesr_unnest_note(map, e_end - e_start, true);   /* GSR icesr_count */
+ 			entry->use_pmap = false;
+ 		}
+ 	} else if (entry->vme_kernel_object ||
+@@ -19425,6 +19432,76 @@ vm_map_is_platform_binary(
+ 	return map->cs_platform_binary;
+ }
+ 
++/*
++ * GSR (6 Dec 2026), icesr_count=1 (built in, pexpert/arm/pe_builtin_args.c; icesr_count=0 on a line: nothing is counted):
++ * how much nested shared-region address range the maps give up. Counted where the range lock pmap-unnests before a clip
++ * (osfmk/vm/vm_map_lock.c vm_range_lock_pmap_unnest_and_clip: a vm_protect(VM_PROT_COPY) of the shared cache's data, as
++ * dyld does at launch, lands there) and where a live map deletes a nested entry (vm_map_entry_delete's pmap_unnest:
++ * "del"). The unit is the pmap's own (pmap_shared_region_size_min: a 2 MiB twig with 4 KiB pages), so the numbers are
++ * address range that left the shared page tables, not memory. A map made by fork() starts at 0 even where it inherits
++ * the parent's un-nested entries. Read by name: vm.icesr_unnest (bsd/vm/vm_unix.c). A measurement: no behaviour changes.
++ * The question it answers comes from UniXNU 400dbbb's switch-dyld-shared-region-lazy-cow.patch ("114 MiB unnested per
++ * process" on their device); nothing of that patch is in this commit.
++ */
++static TUNABLE(bool, icesr_count, "icesr_count", false);
++static struct {
++	uint64_t bytes;         /* range-lock site, all maps */
++	uint64_t max_map;       /* the largest sum of one map */
++	uint64_t del_bytes;     /* delete site, all maps */
++	uint32_t calls;         /* range-lock site */
++	uint32_t maps;          /* maps with at least one range-lock unnest */
++} icesr_unnest;
++
++/*
++ * One line each time n is 16, 32, 64, ... (n: the maps that unnested so far), when icequiet lets the statistics family
++ * (0x02) print: a run without a shell (the QEMU bars) reads the counter from the kernel log. Apple's own "triggered
++ * unnest" line is printed from the same place (log_unnest_badness).
++ */
++extern uint32_t hakios_icequiet(uint32_t family);       /* osfmk/arm64/loader_return.c */
++static void
++vm_map_icesr_line(uint32_t n)
++{
++	uint64_t s[6];
++
++	if (n < 16 || (n & (n - 1)) != 0 || hakios_icequiet(0x02u)) {
++		return;
++	}
++	vm_map_icesr_unnest_read(VM_MAP_NULL, s);
++	printf("icesr: maps %llu calls %llu bytes %llu max %llu del %llu\n", s[2], s[0], s[1], s[3], s[4]);
++}
++
++void
++vm_map_icesr_unnest_note(vm_map_t map, vm_map_size_t size, bool del)
++{
++	if (!icesr_count || size == 0) {
++		return;
++	}
++	if (del) {
++		os_atomic_add(&icesr_unnest.del_bytes, size, relaxed);
++		return;
++	}
++	const uint64_t sum = os_atomic_add(&map->icesr_unnest_bytes, size, relaxed);
++
++	os_atomic_inc(&icesr_unnest.calls, relaxed);
++	os_atomic_add(&icesr_unnest.bytes, size, relaxed);
++	(void)os_atomic_max(&icesr_unnest.max_map, sum, relaxed);
++	if (sum == size) {
++		vm_map_icesr_line(os_atomic_inc(&icesr_unnest.maps, relaxed));
++	}
++}
++
++/* out: calls, bytes, maps, max of one map, del bytes, this map's sum (~0 without a map) */
++void
++vm_map_icesr_unnest_read(vm_map_t map, uint64_t out[6])
++{
++	out[0] = os_atomic_load(&icesr_unnest.calls, relaxed);
++	out[1] = os_atomic_load(&icesr_unnest.bytes, relaxed);
++	out[2] = os_atomic_load(&icesr_unnest.maps, relaxed);
++	out[3] = os_atomic_load(&icesr_unnest.max_map, relaxed);
++	out[4] = os_atomic_load(&icesr_unnest.del_bytes, relaxed);
++	out[5] = (map != VM_MAP_NULL) ? os_atomic_load(&map->icesr_unnest_bytes, relaxed) : ~0ULL;
++}
++
+ /*
+  * Get status of this maps TPRO flag
+  */
+@@ -19607,6 +19684,67 @@ vm_map_get_max_aslr_slide_section(
+ #endif
+ }
+ 
++/*
++ * iceland M16: 16 KiB placement in 64-bit user maps (icevm16, built in =1; icevm16=0 on a line = 7d51a24 exactly).
++ *
++ * This kernel has 4 KiB pages (the SM8850 route keeps Apple's 16 KiB out of the pmap), and arm64 macOS user space is
++ * built for 16 KiB: programs round with a constant 16 KiB mask and take an image base, a JIT region or a Mach VM
++ * allocation for a multiple of it (Chromium's PartitionAlloc and V8, JavaScriptCore, dyld's own checks). Until here
++ * only mmap() answered that (bsd/kern/kern_mman.c, 16 KiB mask on a non-fixed mmap); mach_vm_allocate / mach_vm_map /
++ * mach_vm_remap / copy-out placements, MAP_JIT's random placement and the two image slides stayed on 4 KiB.
++ *
++ * The method is yzddmr6/onepluspad-2pro-macos 15621aeb, local/0107 "vm: align 64-bit user VA and image slides to 16k"
++ * (an APSL-2.0 patch to xnu; SM8750, 4 KiB kernel as ours): OR a 16 KiB mask into every non-fixed placement of an
++ * unsealed, non-nested 64-bit user task map, let the random placement honour the mask, and count the image slides in
++ * 16 KiB steps over the same windows. Alignment only: the page size, the pmap, kernel maps, submaps, the shared
++ * region and fixed mappings are as before (a fixed address is the caller's).
++ */
++#define VM_MAP_ICE16_SHIFT      14
++#define VM_MAP_ICE16_MASK       ((vm_map_offset_t)((1ULL << VM_MAP_ICE16_SHIFT) - 1))
++
++#if defined(__arm64__) && !__ARM_16K_PG__
++static TUNABLE(uint32_t, icevm16, "icevm16", 1);
++#endif
++
++vm_map_offset_t
++vm_map_ice16_mask(vm_map_t map)
++{
++#if defined(__arm64__) && !__ARM_16K_PG__
++	if (icevm16 != 0 &&
++	    map->pmap != PMAP_NULL &&
++	    map->pmap != kernel_pmap &&
++	    vm_map_is_64bit(map) &&
++	    !map->is_nested_map &&
++	    !vm_map_is_sealed_or_will_be_sealed(map) &&
++	    VM_MAP_PAGE_SHIFT(map) < VM_MAP_ICE16_SHIFT) {
++		return VM_MAP_ICE16_MASK;
++	}
++#else
++	(void)map;
++#endif
++	return 0;
++}
++
++/*
++ * mmap()'s own mask. With icevm16=0 it is the mask 7d51a24 passed (every non-fixed mmap on 16 KiB, nothing else);
++ * otherwise the map answers for mmap as for every other caller and mmap adds nothing.
++ */
++vm_map_offset_t
++vm_map_ice16_mmap_mask(void)
++{
++#if defined(__arm64__) && !__ARM_16K_PG__
++	return icevm16 != 0 ? 0 : VM_MAP_ICE16_MASK;
++#else
++	return 0;
++#endif
++}
++
++int
++vm_map_ice16_slide_shift(vm_map_t map)
++{
++	return vm_map_ice16_mask(map) != 0 ? VM_MAP_ICE16_SHIFT : VM_MAP_PAGE_SHIFT(map);
++}
++
+ uint64_t
+ vm_map_get_max_aslr_slide_pages(vm_map_t map)
+ {
+diff --git a/osfmk/vm/vm_map_lock.c b/osfmk/vm/vm_map_lock.c
+index 987c9d555bfdd8fe395f495a6088d9b627f216ab..3b9761f755932a9319bd510540f6870c80e37658 100644
+--- a/osfmk/vm/vm_map_lock.c
++++ b/osfmk/vm/vm_map_lock.c
+@@ -990,6 +990,7 @@ vm_range_lock_pmap_unnest_and_clip(
+ 	KDBG(VMDBG_CODE(DBG_VM_PMAP_UNNEST) | DBG_FUNC_NONE, start, end);
+ 
+ 	pmap_unnest(map->pmap, unnest_start, unnest_end - unnest_start);
++	vm_map_icesr_unnest_note(map, unnest_end - unnest_start, false);        /* GSR icesr_count */
+ }
+ 
+ __attribute__((noinline)) /* This path is not called often, so keep it out of the common flow */
+diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
+index a55d833b68b9203b8ee2d4c0bb0f7d64059bb2c5..030e3ee5c1ecf55f9883424e911703c520e774b9 100644
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -1650,6 +1650,7 @@ vm_map_store_find_space_random(
+ 	vm_map_t                map,
+ 	struct mach_vm_range    range,
+ 	vm_map_size_t           size,
++	vm_map_offset_t         mask,
+ 	vm_map_store_rsv_t     *rsv)
+ {
+ 	vm_map_size_t total_size = range.max_address - range.min_address;
+@@ -1664,9 +1665,16 @@ vm_map_store_find_space_random(
+ 		vm_map_offset_t address = 0;
+ 		vms_slot_t      slot;
+ 
+-		address = vm_map_trunc_page(range.min_address +
+-		    (early_random() % (total_size - size)),
+-		    VM_MAP_PAGE_MASK(map));
++		/*
++		 * iceland M16: the caller's mask (it holds the map's page mask, and 16 KiB for a 64-bit user map), where
++		 * this truncated to the map's page only: a random (MAP_JIT) placement keeps the alignment every other
++		 * placement has. A draw that the wider mask takes below the range is drawn again.
++		 */
++		address = (range.min_address +
++		    (early_random() % (total_size - size))) & ~mask;
++		if (address < range.min_address) {
++			continue;
++		}
+ 
+ 		slot = vm_map_store_lookup(map, address);
+ 		if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
+@@ -1693,7 +1701,9 @@ vm_map_store_find_space(
+ 	mask |= VM_MAP_PAGE_MASK(map);
+ 
+ 	if (!map->disable_vmentry_reuse && vmk_flags.vmf_random_addr) {
+-		return vm_map_store_find_space_random(map, range, size, rsv);
++		/* iceland M16: the caller's mask only where icevm16 places on 16 KiB; other maps and icevm16=0 as before */
++		return vm_map_store_find_space_random(map, range, size,
++		           vm_map_ice16_mask(map) != 0 ? mask : VM_MAP_PAGE_MASK(map), rsv);
+ 	}
+ 
+ 	if (vmk_flags.vmkf_last_free) {
+diff --git a/osfmk/vm/vm_map_xnu.h b/osfmk/vm/vm_map_xnu.h
+index 9d9e4a434baf3b733543293e07565fa5c37c37aa..64de30bd8083270303f36dd1bb6603d7b2c846a5 100644
+--- a/osfmk/vm/vm_map_xnu.h
++++ b/osfmk/vm/vm_map_xnu.h
+@@ -697,6 +697,9 @@ struct _vm_map {
+ 	 */
+ 	vm_map_serial_t serial_id;
+ 
++	/* GSR icesr_count (vm_map.c vm_map_icesr_unnest_note): nested shared-region range this map pmap-unnested, bytes */
++	uint64_t icesr_unnest_bytes;
++
+ 	/*
+ 	 * This is used to asynchronously deliver tag check faults or guard
+ 	 * object faults to the owner of a user vm_map when we take a tag check
+@@ -1145,6 +1148,10 @@ extern void             vm_map_set_platform_binary(
+ extern bool             vm_map_is_platform_binary(
+ 	vm_map_t                map);
+ 
++/* GSR icesr_count (vm_map.c): the nested shared-region range a map pmap-unnests; read by bsd/vm/vm_unix.c */
++extern void             vm_map_icesr_unnest_note(vm_map_t map, vm_map_size_t size, bool del);
++extern void             vm_map_icesr_unnest_read(vm_map_t map, uint64_t out[6]);
++
+ extern boolean_t        vm_map_tpro(
+ 	vm_map_t                map);
+ 
+@@ -1210,6 +1217,20 @@ extern uint64_t         vm_map_get_max_aslr_slide_pages(
+ extern uint64_t         vm_map_get_max_loader_aslr_slide_pages(
+ 	vm_map_t map);
+ 
++/*
++ * iceland M16 (icevm16, osfmk/vm/vm_map.c): 16 KiB placement in the 64-bit user maps of the 4 KiB kernel.
++ * vm_map_ice16_mask(): the alignment mask a non-fixed placement in this map gets (0x3fff, or 0);
++ * vm_map_ice16_mmap_mask(): the mask mmap() itself still passes (0 while the map does it for everybody);
++ * vm_map_ice16_slide_shift(): the shift of an image slide in this map (14, or the map's page shift).
++ */
++extern vm_map_offset_t  vm_map_ice16_mask(
++	vm_map_t map);
++
++extern vm_map_offset_t  vm_map_ice16_mmap_mask(void);
++
++extern int              vm_map_ice16_slide_shift(
++	vm_map_t map);
++
+ extern kern_return_t    vm_map_set_size_limit(
+ 	vm_map_t                map,
+ 	uint64_t                limit);
 diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
 index da261bad24bad8f3aa473cc40886d3e0f3eca076..45b60e86f247666d8874383dac17e00d692fa50a 100644
 --- a/osfmk/vm/vm_object.c
@@ -1745,6 +2115,278 @@ index 08f5e0cd848b588b3d7fd33614c1bd2b3156294b..501e886a685b2e3029965019fa747e73
 +#endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
  
  extern void             vm_page_create_retired(ppnum_t pn);
+ 
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6aef63c67b 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -272,6 +272,23 @@ TUNABLE_DEV_WRITEABLE(unsigned int, vm_page_max_speculative_age_q, "vm_page_max_
+ #define VM_PAGE_FREE_TARGET_LIMIT       4000
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++/*
++ * kit2 APP2 (#4, UniXNU 5c6e178 xnuconfig-macos-pageout-balance, BSD-2-Clause-Patent; sheng gets it through the UniXNU macOS
++ * profile): this macOS kernel is built with the embedded CONFIG_JETSAM, which Apple's macOS kernels do not have, and two of
++ * its iOS-only pageout choices work against an idle macOS: the file-cache floor divisor 70 / xpmapped 40 (stock macOS 27 /
++ * 36: ~37 % of file cache kept instead of ~14 %), and the inline override that stops the anonymous queue whenever the
++ * file-backed pool is above that floor (the compressor never sees cold daemons, warm file cache is evicted instead).
++ * icevm_pobal=1 (built in, pexpert/arm/pe_builtin_args.c) takes stock macOS's values and drops the override;
++ * icevm_pobal=0 on a line keeps the CONFIG_JETSAM behaviour. The compressor's low-on-space guards are untouched.
++ */
++TUNABLE(bool, vm_icevm_pobal, "icevm_pobal", false);
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
++#if XNU_TARGET_OS_OSX
++/* kit2 APP2 #5: the 4 KiB free-page ceilings (vm_page_free_reserve) and VM_idle_compress (after vm_pageout()) */
++TUNABLE(bool, vm_icevm_idlec, "icevm_idlec", false);
++#endif /* XNU_TARGET_OS_OSX */
++
+ /*
+  *	When vm_page_free_count falls below vm_page_free_reserved,
+  *	only vm-privileged threads can allocate pages.  vm-privilege
+@@ -3142,6 +3159,11 @@ vps_choose_victim_page(vm_page_t *victim_page, int *anons_grabbed, boolean_t *gr
+ 
+ 	struct vm_pageout_queue *eq = &vm_pageout_queue_external;
+ 
++#if XNU_TARGET_OS_OSX
++	if (vm_icevm_pobal) {
++		goto want_anonymous;    /* APP2 #4: stock macOS balance (above) */
++	}
++#endif /* XNU_TARGET_OS_OSX */
+ 	if (*grab_anonymous == TRUE && !VM_PAGE_Q_THROTTLED(eq)) {
+ 		if (vm_page_pageable_external_count >
+ 		    vm_pageout_state.vm_page_filecache_min) {
+@@ -4393,16 +4415,29 @@ vm_page_free_reserve(
+ 	int pages)
+ {
+ 	int             free_after_reserve;
++#if XNU_TARGET_OS_OSX
++	/*
++	 * APP2 #5 (icevm_idlec, below vm_pageout()): on 4 KiB pages (PAGE_SHIFT is the runtime PAGE_SHIFT_CONST on this
++	 * arm64 build) the macOS ceilings are 4x, the byte budgets of a 16 KiB Apple Silicon Mac (27 / 55 / 64 MiB instead
++	 * of 6.6 / 13.7 / 15.6 MiB), so vm_pageout_scan() wakes before an idle 8+ GiB system is full.
++	 */
++	const unsigned int free_limit_scale = (vm_icevm_idlec && PAGE_SHIFT == 12) ? 4u : 1u;
++#else
++	const unsigned int free_limit_scale = 1u;
++#endif /* XNU_TARGET_OS_OSX */
++	const unsigned int free_reserved_limit = VM_PAGE_FREE_RESERVED_LIMIT * free_limit_scale;
++	const unsigned int free_min_limit = VM_PAGE_FREE_MIN_LIMIT * free_limit_scale;
++	const unsigned int free_target_limit = VM_PAGE_FREE_TARGET_LIMIT * free_limit_scale;
+ 
+ 	if (VM_CONFIG_COMPRESSOR_IS_PRESENT) {
+-		if ((vm_page_free_reserved + pages + COMPRESSOR_FREE_RESERVED_LIMIT) >= (VM_PAGE_FREE_RESERVED_LIMIT + COMPRESSOR_FREE_RESERVED_LIMIT)) {
+-			vm_page_free_reserved = VM_PAGE_FREE_RESERVED_LIMIT + COMPRESSOR_FREE_RESERVED_LIMIT;
++		if ((vm_page_free_reserved + pages + COMPRESSOR_FREE_RESERVED_LIMIT) >= (free_reserved_limit + COMPRESSOR_FREE_RESERVED_LIMIT)) {
++			vm_page_free_reserved = free_reserved_limit + COMPRESSOR_FREE_RESERVED_LIMIT;
+ 		} else {
+ 			vm_page_free_reserved += (pages + COMPRESSOR_FREE_RESERVED_LIMIT);
+ 		}
+ 	} else {
+-		if ((vm_page_free_reserved + pages) >= VM_PAGE_FREE_RESERVED_LIMIT) {
+-			vm_page_free_reserved = VM_PAGE_FREE_RESERVED_LIMIT;
++		if ((vm_page_free_reserved + pages) >= free_reserved_limit) {
++			vm_page_free_reserved = free_reserved_limit;
+ 		} else {
+ 			vm_page_free_reserved += pages;
+ 		}
+@@ -4412,15 +4447,15 @@ vm_page_free_reserve(
+ 	vm_page_free_min = vm_page_free_reserved +
+ 	    VM_PAGE_FREE_MIN(free_after_reserve);
+ 
+-	if (vm_page_free_min > VM_PAGE_FREE_MIN_LIMIT) {
+-		vm_page_free_min = VM_PAGE_FREE_MIN_LIMIT;
++	if (vm_page_free_min > free_min_limit) {
++		vm_page_free_min = free_min_limit;
+ 	}
+ 
+ 	vm_page_free_target = vm_page_free_reserved +
+ 	    VM_PAGE_FREE_TARGET(free_after_reserve);
+ 
+-	if (vm_page_free_target > VM_PAGE_FREE_TARGET_LIMIT) {
+-		vm_page_free_target = VM_PAGE_FREE_TARGET_LIMIT;
++	if (vm_page_free_target > free_target_limit) {
++		vm_page_free_target = free_target_limit;
+ 	}
+ 
+ 	if (vm_page_free_target < vm_page_free_min + 5) {
+@@ -5838,6 +5873,12 @@ vm_pageout(void)
+ #if CONFIG_JETSAM
+ 	vm_pageout_state.vm_page_filecache_min_divisor = 70;
+ 	vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
++#if XNU_TARGET_OS_OSX
++	if (vm_icevm_pobal) {   /* APP2 #4: stock macOS's divisors (above) */
++		vm_pageout_state.vm_page_filecache_min_divisor = 27;
++		vm_pageout_state.vm_page_xpmapped_min_divisor = 36;
++	}
++#endif /* XNU_TARGET_OS_OSX */
+ #else
+ 	vm_pageout_state.vm_page_filecache_min_divisor = 27;
+ 	vm_pageout_state.vm_page_xpmapped_min_divisor = 36;
+@@ -6003,6 +6044,154 @@ vm_pageout(void)
+ }
+ 
+ 
++#if XNU_TARGET_OS_OSX
++/*
++ * kit2 APP2 #5, icevm_idlec=1 (built in; UniXNU 400dbbb + 9f99f14 xnuconfig-macos-idle-compressor, BSD-2-Clause-Patent; sheng
++ * runs it through the UniXNU macOS 27.3 profile, its 8 GiB idle went from 0 B compressed): a bounded in-RAM compressor of
++ * idle anonymous memory for 4 KiB macOS with more than 4 GiB. Free + speculative + file pages stay above the free target
++ * while cold daemons pile up uncompressed anonymous pages; this MAXPRI_THROTTLE thread (VM_idle_compress) moves up to 32768
++ * pages a pass through vm_pageout_page_queue() in 4096-page (16 MiB) slices, only while used memory (anonymous less
++ * purgeable + wired + compressed) is above 3200 MiB, the compressor holds less than 1024 MiB and is not low on space, free
++ * pages are above vm_page_free_min and no hibernation pass runs; the guards are checked again before every slice. Every
++ * 3 s (2 s while it moves >= 512 pages; 5 s while idle; after 12 passes that moved nothing, up to 12 s), first pass 30 s
++ * after start. It never swaps (vm_consider_swapping() is not called) and shares vm_pageout_anonymous_pages()'s one-sweep
++ * flag. Only from the source: the free-page ceilings (vm_page_free_reserve) and the thread; the source's five tuning
++ * boot-args and its counters are left out (constants, the thread's own locals: no __DATA). 400dbbb's other two patches
++ * (switch-dyld-shared-region-lazy-cow, switch-memorystatus-clean-warn) are GPL-2.0-derived (ios-on-switch-lmao) and NOT
++ * taken. Lines "VM_idle_compress: ..." at start and at the first pass that moved pages.
++ */
++#define VM_IDLE_COMPRESS_SLICE          4096u
++#define VM_IDLE_COMPRESS_BATCH          32768u
++#define VM_IDLE_COMPRESS_TARGET_MB      3200u
++#define VM_IDLE_COMPRESS_MAX_COMP_MB    1024u
++#define VM_IDLE_COMPRESS_INTERVAL_S     3u
++#define VM_IDLE_COMPRESS_DELAY_S        30u
++#define VM_IDLE_COMPRESS_BACKOFF        12u
++
++static void
++vm_pageout_idle_compress_sleep(void *event, uint32_t secs)
++{
++	assert_wait_timeout((event_t)event, THREAD_UNINT, secs * 1000u, 1000 * NSEC_PER_USEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++vm_pageout_idle_compress_should_run(void)
++{
++	/* > 4 GiB read here, not at start: iceland's loader hands the memory outside the first span over later (max_mem grows) */
++	if (!VM_CONFIG_COMPRESSOR_IS_PRESENT || max_mem <= (4ULL << 30) || hibernation_vmqueues_inspection ||
++	    hibernate_cleaning_in_progress || vm_compressor_low_on_space() || vm_compressor_out_of_space() ||
++	    vm_page_free_count < vm_page_free_min) {
++		return false;
++	}
++	const uint64_t internal_pg = (uint64_t)vm_page_pageable_internal_count;
++	const uint64_t purge_pg = (uint64_t)counter_load(&vm_page_purgeable_count);
++	const uint64_t app_pg = internal_pg > purge_pg ? internal_pg - purge_pg : 0;
++	const uint64_t comp_pg = (uint64_t)VM_PAGE_COMPRESSOR_COUNT;
++	const uint64_t used_mb = (app_pg + (uint64_t)vm_page_wire_count + comp_pg) >> (20 - PAGE_SHIFT);
++
++	return used_mb > VM_IDLE_COMPRESS_TARGET_MB && (comp_pg >> (20 - PAGE_SHIFT)) < VM_IDLE_COMPRESS_MAX_COMP_MB;
++}
++
++static size_t
++vm_pageout_idle_compress_queue(vm_page_queue_head_t *q, size_t q_budget, size_t *scanned)
++{
++	size_t q_scanned = 0, moved = 0;
++
++	while (q_scanned < q_budget && *scanned < VM_IDLE_COMPRESS_BATCH && vm_pageout_idle_compress_should_run()) {
++		size_t chunk = MIN(q_budget - q_scanned, VM_IDLE_COMPRESS_BATCH - *scanned);
++
++		chunk = MIN(chunk, (size_t)VM_IDLE_COMPRESS_SLICE);
++		moved += vm_pageout_page_queue(q, chunk, false);
++		q_scanned += chunk;
++		*scanned += chunk;
++	}
++	return moved;
++}
++
++OS_NORETURN
++static void
++vm_pageout_idle_compress_thread(void *param __unused, wait_result_t wr __unused)
++{
++	uint32_t streak = 0, event = 0;
++	uint64_t runs = 0, total = 0;
++
++	thread_set_thread_name(current_thread(), "VM_idle_compress");
++	vm_pageout_idle_compress_sleep(&event, VM_IDLE_COMPRESS_DELAY_S);
++	for (;;) {
++		uint32_t secs = VM_IDLE_COMPRESS_INTERVAL_S;
++
++		if (!vm_pageout_idle_compress_should_run()) {
++			streak = 0;
++			vm_pageout_idle_compress_sleep(&event, 5u);
++			continue;
++		}
++		vm_page_lock_queues();
++		if (vm_pageout_anonymous_pages_active == TRUE) {
++			vm_page_unlock_queues();
++			vm_pageout_idle_compress_sleep(&event, secs);
++			continue;
++		}
++		vm_pageout_anonymous_pages_active = TRUE;
++		const size_t throttled_cnt = vm_page_throttled_count;
++		const size_t anon_cnt = vm_page_anonymous_count;
++		const size_t active_cnt = vm_page_active_count;
++		vm_page_unlock_queues();
++
++		size_t scanned = 0, moved = 0;
++
++		if (throttled_cnt > 0) {
++			moved += vm_pageout_idle_compress_queue(&vm_page_queue_throttled, throttled_cnt, &scanned);
++		}
++		if (anon_cnt > 0 && scanned < VM_IDLE_COMPRESS_BATCH) {
++			moved += vm_pageout_idle_compress_queue(&vm_page_queue_anonymous, anon_cnt, &scanned);
++		}
++		if (moved < VM_IDLE_COMPRESS_BATCH / 4 && active_cnt > 0 && scanned < VM_IDLE_COMPRESS_BATCH) {
++			moved += vm_pageout_idle_compress_queue(&vm_page_queue_active, active_cnt, &scanned);
++		}
++
++		vm_page_lock_queues();
++		vm_pageout_anonymous_pages_active = FALSE;
++		vm_page_unlock_queues();
++
++		runs++;
++		if (moved > 0 && total == 0) {
++			printf("VM_idle_compress: first pass moved %zu of %zu (pass %llu, free %u)\n", moved, scanned,
++			    (unsigned long long)runs, vm_page_free_count);
++		}
++		total += moved;
++		/* brisk while cold pages compress; one clock sweep of reference bits before backing off on a hot working set */
++		if (moved >= 512u) {
++			streak = 0;
++			secs = 2u;
++		} else if (moved > 0) {
++			streak = 0;
++		} else if (++streak >= VM_IDLE_COMPRESS_BACKOFF) {
++			streak = VM_IDLE_COMPRESS_BACKOFF;
++			secs = VM_IDLE_COMPRESS_INTERVAL_S * 4u;
++		}
++		vm_pageout_idle_compress_sleep(&event, secs);
++	}
++	/*NOTREACHED*/
++}
++
++static void
++vm_pageout_idle_compress_start(void)
++{
++	thread_t t = THREAD_NULL;
++
++	if (!vm_icevm_idlec || !VM_CONFIG_COMPRESSOR_IS_PRESENT || PAGE_SHIFT != 12) {
++		return;
++	}
++	if (kernel_thread_start_priority((thread_continue_t)vm_pageout_idle_compress_thread, NULL, MAXPRI_THROTTLE, &t) ==
++	    KERN_SUCCESS && t != THREAD_NULL) {
++		thread_deallocate(t);
++		printf("VM_idle_compress: started (icevm_idlec=1): above %u MiB used with max_mem > 4 GiB (now %llu MiB), "
++		    "free min %u target %u\n", VM_IDLE_COMPRESS_TARGET_MB, (unsigned long long)(max_mem >> 20),
++		    vm_page_free_min, vm_page_free_target);
++	}
++}
++#endif /* XNU_TARGET_OS_OSX */
+ 
+ kern_return_t
+ vm_pageout_internal_start(void)
+@@ -6087,6 +6276,9 @@ vm_pageout_internal_start(void)
+ 			panic("vm_pageout: Unable to create compressor thread no. %d (%d)\n", i, result);
+ 		}
+ 	}
++#if XNU_TARGET_OS_OSX
++	vm_pageout_idle_compress_start();       /* APP2 #5 (icevm_idlec) */
++#endif /* XNU_TARGET_OS_OSX */
+ 	return result;
+ }
  
 diff --git a/osfmk/vm/vm_protos.h b/osfmk/vm/vm_protos.h
 index b8b9efab39a29ae84d273882a3eb785d310aafe3..3d7c45e8afebe3e8a6db273dcde05e7d67826179 100644

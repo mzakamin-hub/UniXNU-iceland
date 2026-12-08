@@ -671,6 +671,165 @@ index 2dfda9e799ba75aeb3b6e0f1fdcf43e68b8bb84d..00000000000000000000000000000000
 -	}
 -	return (rd(GPIO_CFG(pin)) & 0xffff) << 4 | (rd(GPIO_IO(pin)) & 3);
 -}
+diff --git a/bsd/dev/redwood_battery.c b/bsd/dev/redwood_battery.c
+index 6e80b4d7cf5ad037b081f7127c0627a4d6c3edc3..35c6cac7edce39deb52be99d835db9d082c85d43 100644
+--- a/bsd/dev/redwood_battery.c
++++ b/bsd/dev/redwood_battery.c
+@@ -1,49 +1,23 @@
+ /*
+- * Battery monitor for Xiaomi redwood (POCO X5 Pro).
++ * The battery's state for the sysctls kern.redwood.battery_* and for the power source macOS reads
++ * (iokit/Kernel/RedwoodBattery.cpp): handed in by the Pad 4's battery driver (bsd/dev/hakios_iceland_battery.c,
++ * icebatt=, over the SoCCP) through redwood_battery_report(); redwood_battery_temperature() for hakios_iceland_cpu.c.
+  *
+- * Redwood selects PM7325B and qcom,battery-charger over PMIC GLINK/ADSP, not
+- * the local PM7250B/QG layout.  The resident UEFI contains the matching
+- * Qualcomm charger drivers.  xnuloader owns that firmware context on core 0,
+- * polls it, and publishes a read-only cache; XNU only consumes that cache.
+- * Charger limits and JEITA protection therefore remain firmware-owned.
++ * K4b (R34, 05 Dec 2026): this file also read the POCO X5 Pro's (redwood) charger cache that its xnuloader published
++ * (boot-args battery=1, battery_shared_pa=); that hardware is not ours and that reader is gone.
+  */
+-#include <kern/clock.h>
+-#include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+-#include <pexpert/pexpert.h>
+ #include <sys/redwood_input.h>
+ #include <sys/sysctl.h>
+ #include <sys/systm.h>
+ 
+-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+-
+-#define LOADER_BATTERY_MAGIC            0x2154544142574452ULL
+-#define LOADER_BATTERY_VERSION          1
+-#define LOADER_BATTERY_VALID            (1u << 0)
+-#define LOADER_BATTERY_PRESENT          (1u << 1)
+-#define LOADER_BATTERY_CHARGER_PRESENT  (1u << 2)
+-#define LOADER_BATTERY_VOLTAGE_VALID    (1u << 3)
+-#define LOADER_BATTERY_CHARGING         (1u << 4)
+-#define LOADER_BATTERY_SOC_ESTIMATED    (1u << 5)
+-#define LOADER_PAGE_SIZE                0x4000UL
+-
+-struct loader_battery {
+-	uint64_t magic;
+-	uint32_t version, size;
+-	volatile uint32_t sequence;
+-	uint32_t flags;
+-	int32_t soc_percent, voltage_mv, current_ma, temperature_c;
+-	uint32_t charger_action, polls, failures, reserved;
+-};
+-
+-static volatile struct loader_battery *shared_battery;
+ static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma;
+ static int battery_temperature_c = -273, battery_present, battery_charger_present;
+ static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
+-static uint64_t battery_updates, battery_failures;
++static uint64_t battery_updates;
+ 
+-/* for others in the kernel (the flashlight's thermal guard): -273 while it is not known */
++/* for others in the kernel (the CPU governor's thermal look): -273 while it is not known */
+ int
+ redwood_battery_temperature(void)
+ {
+@@ -70,50 +44,9 @@ SYSCTL_INT(_kern_redwood, OID_AUTO, battery_soc_estimated, CTLFLAG_RD | CTLFLAG_
+ SYSCTL_INT(_kern_redwood, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &battery_charger_action, 0, "last Qualcomm charger action, for diagnostics");
+ 
+-static bool
+-battery_snapshot(struct loader_battery *out)
+-{
+-	uint32_t before, after;
+-
+-	for (unsigned retry = 0; retry < 4; retry++) {
+-		before = shared_battery->sequence;
+-		if (before & 1) continue;
+-		__asm__ volatile ("dmb ishld" ::: "memory");
+-		memcpy(out, (const void *)(uintptr_t)shared_battery, sizeof(*out));
+-		__asm__ volatile ("dmb ishld" ::: "memory");
+-		after = shared_battery->sequence;
+-		if (before == after && !(after & 1)) return true;
+-	}
+-	return false;
+-}
+-
+-static void
+-battery_poll(void)
+-{
+-	struct loader_battery sample;
+-
+-	if (!battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
+-	    sample.version != LOADER_BATTERY_VERSION || sample.size < sizeof(sample) ||
+-	    !(sample.flags & LOADER_BATTERY_VALID) || sample.soc_percent < 0 || sample.soc_percent > 100) {
+-		battery_failures++;
+-		return;
+-	}
+-	battery_soc_percent = sample.soc_percent;
+-	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
+-	battery_current_ma = sample.current_ma;
+-	battery_temperature_c = sample.temperature_c;
+-	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0;
+-	battery_charger_present = (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
+-	battery_charging = (sample.flags & LOADER_BATTERY_CHARGING) != 0;
+-	battery_soc_estimated = (sample.flags & LOADER_BATTERY_SOC_ESTIMATED) != 0;
+-	battery_charger_action = (int)sample.charger_action;
+-	battery_updates++;
+-}
+-
+ /*
+- * What the audio DSP's battery manager says (bsd/dev/redwood_adsp.c, with adsp=1 unless battmgr=0):
+- * the values that Android shows, from where Android takes them. They are kept here for the sysctls
+- * and passed on to the power source that iOS reads (iokit/Kernel/RedwoodBattery.cpp).
++ * What the battery driver says: kept here for the sysctls and passed on to the power source that macOS reads
++ * (iokit/Kernel/RedwoodBattery.cpp).
+  */
+ static int battery_full_uah, battery_design_uah, battery_cycles, battery_source_dsp;
+ 
+@@ -155,44 +88,3 @@ redwood_battery_report(const struct redwood_battery_state *b)
+ 	battery_updates++;
+ 	RedwoodBatteryReport(b, sizeof(*b));
+ }
+-
+-static void
+-battery_thread(__unused void *parameter, __unused wait_result_t result)
+-{
+-	for (unsigned tick = 0;; tick++) {
+-		battery_poll();
+-		if (tick % 12 == 0) {
+-			printf("battery: SOC=%d%%%s, V=%d mV, I=%d mA, T=%d C, battery=%d charger=%d charging=%d "
+-			    "action=%d (%llu reads, %llu failed)\n", battery_soc_percent,
+-			    battery_soc_estimated ? " (voltage estimate)" : "", battery_voltage_mv,
+-			    battery_current_ma, battery_temperature_c, battery_present, battery_charger_present,
+-			    battery_charging, battery_charger_action, battery_updates, battery_failures);
+-		}
+-		delay_for_interval(5000, NSEC_PER_MSEC);
+-	}
+-}
+-
+-void
+-redwood_battery_init(void)
+-{
+-	uint32_t enabled = 0;
+-	uint64_t shared_pa = 0;
+-	vm_offset_t page;
+-	thread_t thread;
+-
+-	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+-	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
+-		printf("battery: xnuloader did not provide battery_shared_pa\n");
+-		return;
+-	}
+-	page = ml_io_map((vm_offset_t)(shared_pa & ~(LOADER_PAGE_SIZE - 1)), LOADER_PAGE_SIZE);
+-	shared_battery = (volatile struct loader_battery *)(page + (shared_pa & (LOADER_PAGE_SIZE - 1)));
+-	if (shared_battery->magic != LOADER_BATTERY_MAGIC || shared_battery->version != LOADER_BATTERY_VERSION ||
+-	    shared_battery->size < sizeof(struct loader_battery)) {
+-		printf("battery: bad xnuloader cache at %#llx (magic %#llx version %u size %u)\n", shared_pa,
+-		    shared_battery->magic, shared_battery->version, shared_battery->size);
+-		return;
+-	}
+-	printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
+-	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+-}
 diff --git a/iokit/Kernel/RedwoodBT.cpp b/iokit/Kernel/RedwoodBT.cpp
 index b11ab26e7e4b7c48087bb94db88751a07b856eb9..d033ef797c9bfda4ad603d11a9f77304df51efe3 100644
 --- a/iokit/Kernel/RedwoodBT.cpp
@@ -796,7 +955,7 @@ index b11ab26e7e4b7c48087bb94db88751a07b856eb9..d033ef797c9bfda4ad603d11a9f77304
 +}
 +#endif /* XNU_TARGET_OS_OSX */
 diff --git a/iokit/Kernel/RedwoodBattery.cpp b/iokit/Kernel/RedwoodBattery.cpp
-index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..97c4a5e6f2550178f5e66c12ce3c83d9d1d96374 100644
+index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..95103ef95035ac1061aa76209c3a7915d63b6a1a 100644
 --- a/iokit/Kernel/RedwoodBattery.cpp
 +++ b/iokit/Kernel/RedwoodBattery.cpp
 @@ -27,6 +27,7 @@
@@ -807,7 +966,16 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..97c4a5e6f2550178f5e66c12ce3c83d9
  
  /* The same as struct redwood_battery_state in bsd/sys/redwood_input.h, which is not seen from here. */
  struct redwood_battery_state {
-@@ -144,6 +145,84 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
+@@ -39,6 +40,8 @@ struct redwood_battery_state {
+ 	int32_t charge_uah, full_uah, design_uah, cycles;
+ 	int32_t usb_type;
+ 	int32_t usb_voltage_uv, usb_current_ua;
++	int32_t health_pct;             /* K3 icebat_hlth: 0 = not given */
++	int32_t avg_ua, avg_n;          /* K3 icebat_avg: avg_n 0 = not given */
+ };
+ 
+ extern "C" void RedwoodBatteryReport(const void * state, unsigned size);
+@@ -144,6 +147,112 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
  	if (b->cycles > 0) {
  		setCycleCount((unsigned) b->cycles);
  	}
@@ -843,6 +1011,25 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..97c4a5e6f2550178f5e66c12ce3c83d9
 +				    (long long) (b->cycles > 0 ? b->cycles : 0));
 +			}
 +		}
++		/*
++		 * K3 R9 (5 Dec), icebat_hlth=1 (read by bsd/dev/hakios_iceland_battery.c, which fills health_pct only then and
++		 * only with a sane value, 1..100): MaximumCapacityPercent, the key macOS's Battery settings show as "Maximum
++		 * Capacity" (the key CHK B1 above publishes), is the gauge's own health % rather than full / design. Wins over
++		 * CHK B1's value when both are on. With icebat_hlth=0 health_pct is 0: nothing here (as before). The cycles, the
++		 * learnt full charge and the design charge are the keys above (CycleCount, AppleRawMaxCapacity,
++		 * NominalChargeCapacity, DesignCapacity); battery.c leaves out the insane ones.
++		 */
++		if (b->health_pct > 0 && b->health_pct <= 100) {
++			static int healthPct = -1;
++
++			number("MaximumCapacityPercent", b->health_pct);
++			if (healthPct != b->health_pct) {
++				healthPct = b->health_pct;
++				IOLog("RedwoodBattery: icebat_hlth: MaximumCapacityPercent %d (the gauge's health), CycleCount %d, "
++				    "full %d mAh, design %d mAh\n", (int) b->health_pct, (int) b->cycles, (int) (b->full_uah / 1000),
++				    (int) (b->design_uah / 1000));
++			}
++		}
 +	}
 +	{
 +		/*
@@ -855,6 +1042,15 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..97c4a5e6f2550178f5e66c12ce3c83d9
 +		long long ma = b->current_ua / 1000, left = b->charge_uah / 1000, full = b->full_uah / 1000;
 +		long long empty = 65535, filled = 65535;
 +		static bool said;
++
++		/*
++		 * K3 R11 (5 Dec), icebat_avg=1 (read by bsd/dev/hakios_iceland_battery.c, which fills avg_n only then): the
++		 * times from the mean current of the last ~60 s (reset at a plug change) instead of the round's mean. avg_n 0
++		 * (the word off): as before.
++		 */
++		if (b->avg_n > 0) {
++			ma = b->avg_ua / 1000;
++		}
 +
 +		if (ma < -10 && left > 0 && left * 60 / -ma < 65535) {
 +			empty = left * 60 / -ma;
@@ -892,7 +1088,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..97c4a5e6f2550178f5e66c12ce3c83d9
  
  	if (b->external) {
  		OSDictionary * adapter = OSDictionary::withCapacity(6);
-@@ -227,4 +306,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
+@@ -227,4 +336,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
  		return;
  	}
  	battery->report(b);

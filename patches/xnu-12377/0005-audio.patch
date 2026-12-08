@@ -6800,18 +6800,143 @@ index f112602fc4c5490edbfcea8901944963bfee209c..00000000000000000000000000000000
 -	printf("adsp: the system goes on starting\n");
 -}
 diff --git a/bsd/dev/redwood_audio.c b/bsd/dev/redwood_audio.c
-index d8b4637897a577e0641a0530aec67889b4e09f5c..6e2b267739ce75b83aaa47897c4f920106918cd7 100644
+index d8b4637897a577e0641a0530aec67889b4e09f5c..6cf8697787f8364ab2d5e018fd605c4a46a39236 100644
 --- a/bsd/dev/redwood_audio.c
 +++ b/bsd/dev/redwood_audio.c
-@@ -43,6 +43,7 @@
+@@ -1,26 +1,13 @@
+ /*
+  * /dev/redwood-audio: the sound that iOS plays (see sys/redwood_audio.h).
+  *
+- * What is written goes two ways:
++ * What is written goes to a sink (K4 C2: and no longer into a recording for the loader, rec_sound=N,
++ * gone with its words, never on a line):
+  *
+  *   to a sink   a driver that plays it: the virtio sound device under QEMU
+  *               (redwood_virtio_sound.c). On the phone there is none yet (redwood_speaker.c
+  *               is where it begins).
+  *
+- *   into a recording, with boot-arg rec_sound=N: the first N seconds of sound are also kept
+- *               in one piece of memory that is left in place when the kernel returns to the
+- *               loader, which hands it to the host ("xl sound"; under QEMU, the monitor's
+- *               pmemsave), where tools/sound.py makes a WAV file of it. Only what is played
+- *               takes room, the silence in between does not: every write is stored with the
+- *               time it was made.
+- *
+- *                 struct rec_header, then per write: struct rec_block, frames * 4 bytes
+- *
+- *               With rec_sound_fed=1 as well, the recording has instead what the speakers' guard
+- *               let through (redwood_guard.c, on the phone): what reaches the amplifiers. With
+- *               rec_sound_mic=1, what the main microphone hears (redwood_mic.c, mic=3), in both
+- *               channels.
+- *
+  * When the writer has stopped, a line in the log says how long it wrote, at what rate, how much
+  * of it was not silence and how loud: the only way to "hear" a machine one cannot listen to.
+  * (The audio server writes for as long as its device runs, a second or two beyond the sound.)
+@@ -42,39 +29,17 @@
+ #include <vm/vm_kern.h>
  #include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
  
- extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
+-extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 +extern void hakios_iceland_drop_init(void);     /* bsd/dev/hakios_iceland_usbcon.c */
  
  #define CHUNK_FRAMES    1024            /* what one pass of write() moves */
  #define QUIET_MS        500             /* no write for this long: the writer has stopped */
-@@ -210,6 +211,63 @@ audio_play(const int16_t *frames, uint32_t count)
+ #define SILENCE         8               /* samples no larger than this are silence */
+-#define REC_MAX_SECONDS 1200            /* 220 MB */
+-
+-struct rec_header {
+-	char     magic[8];              /* "RWSND001" */
+-	uint32_t rate, channels;        /* REDWOOD_AUDIO_RATE, REDWOOD_AUDIO_CHANNELS; the samples are 16-bit */
+-	uint32_t blocks;
+-	uint32_t reserved;
+-};
+-struct rec_block {
+-	uint64_t nanoseconds;           /* when it was written, since the kernel started */
+-	uint32_t frames;
+-	uint32_t reserved;
+-};
+-
+-/* { physical address, bytes, kernel address } of the recording, for the loader: osfmk/arm64/loader_return.c */
+-extern uint64_t loader_sound[3];
+ 
+ static LCK_GRP_DECLARE(audio_lck_grp, "redwood-audio");
+ static LCK_MTX_DECLARE(audio_lock, &audio_lck_grp);
+ 
+ static redwood_audio_sink_t audio_sink;
+ 
+-static uint8_t *rec_base;
+-static bool rec_fed;                    /* boot-arg rec_sound_fed=1: what the guard let through is recorded, not what was written */
+-static bool rec_mic;                    /* boot-arg rec_sound_mic=1: what the microphone hears (redwood_mic.c) */
+-static uint64_t rec_size, rec_used;
+-static uint64_t rec_frames, rec_frames_max;
+-
+ /* the stretch of writing in progress */
+ static uint64_t stretch_first, stretch_last;    /* mach_absolute_time() of its first and its latest write */
+ static uint64_t stretch_frames, stretch_latest; /* frames written, and how many of them by the latest write */
+@@ -123,52 +88,6 @@ audio_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ 	printf("\n");
+ }
+ 
+-/* With audio_lock held. */
+-static void
+-audio_record(const int16_t *frames, uint32_t count)
+-{
+-	struct rec_header *header = (struct rec_header *)rec_base;
+-	struct rec_block *block;
+-	uint64_t bytes = (uint64_t)count * REDWOOD_AUDIO_FRAME;
+-
+-	if (rec_base == NULL || rec_frames >= rec_frames_max || rec_used + sizeof(*block) + bytes > rec_size) {
+-		return;
+-	}
+-	block = (struct rec_block *)(rec_base + rec_used);
+-	absolutetime_to_nanoseconds(mach_absolute_time(), &block->nanoseconds);
+-	block->frames = count;
+-	block->reserved = 0;
+-	memcpy(block + 1, frames, bytes);
+-	rec_used += sizeof(*block) + bytes;
+-	rec_frames += count;
+-	header->blocks++;
+-	loader_sound[1] = rec_used;
+-	if (rec_frames >= rec_frames_max) {
+-		printf("redwood-audio: recording finished: %llu s in %u writes\n", rec_frames / REDWOOD_AUDIO_RATE, header->blocks);
+-	}
+-}
+-
+-bool
+-redwood_audio_recording_fed(void)
+-{
+-	return rec_fed && rec_base != NULL && rec_frames < rec_frames_max;
+-}
+-
+-bool
+-redwood_audio_recording_mic(void)
+-{
+-	return rec_mic && rec_base != NULL && rec_frames < rec_frames_max;
+-}
+-
+-/* From the speakers' feeder: what the guard let through, into the recording (rec_sound_fed=1). */
+-void
+-redwood_audio_record_fed(const int16_t *frames, uint32_t count)
+-{
+-	lck_mtx_lock(&audio_lock);
+-	audio_record(frames, count);
+-	lck_mtx_unlock(&audio_lock);
+-}
+-
+ static void
+ audio_play(const int16_t *frames, uint32_t count)
+ {
+@@ -183,9 +102,6 @@ audio_play(const int16_t *frames, uint32_t count)
+ 		}
+ 	}
+ 	lck_mtx_lock(&audio_lock);
+-	if (!rec_fed && !rec_mic) {
+-		audio_record(frames, count);
+-	}
+ 	if (audio_sink != NULL) {
+ 		taken = audio_sink(frames, count);
+ 		stretch_lost += count - taken;
+@@ -210,6 +126,63 @@ audio_play(const int16_t *frames, uint32_t count)
  	lck_mtx_unlock(&audio_lock);
  }
  
@@ -6875,19 +7000,68 @@ index d8b4637897a577e0641a0530aec67889b4e09f5c..6e2b267739ce75b83aaa47897c4f9201
  void
  redwood_audio_set_sink(const char *name, redwood_audio_sink_t sink)
  {
-@@ -346,10 +404,11 @@ redwood_audio_init(void)
+@@ -292,50 +265,6 @@ static const struct cdevsw audio_cdevsw = {
+ 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+ };
+ 
+-static void
+-audio_recording_init(void)
+-{
+-	struct rec_header *header;
+-	uint32_t seconds = 0, fed = 0;
+-	vm_offset_t memory = 0;
+-	uint64_t size;
+-
+-	if (!PE_parse_boot_argn("rec_sound", &seconds, sizeof(seconds)) || seconds == 0) {
+-		return;
+-	}
+-	if (seconds > REC_MAX_SECONDS) {
+-		seconds = REC_MAX_SECONDS;
+-	}
+-	/* the samples, and a block header for every write of ten milliseconds or more */
+-	size = sizeof(*header) + (uint64_t)seconds * (REDWOOD_AUDIO_RATE * REDWOOD_AUDIO_FRAME + 100 * sizeof(struct rec_block));
+-	size = round_page(size);
+-	/* one piece of physical memory: the loader will send it over USB as it lies */
+-	if (kmem_alloc_contig(kernel_map, &memory, size, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+-	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("redwood-audio: no memory for a recording of %u s (%llu MB)\n", seconds, size >> 20);
+-		return;
+-	}
+-	header = (struct rec_header *)memory;
+-	memcpy(header->magic, "RWSND001", 8);
+-	header->rate = REDWOOD_AUDIO_RATE;
+-	header->channels = REDWOOD_AUDIO_CHANNELS;
+-	rec_size = size;
+-	rec_used = sizeof(*header);
+-	rec_frames_max = (uint64_t)seconds * REDWOOD_AUDIO_RATE;
+-	rec_base = (uint8_t *)memory;
+-	loader_sound[0] = kvtophys(memory);
+-	loader_sound[1] = rec_used;
+-	loader_sound[2] = (uint64_t)memory;
+-	PE_parse_boot_argn("rec_sound_fed", &fed, sizeof(fed));
+-	rec_fed = fed != 0;
+-	fed = 0;
+-	PE_parse_boot_argn("rec_sound_mic", &fed, sizeof(fed));
+-	rec_mic = fed != 0;
+-	printf("redwood-audio: recording the first %u s of sound%s, into %llu MB at %#llx\n", seconds,
+-	    rec_fed ? " as the speakers' guard lets it through" : rec_mic ? " the microphone hears (in both channels)" : "", size >> 20,
+-	    loader_sound[0]);
+-}
+-
+ void
+ redwood_audio_init(void)
+ {
+@@ -346,10 +275,6 @@ redwood_audio_init(void)
  		return;
  	}
  	report_call = thread_call_allocate(audio_report, NULL);
+-	audio_recording_init();
 +	hakios_iceland_drop_init();     /* /dev/icedrop (icedrop=1 / icerec=1): a file to the PC over the USB console */
- 	audio_recording_init();
  	redwood_virtio_sound_init();
 -	redwood_speaker_init();
 -	redwood_haptic_init();
-+#if !defined(XNU_TARGET_OS_OSX)
- 	redwood_torch_init();
- 	redwood_camera_init();
-+#endif
+-	redwood_torch_init();
+-	redwood_camera_init();
  }
 diff --git a/bsd/dev/redwood_haptic.c b/bsd/dev/redwood_haptic.c
 deleted file mode 100644
@@ -12539,9 +12713,20 @@ index f57b9556d6c2cf6ec1a399542de4f693a2a0f32d..97028e9cee4af8b2b6865b18b65d5fe8
  	for (int slot = 0; slot < VIRTIO_SLOTS; slot++) {
  		regs = bus + (vm_offset_t)slot * VIRTIO_SLOT_SIZE;
 diff --git a/bsd/sys/redwood_audio.h b/bsd/sys/redwood_audio.h
-index eb549c3f27629257b5ff88e3954c64a868687413..3402007337c62d2f15a79a1af4c9b4612d3dd5fd 100644
+index eb549c3f27629257b5ff88e3954c64a868687413..8b3249169a1322f5ebe7e2ba7635e668a680ac6c 100644
 --- a/bsd/sys/redwood_audio.h
 +++ b/bsd/sys/redwood_audio.h
+@@ -4,8 +4,8 @@
+  * iOS expects its output devices from Apple's audio drivers through IOAudio2; neither exists
+  * here. Instead the audio server (mediaserverd) is given a plug-in of ours that presents one
+  * stereo output device, and the plug-in writes what the server has mixed for that device
+- * here. In the kernel the samples go to a sink -- a driver for something that plays them --
+- * and, if asked for, into a recording that outlives the kernel (see dev/redwood_audio.c).
++ * here. In the kernel the samples go to a sink -- a driver for something that plays them
++ * (see dev/redwood_audio.c).
+  *
+  *   write(): whole frames in the format below. Never blocks: the writer is the audio server's
+  *            real-time thread, which paces itself (48000 frames a second while anything
 @@ -47,6 +47,13 @@ struct redwood_audio_volume {
  typedef uint32_t (*redwood_audio_sink_t)(const int16_t *frames, uint32_t count);
  
@@ -12556,3 +12741,33 @@ index eb549c3f27629257b5ff88e3954c64a868687413..3402007337c62d2f15a79a1af4c9b461
  /* The volume iOS has set last (REDWOOD_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
  bool redwood_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
  void redwood_audio_init(void);
+@@ -55,10 +62,6 @@ void redwood_speaker_init(void);        /* boot-arg speaker_probe=N: a look at t
+ void redwood_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/redwood_haptic.c) */
+ void redwood_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
+ void redwood_haptic_pretend(uint32_t peak); /* a test's stand-in for iOS's waveform: as if a write of this loudness came */
+-void redwood_torch_init(void);          /* boot-arg torch=N: the phone's flashlight (bsd/dev/redwood_torch.c) */
+-void redwood_torch_quiesce(void);       /* the light off: at the run's end and on a panic's way out */
+-void redwood_camera_init(void);         /* boot-arg cam=N: the phone's cameras (bsd/dev/redwood_camera.c) */
+-void redwood_camera_quiesce(void);      /* whatever of them was switched on, off: at the run's end and on a panic's way out */
+ 
+ /*
+  * The phone's speakers (bsd/dev/redwood_speaker.c): its two Awinic amplifiers, set up as
+@@ -94,9 +97,6 @@ void redwood_guard_monitor(uint32_t below);                     /* a reduction a
+ void redwood_guard_process(int16_t *frames, uint32_t count);    /* stereo frames, in place */
+ void redwood_guard_take_report(struct redwood_guard_report *report);   /* what happened since the last call */
+ int redwood_guard_decibels(uint64_t ratio);                     /* 10 log10 of a Q30 ratio, in tenths of a dB */
+-/* boot-arg rec_sound_fed=1: the recording (rec_sound=N) has what the guard let through instead of what iOS wrote */
+-bool redwood_audio_recording_fed(void);
+-void redwood_audio_record_fed(const int16_t *frames, uint32_t count);
+ 
+ /*
+  * The audio DSP's services, for the sound's path (bsd/dev/redwood_adsp.c, bsd/dev/redwood_sound.c).
+@@ -126,8 +126,6 @@ bool redwood_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t
+ void redwood_audio_dsp_memory_put(void);
+ /* a second handler of the DSP's events (the microphones'), asked when the first does not take one */
+ void redwood_adsp_apr_events_second(redwood_apr_events_t handler);
+-/* boot-arg rec_sound_mic=1: the recording (rec_sound=N) has what the microphone hears (given with redwood_audio_record_fed()) */
+-bool redwood_audio_recording_mic(void);
+ void redwood_mic_dsp_up(void);          /* the DSP's audio services are up (adsp=1): boot-arg mic=N begins */
+ void redwood_mic_dsp_down(void);        /* before the DSP is shut down at the run's end: what the microphones' path asked for given back */
+ #endif

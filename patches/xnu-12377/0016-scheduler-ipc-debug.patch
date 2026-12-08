@@ -26,6 +26,93 @@ index 7879d3e599f59bfe14db37a0557be14290cb7f65..e67bebcc13f61f29ede16d0141e3ff1d
  		}
  #endif
  	}
+diff --git a/osfmk/ipc/mach_kernelrpc.c b/osfmk/ipc/mach_kernelrpc.c
+index 6a00f0e957000463bea6ff24f68542ab38807228..90a49ba97bcf43928dd04eb94b701ea0f1bbd7da 100644
+--- a/osfmk/ipc/mach_kernelrpc.c
++++ b/osfmk/ipc/mach_kernelrpc.c
+@@ -36,6 +36,10 @@
+ #include <mach/vm_map.h>
+ #include <mach/mach_vm.h>
+ #include <kern/task.h>
++#include <kern/thread.h>
++#if XNU_TARGET_OS_OSX && __arm64__
++#include <pexpert/pexpert.h>
++#endif
+ #include <kern/ipc_tt.h>
+ #include <kern/kalloc.h>
+ #include <ipc/ipc_space.h>
+@@ -55,6 +59,48 @@ mach_port_get_attributes(
+ 
+ extern lck_mtx_t g_dyldinfo_mtx;
+ 
++#if XNU_TARGET_OS_OSX && __arm64__
++/*
++ * The macOS 27.3 (26C5035r) arm64e dyld reserves a disk image's address
++ * range through the untagged allocate trap. The same verified stub is
++ * present in both dyld images, but the cache copy has a different base.
++ */
++static bool
++unixnu_dyld_image_allocation(task_t task, int flags, mach_vm_offset_t addr,
++    mach_vm_size_t size)
++{
++	const mach_vm_offset_t alignment_mask = 0x3fff;
++	const mach_vm_offset_t trap_return_offset = 0x1588;
++	const size_t image_offset = offsetof(struct user64_dyld_all_image_infos,
++	    dyldImageLoadAddress);
++	int enabled = 0;
++	mach_vm_address_t base;
++	uint32_t stub[3];
++
++	if (flags != VM_FLAGS_ANYWHERE || addr != 0 || size < alignment_mask + 1 ||
++	    (size & alignment_mask) != 0 || vm_map_page_shift(task->map) != 12) {
++		return false;
++	}
++
++	mach_vm_address_t pc = machine_thread_pc(current_thread());
++	if ((pc & 0xfff) != (trap_return_offset & 0xfff) ||
++	    !PE_parse_boot_argn("dyld-align16k", &enabled, sizeof(enabled)) || enabled != 1) {
++		return false;
++	}
++
++	mach_vm_address_t infos = task->all_image_info_addr;
++	if (infos == 0 || task->all_image_info_size < image_offset + sizeof(base) ||
++	    mach_copyin(infos + image_offset, &base, sizeof(base)) != 0 ||
++	    pc < base || pc - base != trap_return_offset) {
++		return false;
++	}
++
++	/* mov x16, #-10; svc #0x80; ret, at the known allocator entry. */
++	return mach_copyin(pc - 2 * sizeof(uint32_t), stub, sizeof(stub)) == 0 &&
++	       stub[0] == 0x92800130 && stub[1] == 0xd4001001 && stub[2] == 0xd65f03c0;
++}
++#endif
++
+ int
+ _kernelrpc_mach_vm_allocate_trap(struct _kernelrpc_mach_vm_allocate_trap_args *args)
+ {
+@@ -67,7 +113,21 @@ _kernelrpc_mach_vm_allocate_trap(struct _kernelrpc_mach_vm_allocate_trap_args *a
+ 			goto done;
+ 		}
+ 
+-		rv = mach_vm_allocate_external(task->map, &addr, args->size, args->flags);
++#if XNU_TARGET_OS_OSX && __arm64__
++#if VM_UNSAFE_TYPES
++		mach_vm_size_t size = VM_SANITIZE_UNSAFE_UNWRAP(args->size);
++#else
++		mach_vm_size_t size = args->size;
++#endif
++		if (unixnu_dyld_image_allocation(task, args->flags, addr, size)) {
++			rv = mach_vm_map_external(task->map, &addr, args->size, 0x3fff,
++			    VM_FLAGS_ANYWHERE, IPC_PORT_NULL, 0, FALSE,
++			    VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_DEFAULT);
++		} else
++#endif
++		{
++			rv = mach_vm_allocate_external(task->map, &addr, args->size, args->flags);
++		}
+ 		if (rv == KERN_SUCCESS) {
+ 			rv = mach_copyout(&addr, args->addr, sizeof(addr));
+ 		}
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..0a739f92c3abb0fefddab70a45070519e2c94d9e 100644
 --- a/osfmk/kern/debug.c
@@ -175,18 +262,33 @@ index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..0a739f92c3abb0fefddab70a45070519
  	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
  		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 255655c283e417d2535365564d89d96209ca412a..181e14b5622710ce2e7b5b8a8353404850c10c7c 100644
+index 255655c283e417d2535365564d89d96209ca412a..29d7dbe745fa76dad1d6264244539adb534cebed 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -758,7 +758,7 @@ exception_triage_thread(
+@@ -739,11 +739,6 @@ check_exc_receiver_dependency(
+  *	Returns:
+  *		KERN_SUCCESS if exception is handled by any of the handlers.
+  */
+-#if defined(__arm64__)
+-extern void user_exception_trace(exception_type_t exception, mach_exception_data_t code,
+-    mach_msg_type_number_t count, thread_t thread);
+-#endif
+-
+ kern_return_t
+ exception_triage_thread(
+ 	exception_type_t        exception,
+@@ -758,11 +753,6 @@ exception_triage_thread(
  	struct exception_action *actions;
  	kern_return_t   kr = KERN_FAILURE;
  
 -#if defined(__arm64__)
-+#if defined(__arm64__) && !defined(XNU_TARGET_OS_OSX)
- 	/* bring-up aid, see osfmk/arm64/user_exception_trace.c */
- 	user_exception_trace(exception, code, codeCnt, thread);
- #endif
+-	/* bring-up aid, see osfmk/arm64/user_exception_trace.c */
+-	user_exception_trace(exception, code, codeCnt, thread);
+-#endif
+-
+ 	assert(exception != EXC_RPC_ALERT);
+ 
+ 	/*
 diff --git a/osfmk/kern/ext_paniclog.c b/osfmk/kern/ext_paniclog.c
 index d641a706711db11a731a30403ba21103c62d7290..e59f5490a4d01c778942ff411daa28828fd8004f 100644
 --- a/osfmk/kern/ext_paniclog.c
@@ -202,61 +304,347 @@ index d641a706711db11a731a30403ba21103c62d7290..e59f5490a4d01c778942ff411daa2882
  	bool ext_paniclog_exceeds = ((panic_info->eph_ext_paniclog_offset != 0) ?
  	    ((uint32_t)(debug_buf_ptr - gPanicBase) >= panic_info->eph_ext_paniclog_offset) :
  	    false);
-diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
-index fc9d9a72b4fa1c046f6fdbda7c7dff1d5bd6753e..3f28786fe3f4beb82e89da7a29e79e5c07dd773a 100644
---- a/osfmk/kern/mk_timer.c
-+++ b/osfmk/kern/mk_timer.c
-@@ -316,15 +316,33 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
- 	return result;
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7f27332a3e95e42d13cecdcdd3771ec27c..4d667d6e1f358fb01fbb1dc5f03988e93aad1957 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -146,6 +146,7 @@ static uint32_t sched_clutch_run_bucket_decr(sched_clutch_t, sched_bucket_t);
+ 
+ /* Clutch membership management */
+ static boolean_t sched_clutch_thread_insert(sched_clutch_root_t, thread_t, integer_t);
++static void sched_clutch_thread_remove_internal(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t, bool);
+ static void sched_clutch_thread_remove(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t);
+ static thread_t sched_clutch_hierarchy_thread_highest(sched_clutch_root_t, processor_t, thread_t, sched_clutch_traverse_mode_t);
+ 
+@@ -1986,6 +1987,139 @@ sched_clutch_bucket_group_cpu_pending_adjust(
+ 	return cpu_used_adjusted;
  }
  
 +/*
-+ * hakios 36 (kit 20ac6), boot-arg icetmr=NAME (e.g. SpringBoard): osfmk/arm64/hakios_prof.c counts that process's
-+ * mk_timer arms / cancels (how often, and how far ahead of now each deadline is) and logs them every 5 s ("icetmr: ").
-+ * Off (hakios_tmr_on 0): one load and branch per call.
++ * iceland APP2 #6 (UniXNU 06e5e42 arm64-ui-critical-tg-ageout, BSD-2-Clause-Patent), all only with icesched_uitg=1
++ * (thread_group_icesched_uitg, built in): a CRITICAL thread group's FG/IN buckets keep the top interactivity score and
++ * its DF bucket the interactive one; the pending ageout's load term is bounded by 2 x the CPU count and its shift
++ * clamped to 8 bits; each pending interval raises the score by one even when cpu_blocked has decayed to 0.
 + */
-+extern volatile uint32_t hakios_tmr_on;
-+extern void hakios_tmr_note(unsigned kind, uint64_t expire_time, uint64_t leeway, uint64_t flags);
++static inline uint8_t
++sched_clutch_ui_critical_interactivity_floor(
++	uint32_t tg_flags,
++	sched_bucket_t bucket,
++	uint8_t score)
++{
++	if ((tg_flags & THREAD_GROUP_FLAGS_CRITICAL) == 0u || bucket > TH_BUCKET_SHARE_DF) {
++		return score;
++	}
++	uint8_t floor = score;
++	if (bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN) {
++		const uint32_t max_score = (uint32_t)sched_clutch_bucket_group_interactive_pri * 2u;
++		floor = max_score > UINT8_MAX ? UINT8_MAX : (uint8_t)max_score;
++	} else if (bucket == TH_BUCKET_SHARE_DF) {
++		floor = sched_clutch_bucket_group_interactive_pri;
++	}
++	return score < floor ? floor : score;
++}
 +
- kern_return_t
- mk_timer_arm_trap(struct mk_timer_arm_trap_args *args)
- {
-+#if !defined(XNU_TARGET_OS_OSX)
-+	if (__improbable(hakios_tmr_on)) {
-+		hakios_tmr_note(0, args->expire_time, 0, MK_TIMER_NORMAL);
++static inline uint64_t
++sched_clutch_bounded_interactivity_delta(
++	uint64_t pending_delta,
++	uint64_t thread_quantum,
++	int bucket_load,
++	int cpu_count)
++{
++	if (bucket_load <= 0) {
++		return pending_delta;
 +	}
-+#endif
- 	return mk_timer_arm_trap_internal(args->name, args->expire_time, 0, MK_TIMER_NORMAL);
++	const int max_load = cpu_count > 0 ? cpu_count * 2 : 2;
++	const int effective_load = bucket_load > max_load ? max_load : bucket_load;
++	return pending_delta + ((uint64_t)effective_load * thread_quantum);
++}
++
++static inline uint8_t
++sched_clutch_pending_intervals_clamped(uint64_t pending_delta, uint64_t interactivity_delta)
++{
++	if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
++		return 0;
++	}
++	uint64_t intervals = pending_delta / interactivity_delta;
++	return intervals > UINT8_MAX ? UINT8_MAX : (uint8_t)intervals;
++}
++
++static inline uint8_t
++sched_clutch_score_from_pair(uint64_t cpu_used, uint64_t cpu_blocked, uint8_t interactive_pri, uint8_t fallback_score)
++{
++	if (cpu_blocked == 0 && cpu_used == 0) {
++		return fallback_score;
++	}
++	if (interactive_pri == 0) {
++		return 0;
++	}
++	uint64_t limit = UINT64_MAX / interactive_pri;
++	while (cpu_used > limit || cpu_blocked > limit) {
++		cpu_used >>= 1;
++		cpu_blocked >>= 1;
++	}
++	if (cpu_blocked > cpu_used) {
++		return (uint8_t)(interactive_pri + (((uint64_t)interactive_pri * (cpu_blocked - cpu_used)) / cpu_blocked));
++	}
++	return (uint8_t)(((uint64_t)interactive_pri * cpu_blocked) / cpu_used);
++}
++
++/*
++ * Shift (cpu_used, cpu_blocked) along their window total so each pending interval raises the
++ * interactivity score by +1 even when cpu_blocked has decayed to 0 (avoiding 0/0 collapse).
++ */
++static inline void
++sched_clutch_bucket_group_cpu_pending_adjust_pair(
++	uint64_t *cpu_used,
++	uint64_t *cpu_blocked,
++	uint8_t pending_intervals,
++	uint8_t interactive_pri,
++	uint8_t fallback_score,
++	uint64_t min_window)
++{
++	if (pending_intervals == 0 || interactive_pri == 0) {
++		return;
++	}
++	uint64_t used = *cpu_used;
++	uint64_t blocked = *cpu_blocked;
++	uint32_t max_score = (uint32_t)interactive_pri * 2u;
++	uint32_t cur = sched_clutch_score_from_pair(used, blocked, interactive_pri, fallback_score);
++	if (cur > max_score) {
++		cur = max_score;
++	}
++	uint32_t target = cur + (uint32_t)pending_intervals;
++	if (target > max_score) {
++		target = max_score;
++	}
++	uint64_t total = used + blocked;
++	if (total < used) {
++		total = UINT64_MAX;
++	}
++	if (total < min_window) {
++		total = min_window;
++	}
++	uint64_t max_total = UINT64_MAX / interactive_pri;
++	if (total > max_total) {
++		total = max_total;
++	}
++	if (total == 0) {
++		return;
++	}
++	uint64_t m = interactive_pri;
++	if (target <= m) {
++		uint64_t denom = m + target;
++		uint64_t q = total / denom;
++		uint64_t r = total % denom;
++		uint64_t new_blocked = q * target + (r * target + denom - 1u) / denom;
++		if (new_blocked > total) {
++			new_blocked = total;
++		}
++		*cpu_blocked = new_blocked;
++		*cpu_used = total - new_blocked;
++	} else {
++		uint64_t rem = max_score - target;
++		uint64_t denom = m + rem;
++		uint64_t q = total / denom;
++		uint64_t r = total % denom;
++		uint64_t new_used = q * rem + (r * rem) / denom;
++		*cpu_used = new_used;
++		*cpu_blocked = total - new_used;
++	}
++}
++
+ /*
+  * sched_clutch_bucket_group_cpu_adjust()
+  *
+@@ -2003,6 +2137,9 @@ sched_clutch_bucket_group_cpu_adjust(
+ {
+ 	sched_clutch_bucket_cpu_data_t old_cpu_data = {};
+ 	sched_clutch_bucket_cpu_data_t new_cpu_data = {};
++	const bool uitg = thread_group_icesched_uitg;
++	uint8_t old_score = uitg ? (uint8_t)os_atomic_load(&clutch_bucket_group->scbg_interactivity_data.scct_count, relaxed) : 0;
++	uint64_t min_window = sched_clutch_bucket_group_adjust_threshold / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 	os_atomic_rmw_loop(&clutch_bucket_group->scbg_cpu_data.scbcd_cpu_data_packed, old_cpu_data.scbcd_cpu_data_packed, new_cpu_data.scbcd_cpu_data_packed, relaxed, {
+ 		clutch_cpu_data_t cpu_used = old_cpu_data.cpu_data.scbcd_cpu_used;
+ 		clutch_cpu_data_t cpu_blocked = old_cpu_data.cpu_data.scbcd_cpu_blocked;
+@@ -2017,7 +2154,13 @@ sched_clutch_bucket_group_cpu_adjust(
+ 		        cpu_blocked = cpu_blocked / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 		}
+ 		/* Use the shift passed in to ageout the CPU usage */
+-		cpu_used = (clutch_cpu_data_t)sched_clutch_bucket_group_cpu_pending_adjust(cpu_used, cpu_blocked, pending_intervals);
++		if (uitg) {
++		        /* APP2 #6 */
++		        sched_clutch_bucket_group_cpu_pending_adjust_pair(&cpu_used, &cpu_blocked, pending_intervals,
++		            sched_clutch_bucket_group_interactive_pri, old_score, min_window);
++		} else {
++		        cpu_used = (clutch_cpu_data_t)sched_clutch_bucket_group_cpu_pending_adjust(cpu_used, cpu_blocked, pending_intervals);
++		}
+ 		new_cpu_data.cpu_data.scbcd_cpu_used = cpu_used;
+ 		new_cpu_data.cpu_data.scbcd_cpu_blocked = cpu_blocked;
+ 	});
+@@ -2508,7 +2651,8 @@ sched_clutch_bucket_group_thr_count_inc(
+ static void
+ sched_clutch_bucket_group_thr_count_dec(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+-	uint64_t timestamp)
++	uint64_t timestamp,
++	bool advance_pending_ts)
+ {
+ 	sched_clutch_counter_time_t old_pending_data;
+ 	sched_clutch_counter_time_t new_pending_data;
+@@ -2516,8 +2660,11 @@ sched_clutch_bucket_group_thr_count_dec(
+ 		new_pending_data.scct_count = old_pending_data.scct_count - 1;
+ 		if (new_pending_data.scct_count == 0) {
+ 		        new_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
+-		} else {
++		} else if (advance_pending_ts) {
+ 		        new_pending_data.scct_timestamp = timestamp;
++		} else {
++		        /* APP2 #6: a thread taken off the queue without running keeps the group's pending time */
++		        new_pending_data.scct_timestamp = old_pending_data.scct_timestamp;
+ 		}
+ 	});
+ }
+@@ -2549,12 +2696,24 @@ sched_clutch_bucket_group_pending_ageout(
+ 		 * this clutch bucket group's interactivity score, at least when the entire root
+ 		 * bucket is getting a large enough share of CPU.
+ 		 */
+-		uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+-		if (pending_delta < interactivity_delta) {
++		uint64_t interactivity_delta = thread_group_icesched_uitg ?
++		    sched_clutch_bounded_interactivity_delta(
++			    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++			    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
++			    bucket_load, (int)processor_avail_count) :
++		    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
++		if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
+ 		        os_atomic_rmw_loop_give_up();
+ 		}
+-		cpu_usage_shift = (pending_delta / interactivity_delta);
+-		new_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
++		uint64_t shifts = pending_delta / interactivity_delta;
++		if (thread_group_icesched_uitg) {
++		        /* APP2 #6: the shift clamped to 8 bits, the timestamp moved by all of it */
++		        cpu_usage_shift = sched_clutch_pending_intervals_clamped(pending_delta, interactivity_delta);
++		} else {
++		        cpu_usage_shift = (uint8_t)shifts;
++		        shifts = cpu_usage_shift;
++		}
++		new_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
+ 		new_pending_data.scct_count = old_pending_data.scct_count;
+ 	});
+ 	return cpu_usage_shift;
+@@ -2603,13 +2762,15 @@ sched_clutch_bucket_group_thr_count_inc(
+ static void
+ sched_clutch_bucket_group_thr_count_dec(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+-	uint64_t timestamp)
++	uint64_t timestamp,
++	bool advance_pending_ts)
+ {
+ 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
+ 	clutch_bucket_group->scbg_pending_data.scct_count--;
+ 	if (clutch_bucket_group->scbg_pending_data.scct_count == 0) {
+ 		clutch_bucket_group->scbg_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
+-	} else {
++	} else if (advance_pending_ts) {
++		/* APP2 #6: false = taken off the queue without running: the pending time stays */
+ 		clutch_bucket_group->scbg_pending_data.scct_timestamp = timestamp;
+ 	}
+ }
+@@ -2634,12 +2795,25 @@ sched_clutch_bucket_group_pending_ageout(
+ 	 * this clutch bucket group's interactivity score, at least when the entire root
+ 	 * bucket is getting a large enough share of CPU.
+ 	 */
+-	uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
+-	if (pending_delta < interactivity_delta) {
++	uint64_t interactivity_delta = thread_group_icesched_uitg ?
++	    sched_clutch_bounded_interactivity_delta(
++		    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++		    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket],
++		    bucket_load, (int)processor_avail_count) :
++	    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
++	if (interactivity_delta == 0 || pending_delta < interactivity_delta) {
+ 		return 0;
+ 	}
+-	uint8_t cpu_usage_shift = (pending_delta / interactivity_delta);
+-	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
++	uint64_t shifts = pending_delta / interactivity_delta;
++	uint8_t cpu_usage_shift;
++	if (thread_group_icesched_uitg) {
++		/* APP2 #6: the shift clamped to 8 bits, the timestamp moved by all of it */
++		cpu_usage_shift = sched_clutch_pending_intervals_clamped(pending_delta, interactivity_delta);
++	} else {
++		cpu_usage_shift = (uint8_t)shifts;
++		shifts = cpu_usage_shift;
++	}
++	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (shifts * interactivity_delta);
+ 	return cpu_usage_shift;
  }
  
- kern_return_t
- mk_timer_arm_leeway_trap(struct mk_timer_arm_leeway_trap_args *args)
- {
-+#if !defined(XNU_TARGET_OS_OSX)
-+	if (__improbable(hakios_tmr_on)) {
-+		hakios_tmr_note(1, args->expire_time, args->mk_leeway, args->mk_timer_flags);
+@@ -2663,6 +2837,14 @@ sched_clutch_bucket_group_interactivity_score_calculate(
+ 	/* Adjust CPU stats based on the calculated shift and to make sure only recent behavior is used */
+ 	sched_clutch_bucket_group_cpu_adjust(clutch_bucket_group, pending_intervals);
+ 	uint8_t interactivity_score = sched_clutch_interactivity_from_cpu_data(clutch_bucket_group);
++	/* APP2 #6: a CRITICAL group's FG/IN/DF buckets get a score floor (no flags read without icesched_uitg) */
++	uint32_t tg_flags = 0;
++	if (thread_group_icesched_uitg) {
++		struct thread_group *tg = clutch_bucket_group->scbg_clutch != NULL ? clutch_bucket_group->scbg_clutch->sc_tg : NULL;
++		tg_flags = tg != NULL ? thread_group_get_flags(tg) : 0;
++		interactivity_score = sched_clutch_ui_critical_interactivity_floor(
++			tg_flags, clutch_bucket_group->scbg_bucket, interactivity_score);
 +	}
-+#endif
- 	return mk_timer_arm_trap_internal(args->name, args->expire_time, args->mk_leeway, args->mk_timer_flags);
+ 	/* Write back any interactivity score update */
+ #if CONFIG_SCHED_EDGE
+ 	sched_clutch_counter_time_t old_interactivity_data;
+@@ -2677,14 +2859,16 @@ sched_clutch_bucket_group_interactivity_score_calculate(
+ 		        new_interactivity_data.scct_count = interactivity_score;
+ 		}
+ 	});
+-	return (uint8_t)new_interactivity_data.scct_count;
++	return sched_clutch_ui_critical_interactivity_floor(
++		tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)new_interactivity_data.scct_count);
+ #else /* !CONFIG_SCHED_EDGE */
+ 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
+ 	if (timestamp > clutch_bucket_group->scbg_interactivity_data.scct_timestamp) {
+ 		clutch_bucket_group->scbg_interactivity_data.scct_count = interactivity_score;
+ 		clutch_bucket_group->scbg_interactivity_data.scct_timestamp = timestamp;
+ 	}
+-	return (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count;
++	return sched_clutch_ui_critical_interactivity_floor(
++		tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count);
+ #endif /* !CONFIG_SCHED_EDGE */
  }
  
-@@ -354,6 +372,11 @@ mk_timer_cancel_trap(
- 	kern_return_t           result;
- 	ipc_object_label_t      label;
+@@ -2862,6 +3046,18 @@ sched_clutch_thread_remove(
+ 	thread_t thread,
+ 	uint64_t current_timestamp,
+ 	sched_clutch_bucket_options_t options)
++{
++	sched_clutch_thread_remove_internal(root_clutch, thread, current_timestamp, options, true);
++}
++
++/* APP2 #6: dispatched = false for a thread taken off the queue without running (queue remove, edge drain) */
++static void
++sched_clutch_thread_remove_internal(
++	sched_clutch_root_t root_clutch,
++	thread_t thread,
++	uint64_t current_timestamp,
++	sched_clutch_bucket_options_t options,
++	bool dispatched)
+ {
+ 	sched_clutch_hierarchy_locked_assert(root_clutch);
+ #if CONFIG_SCHED_EDGE
+@@ -2897,7 +3093,8 @@ sched_clutch_thread_remove(
  
-+#if !defined(XNU_TARGET_OS_OSX)
-+	if (__improbable(hakios_tmr_on)) {
-+		hakios_tmr_note(2, 0, 0, 0);    /* (36: a cancel, counted only) */
-+	}
-+#endif
- 	result = ipc_port_translate_receive(myspace, name, &port);
- 	if (result != KERN_SUCCESS) {
- 		return result;
-diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
-index 768efa7f27332a3e95e42d13cecdcdd3771ec27c..9c79ec910fc77fb7d0e6935b2fdb6bdcd50e7227 100644
---- a/osfmk/kern/sched_clutch.c
-+++ b/osfmk/kern/sched_clutch.c
-@@ -3218,7 +3218,14 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	/* Update counts at various levels of the hierarchy */
+ 	os_atomic_dec(&clutch->sc_thr_count, relaxed);
+-	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp);
++	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp,
++	    dispatched || !thread_group_icesched_uitg);
+ 	sched_clutch_thr_count_dec(&root_clutch->scr_thr_count);
+ 	sched_clutch_thr_count_dec(&clutch_bucket->scb_thr_count);
+ 
+@@ -3218,7 +3415,14 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
  	.initial_thread_sched_mode                      = sched_clutch_initial_thread_sched_mode,
  	.processor_runq_count                           = sched_clutch_runq_count,
  	.processor_bound_count                          = sched_clutch_processor_bound_count,
@@ -272,6 +660,24 @@ index 768efa7f27332a3e95e42d13cecdcdd3771ec27c..9c79ec910fc77fb7d0e6935b2fdb6bdc
  	.avoid_processor_enabled                        = FALSE,
  	.thread_avoid_processor                         = NULL,
  	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+@@ -3543,7 +3747,7 @@ sched_clutch_processor_queue_remove(
+ 		 */
+ 		if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
+ 			sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
+-			sched_clutch_thread_remove(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
++			sched_clutch_thread_remove_internal(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
+ 		} else {
+ 			run_queue_t rq = sched_clutch_thread_bound_runq(processor, thread);
+ 			run_queue_remove(rq, thread);
+@@ -6100,7 +6304,7 @@ sched_edge_clutch_bucket_threads_drain(sched_clutch_bucket_t clutch_bucket, sche
+ 	thread_t thread = THREAD_NULL;
+ 	uint64_t current_timestamp = mach_approximate_time();
+ 	qe_foreach_element_safe(thread, &clutch_bucket->scb_thread_timeshare_queue, th_clutch_timeshare_link) {
+-		sched_clutch_thread_remove(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
++		sched_clutch_thread_remove_internal(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
+ 		pulled_thread_queue_enqueue(threadq, thread);
+ 	}
+ }
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f82a9a944f 100644
 --- a/osfmk/kern/sched_prim.c
@@ -407,10 +813,18 @@ index 1111ccf74ca20ac159de1c6958414aa12765892e..069db94afcc4ad5b3a6e9b8629eebbdc
  STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);
  
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
-index b31ff706a5f50c207610606ed8bbd68cdd1eb7f9..506d97f9f4d719e02869013eac5733d030e1c1ce 100644
+index b31ff706a5f50c207610606ed8bbd68cdd1eb7f9..dd2cd34a4c8b42ca19cec2a52ad79a3171952e7f 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -528,6 +528,7 @@ kernel_bootstrap(void)
+@@ -160,7 +160,6 @@ extern void mbuf_tag_init(void);
+ #include <security/mac_mach_internal.h>
+ #if CONFIG_VNGUARD
+ extern void vnguard_policy_init(void);
+-extern void minimac_policy_init(void);
+ #endif
+ #endif
+ 
+@@ -528,6 +527,7 @@ kernel_bootstrap(void)
  	code_signing_config_t cs_config;
  
  	printf("%s\n", version); /* log kernel version */
@@ -418,20 +832,17 @@ index b31ff706a5f50c207610606ed8bbd68cdd1eb7f9..506d97f9f4d719e02869013eac5733d0
  
  #if HAS_UPSI_FAILURE_INJECTION
  	check_for_failure_injection(XNU_STAGE_BOOTSTRAP_START);
-@@ -835,10 +836,12 @@ kernel_bootstrap_thread(void)
+@@ -835,9 +835,6 @@ kernel_bootstrap_thread(void)
  	kernel_bootstrap_log("vnguard_policy_init");
  	vnguard_policy_init();
  #endif
-+#if !defined(XNU_TARGET_OS_OSX)
- 	/* stand-ins for the AMFI and Sandbox policies (bsd/kern/kern_minimac.c) */
- 	kernel_bootstrap_log("minimac_policy_init");
- 	minimac_policy_init();
+-	/* stand-ins for the AMFI and Sandbox policies (bsd/kern/kern_minimac.c) */
+-	kernel_bootstrap_log("minimac_policy_init");
+-	minimac_policy_init();
  #endif
-+#endif
  
  #if CONFIG_DTRACE
- 	kernel_bootstrap_log("dtrace_early_init");
-@@ -865,13 +868,18 @@ kernel_bootstrap_thread(void)
+@@ -865,13 +862,18 @@ kernel_bootstrap_thread(void)
  	csm_initialize_provisioning_profiles();
  #endif
  
@@ -451,7 +862,7 @@ index b31ff706a5f50c207610606ed8bbd68cdd1eb7f9..506d97f9f4d719e02869013eac5733d0
  	 */
  	kernel_bootstrap_log("trust_cache_init");
  
-@@ -880,7 +888,7 @@ kernel_bootstrap_thread(void)
+@@ -880,7 +882,7 @@ kernel_bootstrap_thread(void)
  
  	/* Load the static and engineering trust caches */
  	load_static_trust_cache();
@@ -568,6 +979,89 @@ index c65772c7b4b7dd1d9920dd919911cf8f604e28d8..bdf0e5aec6e437c1c6250fca41c775eb
  
  #if CONFIG_DTRACE
  	DTRACE_TMR6(thread_callout__end, thread_call_func_t, func, int, 0, int, (tc_ttd >> 32),
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 5ff055fb68e04fc3d8f8ab956de0a1141b72705e..4d20d625e2cacb61312c2199c4ee38847ed60fa8 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -40,6 +40,7 @@
+ #include <kern/thread_group.h>
+ #include <kern/sched_clutch.h>
+ #include <kern/sched_rt.h>
++#include <kern/startup.h>
+ 
+ #if CONFIG_THREAD_GROUPS
+ 
+@@ -77,6 +78,15 @@ static LCK_MTX_DECLARE(tg_flags_update_lock, &tg_lck_grp);
+ 
+ static uint64_t tg_next_id = 0;
+ static uint32_t tg_size;
++
++/*
++ * iceland APP2 #6 (UniXNU 06e5e42 arm64-ui-critical-tg-ageout, BSD-2-Clause-Patent): icesched_uitg=1 (built in) marks
++ * the thread groups of WindowServer / backboardd / SpringBoard CRITICAL + STRICT_TIMERS when they get their names,
++ * gives render-server / compositor work-interval groups the same flags, and (sched_clutch.c) floors the interactivity
++ * score of CRITICAL groups' FG/IN/DF buckets and fixes the pending-ageout math. icesched_uitg=0 = Apple's behaviour.
++ * Placement (icesched, hakios_memtel.c / sched_prim.c QoS masks) does not read these flags: the two coexist.
++ */
++TUNABLE(bool, thread_group_icesched_uitg, "icesched_uitg", false);
+ static uint32_t tg_machine_data_size;
+ static uint32_t perf_controller_thread_group_immediate_ipi;
+ static struct thread_group *tg_system;
+@@ -337,10 +347,41 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+ 		    *(uint32_t*)(void*)&tg->tg_name[sizeof(uint32_t) * 2]
+ 		    );
+ #endif /* defined(__LP64__) */
++		if (thread_group_icesched_uitg &&
++		    (strcmp(name, "WindowServer") == 0 || strcmp(name, "com.apple.WindowServer") == 0 ||
++		    strcmp(name, "backboardd") == 0 || strcmp(name, "com.apple.backboardd") == 0 ||
++		    strcmp(name, "SpringBoard") == 0 || strcmp(name, "com.apple.SpringBoard") == 0)) {
++			thread_group_mark_ui_critical(tg);
++		}
+ 	}
+ 	thread_group_release(tg);
+ }
+ 
++/* APP2 #6: add CRITICAL (only over DEFAULT, the exclusive flags stay one) and STRICT_TIMERS; said once per group */
++void
++thread_group_mark_ui_critical(struct thread_group *tg)
++{
++	if (tg == NULL || tg == tg_system || !thread_group_icesched_uitg) {
++		return;
++	}
++	thread_group_flags_update_lock();
++	uint32_t add = THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	if ((tg->tg_flags & THREAD_GROUP_EXCLUSIVE_FLAGS_MASK) == THREAD_GROUP_FLAGS_DEFAULT) {
++		add |= THREAD_GROUP_FLAGS_CRITICAL;
++	}
++	if ((tg->tg_flags & add) != add) {
++		__kdebug_only uint64_t old_flags = tg->tg_flags;
++		tg->tg_flags |= add;
++		assert(thread_group_valid_flags(tg->tg_flags));
++		machine_thread_group_flags_update(tg, tg->tg_flags);
++		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
++		    tg->tg_id, tg->tg_flags, old_flags);
++		printf("icesched_uitg: thread group %llu \"%s\" flags %#x (ui critical)\n",
++		    tg->tg_id, tg->tg_name, tg->tg_flags);
++	}
++	thread_group_flags_update_unlock();
++}
++
+ void
+ thread_group_set_flags(struct thread_group *tg, uint32_t flags)
+ {
+diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
+index 803ba82d9f98915d972e7197e4464041f4990e65..de0d47b950727091706f40a225da58045110b125 100644
+--- a/osfmk/kern/thread_group.h
++++ b/osfmk/kern/thread_group.h
+@@ -123,6 +123,8 @@ void            thread_group_resync(boolean_t create);
+ struct thread_group *thread_group_create_and_retain(uint32_t flags);
+ void            thread_group_init_thread(thread_t t, task_t task);
+ void            thread_group_set_name(struct thread_group *tg, const char *name);
++void            thread_group_mark_ui_critical(struct thread_group *tg);
++extern bool     thread_group_icesched_uitg;     /* APP2 #6, word icesched_uitg (thread_group.c) */
+ void            thread_group_flags_update_lock(void);
+ void            thread_group_flags_update_unlock(void);
+ void            thread_group_set_flags(struct thread_group *tg, uint32_t flags);
 diff --git a/osfmk/kern/timer_call.c b/osfmk/kern/timer_call.c
 index ef2992227516403497c211042fa7aca20a94e1e7..b8a263ff550bf5e97c667560e84ea1eeb9a90978 100644
 --- a/osfmk/kern/timer_call.c
@@ -593,6 +1087,98 @@ index ef2992227516403497c211042fa7aca20a94e1e7..b8a263ff550bf5e97c667560e84ea1ee
  			*ttdp = 0;
  #if CONFIG_DTRACE
  			DTRACE_TMR4(callout__end, timer_call_func_t, func,
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index a9e57324c1300ec7933d7b1a08c879fe0474373d..afd8e0c3888adddd5c643ede4b73d55332b9619a 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -341,6 +341,20 @@ work_interval_retain(struct work_interval *work_interval)
+ 	os_ref_retain(&work_interval->wi_ref_count);
+ }
+ 
++#if CONFIG_THREAD_GROUPS
++/*
++ * K3 R3 (5 Dec), icewi_tgrel=1 (built in; icewi_tgrel=0 = open XNU's behaviour): a work interval's +1 reference on its
++ * thread group (wi_group: the group made for WORK_INTERVAL_FLAG_GROUP, the one kern_work_interval_set_workload_id makes,
++ * or the creator's home group) is dropped when the interval is freed, as the release kernel does; open XNU never drops it,
++ * so every grouped interval leaked its group and every CA client interval pinned its app's home group (yzddmr6 983e447,
++ * APSL-2.0). Dropped with thread_group_deallocate_safe: a last reference frees the group on its deallocate queue's thread
++ * call, so this path (also reached from the work interval's own deallocate queue) takes no group lock. Lines: the first 8
++ * releases and every 4096th, "icewi_tgrel: work interval <id> released thread group <id> (<n> so far)".
++ */
++static TUNABLE(bool, work_interval_icewi_tgrel, "icewi_tgrel", false);
++static uint32_t work_interval_tgrel_count;
++#endif /* CONFIG_THREAD_GROUPS */
++
+ static inline void
+ work_interval_deallocate(struct work_interval *work_interval)
+ {
+@@ -349,6 +363,20 @@ work_interval_deallocate(struct work_interval *work_interval)
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	if (work_interval_icewi_tgrel && work_interval->wi_group != NULL) {
++		struct thread_group *tg = work_interval->wi_group;
++		const uint64_t tg_id = thread_group_get_id(tg);
++		const uint32_t n = os_atomic_inc(&work_interval_tgrel_count, relaxed);
++
++		work_interval->wi_group = NULL;
++		thread_group_deallocate_safe(tg);
++		if (n <= 8 || (n % 4096) == 0) {
++			printf("icewi_tgrel: work interval %llu released thread group %llu (%u so far)\n",
++			    work_interval->wi_id, tg_id, n);
++		}
++	}
++#endif /* CONFIG_THREAD_GROUPS */
+ 	kfree_type(struct work_interval, work_interval);
+ }
+ 
+@@ -1210,7 +1238,23 @@ kern_work_interval_create(thread_t thread,
+ 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
+ 		    work_interval->wi_creator_pid);
+ 
+-		tg = thread_group_create_and_retain(THREAD_GROUP_FLAGS_DEFAULT);
++		uint32_t default_tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++		if (thread_group_icesched_uitg) {
++			/* APP2 #6: render server / compositor groups are ui critical; others inherit the home group's */
++			const uint32_t wi_type = create_flags & WORK_INTERVAL_TYPE_MASK;
++			if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
++			    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++				default_tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++			} else {
++				struct thread_group *home_group = thread_group_get_home_group(thread);
++				if (home_group != NULL) {
++					default_tg_flags = thread_group_get_flags(home_group) &
++					    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS);
++				}
++			}
++		}
++
++		tg = thread_group_create_and_retain(default_tg_flags);
+ 
+ 		thread_group_set_name(tg, name);
+ 
+@@ -1434,6 +1478,20 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ #if CONFIG_THREAD_GROUPS
+ 		if (!wc_avail) {
+ 			tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			if (thread_group_icesched_uitg) {
++				/* APP2 #6: as kern_work_interval_create */
++				const uint32_t wi_type = work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK;
++				if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
++				    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++					tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++				} else {
++					struct thread_group *home_group = thread_group_get_home_group(current_thread());
++					if (home_group != NULL) {
++						tg_flags = thread_group_get_flags(home_group) &
++						    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS);
++					}
++				}
++			}
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());
 diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
 index 9edf8c5c0c01702423f99ce25e64de1804079520..fe567602314ebbb96c1a4802c21842ba06f061c5 100644
 --- a/osfmk/kern/zalloc.c
