@@ -32,7 +32,7 @@
  *
  * The interrupt line (gpio158, a rising edge for each new report) is not wired to an interrupt: its TLMM edge detector
  * latches (raw status on, interrupt enable off, so nothing reaches the GIC) and the thread looks at the latch every
- * icetouch_poll_us; besides, it reads the report every 25 ms while a finger is down and every 200 ms otherwise.
+ * 2 ms; besides, it reads the report every 25 ms while a finger is down and every 200 ms otherwise.
  *
  * Coordinates follow the display the kernel gives user space (fbrotate, iokit/Kernel/MiniIOMobileFramebuffer.cpp):
  * Linux's x runs along the panel's 3392-pixel side, its y along the 2400 -- turned 180 degrees against the boot
@@ -53,14 +53,8 @@
  *                      whole finger set goes to IcelandHid's digitizer device instead (iceland_hid_touch(): slot n down at
  *                      x, y in 0..32767), which is then the only touch device there is
  *   icetouch_dry=1     macOS: stop after the firmware check, before any pin (QEMU has no such chip)
- *   icetouch_delay=S  seconds before the first look (default 4)
- *   icetouch_poll_us=N how often the interrupt latch is looked at (default 2000)
- *   icetouch_int=0     no interrupt latch (no write to gpio158's interrupt configuration): reports read on time only
  *   icetouch_irq=1     (BTT1, default 0) the latch by the pin's interrupt: gpio158 through IRQA's TLMM dispatcher, the
- *                      thread asleep until a frame-ready edge (see "BTT1" below); icetouch_irq_ms=N the idle backstop
- *                      (default 1000, 100..10000)
- *   icetouch_half_ns=N a wait of N ns in each half clock period (default 0: the pin writes' own pace)
- *   icetouch_pen=1     the pen too, posted as finger 9 while its tip is down
+ *                      thread asleep until a frame-ready edge (see "BTT1" below); the idle backstop is 1000 ms
  *   icetouch_flip=B    a correction on the display coordinates: 1 mirror x, 2 mirror y, 4 swap x and y (after 1/2)
  *   icetouch_trace=N   the first N reports dumped (default 4)
  *   icetouch_doze=S    after S seconds with no finger down the chip is asked back into its doze mode (default 0:
@@ -85,16 +79,21 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/redwood_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #define say(...) printf("icetouch: " __VA_ARGS__)
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
 /*
  * BTT1 (01 Dec), icetouch_irq=1 (default 0: the latch poll exactly as before): the latch by the pin's interrupt (IRQ-PLAN P8).
- * The thread looked at gpio158's edge latch every icetouch_poll_us (2 ms), every 100 ms while the chip was asked into doze,
+ * The thread looked at gpio158's edge latch every 2 ms, every 100 ms while the chip was asked into doze,
  * and read a report every 200 ms idle: ~10 wakes a second at rest (runs: 147 reads per 30 s, 0 edges). Now gpio158 is
  * attached through IRQA I3's TLMM dispatcher (osfmk/arm64/iceirq_tlmm.c; the summary INTID 240), rising edge -- the edge this
  * driver latched all along and the one the chip's own driver asks for (Linux nt36xxx.h:48 INT_TRIGGER_TYPE
@@ -108,7 +107,7 @@ extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint
  * its GPIO 162 the same way (EldenTouchProbe.cpp:476); SPDX-License-Identifier: BSD-2-Clause-Patent, the UniXNU authors.
  * The loop: the latch acknowledged at the turn's start (an edge: a read now), the report read, then the latch looked at again
  * and only then the pin unmasked and the thread asleep (iceirq.h's order): until the next edge, 25 ms while a finger is down
- * (the old read cadence: nothing is read later than before while touching), icetouch_irq_ms idle (the long backstop: the
+ * (the old read cadence: nothing is read later than before while touching), 1000 ms idle (the long backstop: the
  * report, the doze ask, the rebase look and the 30 s line happen at that pace while nothing touches). A backstop with the
  * latch set counts for iceirq's miss guard; the guard or the storm guard put the old poll back, through the same latch. The
  * bus stays bit-banged (no spi19 engine, so its SPI 856 line has nothing to say here). iceland_hid_touch's callers (this
@@ -281,28 +280,13 @@ pins_restore(iceirq_t *irq)
 
 /* ---- SPI by hand: mode 0, MSB first ---------------------------------------------------------------------------- */
 
-static uint32_t half_ticks;             /* icetouch_half_ns in timebase ticks, rounded up */
-
-static inline void
-half_wait(void)
-{
-	if (half_ticks) {
-		uint64_t until = mach_absolute_time() + half_ticks;
-
-		while (mach_absolute_time() < until) {
-		}
-	}
-}
-
 static void
 spi_select(bool on)
 {
 	if (on) {
 		pin_set(PIN_CS, false);
 		(void)rd(PIN_IO(PIN_CS));
-		half_wait();
 	} else {
-		half_wait();
 		pin_set(PIN_CS, true);
 		(void)rd(PIN_IO(PIN_CS));
 	}
@@ -320,10 +304,8 @@ spi_byte(uint8_t out, bool want)
 	for (int bit = 7; bit >= 0; bit--) {
 		pin_set(PIN_MOSI, (out >> bit) & 1);
 		(void)rd(PIN_IO(PIN_MOSI));
-		half_wait();
 		pin_set(PIN_CLK, true);
 		(void)rd(PIN_IO(PIN_CLK));
-		half_wait();
 		if (want) {
 			in = (uint8_t)(in << 1 | pin_get(PIN_MISO));
 		}
@@ -811,7 +793,7 @@ nvt_custom_cmd(uint8_t cmd, uint16_t value)
 
 /* ---- reports --------------------------------------------------------------------------------------------------- */
 
-static uint32_t rotate, flip, pen_on, trace = 4;
+static uint32_t rotate, flip, trace = 4;
 static bool down[TOUCH_MAX_FINGER_NUM + 1];
 static uint32_t last_x[TOUCH_MAX_FINGER_NUM + 1], last_y[TOUCH_MAX_FINGER_NUM + 1];
 static struct {
@@ -882,7 +864,7 @@ post(unsigned slot, bool touching, uint32_t lx, uint32_t ly)
 		to_display(lx, ly, &x, &y);
 		/* every touch-down (up to 400), and the first 12 events of any kind */
 		if ((!down[slot] && seen.downs++ < 400) || seen.posted < 12) {
-			say("%s %u %s at %u, %u (chip %u, %u)\n", slot == 9 && pen_on ? "pen" : "finger", slot,
+			say("%s %u %s at %u, %u (chip %u, %u)\n", "finger", slot,
 			    down[slot] ? "moves" : "down", x, y, lx, ly);
 		}
 		seen.posted++;
@@ -965,7 +947,6 @@ release_all(void)
 }
 
 #define READ_LEN_FINGERS        (1 + 6 * TOUCH_MAX_FINGER_NUM)  /* the fingers: point_data[1..60] */
-#define READ_LEN_PEN            80                              /* ... and the pen: point_data[66..78] */
 static unsigned wdt_count;
 /* 20u: when a finger was last down on the screen (read by hakios_iceland_cpu.c / hakios_iceland_gpu.c for the touch floors) */
 volatile uint64_t hakios_ui_touch_at;
@@ -974,9 +955,9 @@ volatile uint64_t hakios_ui_touch_at;
 static bool
 read_report(void)
 {
-	uint8_t p[READ_LEN_PEN];
+	uint8_t p[READ_LEN_FINGERS];
 	bool pressed[TOUCH_MAX_FINGER_NUM] = { false };
-	uint32_t len = pen_on ? READ_LEN_PEN : READ_LEN_FINGERS;
+	const uint32_t len = READ_LEN_FINGERS;
 	unsigned fd = 0, hs = 0;
 
 	bzero(p, sizeof(p));
@@ -1042,19 +1023,8 @@ read_report(void)
 		post(id - 1, true, lx, ly);
 	}
 	for (unsigned i = 0; i < TOUCH_MAX_FINGER_NUM; i++) {
-		if (!pressed[i] && !(pen_on && i == 9)) {
+		if (!pressed[i]) {
 			post(i, false, 0, 0);
-		}
-	}
-	if (pen_on) {
-		/* format 0x01: x 67-68, y 69-70, pressure 71-72, as Linux's pen device (no swap, no mirror) */
-		if (p[66] == 0x01) {
-			uint32_t px = (uint32_t)p[67] << 8 | p[68], py = (uint32_t)p[69] << 8 | p[70];
-			uint32_t pressure = (uint32_t)p[71] << 8 | p[72];
-
-			post(9, pressure != 0 && px < abs_x_max && py < abs_y_max, px, py);
-		} else if (!pressed[9]) {
-			post(9, false, 0, 0);
 		}
 	}
 	touch_frame();
@@ -1189,7 +1159,7 @@ bring_up(uint32_t stage)
 static void
 icetouch_thread(void *parameter, __unused wait_result_t result)
 {
-	uint32_t stage = (uint32_t)(uintptr_t)parameter, delay_s = 4, poll_us = 2000, use_int = 1, half_ns = 0;
+	uint32_t stage = (uint32_t)(uintptr_t)parameter, delay_s = 4, poll_us = 2000;
 	uint64_t next_status, last_read = 0, idle_since;
 	unsigned downloads = 1;
 	uint32_t rebase_s = 0;
@@ -1199,13 +1169,9 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	bool doze_asked = false;
 	/* BTT1 icetouch_irq: the pin's interrupt (NULL: the latch poll), the idle backstop and the counts, on the stack as well */
 	iceirq_t *tirq = NULL;
-	uint32_t irq_ms = 1000, irq_waits = 0, irq_edges = 0, irq_backstops = 0;
+	const uint32_t irq_ms = 1000;
+	uint32_t irq_waits = 0, irq_edges = 0, irq_backstops = 0;
 
-	PE_parse_boot_argn("icetouch_delay", &delay_s, sizeof(delay_s));
-	PE_parse_boot_argn("icetouch_poll_us", &poll_us, sizeof(poll_us));
-	PE_parse_boot_argn("icetouch_int", &use_int, sizeof(use_int));
-	PE_parse_boot_argn("icetouch_half_ns", &half_ns, sizeof(half_ns));
-	PE_parse_boot_argn("icetouch_pen", &pen_on, sizeof(pen_on));
 	PE_parse_boot_argn("icetouch_flip", &flip, sizeof(flip));
 	PE_parse_boot_argn("icetouch_trace", &trace, sizeof(trace));
 	PE_parse_boot_argn("fbrotate", &rotate, sizeof(rotate));
@@ -1221,20 +1187,8 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	PE_parse_boot_argn("icetouch_dig", &dig_on, sizeof(dig_on));
 	dig_on = dig_on == 1;
 #endif
-	if (poll_us < 250 || poll_us > 100000) {
-		poll_us = 2000;
-	}
-	half_ticks = 0;
-	if (half_ns != 0 && half_ns <= 100000) {
-		/* whatever a tick is (19.2 MHz: 52 ns; icetb24: 41.7 ns): the first tick count that is not shorter */
-		uint64_t t = 0, back = 0;
-
-		nanoseconds_to_absolutetime(half_ns, &t);
-		absolutetime_to_nanoseconds(t, &back);
-		half_ticks = (uint32_t)(back < half_ns ? t + 1 : t);
-	}
 	say("stage %u; first look in %u s (fbrotate %u, flip %u, pen %u, poll %u us, interrupt latch %u, half %u ns%s)\n",
-	    stage, delay_s, rotate, flip, pen_on, poll_us, use_int, half_ns, rebase_s ? ", rebase at idle" : "");
+	    stage, delay_s, rotate, flip, 0u, poll_us, 1u, 0u, rebase_s ? ", rebase at idle" : "");
 	if (rebase_s) {
 		say("icetouch_rebase=%u: after %u s with no finger down the chip's baseline state is read (G8, "
 		    "ShengNovatekTouch a88c26d1's idle-gated idea; nothing else is written)\n", rebase_s, rebase_s);
@@ -1286,10 +1240,8 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 		say("icetouch=2: the firmware runs; stopping here (pins put back)\n");
 		return;
 	}
-	if (use_int && iceirq_wanted("icetouch_irq")) {
+	if (iceirq_wanted("icetouch_irq")) {
 		/* BTT1: gpio158 is the dispatcher's from here (it writes INTR_CFG: rising edge, raw status, target 3, masked) */
-		PE_parse_boot_argn("icetouch_irq_ms", &irq_ms, sizeof(irq_ms));
-		irq_ms = irq_ms < 100 ? 100 : irq_ms > 10000 ? 10000 : irq_ms;
 		tirq = iceirq_tlmm_attach("icetouch", PIN_INT, TOUCH_IRQ_RISING, NULL, NULL);
 		if (tirq != NULL) {
 			iceirq_tlmm_ack(tirq);
@@ -1300,7 +1252,7 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 			say("icetouch_irq=1: gpio158 NOT attached (the iceirq line says why): the latch poll as before\n");
 		}
 	}
-	if (use_int && tirq == NULL) {
+	if (tirq == NULL) {
 		/* the edge detector latches the line's rising edges; the interrupt itself stays off (nothing to the GIC) */
 		wr(PIN_INTR_CFG(PIN_INT), (found_intr_cfg & ~(INTR_ENABLE | INTR_DETECT_MASK)) | INTR_POL_HIGH |
 		    INTR_DETECT_RISING | INTR_RAW_STATUS_EN);
@@ -1324,7 +1276,7 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 				seen.edges++;
 				edge = true;
 			}
-		} else if (use_int && (rd(PIN_INTR_STATUS(PIN_INT)) & 1)) {
+		} else if (rd(PIN_INTR_STATUS(PIN_INT)) & 1) {
 			wr(PIN_INTR_STATUS(PIN_INT), 0);
 			seen.edges++;
 			edge = true;
@@ -1412,17 +1364,17 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 		}
 		if (mach_absolute_time() >= next_status) {
 			clock_interval_to_deadline(30, NSEC_PER_SEC, &next_status);
-			say("so far %u reads, %u reports, %u edges, %u handshakes, %u watchdog resets, %u bad positions, "
+			icequiet_stat(say, "so far %u reads, %u reports, %u edges, %u handshakes, %u watchdog resets, %u bad positions, "
 			    "%u posted, %u pointer, %u digitizer frames%s; last chip %u, %u -> display %u, %u\n", seen.reads, seen.reports,
 			    seen.edges, seen.handshakes, seen.wdt, seen.bad, seen.posted, seen.pointer, seen.frames,
 			    rebase_s ? ", %u rebase looks" : "", rebase_s ? seen.rebases : 0, seen.lx, seen.ly,
 			    seen.dx, seen.dy);
 			if (doze_s) {
-				say("doze: %u requests, %u refused, %llu wakes after the last, idle %llu s\n", doze_reqs,
+				icequiet_stat(say, "doze: %u requests, %u refused, %llu wakes after the last, idle %llu s\n", doze_reqs,
 				    doze_refused, doze_wakes, (now - idle_since) / 1000000u);
 			}
 			if (tirq != NULL) {
-				say("irq: %u waits, %u ended by a frame-ready edge, %u by the backstop; mode %s\n", irq_waits, irq_edges,
+				icequiet_stat(say, "irq: %u waits, %u ended by a frame-ready edge, %u by the backstop; mode %s\n", irq_waits, irq_edges,
 				    irq_backstops, iceirq_polling(tirq) ? "poll (the latch poll as before)" : "irq");
 			}
 		}
@@ -1430,7 +1382,7 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 			/*
 			 * BTT1: acknowledged at the turn's start, read, now looked at again: an edge that came during the read is the
 			 * next turn's at once; else the pin unmasked (enable on) and the thread asleep until the next edge or the
-			 * backstop: 25 ms while a finger is down (now, after this turn's report), icetouch_irq_ms idle.
+			 * backstop: 25 ms while a finger is down (now, after this turn's report), 1000 ms idle.
 			 */
 			if (!iceirq_tlmm_latched(tirq)) {
 				uint32_t ms = irq_ms;
@@ -1469,3 +1421,71 @@ hakios_iceland_touch_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+/*
+ * FPAC (06 Dec): kern.icetouchlat, the touch-to-display latency counter's line (osfmk/arm64/hakios_touchlat.c; built in,
+ * icetouchlat=0 turns the counter off). Read only, by name.
+ */
+extern int hakios_tl_text(char *buf, int size);
+
+static int
+sysctl_icetouchlat SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[320];
+	const int n = hakios_tl_text(text, (int)sizeof(text));
+
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icetouchlat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_icetouchlat, "A", "");
+
+/*
+ * FPAC (06 Dec): icewsmt=1 (osfmk/arm64/hakios_wsmt.c), a RAM-boot probe: kern.icewsmt_go=<1..10> runs the render server's
+ * main-thread sampler for that many seconds (the call returns when the run is over; ENOTSUP without the word),
+ * kern.icewsmt reads the last run's text. By name only.
+ */
+extern int hakios_wsmt_go(int seconds);
+extern int hakios_wsmt_text(const char **text);
+
+static int
+sysctl_icewsmt_go SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, error, changed = 0;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	switch (hakios_wsmt_go(value)) {
+	case 0:
+		return 0;
+	case 1:
+		return ENOTSUP;
+	case 2:
+		return EINVAL;
+	default:
+		return EBUSY;
+	}
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icewsmt_go, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    sysctl_icewsmt_go, "I", "");
+
+static int
+sysctl_icewsmt SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const char *text = "";
+	const int n = hakios_wsmt_text(&text);
+
+	if (n <= 0) {
+		return SYSCTL_OUT(req, "", 1);
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icewsmt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_icewsmt, "A", "");

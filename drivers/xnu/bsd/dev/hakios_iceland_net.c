@@ -51,6 +51,10 @@
 #include <sys/systm.h>
 
 #define say(...) printf("icenet: " __VA_ARGS__)
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 #define NET_FRAME_MAX   1514
 
 /* iokit/Native/NullEthernet/NativeNullEthernet.cpp */
@@ -77,6 +81,7 @@ void hakios_iceland_net_joined(const uint8_t *mac);
 void hakios_iceland_net_lost(void);
 void hakios_iceland_net_poll(void);
 void hakios_iceland_net_stop(void);
+uint32_t hakios_iceland_net_leases(void);
 
 static LCK_GRP_DECLARE(net_grp, "icenet");
 static LCK_MTX_DECLARE(net_tx_lock, &net_grp);
@@ -86,6 +91,7 @@ static volatile int net_up;             /* frames pass */
 static volatile int net_want;           /* the driver's events: 1 joined, 2 lost; hakios_iceland_net_poll() does the work */
 static bool net_pending;                /* the link is to go up as soon as macOS has named the interface */
 static uint8_t net_mac[6];
+static uint32_t net_leases;             /* WIFI3: DHCP ACKs that came in for net_mac (hakios_iceland_net_leases) */
 static bool net_have_mac;
 static char net_name[IFNAMSIZ] = "en?";
 static uint64_t net_up_ms, net_try_ms, net_said_ms, net_asked_ms;
@@ -377,6 +383,9 @@ note_dhcp(const uint8_t *bp, uint32_t blen, bool out)
 		net_ip = get32(bp + 16);
 		net_mask = mask;
 		net_gw = gw;
+		if (memcmp(bp + 28, net_mac, 6) == 0) {
+			net_leases++;           /* the client hardware address is the station's: en0's own lease */
+		}
 		if (++nc.dhcp_ack <= 4) {
 			say("DHCP ACK in: LEASE x.x.x.%u/%u, gateway x.x.x.%u, %u DNS server(s), lease %u s at %llu ms\n", net_ip & 0xff,
 			    prefix, gw & 0xff, dns, lease, net_ms());
@@ -970,6 +979,14 @@ hakios_iceland_net_linked(void)
 	return net_up != 0;
 }
 
+/* WIFI3 (hakios_iceland_ath12k.c, icewifi_rxwd): the DHCP ACKs en0 received for the station's address since boot.
+ * Written and read on the driver's thread (the station's receive callback, w2_poll). */
+uint32_t
+hakios_iceland_net_leases(void)
+{
+	return net_leases;
+}
+
 /*
  * CHK W2, boot-arg icewifi_lqm=1 (default 0: as before): en0's link quality metric with its link, 100 (IFNET_LQM_THRESH_GOOD)
  * at up and -2 (IFNET_LQM_THRESH_OFF) at down, as UniXNU-caihong 9977d5de patches/wifi/ShengEthernet.patch:369 does
@@ -1101,7 +1118,9 @@ net_step(void)
 	}
 	if (net_up && now - net_said_ms >= (now - net_up_ms < 60000 ? 10000u : 30000u)) {
 		net_said_ms = now;
-		net_status("en0");
+		if (!hakios_icequiet(ICEQUIET_STATS)) {
+			net_status("en0");
+		}
 	}
 	if (net_up && net_rx_acc == 0) {
 		net_rx_acc_decide();            /* BUNDLE-687 icewifi_rx2 bit 0 */

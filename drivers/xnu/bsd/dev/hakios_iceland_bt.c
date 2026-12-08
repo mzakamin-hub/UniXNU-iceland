@@ -92,6 +92,10 @@
 #include <miscfs/devfs/devfs.h>
 
 #define say(...)        printf("icebt: " __VA_ARGS__)
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);              /* bt4: SMEM, read once */
@@ -140,7 +144,7 @@ static void b4_chip_byte(uint8_t b);
 
 /*
  * laneD (23 Nov): the bt2..bt4 kit, OFF by default. icebt4=1 on a line (or the lane's umbrella iceld=<ids> holding '1')
- * gives icebt_pair, icebt_lesec, icebt_lepb, icebt_lefix, icebt_rxlog, icebt_iso2acl, icebt_bdaddr, icebt_nvm, icebt_ibs
+ * gives icebt_pair, icebt_lesec, the LE packet-boundary rewrite, icebt_lefix, icebt_rxlog, icebt_iso2acl, icebt_bdaddr, icebt_nvm, icebt_ibs
  * (and kern_exec.c's icebt_t0) bt4a's values; each word on the line still wins. Without it all of them are 0: install65.
  */
 extern int PE_iceland_laned(char id);
@@ -1410,9 +1414,9 @@ stage_c(void)
  *                   does not know for a Broadcom one, and Qualcomm's own vendor commands share the range (0xfc00 is
  *                   its download, 0xfc48 its baud rate). Answered here: Command Complete, status 0, the command's
  *                   first parameter byte and 8 zero bytes (hakios_dada_wifi.c bt_answer_vendor, the iPadOS target)
- *   icebt_fake=0xOP[,0xOP...]  standard commands answered here with status 0 (default 0x0c5b,0x0c5a: Default
+ *   (no word)       standard commands answered here with status 0: 0x0c5b and 0x0c5a (Default
  *                   Erroneous Data Reporting, which this chip family refuses; then Supported Commands octet 18
- *                   bits 2-3 are set in the chip's answer); icebt_fake=0 none
+ *                   bits 2-3 are set in the chip's answer)
  *   icebt_soft=1    (default) a standard command the chip answers with status 0x01 (unknown) or 0x11 (unsupported)
  *                   reaches the daemon as status 0, where the length of its answer is known (ret_len: the commands
  *                   that set something, and the reads listed there with zeroes); the trace keeps the chip's status
@@ -1428,12 +1432,10 @@ stage_c(void)
  *                   carries chip id NN. With none the daemon keeps chipset 1 (BCM_4350C2) and its model's setChipset
  *                   answers 1 for that value, so the stack terminates ("Terminating stack...") and the H4 pre-stop's
  *                   empty extension faults (w5-bt, icepac run pac1). 0x98 = BCM_4378, 0x96 = BCM_4364B3, 0x5c = BCM_4350
- *   icebt_mfr=N     (default 0: the chip's) Read Local Version Information reaches the daemon with manufacturer N
- *                   (15 = Broadcom), for a daemon that pairs the chipset with the manufacturer
  *   icebt_legacy=1  (default 0) the chip's LE features and supported commands lose extended / periodic advertising
  *                   and extended scanning, so a host that asks first stays with the legacy commands
  *   icebt_kick=1    (default) bluetoothd started before the controller was up and did not open the node within
- *                   icebt_kick_s (10) seconds of it: one SIGTERM, launchd starts it again
+ *                   10 seconds of it: one SIGTERM, launchd starts it again
  *   icebt_vmm=0     (default) kern.hv_vmm_present reads 0 for bluetoothd and BlueTool: the loader's tree carries
  *                   vmm-present for other components, and the daemon, told 1, skips the controller altogether
  *   icebt_trace=N   0 none, 1 (default, w5-bt) opcodes and statuses, 2 + the parameter bytes of commands and answers that
@@ -1441,7 +1443,7 @@ stage_c(void)
  *   icebt_pair=1    (default 0, w7-bt) pairing diagnostics, see "pairing" below; icebt_pair_max=N its lines (400)
  *   icebt_lediag=1  (default 1, gains2; only with icebt_pair) the LE link's own steps in the pairing lines, see below
  *   icebt_lesec=N   (default 0: off, bt2) an LE peer that stays silent until it is encrypted gets paired first: see
- *                   "LE security first" below; N is the wait in ms (1..99: 1500), icebt_lesec_err=E the ATT error (5)
+ *                   "LE security first" below; N is the wait in ms (1..99: 1500); the ATT error is 5
  * Under QEMU (PSCI over hvc) icebt=4 runs the same code against a stand-in controller in this file (canned answers,
  * one made-up advertiser while a scan is on): no hardware is touched, and the lines say "sim".
  */
@@ -1473,9 +1475,9 @@ static struct sv_op {
 	uint8_t st, how;                        /* how: 1 sent, 2 answered here, 4 the chip's refusal turned into status 0 */
 } *ops;
 static uint32_t ops_n, tr_level = 1, tr_max = 300, tr_lines, vsc_local = 1, soft = 1, lemask = 0x31, legacy_only;
-static uint32_t fake[8] = { 0x0c5b, 0x0c5a }, speed_now = 3200000;
+static const uint32_t fake[8] = { 0x0c5b, 0x0c5a };
+static uint32_t speed_now = 3200000;
 static uint32_t chipid;                  /* icebt_chipid: the chip id byte of the 0xfc79 answer (0: none) */
-static uint32_t mfr;                     /* icebt_mfr: Read Local Version's manufacturer for the client (0: the chip's) */
 static uint8_t *hp, *cp, *simr;
 static uint32_t hp_n, hp_need, hp_skip, cp_n, cp_need, sim_in, sim_out;
 static bool sim_scan, sim_ext;
@@ -1544,7 +1546,7 @@ struct pr_state {
  * bearer callback table 0x100b3a6f0) sends the same request again (0x10022c810), or on failure ends it with code 0xf.
  * So, with icebt_lesec=N: an LE link (the controller's connection complete, status 0) that is not encrypted and has
  * brought no ACL in at all, whose host ATT request has had no answer for N ms (1..99: 1500), gets ONE ATT Error
- * Response for that request from here (code icebt_lesec_err, default 5; the attribute handle 0 for an MTU request).
+ * Response for that request from here (code 5; the attribute handle 0 for an MTU request).
  * Nothing is sent to the chip. The daemon pairs, the encrypted peer answers the request sent again. A peer that later
  * still answers the refused request would hand the daemon a second response: the first response on that link whose
  * opcode answers the refused request while the host has no such request open is dropped here (a peer never sends an
@@ -1570,7 +1572,7 @@ struct ls_state {
 #define LS_RSP  ((LS_REQ << 1) | (1ull << 0x01))
 
 /*
- * ---- LE ACL packet boundary (bt2 run 2, icebt_lepb; default 1) ----
+ * ---- LE ACL packet boundary (bt2 run 2; on with icebt4) ----
  * bt2-lesec-1 (tablet, 21 Nov): the shim's ATT refusal made the 26C5035r daemon send an SMP Pairing Request, and no LE
  * peer (three keyboards and another device) ever sent a byte back, while the link layer kept working (connection,
  * remote version and features, a PHY update, Number Of Completed Packets for every host frame) and classic ACL comes
@@ -1580,9 +1582,9 @@ struct ls_state {
  * passes it through; PB 0b00 without that feature triggers a diagnostic capture), evidently fine with Apple's Broadcom
  * parts. On LE-U the start of an L2CAP PDU from the host is PB 0b00 (Core 5.4 Vol 4 Part E 5.4.2;
  * Linux l2cap_core: LE links always ACL_START_NO_FLUSH; Fedora's btmon on this chip: host LE-ACL flags 0x00, controller
- * flags 0x02). icebt_lepb=1: an ACL frame from the host on an LE handle (from the controller's LE connection complete,
+ * flags 0x02). The rewrite: an ACL frame from the host on an LE handle (from the controller's LE connection complete,
  * any role) with PB 0b10 or 0b11 goes to the chip as PB 0b00; continuations (0b01) and BR/EDR frames are untouched.
- * The first frames rewritten are logged ("icebt: lepb:"), the counts by PB in each summary. icebt_lepb=0: as before.
+ * The first frames rewritten are logged ("icebt: lepb:"), the counts by PB in each summary.
  * bt2-lepb-2 (tablet): no rewrite ever fired, the daemon already sends LE starts as PB 00 (its "reliable" frames, with
  * the chip's non-flushable PB feature): PB was not the cause. bt2c: icebt_lefix defaults to 7, and each LE link's end
  * logs its frames from the host, the chip's completions for them and its frames to the host ("icebt: le: handle ...
@@ -1967,7 +1969,7 @@ b4_xchg(const uint8_t *c, uint32_t n, uint16_t op, uint32_t cap_ms)
 /*
  * ---- KBT (27 Nov, STATE 0z318): the Bluetooth gains' state, behind B4 in the opcode table's one allocation (sv_prepare),
  * as PR, LS, LP, RX and B4: nothing is added to __DATA. 32-bit fields only (the allocation's offsets are 4-aligned).
- *   G2b icebt_lerdy=1 (default 0: off): piano's LE link-ready assist, see kb_le_event
+ *   G2b icebt_lerdy=1 (default since BTMOUSE, 5 Dec; icebt_lerdy=0: off): piano's LE link-ready assist, see kb_le_event
  */
 #define KB_LE_N         8u
 struct kb_le {                                  /* G2b: one LE link (piano LeReadyAssist's slot) */
@@ -3197,7 +3199,13 @@ sim_tick(void)
 }
 
 /*
- * ---- KBT G2b (27 Nov), icebt_lerdy=1 (default 0: none of this runs): the LE link-ready assist ----
+ * ---- KBT G2b (27 Nov), icebt_lerdy=1 (the default since BTMOUSE; icebt_lerdy=0: none of this runs): the LE link-ready assist ----
+ * BTMOUSE (5 Dec, install 7.5 from storage, runs/s75): a BLE 5.0 mouse connected (handle 5, remote version 9, features 0x3d:
+ * data length extension, no 2M), the chip sent no LE Data Length Change (a procedure that changes nothing reports nothing),
+ * and the daemon sent no ATT and no SMP frame in 17 s, then ended the link itself (reason 0x16, "disconnected without link
+ * ready"); the BLE keyboard on the same boot (features 0x1: no data length extension) got its ATT MTU request right after
+ * the features. Sheng's way for a BLE 5.1 mouse is the LE event mask (QcaBluetooth PR #6, here icebt_lemask bit 5, built in);
+ * sheng has no assist for a procedure that reports nothing, piano (the same WCN7860) has this one. So it is on by default.
  * Ported from piano's LeReadyAssist (UniXNU xiaomipad8pro package/PianoBluetooth/HciH4.h:239-407, BSD-2-Clause-Patent,
  * docs/drivers/bluetooth.md "LE link ready"). The 27.3 bluetoothd leaves an LE link in LE_READY_WAIT_FOR_LENGTH after
  * the remote features when both sides support data length extension, and in LE_READY_WAIT_FOR_PHY when both support 2M,
@@ -3346,6 +3354,20 @@ kb_le_tick(void)
 			return;
 		}
 	}
+}
+
+/* BTMOUSE: a link still has a step due (its features read, no GATT/SMP start, a step left): only then the pump's wait is cut */
+static bool
+kb_le_waiting(void)
+{
+	for (uint32_t i = 0; i < KB_LE_N; i++) {
+		const struct kb_le *s = &KB->le[i];
+
+		if (s->h1 != 0 && s->feat_ms != 0 && !(s->flags & 16) && s->step < 3) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /* ---- the link under the node: uart18, or the stand-in ---- */
@@ -3728,10 +3750,6 @@ c2h_packet(uint8_t *p, uint32_t n)
 				p[7 + 38] &= 0x80;
 				sd.legacy++;
 			}
-		} else if (op == 0x1001 && st == 0 && n >= 7 + 8 && mfr != 0) {
-			tr("< cc", op, st, p + 7, n - 7, " (as the chip said it; manufacturer replaced for the client)");
-			p[7 + 4] = (uint8_t)mfr;
-			p[7 + 5] = (uint8_t)(mfr >> 8);
 		} else if (op == 0x2003 && st == 0 && n >= 7 + 8 && (legacy_only || KB_CLEAR_2M)) {
 			tr("< cc", op, st, p + 7, n - 7, legacy_only && KB_CLEAR_2M ? " (as the chip said it; bits 8, 12-13 cleared for "
 			    "the client)" : legacy_only ? " (as the chip said it; bits 12-13 cleared for the client)" :
@@ -3876,7 +3894,8 @@ c2h_byte(uint8_t b)
  *     the engine's interrupt sees the chip's WAKE_IND byte too: the pin is the path that will survive a clock gate.
  *   - the wait, in iceirq.h's order: the pin's latch cleared, the S status cleared, the RX FIFO looked at, then the pin and
  *     the gate opened. A turn that found work does not wait (the old 0 ms turn). Backstop 1 s; while this side is awake under
- *     in-band sleep, until its 2 s SLEEP_IND is due; 250 ms with icebt_lesec / icebt_lerdy (their ticks). A client write, an
+ *     in-band sleep, until its 2 s SLEEP_IND is due; 250 ms with icebt_lesec, or while an LE link waits for an icebt_lerdy
+ *     step (kb_le_waiting: at most 2.25 s after a link's remote features). A client write, an
  *     open, the BlueTool power-on read and the run's stop kick it. While the client's FIFO holds the chip back (RFR) or holds
  *     the client's own bytes back, the old naps stay (the client's read does not wake the pump).
  *   - fallbacks: the word off, refused or not attached: the naps above, exactly; the storm or the miss guard trips: the same,
@@ -4020,7 +4039,7 @@ bti_wait(void)
 
 		ms = el >= 2000 ? 1 : 2000 - el + 2 < ms ? 2000 - el + 2 : ms;
 	}
-	if ((LS_ON || k->lerdy) && ms > 250) {
+	if ((LS_ON || (k->lerdy && kb_le_waiting())) && ms > 250) {
 		ms = 250;
 	}
 	k->irq_waits++;
@@ -4287,7 +4306,6 @@ static const struct cdevsw sv_cdevsw = {
 static bool
 sv_prepare(void)
 {
-	char list[96] = { 0 };
 	uint32_t kit;
 
 	sv.rx = kalloc_data(TTY_FIFO, Z_WAITOK | Z_ZERO);
@@ -4333,7 +4351,6 @@ sv_prepare(void)
 	(void)PE_parse_boot_argn("icebt_lesec", &LS->wait_ms, sizeof(LS->wait_ms));
 	LS->wait_ms = LS->wait_ms == 0 ? 0 : LS->wait_ms < 100 ? 1500 : LS->wait_ms > 20000 ? 20000 : LS->wait_ms;
 	LS->err = 0x05;
-	(void)PE_parse_boot_argn("icebt_lesec_err", &LS->err, sizeof(LS->err));
 	if (LS->wait_ms != 0) {
 		say("(d) icebt_lesec: an unencrypted LE link (this side central) that brought no data in gets ATT error %#x for a "
 		    "request unanswered for %u ms, once, so the host pairs first\n", LS->err & 0xff, LS->wait_ms);
@@ -4345,7 +4362,6 @@ sv_prepare(void)
 	 */
 	LP->pb = kit ? 1 : 0;
 	LP->fix = kit ? 7 : 0;                  /* bt2c: Fedora's LE set-up (bt2-lepb-2: PB was 00 already) */
-	(void)PE_parse_boot_argn("icebt_lepb", &LP->pb, sizeof(LP->pb));
 	(void)PE_parse_boot_argn("icebt_lefix", &LP->fix, sizeof(LP->fix));
 	/* bt3: the inbound accounting (see its comment): 1 = the default budget of 160 lines, N > 1 = N lines, 0 = no lines */
 	RX->on = kit ? 1 : 0;
@@ -4366,7 +4382,8 @@ sv_prepare(void)
 		    "icebt_bdaddr %u, icebt_nvm %#x, icebt_ibs %u\n", kit, LP->pb, LP->fix, RX->on, RX->on ? RX->max : 0,
 		    RX->iso2acl, B4->addr_on, B4->nvm, B4->ibs);
 	}
-	/* KBT (STATE 0z318): G2b's and G2c's switches (see kb_le_event, KB_CLEAR_2M) */
+	/* KBT (STATE 0z318): G2b's and G2c's switches (see kb_le_event, KB_CLEAR_2M); BTMOUSE: G2b on unless icebt_lerdy=0 */
+	KB->lerdy = 1;
 	(void)PE_parse_boot_argn("icebt_lerdy", &KB->lerdy, sizeof(KB->lerdy));
 	KB->keep2m = 1;
 	(void)PE_parse_boot_argn("icebt_2m", &KB->keep2m, sizeof(KB->keep2m));
@@ -4385,18 +4402,6 @@ sv_prepare(void)
 		hb_seen = kalloc_data(HB_SEEN_N * sizeof(*hb_seen), Z_WAITOK | Z_ZERO);
 	}
 	hb_distinct = 0;
-	(void)PE_parse_boot_argn("icebt_mfr", &mfr, sizeof(mfr));
-	if (PE_parse_boot_arg_str("icebt_fake", list, sizeof(list))) {
-		const char *q = list;
-
-		memset(fake, 0, sizeof(fake));
-		for (unsigned k = 0; *q != 0 && k < 8; k++) {
-			fake[k] = (uint32_t)strtoul(q, (char **)(uintptr_t)&q, 0);
-			while (*q == ',') {
-				q++;
-			}
-		}
-	}
 	for (int i = 0; i < 600 && sv.node == NULL && !stop_req; i++) {
 		if (sv.major < 0) {
 			sv.major = cdevsw_add(-1, &sv_cdevsw);
@@ -4414,7 +4419,7 @@ sv_prepare(void)
 	say("(d) /dev/cu.BLTH %s (major %d)%s; vendor commands %s, icebt_fake %#x %#x %#x %#x, soft %u, lemask %u, legacy %u, trace %u / %u lines, chipid %#x, mfr %#x\n",
 	    sv.node ? "made" : "NOT made", sv.major, sv.sim ? "; sim: QEMU's stand-in controller, no hardware" : "",
 	    vsc_local ? "answered here" : "SENT to the chip", fake[0], fake[1], fake[2], fake[3], soft, lemask, legacy_only,
-	    tr_level, tr_max, chipid, mfr);
+	    tr_level, tr_max, chipid, 0u);
 	return sv.node != NULL;
 }
 
@@ -4741,7 +4746,7 @@ kb_nap_line(void)
 	struct kb_state *k = KB;
 	const uint32_t t = ls_ms(), dt = t - k->t_last, dw = k->wakes - k->w_last, dn = k->naps - k->n_last;
 
-	if (k->t_last != 0 && dt != 0 && (k->nap_lines < 30 || k->nap_lines % 10 == 0)) {
+	if (k->t_last != 0 && dt != 0 && (k->nap_lines < 30 || k->nap_lines % 10 == 0) && !hakios_icequiet(ICEQUIET_STATS)) {
 		say("(d) G4 nap: %u wakeups/s over the last %u s (%u%% of them naps of %u ms; icebt_nap %u); ibs %u, this side %s, "
 		    "the chip %s\n", (uint32_t)((uint64_t)dw * 1000u / dt), dt / 1000, dw ? (uint32_t)((uint64_t)dn * 100u / dw) : 0,
 		    k->nap_ms, k->nap_ms, B4->on, B4->tx == 0 ? "asleep" : "awake", B4->rx == 0 ? "asleep" : "awake");
@@ -4764,12 +4769,12 @@ static bool
 stage_d(void)
 {
 	uint8_t shown[6] = { 0x02, 0x00, 0x00, 0x00, 0x51, 0x4d };
-	uint32_t kick = 1, kick_s = 10;
+	const uint32_t kick_s = 10;
+	uint32_t kick = 1;
 	uint64_t t_up, t_stat, iv60, now, idle_since;
 	bool kicked = false, fine;
 
 	(void)PE_parse_boot_argn("icebt_kick", &kick, sizeof(kick));
-	(void)PE_parse_boot_argn("icebt_kick_s", &kick_s, sizeof(kick_s));
 	if (!d_prep(shown)) {
 		return false;
 	}
@@ -4873,7 +4878,9 @@ stage_d(void)
 
 			t_stat = now;
 			if (shown_n++ < 12) {
-				sv_summary("so far");
+				if (!hakios_icequiet(ICEQUIET_STATS)) {
+					sv_summary("so far");
+				}
 			}
 			kb_nap_line();                  /* KBT G4 */
 		}

@@ -246,6 +246,7 @@ extern void hakios_iceland_net_joined(const uint8_t *mac);
 extern void hakios_iceland_net_lost(void);
 extern void hakios_iceland_net_poll(void);
 extern void hakios_iceland_net_stop(void);
+extern uint32_t hakios_iceland_net_leases(void);        /* WIFI3: DHCP ACKs en0 received for the station's address */
 
 /*
  * ---- kit 46cn4a "omnibus" (kernel scan237, 7 Nov 2026): dadawifi_omni=MASK (default 0x1ef), dadawifi_poll=N ms ----
@@ -364,6 +365,186 @@ hakios_iceland_wifi_ps(void)
 	}
 	return (int)ice_wifips;
 }
+
+/*
+ * APP3W R7 (5 Dec 2026), boot-arg iceath_pid0 (built in =1, pexpert/arm/pe_builtin_args.c; iceath_pid0=0 = Linux v7.0.14 as
+ * it is). The firmware's HTT peer map event can give a peer the id 0, a valid index of the driver's data-path peer table
+ * (ATH12K_DP_PEER_ID_INVALID is 0x3fff), but v7.0.14's ath12k_dp_peer_find_by_peerid (dp_peer.c:422) refuses id 0 and
+ * ath12k_dp_rx_h_find_link_peer (dp_rx.c:1170) never looks it up: RX, TX completion and TX rate lookups of that peer
+ * found nothing. The driver object (hakios app3w tools/ath12k-pid0.py) asks here each time it looks an id 0 up: 1 = look
+ * it up, 0 = refuse it as before. Method: caihong a0c8c16 (BSD-2-Clause-Patent); sheng: none. Every call is an id-0
+ * lookup, so the count says whether our firmware hands out id 0 at all: the first 8 and every 4096th are logged.
+ */
+static uint32_t ice_pid0 = 0xffffffffu, ice_pid0_n;
+int hakios_iceland_ath_pid0(void);
+
+int
+hakios_iceland_ath_pid0(void)
+{
+	if (ice_pid0 == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("iceath_pid0", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_pid0 = v != 0;
+	}
+	ice_pid0_n++;
+	if (ice_pid0_n <= 8 || (ice_pid0_n & 4095) == 0) {
+		printf("icepcie: ath12k: iceath_pid0=%u: peer id 0 %s (%u so far)\n", ice_pid0,
+		    ice_pid0 ? "looked up" : "refused, as v7.0.14", ice_pid0_n);
+	}
+	return (int)ice_pid0;
+}
+
+/*
+ * WIFIRACE W1 (5 Dec 2026), boot-arg icewifi_phy (built in =1, pexpert/arm/pe_builtin_args.c; icewifi_phy=0 = as before).
+ * The station (Ath12kWifi nw_sta.c) negotiates HT / VHT and told nobody what link it made: struct nw_wifi_status cannot
+ * grow (64 bytes on its callers' stacks), so Apple80211's PHY mode was a fixed "11g" and the rate 0 (sheng c8f92b2
+ * WifiNet.cpp:682 answers the same fixed mode). The driver object (hakios wifirace tools/ath12k-phy.py) asks here once:
+ * 1 = it keeps a snapshot of the link (mode, width, streams, MCS, rate) for nw_wifi_phy_get, read by
+ * hakios_iceland_wifimenu.c for PHY_MODE and RATE, and logs the radio's capability per band (once), what the joined
+ * access point announces (per join) and the link (on change): "icepcie: ath12k: wifi: icewifi_phy: ...". No network name
+ * and no address is in those lines. 0 = no snapshot, no lines, the fixed answers. Read only: no frame or setting changes.
+ */
+static uint32_t ice_wphy = 0xffffffffu;
+int hakios_iceland_wifi_phy(void);
+
+int
+hakios_iceland_wifi_phy(void)
+{
+	if (ice_wphy == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_phy", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_wphy = v != 0;
+		printf("icepcie: ath12k: icewifi_phy=%u: the station %s\n", ice_wphy,
+		    ice_wphy ? "reports its link (mode, width, streams, rate) and logs the radio's and the access point's capability" :
+		    "reports nothing more: PHY mode and rate as before");
+	}
+	return (int)ice_wphy;
+}
+
+/*
+ * WRJ C (6 Dec 2026), boot-arg icewifi_cc=XX (two capital letters, the ISO 3166 country of the place the tablet is used
+ * in). No word, icewifi_cc=0, or anything that is not two capital letters: nothing changes (the off switch is the
+ * word's absence: a country cannot be built in, it would be a guess).
+ * Seen in runs int4a, wifi1e2, wifi1e3 and wifiend1: the radio stays in the firmware's built-in domain ("Country US, CFG
+ * Regdomain FCC") while the access point it joins announces another country, and nothing ever sends one: no
+ * WMI_SET_CURRENT_COUNTRY leaves this kernel (ath12k sends it only from a country its 802.11d scan or a cfg80211 hint
+ * wrote; neither exists here). The domain's rules also never reached the channels (max_reg_power 0 on every channel).
+ * The driver object (hakios wrj-1 tools/ath12k-cc.py) asks here: at its registration, and whenever the firmware
+ * reports a regulatory domain. 1 = cc[] holds the country: ath12k's own registration block sends
+ * WMI_SET_CURRENT_COUNTRY (after the firmware's first regulatory event, before the radio starts and so before the
+ * channel list), and the domain the firmware confirms for that country is put on the radio's channels (flags and
+ * power from its rules); a refusal leaves the firmware's domain and the channels as they were, and the object says so.
+ * Method: yzddmr6/onepluspad-2pro-macos 73b8136 + 1c3a814 (BSD-2-Clause-Patent, same WCN7860; the method only: the
+ * country from a boot word, the command before the channel list, the list from the confirmed domain). sheng: PR #169
+ * and Ath12kWifi PR #16 are open, nothing merged. No value of another device: the word is the owner's, the rules are
+ * our firmware's answer.
+ */
+static int ice_wcc = -1;
+static uint8_t ice_wcc_v[2];
+int hakios_iceland_wifi_cc(uint8_t cc[2]);
+
+int
+hakios_iceland_wifi_cc(uint8_t cc[2])
+{
+	if (ice_wcc < 0) {
+		char s[8];
+
+		bzero(s, sizeof(s));
+		ice_wcc = 0;
+		if (PE_parse_boot_arg_str("icewifi_cc", s, sizeof(s)) && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' &&
+		    s[1] <= 'Z' && s[2] == 0) {
+			ice_wcc_v[0] = (uint8_t)s[0];
+			ice_wcc_v[1] = (uint8_t)s[1];
+			ice_wcc = 1;
+			printf("icepcie: ath12k: icewifi_cc=%c%c: the firmware is asked for this country before the channel list, "
+			    "and the domain it confirms is put on the radio's channels\n", s[0], s[1]);
+		} else {
+			printf("icepcie: ath12k: icewifi_cc: no country on the line: none is sent, the firmware's own domain stays "
+			    "(as before)\n");
+		}
+	}
+	if (ice_wcc) {
+		cc[0] = ice_wcc_v[0];
+		cc[1] = ice_wcc_v[1];
+	}
+	return ice_wcc;
+}
+
+/*
+ * WIFIRACE loop fix (5 Dec 2026), boot-arg icewifi_spin (built in =1, pexpert/arm/pe_builtin_args.c; icewifi_spin=0 = as
+ * before). Runs d5soak and saf2a: from the join / leave race on, the driver's loop below ran ~50 000 steps a second
+ * (the "46cn4a 10s" lines: 480 000 - 620 000 steps per 10 s instead of 500 - 15 000) and held one CPU cluster at its top
+ * clock for the rest of the run. Cause: the loop waits only when nw_wifi_step() returns 0, and that returns
+ * "frames moved || nw_sta_tx_pending()" (Ath12kWifi src/nw_wifi.c); the station takes frames from its transmit queue
+ * only in a state of AUTH or later (src/nw_sta.c nw_sta_run), so a frame en0 queued for an idle or scanning station was
+ * pending for ever (en0's "frames out" stops at the queue's 128, "last -2"). Two parts:
+ *   1. the driver object (hakios wifirace tools/ath12k-spin.py) asks here once: 1 = the station takes its queue in every
+ *      state (a frame with no association is dropped and counted), 0 = as before.
+ *   2. a guard in the loop that does not depend on the object's reason: when ICE_SPIN_STEPS steps in a row over
+ *      ICE_SPIN_MS or more said "busy" while no frame came in (nw_wifi_stats.frames) and none was taken from en0's
+ *      queue (nw_wifi_txq_taken), nothing is moving: the loop waits ICE_SPIN_WAIT ms for an MSI or a frame from en0, and
+ *      from then on after every ICE_SPIN_AGAIN such steps until something moves. A step that receives or takes a frame
+ *      ends it, so real traffic (either direction) never meets it. Counted, one line at most every 10 s.
+ * Sheng's way: UniXNU-sheng c8f92b2 package/WifiProbe.cpp:1243-1256 (the loop waits on the MSI whenever the step was
+ * not busy, and gives the CPU away between sustained batches; BSD-2-Clause-Patent, the method).
+ */
+#define ICE_SPIN_STEPS  64u
+#define ICE_SPIN_AGAIN  4u
+#define ICE_SPIN_MS     2u
+#define ICE_SPIN_WAIT   10u     /* ms */
+static uint32_t ice_wspin = 0xffffffffu;
+int hakios_iceland_wifi_spin(void);
+extern unsigned nw_wifi_txq_taken(void) __attribute__((weak));
+
+int
+hakios_iceland_wifi_spin(void)
+{
+	if (ice_wspin == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_spin", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_wspin = v != 0;
+		printf("icepcie: ath12k: icewifi_spin=%u: %s\n", ice_wspin,
+		    ice_wspin ? "the station takes en0's frames from its queue in every state (dropped with no association), and a "
+		    "loop that is busy with nothing moving waits for an interrupt" :
+		    "as before: the loop does not wait while a frame is queued");
+	}
+	return (int)ice_wspin;
+}
+
+/* ICE_SPIN_GUARD_BEGIN (the decision alone, no kernel call: runs/wifirace/scripts/t-spin-guard.c compiles these lines) */
+static struct {
+	uint32_t frames, taken;         /* the progress marks at the last step that moved something */
+	uint32_t run, need;             /* "busy" steps in a row with no progress; how many make a hit */
+	uint64_t since;                 /* ms, the first of them */
+	uint32_t hits;
+} ice_sg = { .need = ICE_SPIN_STEPS };
+
+/* one step said "busy": true = nothing has moved for long enough, wait */
+static bool
+ice_spin_step(uint32_t frames, uint32_t taken, uint64_t now_ms)
+{
+	if (frames != ice_sg.frames || taken != ice_sg.taken) {
+		ice_sg.frames = frames;
+		ice_sg.taken = taken;
+		ice_sg.run = 0;
+		ice_sg.need = ICE_SPIN_STEPS;
+		return false;
+	}
+	if (ice_sg.run++ == 0) {
+		ice_sg.since = now_ms;
+	}
+	if (ice_sg.run < ice_sg.need || (ice_sg.need == ICE_SPIN_STEPS && now_ms - ice_sg.since < ICE_SPIN_MS)) {
+		return false;
+	}
+	ice_sg.run = 0;
+	ice_sg.need = ICE_SPIN_AGAIN;   /* still nothing moving after the wait: again after a few steps */
+	ice_sg.hits++;
+	return true;
+}
+/* ICE_SPIN_GUARD_END */
 
 #if defined(XNU_TARGET_OS_OSX)
 /* macOS (bsd/dev/hakios_iceland_pcie.c): the bring-up before the driver, and the run's end, which stops the loop */
@@ -1014,6 +1195,17 @@ om_arena_map(void)
 	om_arena_map_why("after WMI READY");
 }
 
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x04 = the Wi-Fi statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_WIFI   0x04u
+/* asked by the driver object (hakios tools/ath12k-quiet.py): 1 = no heartbeat statistics lines, no firmware statistics request */
+int hakios_iceland_wifi_quiet(void);
+int
+hakios_iceland_wifi_quiet(void)
+{
+	return hakios_icequiet(ICEQUIET_WIFI) != 0;
+}
+
 /* every 10 s: live blocks by size class and by caller, allocs / frees since the last line */
 static void
 om_dma_stats(void)
@@ -1024,6 +1216,9 @@ om_dma_stats(void)
 	char b[400];
 	int o;
 
+	if (hakios_icequiet(ICEQUIET_WIFI)) {
+		return;
+	}
 	for (uint32_t i = 0; i < OM_H; i++) {
 		if (om_h[i].key) {
 			uint32_t l = om_h[i].len;
@@ -1876,6 +2071,23 @@ lx_log(int level __unused, const char *line)
 		}
 	}
 #endif
+	if (hakios_icequiet(ICEQUIET_WIFI)) {
+		/*
+		 * QUIET8: the station's once-a-second and ten-second statistics, the firmware's statistics answers and the link
+		 * report (int3a: 33 % of the steady log bytes). A driver object built before tools/ath12k-quiet.py still makes
+		 * them, so they are dropped here by shape; errors, the stage lines and the join / leave lines are not in the list.
+		 */
+		static const char *const stats[] = { "wifi: firmware stat", "wifi: last second ", "wifi: rx rings", "wifi: tx src ",
+			                             "wifi: rings exc ", "wifi: rings free ", "wifi: 46cn4g rx pdev fw", "dp_htt rx msg type",
+			                             "wifi: icewifi_phy: " };
+
+		for (size_t k = 0; k < sizeof(stats) / sizeof(stats[0]); k++) {
+			if (strncmp(line, stats[k], strlen(stats[k])) == 0) {
+				om_lim_total++;
+				return;
+			}
+		}
+	}
 	if (hakios_iceland_omni(2) && !om_exempt(line) && om_limit(line)) {
 		return;
 	}
@@ -1940,6 +2152,11 @@ static struct {
 	int sec_lines;
 	uint64_t ping_at[8];
 	int summary_done;
+	int left;                       /* WIFIRACE: a leave was handed to the station after the last join was */
+	uint32_t race_stale, race_lost; /* WIFIRACE: joins that ended after a leave; joined states found with no association */
+	int join_base;                  /* WIFI3: the joins counted when en0 last got a DHCP lease: the budget counts from here */
+	uint32_t lease_mark;            /* WIFI3: en0's DHCP leases when the last join ended */
+	int wd_asked;                   /* WIFI3: icewifi_rxwd asked the station to leave; the loss is said once it has */
 } w2;
 
 /*
@@ -2333,10 +2550,172 @@ extern void hakios_iceland_wifimenu_event(int kind, int value);
 extern void hakios_iceland_wifimenu_close(void);        /* WIFI1: before nw_wifi_stop() */
 static volatile int w2_closing;         /* WIFI1: the driver's loop has ended: its stop's callbacks ask nothing of the station */
 
+/*
+ * WIFIRACE (5 Dec 2026), boot-arg icewifi_race (built in =1, pexpert/arm/pe_builtin_args.c; icewifi_race=0 = as before).
+ * Runs saf2a and d5soak lost Wi-Fi receive for good: en0's link was up on a station with no association. A leave
+ * (airportd's DISASSOCIATE, or the radio turned off) reaches the station as a request in its one slot
+ * (nw_wifi_disconnect, from hakios_iceland_wifimenu_poll in w2_poll), and w2_poll counts the association as left at
+ * once. The station serves that slot at the END of its next step (nw_wifi_step: the interrupts, the timers, then
+ * nw_sta_run), and a requested leave is silent there (teardown with no link_lost event). When the key timer of a join
+ * in progress fires in that same step (300 ms after handshake message 4), "connected" and connect_done(OK) come first:
+ * the station was handed to en0 (W2_NET, link up), then torn down without a word, and nothing joined again (w2_poll
+ * joins only from state 0).
+ * Two parts, sheng's way (UniXNU-sheng c8f92b2 package/WifiNet.cpp, BSD-2-Clause-Patent, the method only):
+ *   1. on_connect_done (:252-260) ignores a join's completion after an explicit disconnect and an authorization without
+ *      an active link. Here: a join that ends OK after a leave was handed to the station is not handed to en0; the leave
+ *      is asked once more (the slot holds one request) and the menu is told the join failed. The next join runs from
+ *      state 0, as after any leave.
+ *   2. sheng's own join (autoJoin :970-983) and its link state (:620, :951) go by the station's state, never by a flag
+ *      of their own. Here: w2_poll compares its "joined" with the station's state on every pass; joined with a station
+ *      that is not up is a lost link (en0's link down, the menu told, a scan and the join again).
+ * Linux for the facts (linux-next 20261009 net/mac80211/mlme.c ieee80211_mgd_deauth, net/wireless/sme.c
+ * cfg80211_disconnect): a deauthentication during a join destroys the join's data under the same lock, so no
+ * completion can follow it; pending events are processed before a disconnect is reasoned about. No hardware value.
+ */
+extern void nw_wifi_disconnect(void) __attribute__((weak));
+static int
+w2_race(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_race", &v, sizeof(v));   /* default 0 here; built in =1 */
+		on = v != 0;
+		printf("icepcie: ath12k: icewifi_race=%d: a join that ends after a leave %s\n", on,
+		    on ? "is not handed to en0; joined with no association joins again" : "is handed to en0, as before");
+	}
+	return on;
+}
+
+/*
+ * WIFI3 (5 Dec 2026), boot-arg icewifi_rxwd (built in =1, pexpert/arm/pe_builtin_args.c; icewifi_rxwd=0 = as before).
+ * Install 7.5, 20:23 (runs/s75/wifi-drop3.txt): the station stopped receiving while joined and still sending; the loss
+ * was said only 2.7 min later, when the firmware reported a beacon miss (the station's only trigger: nw_sta_link_lost,
+ * then 5 s with fewer than 2 frames). The same stall is in three earlier runs' own per-second lines ("wifi: last second
+ * 0 frames 0 beacons, quiet N"): cam3t 166 s, elda 182 s, each ended by that report, and elda 601 s, g3dsp 70 s,
+ * cam3t 28 s still stalled when the log ends (the firmware never reported). Two parts:
+ *   1. the watchdog, in w2_poll (the driver's thread): joined and handed to en0, and nw_wifi_stats.frames unchanged for
+ *      ICE_RXWD_MS = a lost link. That counter takes every received frame, the access point's beacons included, so an
+ *      idle link moves it. Measured on this tablet's saved runs (runs/wifi3/logs/p01-quiet.txt, p02-spells.txt: 98 runs,
+ *      7778 ten-second samples, every quiet second logged): about 10 beacons a second (2 with icewifi_ps=1); 493 quiet
+ *      spells outside the stalls, 473 of 1 s, 19 of 2 s, one of 5 s; the five spells of 8 s or more are the stalls
+ *      above. One line, then the station is asked to leave (nw_wifi_disconnect, the request the menu's leave and radio
+ *      off use); when it has left, the loss is said the way the firmware's report says it (w2_link_lost: en0's link
+ *      down, the menu told, a scan and the join again: the path that joined at 20:26:31). No radio or firmware restart.
+ *      A pass that comes more than ICE_RXWD_GAP_MS after the one before (the loop itself did not run) starts the wait
+ *      again: only a receive side that is silent while the loop runs counts.
+ *   2. the join budget: w2_poll's fallback join stops at 12 joins per boot (3 without en0). With the word, the 12 are
+ *      counted from the last DHCP lease en0 got on a join (an ACK for the station's address, hakios_iceland_net.c), so
+ *      a long uptime keeps its recovery joins; 12 joins in a row without a lease still end it. Without en0: 3, as before.
+ * Sheng's way: UniXNU-sheng c8f92b2 package/WifiNet.cpp:891-910 (check_input: once a second a received-frame count is
+ * compared with the second before, a silent side is acted on after a bounded number of seconds, and one quiet second
+ * is not a stall; BSD-2-Clause-Patent, the method only: sheng's case is its input thread, kicked). The 8 s and the
+ * beacon rate are this tablet's. Linux for the fact only (linux-next 20261009 net/mac80211/mlme.c): the host keeps a
+ * connection monitor of its own beside the firmware's beacon-loss event. Limit: a scan while joined receives other
+ * networks' beacons, which move the same counter.
+ */
+static int
+w2_rxwd(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_rxwd", &v, sizeof(v));   /* default 0 here; built in =1 */
+		on = v != 0;
+		printf("icepcie: ath12k: icewifi_rxwd=%d: joined with no frame received for 8 s %s\n", on,
+		    on ? "is a lost link: the station leaves and joins again (no radio restart); 12 joins from each DHCP lease" :
+		    "is left to the firmware's beacon-miss report, as before; 12 joins per boot");
+	}
+	return on;
+}
+
+/* ICE_RXWD_BEGIN (the decision alone, no kernel call: runs/wifi3/scripts/t01-rxwd.c compiles these lines) */
+#define ICE_RXWD_MS     8000u   /* joined and nothing received for this long: lost (longest good spell measured: 5 s) */
+#define ICE_RXWD_GAP_MS 1000u   /* passes further apart than this: the loop did not run, the wait starts again */
+static struct {
+	uint32_t frames;        /* nw_wifi_stats.frames at the last pass that saw it move */
+	uint64_t moved_ms;      /* that pass; 0 = not joined */
+	uint64_t pass_ms;       /* the last pass */
+	uint32_t hits;
+} ice_rw;
+
+/* one pass of the driver's loop. 1 = joined, the loop running, and no frame received for ICE_RXWD_MS */
+static int
+ice_rxwd_step(int joined, uint32_t frames, uint64_t now)
+{
+	if (!joined) {
+		ice_rw.moved_ms = 0;
+		return 0;
+	}
+	if (ice_rw.moved_ms == 0 || frames != ice_rw.frames || now - ice_rw.pass_ms > ICE_RXWD_GAP_MS) {
+		ice_rw.frames = frames;
+		ice_rw.moved_ms = now ? now : 1;
+		ice_rw.pass_ms = now;
+		return 0;
+	}
+	ice_rw.pass_ms = now;
+	if (now - ice_rw.moved_ms < ICE_RXWD_MS) {
+		return 0;
+	}
+	ice_rw.moved_ms = now;          /* a station that has not left by then is asked again a whole wait later */
+	ice_rw.hits++;
+	return 1;
+}
+/* ICE_RXWD_END */
+
+static void w2_link_lost(int reason);
+
+/* icewifi_rxwd in w2_poll, a pass with nothing from the menu: the watchdog (part 1) and the join budget (part 2) */
+static void
+w2_rxwd_poll(uint64_t now)
+{
+	if (!w2_rxwd() || nw_wifi_disconnect == NULL || nw_wifi_status_get == NULL) {
+		return;
+	}
+	if (w2.wd_asked) {
+		struct nw_wifi_status rs;
+
+		nw_wifi_status_get(&rs);
+		if (!w2.connected) {
+			w2.wd_asked = 0;        /* a leave or a loss from elsewhere came first */
+		} else if (rs.state != 6) {     /* 6 = NW_STA_UP: the station has left */
+			w2.wd_asked = 0;
+			w2_link_lost(0);
+		}
+	}
+	if (ice_rxwd_step(w2.connected && w2.st == W2_NET, nw_wifi_stats.frames, now)) {
+		printf("icepcie: ath12k: icewifi_rxwd=1: nothing received for %u s while joined (frames %u, beacons %u): the link "
+		    "is lost, the station leaves and joins again (%u so far) at %llu ms\n", ICE_RXWD_MS / 1000, nw_wifi_stats.frames,
+		    nw_wifi_stats.beacons, ice_rw.hits, now);
+		nw_wifi_disconnect();
+		w2.wd_asked = 1;
+	}
+	if (w2.connected && w2.st == W2_NET && w2.joins != w2.join_base && hakios_iceland_net_leases() != w2.lease_mark) {
+		printf("icepcie: ath12k: icewifi_rxwd=1: a DHCP lease after join %d: the next loss has 12 joins again (%d used "
+		    "since the lease before)\n", w2.joins, w2.joins - w2.join_base);
+		w2.join_base = w2.joins;
+	}
+}
+
 static void
 w2_connect_done(int result)
 {
 	if (w2_closing) {
+		return;
+	}
+	if (result == 0 && w2.left && w2_race()) {
+		/* the leave is still in the station's slot, or was replaced there: asked again, served at this step's end */
+		if (nw_wifi_disconnect != NULL) {
+			nw_wifi_disconnect();
+		}
+		hakios_iceland_wifimenu_event(1, 6);
+		w2.connect_result = 6;
+		printf("icepcie: ath12k: icewifi_race=1: a join's end after a leave: not handed to en0, the station leaves "
+		    "(%u so far) at %llu ms\n", ++w2.race_stale, lx_now_ms());
 		return;
 	}
 	hakios_iceland_wifimenu_event(1, result);
@@ -2354,6 +2733,7 @@ w2_connect_done(int result)
 		if (w2_net()) {
 			w2.st = W2_NET;
 			hakios_iceland_net_joined(s.mac);
+			w2.lease_mark = hakios_iceland_net_leases();    /* WIFI3: a lease after this join makes the budget whole */
 			printf("icepcie: ath12k: w3-net W2 the station is handed to en0 (icewifi_net=1): no in-kernel DHCP at %llu ms\n",
 			    lx_now_ms());
 			return;
@@ -2507,6 +2887,7 @@ w2_join(void)
 	w2.joins++;
 	w2.st = 1;
 	w2.t = lx_now_ms();
+	w2.left = 0;                            /* WIFIRACE: a new join: a leave before it is not this join's */
 	/* icewifi_band: the access point chosen here, not the driver's own pick of the strongest of that name (any band) */
 	(void)nw_wifi_connect(b.ssid, b.ssid_len, w2_band() ? b.bssid : NULL, hex, 64);
 	bzero(hex, sizeof(hex));
@@ -2546,10 +2927,29 @@ w2_poll(void)
 		w2.connected = 0;
 		w2.st = 0;
 		w2.t = now;
+		w2.left = 1;                    /* WIFIRACE: until the next join is handed to the station */
 	}
 	if (menu & 1) {
 		w2.st = 1;
 		w2.t = now;
+		w2.left = 0;
+		if (w2_race()) {
+			w2.connected = 0;       /* WIFIRACE: airportd's join begins: the old association is gone */
+		}
+	}
+	if (menu == 0) {
+		w2_rxwd_poll(now);              /* WIFI3: before WIFIRACE 2, which would say the station's leave its own way */
+	}
+	if (w2_race() && menu == 0 && w2.connected && nw_wifi_status_get != NULL) {
+		/* WIFIRACE 2: joined here, but the station is not up (6 = NW_STA_UP): a link lost without its event */
+		struct nw_wifi_status rs;
+
+		nw_wifi_status_get(&rs);
+		if (rs.state != 6) {
+			printf("icepcie: ath12k: icewifi_race=1: joined, but the station has no association (state %u): the link "
+			    "is lost, joining again (%u so far)\n", rs.state, ++w2.race_lost);
+			w2_link_lost(0);
+		}
 	}
 	if (s >= 3) {
 		w2_stage(2);
@@ -2582,7 +2982,7 @@ w2_poll(void)
 	}
 	switch (w2.st) {
 	case 0:         /* waiting for a finished scan */
-		if (nw_wifi_stats.scans > w2.scan_mark && now - w2.t >= 1500 && w2.joins < (w2_net() ? 12 : 3) &&
+		if (nw_wifi_stats.scans > w2.scan_mark && now - w2.t >= 1500 && w2.joins - w2.join_base < (w2_net() ? 12 : 3) &&
 		    !hakios_iceland_wifimenu_holds()) {    /* icewifi_menu: airportd's join first; this one is the fallback */
 			w2_join();
 		}
@@ -2647,7 +3047,7 @@ om_summary(void)
 	char b[400];
 	int o;
 
-	if (&nw_wifi_om_ext[0] == NULL || &nw_wifi_om_irq_calls[0] == NULL) {
+	if (&nw_wifi_om_ext[0] == NULL || &nw_wifi_om_irq_calls[0] == NULL || hakios_icequiet(ICEQUIET_WIFI)) {
 		return;
 	}
 	o = snprintf(b, sizeof(b), "ext-irq/poll/work by group:");
@@ -2884,7 +3284,7 @@ wifi1_said(uint64_t now, const char *last)
 
 	uint32_t msis;
 
-	if (!wf1.started || (last == NULL && now - wf1.said_ms < 60000)) {
+	if (!wf1.started || (last == NULL && (now - wf1.said_ms < 60000 || hakios_icequiet(ICEQUIET_WIFI)))) {
 		return;
 	}
 	msis = __sync_fetch_and_and(&wf1.msis, 0u);
@@ -3016,7 +3416,104 @@ wifi1_moved(void)
 	}
 	wf1.busy_ms = lx_now_ms();
 }
+
+/*
+ * icewifi_spin part 2: the step said "busy". True = it has said so for long enough with nothing moving and the loop
+ * waited here (an MSI, a frame from en0 or ICE_SPIN_WAIT ms): the caller starts the next step.
+ */
+static bool
+ice_spin_guard(void)
+{
+	static uint64_t said_ms;
+	static uint32_t said_hits;
+	iceirq_t *irq;
+	uint64_t now;
+
+	if (!hakios_iceland_wifi_spin()) {
+		return false;
+	}
+	now = lx_now_ms();
+	if (!ice_spin_step(nw_wifi_stats.frames, nw_wifi_txq_taken != NULL ? nw_wifi_txq_taken() : 0, now)) {
+		return false;
+	}
+	if (said_ms == 0 || now - said_ms >= 10000) {
+		printf("icepcie: ath12k: icewifi_spin=1: the loop was busy with nothing moving (no frame in, none taken from en0's "
+		    "queue): it waits %u ms for an interrupt or a frame (%u waits since the last line, %u so far)\n", ICE_SPIN_WAIT,
+		    ice_sg.hits - said_hits, ice_sg.hits);
+		said_ms = now ? now : 1;
+		said_hits = ice_sg.hits;
+	}
+	irq = wf1.irq;
+	if (irq != NULL && !wf1.gave_up && !iceirq_polling(irq)) {
+		hakios_iceland_pcie_imsi_unmask();
+		(void)iceirq_wait(irq, ICE_SPIN_WAIT, ICE_SPIN_WAIT / 4);
+	} else {
+		assert_wait_timeout((event_t)&w1_event, THREAD_UNINT, ICE_SPIN_WAIT, NSEC_PER_MSEC);
+		(void)thread_block(THREAD_CONTINUE_NULL);
+	}
+	return true;
+}
 #endif
+
+/*
+ * WIFIEND (06 Dec 2026): the end-of-run kernel data abort of run wifi1e3 (nw_ath12k_txrate + 0x28, called from the
+ * station's phy_tick + 0x120, FAR 0x1a, on this thread, right after "Triggering MHI Reset in device"). The run's end
+ * stopped the driver with the station still joined. nw_wifi_stop()'s driver exit frees the hw first (ath12k_mac_destroy:
+ * ieee80211_free_hw) and then waits: for the WLAN mode OFF answer, in the MHI reset's 25 ms polls. Every wait of the
+ * runtime runs its due timers (lx_pump), and a joined station keeps its 100 ms timer armed: a one-second heartbeat that
+ * fell due inside those waits asked the driver for the transmit rate through the freed hw, whose bytes read 0 (hw->priv
+ * NULL, ->num_radio at 0x1a). WIFI1's abort (nw_wifi_status_get + 0xb4) was airportd's read of the same freed hw.
+ * A plain fix, no word, the run's end only: the station leaves before the driver's exit, the way the menu's radio-off
+ * leaves it (nw_wifi_disconnect, served by the station's next step: the keys off, the peer deleted in the firmware, the
+ * channel context removed). A station that has left arms no timer, so nothing of it runs in the exit's waits. One that
+ * does not leave in 2000 ms keeps its hw: the driver's exit is skipped (as nw_wifi_stop skips it on a firmware that does
+ * not answer) and the PCIe undo takes the chip down.
+ * Sheng first (UniXNU-sheng c8f92b2 package/WifiNet.cpp drain_disconnect, BSD-2-Clause-Patent, the method only): a leave
+ * is waited for, up to 2000 ms in 10 ms looks, until the station's state is below "authenticating", before anything else
+ * is asked of the station; sheng has no driver exit at all. Here the wait is this thread's own steps (it is the thread
+ * that serves the station), and the leave is asked on every step: the station's one slot may hold a join that waited
+ * for a scan.
+ * Linux for the facts (linux-next 20261009 net/mac80211/main.c ieee80211_unregister_hw: ieee80211_remove_interfaces
+ * first; drivers/net/wireless/ath/ath12k/pci.c ath12k_pci_remove: ath12k_core_hw_group_cleanup, then
+ * ath12k_core_deinit): the interfaces are closed, a joined station left and its timers gone, before the driver frees
+ * the hw and powers the bus down. The runtime's ieee80211_unregister_hw does nothing. No hardware value.
+ */
+static int
+wifiend_leave(void)
+{
+	struct nw_wifi_status st;
+	uint64_t t0 = lx_now_ms();
+	uint32_t steps = 0, first;
+
+	if (nw_wifi_status_get == NULL || nw_wifi_disconnect == NULL) {
+		return 1;
+	}
+	bzero(&st, sizeof(st));
+	nw_wifi_status_get(&st);
+	first = st.state;
+	if (first < 3) {                /* 3 = NW_STA_AUTH: off, idle or scanning: no timer of the station is armed */
+		printf("icepcie: ath12k: the run's end: no association to leave (state %u)\n", first);
+		return 1;
+	}
+	for (;;) {
+		nw_wifi_disconnect();
+		(void)nw_wifi_step();
+		steps++;
+		nw_wifi_status_get(&st);
+		if (st.state < 3) {
+			printf("icepcie: ath12k: the run's end: the station has left (state %u -> %u, %u steps, %llu ms)\n",
+			    first, st.state, steps, lx_now_ms() - t0);
+			return 1;
+		}
+		if (lx_now_ms() - t0 >= 2000) {
+			break;
+		}
+		IOSleep(1);
+	}
+	printf("icepcie: ath12k: the run's end: the station did not leave in %llu ms (state %u): the driver's exit is skipped\n",
+	    lx_now_ms() - t0, st.state);
+	return 0;
+}
 
 /* ---- the driver: set up and pump ---- */
 static void
@@ -3099,6 +3596,7 @@ iceland_ath12k_driver(void)
 	w2_stage(1);
 #if defined(XNU_TARGET_OS_OSX)
 	wifi1_start(board.msi_cap);             /* WIFI1: icewifi_irq=1, the iMSI on INTID 173 (default off: nothing) */
+	(void)hakios_iceland_wifi_spin();       /* icewifi_spin: said once, before the first step */
 #endif
 	for (;;) {
 #if defined(XNU_TARGET_OS_OSX)
@@ -3161,6 +3659,10 @@ iceland_ath12k_driver(void)
 #else
 			IOSleep(1);
 #endif
+#if defined(XNU_TARGET_OS_OSX)
+		} else if (ice_spin_guard()) {
+			/* icewifi_spin: "busy" for long enough with nothing moving: the guard waited */
+#endif
 		} else {
 			w1.quiet_since = 0;
 #if defined(XNU_TARGET_OS_OSX)
@@ -3174,8 +3676,8 @@ iceland_ath12k_driver(void)
 	 * freed the hw; by every reading of the code, airportd's Apple80211 request through the Wi-Fi menu, on its own thread):
 	 * first the iMSI (no interrupt from here on; the chip's MSIs go to the sink in RAM, which is never freed), then the
 	 * station's callbacks quiet and the Wi-Fi menu closed (a request inside the station finishes, later ones are refused),
-	 * then en0 (its link down, a send in flight finished), then the driver's own Linux order (WLAN mode OFF, MHI power down,
-	 * the IRQs and DMA freed), then the PCIe undo.
+	 * then en0 (its link down, a send in flight finished), then the station leaves (WIFIEND, wifiend_leave above), then the
+	 * driver's own Linux order (WLAN mode OFF, MHI power down, the IRQs and DMA freed), then the PCIe undo.
 	 */
 #if defined(XNU_TARGET_OS_OSX)
 	wifi1_stop("the run's end");
@@ -3198,8 +3700,10 @@ iceland_ath12k_driver(void)
 #if defined(XNU_TARGET_OS_OSX)
 	hakios_iceland_net_stop();      /* w3-net: en0's link down before the station goes */
 #endif
-	nw_wifi_stop();
-	printf("icepcie: ath12k: stopped cleanly at ~%llu ms\n", lx_now_ms());
+	if (wifiend_leave()) {          /* WIFIEND: no joined station inside the driver's exit */
+		nw_wifi_stop();
+		printf("icepcie: ath12k: stopped cleanly at ~%llu ms\n", lx_now_ms());
+	}
 }
 
 #if defined(XNU_TARGET_OS_OSX)

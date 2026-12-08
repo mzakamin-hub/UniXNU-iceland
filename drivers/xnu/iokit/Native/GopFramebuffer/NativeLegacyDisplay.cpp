@@ -108,6 +108,10 @@ extern "C" bool hakios_iceland_dpu_direct_start(uint64_t panel,uint32_t width,ui
 extern "C" void hakios_iceland_dpu_ssip(void);
 // iceland DP10 (bsd/dev/hakios_iceland_dpu.c, icedp_out=): DP-out's DPU half; the link contract bsd/dev/hakios_iceland_dp_link.h
 #include "../../../bsd/dev/hakios_iceland_dp_link.h"
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern "C" uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 extern "C" void hakios_iceland_dpout_start(void);
 extern "C" int hakios_iceland_dpout_register(void *ctx,int (*prep)(void *,const struct hakios_dp_link *,uint64_t *,uint32_t,uint32_t *),
                                              void (*plug)(void *,int));
@@ -181,6 +185,13 @@ extern "C" void hakios_ft_disp(unsigned event,const void *request,unsigned arg);
 // 6 icefps_pipe's outcome at a latch with a swap queued behind, 7 icefps_pipe at start, 8 the queued swap's fence back early.
 extern "C" bool hakios_ft_on(void);
 extern "C" void hakios_ft_mark(unsigned what,const void *request,uint64_t a,uint64_t b);
+// FPAC (06 Dec), icetouchlat (osfmk/arm64/hakios_touchlat.c; built in, icetouchlat=0 turns it off): the first swap after a
+// touch's first moving frame, and the latch that ends the measurement. One load each while no stamp waits.
+extern "C" void hakios_tl_swap(const void *request);
+extern "C" void hakios_tl_latch(const void *request,uint64_t at,bool latched);
+// FPAC (06 Dec), icewsmt=1 (osfmk/arm64/hakios_wsmt.c; a RAM-boot probe, a NULL test without the word): the swapping task
+// for a sampler run that waits, and the swaps of a run that is on
+extern "C" void hakios_wsmt_swap(void);
 static volatile uint32_t native_legacy_dpu_probe;   // 1 once dpu-scanout-probe=1 has run (macOS, probeDpu)
 static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
 {
@@ -746,7 +757,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!voAt){voAt=now;return;}
         uint64_t ns=0;absolutetime_to_nanoseconds(now-voAt,&ns);
         if(ns<(voLines<3?10ull:60ull)*1000000000ull)return;
-        IOLog("disp: icevsync_order: %llu s: flips cleaned %u (pages %u cleaned, %u not write-back); shown at the latch %u, let go unlatched %u; GPU copies %u\n",
+        icequiet_stat(IOLog, "disp: icevsync_order: %llu s: flips cleaned %u (pages %u cleaned, %u not write-back); shown at the latch %u, let go unlatched %u; GPU copies %u\n",
               ns/1000000000ull,vo[0],vo[1],vo[2],vo[3],vo[4],vo[5]);
         bzero(vo,sizeof(vo));voAt=now;voLines++;
     }
@@ -1311,6 +1322,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stat(10);note(5,shownSlot,latchRequest);
         if(ftOn)hakios_ft_mark(5,latchRequest,latchIrq?vblAt:0,latchIrq?1:0);   // FPS1: the latch's interrupt and frame counter
         hakios_ft_disp(4,latchRequest,latched?1:0);   // FT1: latched
+        hakios_tl_latch(latchRequest,(ftOn&&latchIrq)?vblAt:0,latched);   // FPAC icetouchlat
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         gl4Release(latched?0:1);                                             // GL4: completed next (its own latch, or none seen)
@@ -2628,6 +2640,8 @@ public:
 #endif
             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
             hakios_ft_disp(1,request,0);   // FT1: validated (WindowServer's swap_submit, its own thread)
+            hakios_tl_swap(request);       // FPAC icetouchlat
+            hakios_wsmt_swap();            // FPAC icewsmt=1 (returns at once without it)
             if(ftOn)markWords(1,request);  // FPS1: the family's words before its finalize
             if(pipeOn() || p2On())noteOwnFence(request);   // FPS1 icefps_pipe=1 / P2 icep2=1: this swap's own fence (two reads, no wait)
             // iceland w6-disp2: always, with 0 when the swap is not scaled, so a slot given to this request (or reused for it) never

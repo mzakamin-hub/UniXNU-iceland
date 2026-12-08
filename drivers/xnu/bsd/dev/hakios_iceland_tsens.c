@@ -57,6 +57,10 @@
 #include "hakios_iceland_tsens.h"
 
 #define say(...) printf("icetsens: " __VA_ARGS__)
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 extern uint32_t psci_smp_hvc;           /* osfmk/arm64/psci_smp.c: 1 = the firmware's PSCI is called over HVC (QEMU) */
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -129,6 +133,47 @@ static inline int32_t
 tsens_deci(uint32_t v)
 {
 	return (int32_t)((v & 0xfff) << 20) >> 20;
+}
+
+/*
+ * K3 R10 (5 Dec), icetsens_rr=1 (built in; icetsens_rr=0 = one read, as before): a sensor's status word read without its
+ * valid bit (bit 21, TM_STATUS above: our own layout) is read again, up to three reads in all; with no valid read, the
+ * second read stands when its temperature field (bits 0-11) equals the first's, else the third when it equals the
+ * second's; else the sample stays invalid (-1000 for the readers, as before). The order of the reads is Linux's
+ * tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY 3: a fact, re-implemented here); the idea came from
+ * yzddmr6 0517baf (BSD-2-Clause-Patent; their PianoThermal on SM8750, a different sensor map: none of its values used).
+ * Reads only, safe in any context (the interrupt path too): only counters, which tsens_thread prints.
+ */
+static uint32_t tsens_rr;               /* icetsens_rr, read once in hakios_iceland_tsens_init */
+static uint32_t tsens_rr_first, tsens_rr_valid, tsens_rr_equal, tsens_rr_lost;
+
+static uint32_t
+tsens_status(vm_offset_t tm, uint32_t s)
+{
+	uint32_t r[3];
+
+	r[0] = tsens_rd(tm + TM_STATUS + 4 * s);
+	if ((r[0] & (1u << 21)) || tsens_rr == 0) {
+		return r[0];
+	}
+	__atomic_add_fetch(&tsens_rr_first, 1, __ATOMIC_RELAXED);
+	for (uint32_t i = 1; i < 3; i++) {
+		r[i] = tsens_rd(tm + TM_STATUS + 4 * s);
+		if (r[i] & (1u << 21)) {
+			__atomic_add_fetch(&tsens_rr_valid, 1, __ATOMIC_RELAXED);
+			return r[i];
+		}
+	}
+	if ((r[0] & 0xfff) == (r[1] & 0xfff)) {
+		__atomic_add_fetch(&tsens_rr_equal, 1, __ATOMIC_RELAXED);
+		return r[1] | (1u << 21);
+	}
+	if ((r[1] & 0xfff) == (r[2] & 0xfff)) {
+		__atomic_add_fetch(&tsens_rr_equal, 1, __ATOMIC_RELAXED);
+		return r[2] | (1u << 21);
+	}
+	__atomic_add_fetch(&tsens_rr_lost, 1, __ATOMIC_RELAXED);
+	return r[2];
 }
 
 /* a temperature in tenths of a degree C as "61.2" (the sign once, the fraction absolute); "-" when there is no reading */
@@ -217,6 +262,20 @@ tsens_zones(void)
 	say("%s C (the hottest sensor of each)\n", line);
 }
 
+/* K3 R10: one line when the invalid-first-read count moved since `last` (icetsens_rr=1 only); returns the count */
+static uint32_t
+tsens_rr_report(uint32_t last)
+{
+	const uint32_t first = __atomic_load_n(&tsens_rr_first, __ATOMIC_RELAXED);
+
+	if (tsens_rr != 0 && first != last) {
+		say("rr: %u invalid first reads: %u valid on a re-read, %u taken as two equal reads, %u still invalid\n", first,
+		    __atomic_load_n(&tsens_rr_valid, __ATOMIC_RELAXED), __atomic_load_n(&tsens_rr_equal, __ATOMIC_RELAXED),
+		    __atomic_load_n(&tsens_rr_lost, __ATOMIC_RELAXED));
+	}
+	return first;
+}
+
 /*
  * 2 s into the run: the Pad or not, the pages, then (icetsens=N only) the dump and the periodic line. The 2 s only keep
  * these lines out of the first seconds' log.
@@ -228,6 +287,9 @@ tsens_thread(void *arg, wait_result_t w __unused)
 	uint32_t trips = 0, gpu = 0, level = 0, every;
 
 	delay_for_interval(2000, NSEC_PER_MSEC);
+	if (tsens_rr) {
+		say("icetsens_rr=1: a sample without its valid bit is read again (up to 3 reads, then two equal reads)\n");
+	}
 	if (psci_smp_hvc) {
 		say("PSCI is over hvc here: not the Pad, nothing mapped or read\n");
 		return;
@@ -251,7 +313,12 @@ tsens_thread(void *arg, wait_result_t w __unused)
 		therm_start();                  /* PMT1: the proof on each controller, then live (or off for the boot) */
 	}
 	if (n == 0) {
-		return;                         /* (the other three only read the groups) */
+		/* (the other three only read the groups); K3 R10: the re-read counters, every 60 s while they move */
+		for (uint32_t last = 0; tsens_rr != 0;) {
+			delay_for_interval(60 * 1000, NSEC_PER_MSEC);
+			last = tsens_rr_report(last);
+		}
+		return;
 	}
 	for (uint32_t c = 0; c < TSENS_CONTROLLERS; c++) {
 		tsens_show(c);
@@ -259,9 +326,10 @@ tsens_thread(void *arg, wait_result_t w __unused)
 	}
 	every = n == 1 ? 10 : n < 2 ? 2 : n > 60 ? 60 : n;
 	say("every %u s: the hottest sensor of each group (tenths of a degree C, \"-\" = no valid reading)\n", every);
-	for (;;) {
+	for (uint32_t last = 0;;) {
 		delay_for_interval(every * 1000, NSEC_PER_MSEC);
 		tsens_zones();
+		last = tsens_rr_report(last);
 	}
 }
 
@@ -286,7 +354,7 @@ shed_core_deci(uint32_t c)
 	int32_t hottest = -1000;
 
 	for (uint32_t i = 0; i < 2; i++) {
-		const uint32_t v = tsens_rd(tsens_tm[ctrl] + TM_STATUS + 4 * (first + i));
+		const uint32_t v = tsens_status(tsens_tm[ctrl], first + i);
 
 		if ((v & (1u << 21)) && tsens_deci(v) > hottest) {
 			hottest = tsens_deci(v);
@@ -380,6 +448,7 @@ hakios_iceland_tsens_init(void)
 	}
 	(void)PE_parse_boot_argn("icetsens", &n, sizeof(n));
 	(void)PE_parse_boot_argn("icecpu_shed", &shed, sizeof(shed));
+	(void)PE_parse_boot_argn("icetsens_rr", &tsens_rr, sizeof(tsens_rr));   /* K3 R10 (default 0 here; built in =1) */
 	trips = hakios_iceland_thermal_arg("icecpu_trips", 1);
 	gpu = hakios_iceland_thermal_arg("icegpu_thermal", 1);
 	level = hakios_iceland_thermal_arg("thermal-level", 1);
@@ -411,7 +480,7 @@ hakios_iceland_tsens_group_deci(unsigned group)
 	const vm_offset_t tm = tsens_tm[ice_group[group].ctrl];
 
 	for (uint32_t i = 0; i < ice_group[group].count; i++) {
-		const uint32_t v = tsens_rd(tm + TM_STATUS + 4 * (ice_group[group].first + i));
+		const uint32_t v = tsens_status(tm, ice_group[group].first + i);
 		const int32_t deci = tsens_deci(v);
 
 		if ((v & (1u << 21)) && deci > hottest) {
@@ -664,7 +733,7 @@ therm_word(uint32_t found, int32_t lo, int32_t hi)
 static int32_t
 therm_deci(unsigned c, unsigned s)
 {
-	const uint32_t v = therm_rd(tsens_tm[c] + TM_STATUS + 4 * s);
+	const uint32_t v = tsens_status(tsens_tm[c], s);       /* K3 R10: icetsens_rr's re-read */
 
 	return (v & ST_VALID) ? tsens_deci(v) : -1000;
 }
@@ -1136,7 +1205,7 @@ hakios_iceland_tsens_irq_step(bool quiet)
 		const uint64_t rests = t->rests - t->m_rests;
 
 		t->minute_at = now;
-		say("irq: 60 s: threshold events %llu (upper %llu, lower %llu in all), armed %llu times, rests %llu of %u ms (%llu ms "
+		icequiet_stat(say, "irq: 60 s: threshold events %llu (upper %llu, lower %llu in all), armed %llu times, rests %llu of %u ms (%llu ms "
 		    "each), kicked %llu; now %s, hottest %s C\n", t->events - t->m_events, t->uppers, t->lowers, t->arms - t->m_arms,
 		    rests, t->rest_ms, rests ? (t->rest_ns - t->m_rest_ns) / rests / NSEC_PER_MSEC : 0, t->kicked - t->m_kicked,
 		    t->armed_any ? "armed" : t->near ? "masked (near a threshold)" : "masked (not quiet)",

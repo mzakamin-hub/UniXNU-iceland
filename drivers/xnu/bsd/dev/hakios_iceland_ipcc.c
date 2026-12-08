@@ -32,7 +32,7 @@
  *  - the handler (interrupt context, no lock, no print): RECV_ID read until none (32 at most), each id cleared, counted, and
  *    the DSP thread's event (LPASS, AOP) or the battery thread's (SOCCP) set and woken;
  *  - the DSP thread, when its loop has nothing time-critical (hakios_iceland_ipcc_dsp_wait's idle), sleeps on its event with
- *    a safety timeout (icedsp_irq_ms, default 100 ms, 10..2000) instead of 1-2 ms; busy passes (a stream playing, a start-up
+ *    a safety timeout (100 ms) instead of 1-2 ms; busy passes (a stream playing, a start-up
  *    step under way) poll exactly as before. The battery thread's 5 s waits sleep on its event (1 s safety timeout);
  *  - storm guard: more than 2000 entries within 100 ms mask the SPI, both threads poll again;
  *  - miss guard: a timed-out wait with data waiting in that remote's GLINK FIFO is a miss; 3 in a row (an interrupt in
@@ -238,6 +238,10 @@ i_us(uint64_t abs)
 	return ns / 1000 > UINT32_MAX ? UINT32_MAX : (uint32_t)(ns / 1000);
 }
 
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 /* the 10 s line, said by whichever thread passes first (one per window) */
 static void
 i_line(struct ipcc_st *s)
@@ -266,7 +270,7 @@ i_line(struct ipcc_st *s)
 	d.misses = c.misses - s->last.misses;
 	s->last = c;
 	s->lines++;
-	printf("iceipcc: %u s: irq %u (lpass glink %u, smp2p %u, aop %u, soccp %u, other %u, empty %u); dsp wakes %u (irq %u, "
+	icequiet_stat(printf, "iceipcc: %u s: irq %u (lpass glink %u, smp2p %u, aop %u, soccp %u, other %u, empty %u); dsp wakes %u (irq %u, "
 	    "kick %u, timeout %u, busy %u); batt wakes %u (irq %u, timeout %u, busy %u); misses %u; fallbacks %u; %s%s\n",
 	    i_us(s->line_abs) / 1000000, d.entries, d.glink, d.smp2p, d.aop, d.soccp, d.other, d.empty,
 	    d.d_irq + d.d_kick + d.d_timeout + d.d_busy, d.d_irq, d.d_kick, d.d_timeout, d.d_busy, d.b_irq + d.b_timeout + d.b_busy,
@@ -277,7 +281,8 @@ i_line(struct ipcc_st *s)
 bool
 hakios_iceland_ipcc_start(void)
 {
-	uint32_t on = 0, ms = 100;
+	const uint32_t ms = 100;
+	uint32_t on = 0;
 	struct ipcc_st *s;
 	kern_return_t kr;
 
@@ -287,9 +292,6 @@ hakios_iceland_ipcc_start(void)
 	if (psci_smp_hvc) {
 		printf("iceipcc: icedsp_irq=%u: PSCI is over hvc here: QEMU, not the Pad (no IPCC): polled as before\n", on);
 		return false;
-	}
-	if (PE_parse_boot_argn("icedsp_irq_ms", &ms, sizeof(ms))) {
-		ms = ms < 10 ? 10 : ms > 2000 ? 2000 : ms;
 	}
 	s = kalloc_data(sizeof(*s), Z_WAITOK | Z_ZERO);
 	if (s == NULL) {

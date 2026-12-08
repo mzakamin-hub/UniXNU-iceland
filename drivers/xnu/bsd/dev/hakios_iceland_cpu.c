@@ -32,13 +32,13 @@
  *             2 = those and icecpu_tstat, icecpu_ceil, icecpu_gears. A boot-arg of its own still wins (name=0: off)
  *   icecpu_tstat=1  (icethermal=2) the die's 20 ms peaks: every 2 s the window's peak and the ms at or above 90 / 95 C,
  *             the run's peak and totals, and a line per tick at or above 90 C with the four ticks before it (at most 300)
- *   icecpu_ceil=1  (icethermal=2) a ceiling between icecpu_soft=D (tenths, default 750) and 90 C, on the temperature
+ *   icecpu_ceil=1  (icethermal=2) a ceiling between 75.0 C and 90 C, on the temperature
  *             100 ms ahead (the rise of the last 5 ticks): down at once, up one level every 100 ms, never under 1996.8 MHz
- *   icecpu_gears=1  (icethermal=2) stock's 20 shell gears (27-63 C) from the battery + icecpu_shell_bias=D (tenths,
- *             default 20); caps from gear 3; icecpu_shell_test=D (tenths, 200..700) replaces the shell reading for a test
+ *   icecpu_gears=1  (icethermal=2) stock's 20 shell gears (27-63 C) from the battery + 2.0 C;
+ *             caps from gear 3; icecpu_shell_test=D (tenths, 200..700) replaces the shell reading for a test
  *   icecpu_shell=1  (with icecpu_gears; not in the bundle; needs iceskin=2) the gears' shell from stock's front model on
  *             the PMIC thermistors (0.38 skin - 0.08 wlan + 0.72 board - 1.4 C), the battery fallback without them
- *   icecpu_bootcap=S  (not in the bundle) until S s of uptime a domain at or above icecpu_bootcap_deci=D (default 880)
+ *   icecpu_bootcap=S  (not in the bundle) until S s of uptime a domain at or above 88.0 C
  *             loses a level of its own ceiling every 20 ms tick, down to 1996.8 MHz, and it never comes back before S
  * Without the boot-arg the governor (5) runs on the Pad (the loader's device tree says /arm-io device_type "iceland");
  * icecpu=0 switches it off.
@@ -61,6 +61,10 @@
 #include "hakios_iceland_tsens.h"     /* w4-perf: icecpu_trips=1's cache / QMX sensors, the thermal level's SoC groups */
 
 #define say(...) printf("icecpu: " __VA_ARGS__)
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 /*
  * 20r, boot-arg icecpu_top=N (seconds, 2..60): every N s the six processes that used the most CPU time in that span
@@ -72,21 +76,20 @@
 static struct top_seen {
 	int pid;
 	uint64_t total;
-	uint8_t over;                   /* 26ap1: windows in a row above icecpu_tame_pct */
-	uint8_t held;                   /* 26ap1: held to icecpu_tame_hold % */
+	uint8_t over;                   /* 26ap1: windows in a row above tame_pct */
+	uint8_t held;                   /* 26ap1: held to tame_hold % */
 } top_prev[TOP_MAX] __attribute__((section("__BOOTDATA,__icekeep"))), top_now[TOP_MAX] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
 
 /*
- * 26ap1, boot-arg icecpu_tame=1 (needs icecpu_top=N): a process above icecpu_tame_pct % of one CPU (default 35) for
- * icecpu_tame_windows top windows in a row (default 4: ~20 s with icecpu_top=5) is held to icecpu_tame_hold % (default
- * 10) of one CPU per second for the rest of the run: proc_set_task_ruse_cpu(THROTTLE), the kernel's own CPU-limit
+ * 26ap1, boot-arg icecpu_tame=1 (needs icecpu_top=N): a process above 35 % of one CPU for
+ * 4 top windows in a row (~20 s with icecpu_top=5) is held to 10 %
+ * of one CPU per second for the rest of the run: proc_set_task_ruse_cpu(THROTTLE), the kernel's own CPU-limit
  * ledger, as a launchd job's CPU monitor. Never: the exempt names below (the window server, SpringBoard and its icon /
- * poster helpers, launchd and the daemons the system cannot wait on) and icecpu_tame_exempt=a,b,... Lines
+ * poster helpers, launchd and the daemons the system cannot wait on). Lines
  * "icecpu: tame: ...". After aTechGeekDev/ios-apollo c0b4400 xnu/patches/0160-apollo-cpu-budget-touch-boost.patch
  * (sweet_cpu_tame: 35 % x 4 windows -> 10 %, their exempt list; MIT; written here).
  */
 static uint32_t tame_on, tame_pct = 35, tame_windows = 4, tame_hold = 10, tame_held;
-static char tame_extra[160];
 static uint64_t top_span_abs;
 static const char *const tame_exempt[] = {
 	"kernel_task", "launchd", "launchd.ios", "backboardd", "SpringBoard", "SBRendererService", "iconservicesagent",
@@ -97,25 +100,10 @@ static const char *const tame_exempt[] = {
 static bool
 tame_is_exempt(const char *name)
 {
-	size_t n = strlen(name);
-
 	for (size_t i = 0; i < sizeof(tame_exempt) / sizeof(tame_exempt[0]); i++) {
 		if (strcmp(name, tame_exempt[i]) == 0) {
 			return true;
 		}
-	}
-	for (const char *p = tame_extra; n != 0 && *p != 0;) {
-		size_t len = 0;
-
-		while (p[len] != 0 && p[len] != ',') {
-			len++;
-		}
-
-		if (len == n && strncmp(p, name, n) == 0) {
-			return true;
-		}
-		p += len;
-		p += *p == ',';
 	}
 	return false;
 }
@@ -459,6 +447,45 @@ ddr_tick(bool ui, uint32_t mode)
 	}
 	ddr_state = want;                       /* (a failure is not retried every 20 ms: the line says it failed) */
 }
+
+/*
+ * kit2 APP2 #11, boot-arg iceddr_disp=1 (built in; 0 on a line = off): a DDR floor while a display is lit. Facts:
+ * jstockdale/ubuntu-oneplus-pad-4 e60f57e (Linux on this tablet, kernel patch 0124; BSD-3-Clause repo, a Linux patch:
+ * facts only) raised kaanapali's dpu_perf_cfg min_dram_ib from 800000 to 2500000 kB/s - DDR held at >= 1353 MHz while a
+ * display is on - and a corrupted frame caused by DDR frequency switches was gone (proven on their device). Our tablet
+ * Linux a2e1ea44d3c3 drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h:432 still has 800000. Sheng's way first:
+ * UniXNU-sheng votes memory bandwidth from the kernel on RPMh BCMs over the APPS RSC (6b3365a "vote memory bandwidth",
+ * 43cd7a8 ACV BCM voting, 0c5b4d8 completion); it has no display-tied floor. Ours: the same path as icecpu_ddr above
+ * (hakios_iceland_rpmh_bcm_cmd, this APPS DRV's vote replaced in place), MC0 (DDR) only: IB = the floor in MC0's units
+ * (ddr_cmd's factor), AB 0; SH0 (the LLCC's BCM) and ACV are not touched, no LLCC register, nothing of PD / charging.
+ * Lit = the panel is not dark (native_legacy_display_dark: disp-sleep=1's state) or an external display is fed
+ * (hakios_iceland_dp_lit). Not before the first SwapEnd (the boot chain's display vote stands until then); when every
+ * display is dark the vote is released (commit, not valid: no APPS vote on MC0 until one is lit again). Only while
+ * icecpu_ddr is 0 (its own MC0 vote is higher). Lines "icecpu: ddr: display ..." (the first 64).
+ */
+extern bool native_legacy_display_dark(void);   /* iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp */
+extern bool hakios_iceland_dp_lit(void);        /* bsd/dev/hakios_iceland_dp.c */
+#define DDR_DISP_FLOOR_KBPS     2500000u
+
+static void
+ddr_disp_tick(int *sent, uint32_t *lines)
+{
+	const int lit = (!native_legacy_display_dark() || hakios_iceland_dp_lit()) ? 1 : 0;
+	const uint32_t ib = ddr_cmd(DDR_DISP_FLOOR_KBPS) & 0x3fffu;
+	uint32_t cmd;
+	int r;
+
+	if (hakios_ui_swap_at == 0 || lit == *sent) {
+		return;
+	}
+	cmd = lit ? (1u << 30 | 1u << 29 | ib) : 1u << 30;
+	r = hakios_iceland_rpmh_bcm_cmd("MC0", cmd);
+	if ((*lines)++ < 64) {
+		say("ddr: display %s: MC0 %#x (%s %u kB/s): %d\n", lit ? "lit" : "dark", cmd, lit ? "floor" : "released",
+		    DDR_DISP_FLOOR_KBPS, r);
+	}
+	*sent = lit;                            /* (a failure is not retried every 20 ms: the line says it failed) */
+}
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern boolean_t pmap_valid_page(ppnum_t pn);
 extern processor_t thread_bind(processor_t processor);
@@ -635,8 +662,8 @@ static const struct {
  * G3: the thermal ceiling, after lenzhang's PianoThermal (package/PianoThermal/{Cluster.h,Governor.h,PianoThermal.cpp},
  * github.com/lenzhang/UniXNU-xiaomipad8pro, 4185c0f): 90 C to limit, releasing under 85 C, and the climb back one
  * level a second (theirs: riseMs 1000), not one a 100 ms check. TOO_HOT stays at 110 C (the DT's hot trip is 120 C).
- * Boot-args, as the rest of this file's: icecpu_hot=D, icecpu_cool=D and icecpu_toohot=D in tenths of a degree
- * (defaults 900, 850, 1100); refused unless cool < hot < toohot and each within 100..2000.
+ * Boot-arg, as the rest of this file's: icecpu_toohot=D in tenths of a degree (default 1100); refused unless
+ * above the hot limit and at most 2000.
  */
 #define HOT_DECI        900                     /* above: the cap goes down 2 levels a check */
 #define TOO_HOT_DECI    1100                    /* above: straight to the lowest level (the DT's hot trip is 120 C) */
@@ -860,7 +887,7 @@ load_thread(void *arg __unused, wait_result_t w __unused)
  * w5-thermal, boot-arg icecpu_gears=1 (and icethermal=2): stock OxygenOS's 20 shell-temperature gears (horae
  * thermal_status_model + Battery.apk's globalPolicy), entered at 27 C and left 2 C lower, with a cap a cluster from gear 3.
  * Until the Pad's skin thermistors are read the shell input is stock's own fallback: the battery's temperature + 2.0 C
- * (stock's bat_bias, icecpu_shell_bias=D in tenths). kHz / 100 in a plain static uint16_t table (0 = no cap for the gear),
+ * (stock's bat_bias). kHz / 100 in a plain static uint16_t table (0 = no cap for the gear),
  * the thresholds in plain statics too: __TEXT has little room and these are data.
  */
 #define GEARS           20
@@ -1019,7 +1046,7 @@ eld_alone(void)
 	hakios_eld_wi_start();
 	for (;;) {
 		delay_for_interval(30000, NSEC_PER_MSEC);
-		say(ELD_LINE, hakios_wi_seen[0], hakios_wi_seen[1], hakios_wi_seen[2], 0u, 0u, 0u, 0u, 0u, 0u, 0, ELD_WIC);
+		icequiet_stat(say, ELD_LINE, hakios_wi_seen[0], hakios_wi_seen[1], hakios_wi_seen[2], 0u, 0u, 0u, 0u, 0u, 0u, 0, ELD_WIC);
 	}
 }
 
@@ -1031,6 +1058,8 @@ governor(uint32_t domains)
 	uint32_t cur[DOMAINS_MAX], cap[DOMAINS_MAX], quiet[DOMAINS_MAX] = { 0 }, tick = 0;
 	uint32_t load = 0, head = HEAD_DEFAULT, uifloor[DOMAINS_MAX] = { 0 }, ui_floors = 0, touch_floor = 0, touch_floors = 0;
 	uint32_t ddr_mode = 0;
+	uint32_t ddr_disp = 0, ddr_disp_lines = 0;      /* APP2 #11: iceddr_disp (ddr_disp_tick) */
+	int ddr_disp_sent = -1;
 	uint64_t ui_window = 0;
 	uint32_t keyboost_ms = 0, key_floors = 0;       /* K2 E-9: icecpu_keyboost (hakios_ui_hid_at) */
 	uint64_t key_window = 0;
@@ -1084,6 +1113,8 @@ governor(uint32_t domains)
 	bool therm_irq = false, therm_rest = false;
 	uint32_t therm_rests = 0, therm_kicks = 0;
 	uint64_t therm_at = 0;
+	/* APP3 R6 icecpu_fpoll (the block at its parse): the poll between the ticks while drawing; raises only */
+	uint32_t fpoll_ms = 0, fpoll_polls = 0, fpoll_raises = 0, fpoll_lines = 0;
 
 	for (uint32_t d = 0; d < domains; d++) {
 		if (fc_chan[d] != fc_known_chan[d] || fc_db[d] != fc_known_db[d] || fc_db_set[d] != 0xf || !dom[d].levels) {
@@ -1115,24 +1146,18 @@ governor(uint32_t domains)
 	top_on = top_every != 0;                        /* w3-power: execs and exits counted from here */
 	(void)PE_parse_boot_argn("icecpu_tame", &tame_on, sizeof(tame_on));      /* 26ap1 */
 	if (tame_on) {
-		(void)PE_parse_boot_argn("icecpu_tame_pct", &tame_pct, sizeof(tame_pct));
-		(void)PE_parse_boot_argn("icecpu_tame_windows", &tame_windows, sizeof(tame_windows));
-		(void)PE_parse_boot_argn("icecpu_tame_hold", &tame_hold, sizeof(tame_hold));
-		(void)PE_parse_boot_argn("icecpu_tame_exempt", tame_extra, sizeof(tame_extra));
-		if (top_every == 0 || tame_pct < 5 || tame_pct > 400 || tame_windows < 1 || tame_windows > 60 ||
-		    tame_hold < 1 || tame_hold > 100) {
-			say("tame: refused (needs icecpu_top=N; pct 5..400, windows 1..60, hold 1..100)\n");
+		if (top_every == 0) {
+			say("tame: refused (needs icecpu_top=N)\n");
 			tame_on = 0;
 		} else {
-			say("tame: on: above %u %% of a CPU for %u windows of %u s -> held to %u %%; extra exempt '%s'\n",
-			    tame_pct, tame_windows, top_every, tame_hold, tame_extra);
+			say("tame: on: above %u %% of a CPU for %u windows of %u s -> held to %u %%\n",
+			    tame_pct, tame_windows, top_every, tame_hold);
 		}
 	}
 	/*
 	 * w4-perf: the top lines from a thread of their own (top_thread), not in the loop below, where the 20 ms window
 	 * and its temperature check stood still for the 240 ms top_report's proc_iterate() takes. Started here, after the
-	 * tame boot-args are parsed: top_report -> top_visit reads tame_on, tame_pct, tame_windows, tame_hold and
-	 * tame_extra, all of them set by now.
+	 * tame boot-arg is parsed: top_report -> top_visit reads tame_on, set by now.
 	 */
 	gov_running = true;
 	if (top_every != 0) {
@@ -1142,15 +1167,10 @@ governor(uint32_t domains)
 			thread_deallocate(th);
 		}
 	}
-	(void)PE_parse_boot_argn("icecpu_hot", &hot_deci, sizeof(hot_deci));
-	(void)PE_parse_boot_argn("icecpu_cool", &cool_deci, sizeof(cool_deci));
 	(void)PE_parse_boot_argn("icecpu_toohot", &too_hot_deci, sizeof(too_hot_deci));
-	if (hot_deci < 100 || hot_deci > 2000 || cool_deci < 100 || cool_deci > 2000 || too_hot_deci < 100 ||
-	    too_hot_deci > 2000 || cool_deci >= hot_deci || hot_deci >= too_hot_deci) {
-		say("thermal: refused (icecpu_cool %u < icecpu_hot %u < icecpu_toohot %u, each 100..2000): defaults %u/%u/%u\n",
-		    cool_deci, hot_deci, too_hot_deci, COOL_DECI, HOT_DECI, TOO_HOT_DECI);
-		hot_deci = HOT_DECI;
-		cool_deci = COOL_DECI;
+	if (too_hot_deci > 2000 || hot_deci >= too_hot_deci) {
+		say("thermal: refused (icecpu_toohot %u: above %u, at most 2000): default %u\n", too_hot_deci, hot_deci,
+		    TOO_HOT_DECI);
 		too_hot_deci = TOO_HOT_DECI;
 	}
 	nanoseconds_to_absolutetime(1 * NSEC_PER_SEC, &rise_interval);
@@ -1159,7 +1179,7 @@ governor(uint32_t domains)
 	 * fifth tick, the same three thresholds, two levels a check); this adds to it and takes nothing away, so it is never
 	 * weaker than the default. Added: (1) the temperature is the hottest of the cores AND the cluster's cache and QMX
 	 * sensors (domain_temp_max; the default sees the cores alone); (2) the four 20 ms ticks between two default checks
-	 * look too: above icecpu_hot and still rising since the last tick, one more level down at once; from 105 C (the first
+	 * look too: above the hot limit and still rising since the last tick, one more level down at once; from 105 C (the first
 	 * passive trip of the board's CPU zones in Linux's device tree, where Linux polls every 10 ms) two levels down every
 	 * tick, rising or not; above icecpu_toohot the lowest level; (3) on every tick the board's two upper CPU trips: from
 	 * 112 C the cap is at most 14 levels under the sustained level (the device tree's cooling state 14), from 114 C the
@@ -1301,7 +1321,29 @@ governor(uint32_t domains)
 			    uifloor[0], uifloor[1]);
 		}
 	}
+	/*
+	 * APP3 R6 (5 Dec), boot-arg icecpu_fpoll=1 (built in =1, pexpert/arm/pe_builtin_args.c; icecpu_fpoll=0 = off: the 20 ms
+	 * tick exactly as before). The method is UniXNU-sheng's governor (43cd7a8 CpuFreqProbe.cpp governorThread: a faster poll
+	 * while framing). Ours keeps every rule of this governor on its own 20 ms tick (the 100 ms thermal checks, the four-window
+	 * step down, the 2 s lines, icecpu_rise, the caps) and adds only this: while drawing (a SwapEnd in the last ui_window,
+	 * 200 ms, the 20q rule above) the 20 ms wait is cut into polls of fpoll_ms; each poll measures each domain's busiest CPU
+	 * over that poll (its own idle snapshot, so the tick's window is untouched) and may RAISE a domain to the level the
+	 * tick's own rule (khz x busy x head, twice the clock above 90 %) would ask, under the ceiling the last tick computed
+	 * (limits[]: thermal cap, ceil, gears, bootcap, storm) and icecpu_rise above 80 C. A poll never lowers a level. The ui
+	 * floors and everything else stay the tick's. Value: 8 ms = one refresh of our 120 Hz panel (8.33 ms; vsync=120 built
+	 * in), so a frame's ramp starts within the frame instead of up to 20 ms later. Sheng's 8 ms / 64 ms step-down / 1.5x /
+	 * 192 ms are SM8550's and theirs: not used (our step-down stays 4 x 20 ms, our headroom icecpu_head). TO BE MEASURED ON
+	 * OUR TABLET (PLAN §1b row 6): our SCMI fast-channel cost and the frame trace on vs off; icecpu_fpoll=<ms> (4..19) on a
+	 * line sets another poll. Lines "icecpu: fpoll: ..." (the start, the first 32 raises, a count every 10 s with raises).
+	 */
+	(void)PE_parse_boot_argn("icecpu_fpoll", &fpoll_ms, sizeof(fpoll_ms));
+	if (fpoll_ms != 0) {
+		fpoll_ms = fpoll_ms == 1 ? 8 : fpoll_ms < 4 ? 4 : fpoll_ms > 19 ? 19 : fpoll_ms;
+		say("fpoll: icecpu_fpoll=1: while drawing (a SwapEnd in the last 200 ms) a %u ms poll between the 20 ms ticks may "
+		    "raise a domain (never lowers one)\n", fpoll_ms);
+	}
 	(void)PE_parse_boot_argn("icecpu_ddr", &ddr_mode, sizeof(ddr_mode));
+	(void)PE_parse_boot_argn("iceddr_disp", &ddr_disp, sizeof(ddr_disp));  /* APP2 #11 (built in =1) */
 	yield = hakios_iceland_thermal_arg("ice_floor_yield", 1);
 	/*
 	 * w4-perf, boot-arg icecpu_rise=N (default 2, 0 = off, at most 8): above 80.0 C a domain goes up at most N levels a
@@ -1317,8 +1359,8 @@ governor(uint32_t domains)
 	}
 	say("rise: icecpu_rise=%u: above 80.0 C a domain goes up at most %u levels a 20 ms tick (0 = off)\n", rise, rise);
 	/*
-	 * w5-thermal, boot-args icecpu_tstat=1, icecpu_ceil=1 (icecpu_soft=D) and icecpu_gears=1 (icecpu_shell_bias=D,
-	 * icecpu_shell_test=D), all three also from icethermal=2. Runs/w4-perf-2b-trips-yield/20261116-093226: 99.6 C peaks
+	 * w5-thermal, boot-args icecpu_tstat=1, icecpu_ceil=1 and icecpu_gears=1 (icecpu_shell_test=D), all three also
+	 * from icethermal=2. Runs/w4-perf-2b-trips-yield/20261116-093226: 99.6 C peaks
 	 * of under 400 ms that the 2 s governor lines (86.9 C at most) never showed, and a die rising about 20 C a second
 	 * once every core was at its top level -- which icecpu_rise could not stop: the domains had reached the top at
 	 * 36-70 C, so there was nothing left to hold back. Hence the instrument (tstat), a ceiling that looks 100 ms ahead
@@ -1328,8 +1370,8 @@ governor(uint32_t domains)
 	ceil_on = hakios_iceland_thermal_arg("icecpu_ceil", 2);
 	gears = hakios_iceland_thermal_arg("icecpu_gears", 2);
 	/*
-	 * w5-thermal, boot-arg icecpu_bootcap=S (1..600 s of uptime; absent = off; not in icethermal=2) and
-	 * icecpu_bootcap_deci=D (tenths, 700..950, default 880): until S s of uptime, every 20 ms tick a domain at or above D
+	 * w5-thermal, boot-arg icecpu_bootcap=S (1..600 s of uptime; absent = off; not in icethermal=2):
+	 * until S s of uptime, every 20 ms tick a domain at or above 88.0 C
 	 * lowers a ceiling of its own by one level, and that ceiling never comes back up before S. After piano's sticky boot-boost
 	 * back-off (lenzhang/UniXNU piano b5e877b, package/PianoThermal/Governor.h:292-319: 88 C, a level per 10 ms, never
 	 * raised that boot), whose note says a limit that releases "let the peaks re-climb": the boot's burst (perf 2c: 99.6 C
@@ -1337,9 +1379,7 @@ governor(uint32_t domains)
 	 */
 	(void)PE_parse_boot_argn("icecpu_bootcap", &bootcap_s, sizeof(bootcap_s));
 	if (bootcap_s != 0) {
-		(void)PE_parse_boot_argn("icecpu_bootcap_deci", &bootcap_deci, sizeof(bootcap_deci));
 		bootcap_s = bootcap_s > 600 ? 600 : bootcap_s;
-		bootcap_deci = bootcap_deci < 700 || bootcap_deci > 950 ? 880 : bootcap_deci;
 		nanoseconds_to_absolutetime((uint64_t)bootcap_s * NSEC_PER_SEC, &bootcap_until);
 		for (uint32_t d = 0; d < domains; d++) {
 			sticky[d] = dom[d].top_sustained;
@@ -1360,10 +1400,6 @@ governor(uint32_t domains)
 		    "at or above 90 C (at most 300)\n", tstat);
 	}
 	if (ceil_on != 0) {
-		(void)PE_parse_boot_argn("icecpu_soft", &soft_deci, sizeof(soft_deci));
-		if (soft_deci < 500 || soft_deci + 50 > hot_deci) {
-			soft_deci = hot_deci >= 800 ? 750 : hot_deci / 2;   /* (500..hot-50 can be empty with a low icecpu_hot) */
-		}
 		nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &ceil_interval);
 		/* the floor: the lowest level at or above 1996.8 MHz, as yield_floor above (computed whether or not that is on) */
 		for (uint32_t d = 0; d < domains; d++) {
@@ -1381,11 +1417,7 @@ governor(uint32_t domains)
 		    soft_deci % 10, ceil_floor[0], dom[0].top_sustained, hot_deci / 10, hot_deci % 10);
 	}
 	if (gears != 0) {
-		(void)PE_parse_boot_argn("icecpu_shell_bias", &shell_bias, sizeof(shell_bias));
 		(void)PE_parse_boot_argn("icecpu_shell_test", &shell_test, sizeof(shell_test));
-		if (shell_bias > 100) {
-			shell_bias = 20;
-		}
 		if (shell_test != 0 && (shell_test < 200 || shell_test > 700)) {
 			shell_test = 0;
 		}
@@ -1495,6 +1527,87 @@ governor(uint32_t domains)
 		if (long_tick) {
 			therm_kicks += hakios_iceland_tsens_irq_wait();         /* PMT1 icetherm_irq: a threshold crossed ends it */
 			therm_rests++;
+		} else if (fpoll_ms != 0 && !rest_now && hakios_ui_swap_at != 0 &&
+		    mach_absolute_time() - hakios_ui_swap_at < ui_window) {
+			/*
+			 * APP3 R6 icecpu_fpoll (the block at its parse): this tick's 20 ms in polls of fpoll_ms, each one may raise a
+			 * domain; WS1's ramp wakeup (iceramp=1) still ends the wait and runs the tick at once.
+			 */
+			uint64_t fp_idle[8] = { 0 }, fp_t = mach_absolute_time();
+
+			for (int c = 0; c < cpus && c < 8; c++) {
+				fp_idle[c] = hakios_cpu_idle_mach(c);
+			}
+			for (;;) {
+				uint64_t gone = 0, fp_busy[DOMAINS_MAX] = { 0 };
+				uint32_t wait_ms;
+
+				absolutetime_to_nanoseconds(mach_absolute_time() - last_t, &gone);
+				if (gone >= 20 * NSEC_PER_MSEC) {
+					break;
+				}
+				wait_ms = (uint32_t)((20 * NSEC_PER_MSEC - gone + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
+				const bool last_poll = wait_ms <= fpoll_ms;
+
+				wait_ms = last_poll ? wait_ms : fpoll_ms;
+				if (hakios_ui_ramp & 1) {
+					(void)assert_wait_timeout((event_t)&hakios_ui_ramp, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+					if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
+						break;                  /* WS1: a kick: the tick now */
+					}
+				} else {
+					delay_for_interval(wait_ms, NSEC_PER_MSEC);
+				}
+				if (last_poll || shutdown_latched) {
+					break;                          /* the tick itself measures this last stretch */
+				}
+				const uint64_t fn = mach_absolute_time(), fs = fn - fp_t;
+
+				fp_t = fn;
+				fpoll_polls++;
+				if (fs == 0) {
+					continue;
+				}
+				for (int c = 0; c < cpus && c < 8; c++) {
+					const uint64_t idle = hakios_cpu_idle_mach(c), di = idle - fp_idle[c];
+					const int cl = hakios_cpu_cluster(c);
+					const uint64_t busy = fs > di ? (fs - di) * 1000 / fs : 0;
+
+					fp_idle[c] = idle;
+					if (cl >= 0 && (uint32_t)cl < domains && busy > fp_busy[cl]) {
+						fp_busy[cl] = busy;
+					}
+				}
+				for (uint32_t d = 0; d < domains; d++) {
+					const uint64_t khz = dom[d].khz[cur[d]];
+					uint64_t want = khz * fp_busy[d] * head / 100000;
+					uint32_t next = cur[d];
+
+					if (fp_busy[d] > 900 && want < 2 * khz) {
+						want = 2 * khz;         /* the tick's own rule */
+					}
+					while (next < limits[d] && dom[d].khz[next] < want) {
+						next++;
+					}
+					if (rise != 0 && temp_now_deci[d] > 800 && next > cur[d] + rise) {
+						next = cur[d] + rise;   /* icecpu_rise, as on the tick */
+					}
+					if (next > cur[d]) {
+						if (fpoll_lines++ < 32) {
+							uint64_t fs_ns = 0;
+
+							absolutetime_to_nanoseconds(fs, &fs_ns);
+							icequiet_stat(say, "fpoll: domain %u level %u -> %u (%u MHz), busy %llu.%llu%% over %llu us\n", d, cur[d], next,
+							    (uint32_t)(dom[d].khz[next] / 1000), fp_busy[d] / 10, fp_busy[d] % 10, fs_ns / 1000);
+						}
+						fc_set(d, next);
+						cur[d] = next;
+						gov_level[d] = next;
+						quiet[d] = 0;
+						fpoll_raises++;
+					}
+				}
+			}
 		} else if (hakios_ui_ramp & 1) {
 			/* WS1 iceramp=1: the same tick, and hakios_ui_kick's wakeup ends it early */
 			(void)assert_wait_timeout((event_t)&hakios_ui_ramp, THREAD_UNINT, rest_now ? rest_ms : 20, NSEC_PER_MSEC);
@@ -1544,7 +1657,7 @@ governor(uint32_t domains)
 			if (pelt_said == 0) {
 				pelt_said = now;
 			} else if (pelt_ns >= (pelt_lines < 3 ? 10ull : 60ull) * NSEC_PER_SEC) {
-				say("pelt: %u ticks, %llu switches; raised d0 %u d1 %u; top util d0 %u.%u%% d1 %u.%u%%\n", pelt_ticks,
+				icequiet_stat(say, "pelt: %u ticks, %llu switches; raised d0 %u d1 %u; top util d0 %u.%u%% d1 %u.%u%%\n", pelt_ticks,
 				    (unsigned long long)__atomic_load_n(&hakios_pelt_switches, __ATOMIC_RELAXED), pelt_raised[0],
 				    domains > 1 ? pelt_raised[1] : 0, pelt_top[0] / 10, pelt_top[0] % 10, domains > 1 ? pelt_top[1] / 10 : 0,
 				    domains > 1 ? pelt_top[1] % 10 : 0);
@@ -1561,6 +1674,8 @@ governor(uint32_t domains)
 			    (hakios_ui_touch_at != 0 && now - hakios_ui_touch_at < ui_window);
 
 			ddr_tick(ui, ddr_mode);
+		} else if (ddr_disp == 1) {             /* APP2 #11: the display's DDR floor (icecpu_ddr's own vote wins) */
+			ddr_disp_tick(&ddr_disp_sent, &ddr_disp_lines);
 		}
 		const bool base = tick % 5 == 0 || long_tick;   /* the default's 100 ms check (PMT1: every long rest's tick too) */
 		const bool booting = bootcap_until != 0 && now < bootcap_until;        /* w5-thermal: icecpu_bootcap=S */
@@ -1617,7 +1732,7 @@ governor(uint32_t domains)
 			}
 			if (ceil_on != 0) {
 				/*
-				 * w5-thermal, icecpu_ceil=1: a proportional ceiling between icecpu_soft and the 90 C hot limit on the
+				 * w5-thermal, icecpu_ceil=1: a proportional ceiling between 75.0 C and the 90 C hot limit on the
 				 * temperature 100 ms ahead -- pred = t + (t - t100), the rise of the last 5 ticks continued -- so a
 				 * climb that would cross 90 C is answered while it is still 80-89 C. Runs/w4-perf-2b-trips-yield: the
 				 * rise limit never engaged (the domains reached their top at 36-70 C, then the die rose ~20 C a s).
@@ -1693,8 +1808,8 @@ governor(uint32_t domains)
 				}
 				if (gears != 0) {
 					/*
-					 * w5-thermal, icecpu_gears=1: the shell is stock's own fallback, the battery + 2.0 C (bat_bias,
-					 * icecpu_shell_bias in tenths), or the lab switch icecpu_shell_test=D. Read on every 100 ms check
+					 * w5-thermal, icecpu_gears=1: the shell is stock's own fallback, the battery + 2.0 C (bat_bias),
+					 * or the lab switch icecpu_shell_test=D. Read on every 100 ms check
 					 * from the last battery reading (the gauge itself is read every 5 s above), so the test value acts
 					 * from the first check. No reading and no test: no gear change (the gear stays).
 					 */
@@ -1896,7 +2011,7 @@ governor(uint32_t domains)
 					next = f;
 					touch_floors += touching && !drawing;
 					if (ui_floors++ % 500 == 0) {
-						say("ui floor: domain %u held at level %u (%u MHz) while drawing (%u times, %u of them by touch alone)\n", d, f,
+						icequiet_stat(say, "ui floor: domain %u held at level %u (%u MHz) while drawing (%u times, %u of them by touch alone)\n", d, f,
 						    (uint32_t)(dom[d].khz[f] / 1000), ui_floors, touch_floors);
 					}
 				}
@@ -2046,7 +2161,7 @@ governor(uint32_t domains)
 		}
 		if ((wi_on | lmh | rest_ms | storm) && now - eld_at >= 10 * sec_abs) {
 			eld_at = now;
-			say(ELD_LINE, hakios_wi_seen[0], hakios_wi_seen[1], hakios_wi_seen[2], rests, lmh_low[0], lmh_n[0], lmh_low[1],
+			icequiet_stat(say, ELD_LINE, hakios_wi_seen[0], hakios_wi_seen[1], hakios_wi_seen[2], rests, lmh_low[0], lmh_n[0], lmh_low[1],
 			    lmh_n[1], lmh_khz / 1000, turbo_ok, ELD_WIC);
 		}
 		/* ELD1 icecpu_rest: the next tick is a rest tick on a static screen (see the block at its words' parse) */
@@ -2065,7 +2180,7 @@ governor(uint32_t domains)
 			char a[16], b[16];
 
 			therm_at = now;
-			say("governor: therm: 10 s: %u long rests, %u ended by a threshold or a key; now %s; d0 %s C d1 %s C\n",
+			icequiet_stat(say, "governor: therm: 10 s: %u long rests, %u ended by a threshold or a key; now %s; d0 %s C d1 %s C\n",
 			    therm_rests, therm_kicks, therm_rest ? "resting" : "ticking", deci_str(a, sizeof(a), t0),
 			    deci_str(b, sizeof(b), t1));
 			therm_rests = therm_kicks = 0;
@@ -2084,8 +2199,13 @@ governor(uint32_t domains)
 			say("governor: this thread costs %llu us over %llu windows (%llu.%02llu %% of one CPU, included in busy; not subtracted)\n",
 			    own_ns / 1000 / own_windows, own_windows, own_c / 100, own_c % 100);
 		}
+		if (fpoll_ms != 0 && tick % 500 == 0 && fpoll_raises != 0) {    /* APP3 R6: every 10 s that had a raise */
+			icequiet_stat(say, "fpoll: 10 s: %u polls, %u raises; d0 level %u d1 level %u\n", fpoll_polls, fpoll_raises, cur[0],
+			    domains > 1 ? cur[1] : 0);
+			fpoll_polls = fpoll_raises = 0;
+		}
 		if (tick % 100 == 0) {                  /* every 2 s */
-			say("governor: d0 level %u (%u MHz, busy %llu.%llu%%, %d.%d C, cap %u)  d1 level %u (%u MHz, busy %llu.%llu%%, %d.%d C, cap %u)%s\n",
+			icequiet_stat(say, "governor: d0 level %u (%u MHz, busy %llu.%llu%%, %d.%d C, cap %u)  d1 level %u (%u MHz, busy %llu.%llu%%, %d.%d C, cap %u)%s\n",
 			    cur[0], dom[0].khz[cur[0]] / 1000, busiest[0] / 10, busiest[0] % 10, domain_temp(0) / 10, domain_temp(0) % 10 < 0 ? -domain_temp(0) % 10 : domain_temp(0) % 10, cap[0],
 			    cur[1], dom[1].khz[cur[1]] / 1000, busiest[1] / 10, busiest[1] % 10, domain_temp(1) / 10, domain_temp(1) % 10 < 0 ? -domain_temp(1) % 10 : domain_temp(1) % 10, cap[1],
 			    load_cpu >= 0 ? " [test load]" : "");

@@ -43,6 +43,10 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 #include <kern/kalloc.h>
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -1498,7 +1502,7 @@ hakios_iceland_dpu_vblirq_tick(bool from_irq)
 		return;
 	}
 	const uint32_t frames = vb.frames - vb.w_frames;
-	printf("icedpu: vblirq %u s: irq %u frames %u spur %u under %u timer %u; dt %u-%u (%u) us; tick %u-%u us after%s\n", w,
+	icequiet_stat(printf, "icedpu: vblirq %u s: irq %u frames %u spur %u under %u timer %u; dt %u-%u (%u) us; tick %u-%u us after%s\n", w,
 	    vb.irqs - vb.w_irqs, frames, vb.spur - vb.w_spur, vb.under - vb.w_under, vb.timer - vb.w_timer, vb.dmin, vb.dmax,
 	    frames ? (uint32_t)(vb.dsum / frames) : 0, vb.pmin, vb.pmax, vb.failed ? ": FELL BACK to the timer" : "");
 	vb.lines++;

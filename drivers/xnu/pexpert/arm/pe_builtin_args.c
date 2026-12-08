@@ -307,6 +307,149 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * armed: off" and runs as before. icewdt=1 on a line arms it on any boot; icewdt=0 turns it off.
      */
     " icewdt=2 icewdt_bark=20"
+    /*
+     * kit2 APP2 (5 Dec, the owner's SURV6 gains list): one word per gain, each a TUNABLE (bool) read only by the kernel, on
+     * by default here so the line pays nothing; name=0 on a line turns that one gain off (for bisecting). Readers:
+     *   icevm_pobal     osfmk/vm/vm_pageout.c   #4 stock macOS pageout balance under CONFIG_JETSAM (UniXNU 5c6e178)
+     *   icemem_iwarn    bsd/kern/kern_memorystatus.c   #8 idle-aging sysprocs warned above their inactive limit (06e5e42)
+     *   icevm_idlec     osfmk/vm/vm_pageout.c   #5 4 KiB free-page ceilings x4 + VM_idle_compress (9f99f14 + 400dbbb)
+     *   icegic_tmrpri   osfmk/arm64/gic_v3_irq.c   #10 the virtual timer PPI above the SGIs / PPIs (ArmCpu 60d4145)
+     *   icepgsz_ro      bsd/kern/kern_newsysctl.c   #2 page-size reads not put to the MAC policies (sheng bring-up patch)
+     *   iceddr_disp     bsd/dev/hakios_iceland_cpu.c   #11 MC0 (DDR) floor 2.5 GB/s while a display is lit (the governor's
+     *                   word, read once like icecpu_ddr; jstockdale e60f57e facts)
+     *   icesched_uitg   osfmk/kern/thread_group.c   #6 WindowServer's thread groups ui critical in the clutch
+     *                   scheduler + pending-ageout fixes (UniXNU 06e5e42; coexists with icesched)
+     */
+    " icevm_pobal=1 icemem_iwarn=1 icevm_idlec=1 icegic_tmrpri=1 icepgsz_ro=1 iceddr_disp=1 icesched_uitg=1"
+    /*
+     * MSO (6 Dec, memory + storage lane): a TUNABLE (bool) read only by the kernel, on by default here (0 B on the line);
+     * icemem_cwarn=0 on a line turns it off. Reader:
+     *   icemem_cwarn    bsd/kern/kern_memorystatus.c   a daemon going clean at >= 80 % of its inactive memory limit is
+     *                   warned then, before its idle demotion (method: UniXNU 400dbbb; written fresh, see the reader)
+     */
+    " icemem_cwarn=1"
+    /*
+     * GSR (6 Dec, shared-region lane): a TUNABLE (bool) read only by the kernel, on by default here (0 B on the line);
+     * icesr_count=0 on a line turns it off. Reader:
+     *   icesr_count     osfmk/vm/vm_map.c   counts the nested shared-region range each map pmap-unnests (vm.icesr_unnest)
+     */
+    " icesr_count=1"
+    /*
+     * kit2 APP3 (5 Dec, K3 = SURV7 plan §1, the owner's D9): one word per gain as APP2's, on by default here (0 B on the
+     * line); name=0 on a line turns that one gain off. Readers:
+     *   icewi_tgrel     osfmk/kern/work_interval.c   R3 a freed work interval releases its thread group (yzddmr6 983e447)
+     *   icelid          bsd/dev/hakios_iceland_buttons.c   R4 lid hall on TLMM 98: level read and logged only (step 1)
+     *   icegpu_dwb      bsd/dev/hakios_iceland_gpu.c   R5 DCVS holds 826 MHz 200 ms after a direct swap waited >= 8 ms
+     *   icecpu_fpoll    bsd/dev/hakios_iceland_cpu.c   R6 8 ms raise-only polls between the 20 ms ticks while drawing
+     *   icebat_hlth     bsd/dev/hakios_iceland_battery.c, iokit/Kernel/RedwoodBattery.cpp   R9 gauge health / cycles, checked
+     *   icetsens_rr     bsd/dev/hakios_iceland_tsens.c   R10 a TSENS sample without its valid bit read again (up to 3)
+     *   icebat_avg      bsd/dev/hakios_iceland_battery.c, iokit/Kernel/RedwoodBattery.cpp   R11 time left from a 60 s mean
+     */
+    " icewi_tgrel=1 icelid=1 icegpu_dwb=1 icecpu_fpoll=1 icebat_hlth=1 icetsens_rr=1 icebat_avg=1"
+    /*
+     * kit2 SAF2 (5 Dec): UniXNU core's union fixes (fdf81ea, BSD-2-Clause-Patent; the base under sheng's port), one word
+     * each as APP2's, on by default here (0 B on the line); name=0 on a line turns that one off. bsd/vfs/vfs_lookup.c
+     * prints each word's start line ("iceunion: <word>=1") and the rate-limited count lines. Readers:
+     *   iceunion_lower  bsd/vfs/vfs_lookup.c   native-union-lower-directory: below a union directory only another
+     *                   mount's directory (Safari.framework's symlink below gave getdirentries64 EINVAL)
+     *   iceunion_rdeof  bsd/vfs/vfs_syscalls.c   native-union-readdir-eof: a union directory's end only after the one
+     *                   below (+ the "union readdir:" lines of the first 48 switches)
+     *   iceunion_bulk   bsd/vfs/vfs_attrlist.c   native-union-getattrlistbulk: bulk reads continue in the directory below
+     */
+    " iceunion_lower=1 iceunion_rdeof=1 iceunion_bulk=1"
+    /*
+     * kit2 APP3W (5 Dec, the ath12k object lane, SURV7 plan §1 R7): on by default here as APP3's; name=0 on a line turns it
+     * off. Reader:
+     *   iceath_pid0     bsd/dev/hakios_iceland_ath12k.c (asked by the Wi-Fi object, hakios app3w tools/ath12k-pid0.py)
+     *                   R7 the data path's peer id 0 looked up (caihong a0c8c16 method)
+     */
+    " iceath_pid0=1"
+    /*
+     * kit2 WIFIRACE (5 Dec, the Wi-Fi join / leave race of runs saf2a and d5soak): on by default here; name=0 on a line
+     * turns it off. Reader:
+     *   icewifi_race    bsd/dev/hakios_iceland_ath12k.c   a join that ends after a leave is not handed to en0, and a
+     *                   joined state with no association joins again (sheng c8f92b2 WifiNet.cpp method)
+     */
+    " icewifi_race=1"
+    /*
+     * kit2 WIFIRACE W1 (5 Dec, what the Wi-Fi link is): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_phy     bsd/dev/hakios_iceland_ath12k.c   the station's link (mode, width, streams, rate) answers Apple80211's
+     *                   PHY_MODE and RATE (hakios_iceland_wifimenu.c); the radio's and the access point's capability logged
+     */
+    " icewifi_phy=1"
+    /*
+     * kit2 WIFIRACE loop fix (5 Dec, the Wi-Fi driver loop that span from the join / leave race on in runs d5soak and
+     * saf2a): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_spin    bsd/dev/hakios_iceland_ath12k.c   the station takes en0's frames from its queue in every state, and
+     *                   a loop that says "busy" with nothing moving waits for an interrupt (sheng c8f92b2 WifiProbe.cpp method)
+     */
+    " icewifi_spin=1"
+    /*
+     * kit2 WIFI3 (5 Dec, the Wi-Fi receive stall of install 7.5 at 20:23 and of runs cam3t, elda, g3dsp): on by default
+     * here; name=0 on a line turns it off. Reader:
+     *   icewifi_rxwd    bsd/dev/hakios_iceland_ath12k.c   joined with no frame received for 8 s is a lost link (the
+     *                   station leaves and joins again, no radio restart), and the fallback join's 12 joins count from
+     *                   the last DHCP lease (sheng c8f92b2 WifiNet.cpp check_input method)
+     */
+    " icewifi_rxwd=1"
+    /*
+     * kit2 WRJ C (6 Dec): icewifi_cc=XX (the regulatory country: asked of the firmware before the channel list, its
+     * domain put on the radio's channels; bsd/dev/hakios_iceland_ath12k.c) is NOT in this list on purpose: a country
+     * built in here would be a guess. It is a line word (13 B); without it nothing is sent, as before.
+     */
+    /*
+     * kit2 NMR (5 Dec, the way back from NativeMetal): on by default here; agx-nmfb=0 on a line turns it off (strikes are
+     * still counted and logged). Inert unless the line routes the render server with agx-nmv2=. Reader:
+     *   agx-nmfb        iokit/Kernel/AGXAccelerator.cpp   two ends of WindowServer before its first swap turn agx-nmv2 off
+     *                   for this boot (run wsnm1's abort loop; sheng's LegacyDisplayProbe.cpp fallback count, the method)
+     */
+    " agx-nmfb=1"
+    /*
+     * kit2 KFP (6 Dec, the GPU fast paths NativeMetal uses when Query offers them): on by default here; agx-kfp=0 on a line
+     * turns both off (Query offers neither, methods 19 / 20 / 21 are unsupported as before). For an A/B in a RAM boot:
+     * 2 the status page alone, 3 the manifest methods alone, 5 both and a manifest's untagged ranges cleaned too. Reader:
+     *   agx-kfp         iokit/Kernel/AGXAccelerator.cpp   the read-only 'STAT' page (fences issued / retired, kept by
+     *                   bsd/dev/hakios_iceland_gpu.c stat_write); SubmitManifest 19, GetSurfaceGen 20, SubmitManifestFlex
+     *                   21 with the batched cleaning of a manifest's tagged import ranges (sheng's publishSharedStatus /
+     *                   publishMappedScoped, caihong's PadA750CacheRanges batches: the methods)
+     */
+    " agx-kfp=1"
+    /*
+     * M16 (6 Dec, 16 KiB placement for user space on the 4 KiB kernel): on by default here; icevm16=0 on a line is
+     * 7d51a24 exactly (only mmap() places on 16 KiB). Reader:
+     *   icevm16         osfmk/vm/vm_map.c (TUNABLE)       every non-fixed placement in a 64-bit user map (Mach VM,
+     *                   MAP_JIT and its random placement, mmap) and the executable's and dyld's slides in 16 KiB steps
+     *                   (yzddmr6 15621aeb local/0107: the method)
+     */
+    " icevm16=1"
+    /*
+     * STOR (6 Dec, the storage transfer shape): on by default here; icestor=0 on a line turns all of it off, and each part
+     * has a word of its own that wins over it (name=0 / name=1). Inert without iceufs_native=1. THE PATH CARRIES THE DATA
+     * STORE'S WRITES TOO. Readers:
+     *   icestor         bsd/dev/hakios_iceland_ufs.c   the default of iceufs_wave (256 KiB commands in waves of 4),
+     *                   iceufs_tmo (10 s read / 30 s write deadlines), iceufs_aspin (no spin while the queue is busy),
+     *                   iceufs_wkeep (a write's data stay in the cache); the storage archive reads it for icestor_lim (the
+     *                   published transfer limits) and icestor_wave (1 MiB window chunks and Data stages)
+     */
+    " icestor=1"
+    /*
+     * K4T (8 Dec, the owner: "include all pre proven gains such as ... storage"; run trim1 PASS 7 Dec: 9.11 M pages unmapped in
+     * 14.3 s, 0 failed): on by default here; iceufs_trim=0 on a line turns it off (the readers take anything but 1 as off).
+     * STORAGE WRITE ON EVERY BOOT WITH THE DATA STORE READ-WRITE: SBC UNMAP of the blocks APFS frees, APFS's mount-time scan
+     * of all free space included. Inert without iceufs_native=1, iceufs_write=1, the armed windows and a direct read-write
+     * Data store. Readers (method: yzddmr6/onepluspad-2pro-macos c7c8bc3, its data-store-unmap on by default):
+     *   iceufs_trim     bsd/dev/hakios_iceland_ufs.c   hakios_iceland_ufs_win_unmap_open: the store's page area inside
+     *                   [W_DATA + 2, W_LOG) of LUN 0, after LUN 0 reports UNMAP (LBPME, VPD B0h, VPD B2h); the storage
+     *                   archive (RamBlock ice3) reads it to advertise unmap and to unmap the whole pages of freed extents
+     */
+    " iceufs_trim=1"
+    /*
+     * DUMP (7 Dec, the end-of-run reset that landed in crash-dump mode, runs kinv0 / kgst1 / wb1): on by default here;
+     * icepcie_stopsafe=0 on a line turns it off. Reader:
+     *   icepcie_stopsafe  bsd/dev/hakios_iceland_pcie.c   the run's end waits 12 s for the Wi-Fi driver thread, and one
+     *                     that has not ended keeps PCIe0 up for the quiesce after the other processors are off
+     */
+    " icepcie_stopsafe=1"
 #endif /* XNU_TARGET_OS_OSX */
     "";
 
@@ -357,7 +500,7 @@ const char PE_iceset1_kern[] = "icepcie_force=1 icegpu_eco25=1 icecam_cam3=63 ic
  *   icevideo_park=1 icevideo_irq=1 icegpu_dcvs_park=1   IRQA irqa1: the video poll parked, the Iris line, the DCVS park
  *   iceramp=1                     WS1 ws1 (the owner kept the ramp only): both governors' tick at an animation's start
  * NOT here (off unless a line names them): icetouch_irq (proven idle only: a tap test is pending), icebtn_irq / icebuttons
- * (an owner press test is pending), icellcc_island (deferred), icep2 / icegl4_log, iceft / icefps_pipe / icegesture_wait /
+ * (an owner press test is pending), icep2 / icegl4_log, iceft / icefps_pipe / icegesture_wait /
  * icegesture_hz, icegpu_uifloor / icecpu_floor0 / icecpu_keyboost beyond the built-ins (dropped by the owner), icecallout
  * (a probe), the DP words (owner-present lines carry them).
  */
@@ -388,7 +531,7 @@ const char PE_iceset4_kern[] =
     " iceagx_client=1 gpu-addon-daemons=1 vm-swapin-io=1 icewl=20 icetouch_dig=1 dpu-direct=1 icedsp=10"
     " iceaudio=1 icesmmu=1 icesnd=1 icesnddev=2 icesnd_loud=1 icepcie_lx=1 icewifi_net=1 disp-sleep=1"
     " icebl=2 icebt_tenc=3 aks_ext=1 iceld=12345 icebatt=6 iceufs_part=userdata iceufs_native=1"
-    " iceusbh=469237687 iceusbh_ma=2000 native-ufs-wb=1 icesdam=1 iceidle_panel=10 icewk_vt=1 icewk_map=1"
+    " iceusbh=469237687 iceusbh_ma=2000 icesdam=1 iceidle_panel=10 icewk_vt=1 icewk_map=1"
     " icecam=5 icepcie_force=1 icegpu_eco25=1 icecam_cam3=63";
 #endif /* XNU_TARGET_OS_OSX */
 

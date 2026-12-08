@@ -36,11 +36,10 @@
  *              identity stage-1 context for coherent DMA (hakios_iceland_usbh_smmu.h); 0x08 HID is not used with it.
  *              With 0x10 OTG the role follows piano's host gate (PortRole.h hostGate, 8fa81796): a fresh UCSI status, a
  *              cable in, the partner a UFP (or cable + UFP) and we are the power source (CONNECTOR_STATUS bit 20);
- *              iceusbh_sinkhost=1 also when the partner powers the bus (a PD hub after its data-role swap). Debounce 1 s;
+ *              Debounce 1 s;
  *              a failed attempt is not repeated until the cable's generation changes (piano RoleSwitch).
  *              Own-bus guard (piano 8fa81796 PianoPower ownBus, needs this bit and 0x01): while UCSI says we source
  *              VBUS, the battery thread reports no external power and makes no charger write (our own VBUS is no charger).
- *              iceusbh_smmu=0 leaves the SMMU as found (a test: Apple's xHCI then sees non-coherent memory).
  *              No VBUS write of any kind comes with this bit (0x20 is its own, separate owner decision).
  *
  * USBH-C (27 Nov 2026): with 0x80 (and 0x04) the kernel's power management also tells the USB host stack's own classes
@@ -48,8 +47,8 @@
  * without it AppleUSBXHCI never made its root ports. iceusbh_qback=S (QEMU only, with 0x40) takes the stack down S s
  * after its start, the tablet's way out, to test the leave path with ports and devices.
  * AppleUSBXHCI runs 3 interrupters and puts the transfers' events on interrupters 1 (I/O) and 2 (isochronous); our one
- * line is interrupter 0's, so the nub serves 1 and 2 after 0 on that line and by a poll every iceusbh_ipoll=MS ms (default
- * 4, 0 none, at most 1000) with interrupts off (IcelandXhciHost.cpp IcelandUsbHostNub).
+ * line is interrupter 0's, so the nub serves 1 and 2 after 0 on that line and by a poll every 4 ms
+ * with interrupts off (IcelandXhciHost.cpp IcelandUsbHostNub).
  *
  * USBH-D (28 Nov 2026): Fedora's host-mode steps that our host path lacked, each its own bit, default off like the rest.
  * The reference is the owner's Fedora kernel 7.4.0-rc4-iceland-00833-g9045ca65b252 (build/wf/q92e/linux at 9045ca65, GPL-2.0:
@@ -162,8 +161,8 @@
  *              the temporary clamp; changes of state only (from != to), at most 128 lines a boot. Who asks a port or a
  *              device to go down.
  *   0x4000000 RESUME DIAGNOSTIC, A NEW KIND OF WRITE (ours, to PORTSC and a doorbell, while Apple's driver owns the
- *              controller): the USB thread (every 4 ms) finds an enabled root port in U3 within iceusbh_u3ms ms (default
- *              3000) of the host entry or of that port's last reset, and takes it back to U0 by the xHCI rule as Linux does
+ *              controller): the USB thread (every 4 ms) finds an enabled root port in U3 within 3000 ms
+ *              of the host entry or of that port's last reset, and takes it back to U0 by the xHCI rule as Linux does
  *              (9045ca65 drivers/usb/host/xhci-hub.c xhci_set_link_state :794-805 with xhci_port_state_to_neutral :444-448:
  *              RO + RWS bits kept, PLS replaced, LWS; USB 2 port: Resume, 40 ms (USB_RESUME_TIMEOUT include/linux/usb.h:338),
  *              U0 and the device's doorbell rung, :1546-1572; USB 3 port: U0, :1412-1428), then rings EP0 of the live slot on

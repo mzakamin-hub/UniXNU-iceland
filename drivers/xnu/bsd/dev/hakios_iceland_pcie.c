@@ -201,6 +201,8 @@ NW_NONE(nw_wifi_start) NW_NONE(nw_wifi_step) NW_NONE(nw_wifi_scan) NW_NONE(nw_wi
 NW_NONE(nw_wifi_connect) NW_NONE(nw_wifi_disconnect) NW_NONE(nw_wifi_tx)
 #define NW_VOID(name)   NW_WEAK void name(void); NW_WEAK void name(void) { }
 NW_VOID(nw_wifi_stop) NW_VOID(nw_wifi_set_events) NW_VOID(nw_wifi_status_get) NW_VOID(nw_wifi_tx_reasons)
+NW_VOID(nw_wifi_phy_get)        /* WIFIRACE W1 icewifi_phy: nothing filled in = no link known */
+NW_NONE(nw_wifi_txq_taken)      /* WIFIRACE icewifi_spin: a constant = no frame taken from en0's queue */
 
 /* ---- the board layer's getters (hakios_iceland_ath12k.c) ---- */
 vm_offset_t iceland_ath12k_bar;      /* the endpoint's MHI BAR */
@@ -1143,16 +1145,50 @@ hakios_iceland_pcie_driver_done(void)
 	drv_done = 1;
 }
 
-/* the run's end, from a thread: the driver's loop ends and stops the chip itself (5 s at most), then the undo */
+/*
+ * DUMP (7 Dec 2026, runs kinv0, kgst1, wb1: the end-of-run reset landed the SoC in Qualcomm's crash-dump mode, USB
+ * 05C6:900E). In all three the driver thread's WLAN mode OFF (QMIDUMP id 34) got no answer, and the console ended
+ * 5.94-5.97 s after it with no line from the undo: this function's 5 s wait ran out with the driver thread still inside
+ * nw_wifi_stop() (ath12k waits 10 s for that answer: ATH12K_QMI_WLANFW_TIMEOUT_MS, Linux qmi.h, a fact), and pcie_down()
+ * then put PERST#, the PHY, the clocks and the GDSCs away under it. That thread's runtime offers every interrupt
+ * handler a look once a millisecond in every wait (Ath12kWifi f6bf561f shim/src/lx_rt.c lx_pump), and the handlers read
+ * the chip's BAR: a read of an unclocked, powered-down PCIe0 is a bus error the kernel never sees.
+ * icepcie_stopsafe=1 (built in; =0 as before): the wait covers the driver's own worst case (12 s: the 10 s answer, then
+ * the MHI power-down), and a driver that still has not ended keeps PCIe0 as it is: hakios_iceland_pcie_quiesce() puts it
+ * away in loader_return(), after psci_smp_stop_others() has switched the driver thread's processor off. The pings of
+ * icewdt run to reset-after + 30 s, so 12 s here stays inside them.
+ * Sheng first (UniXNU-sheng c8f92b2 package/BootReset.c:195-216, the method only): the timed end writes the reboot reason
+ * and calls PSCI SYSTEM_RESET with no driver taken down under a running thread. No hardware value.
+ */
+static uint32_t
+pcie_stop_safe(void)
+{
+	uint32_t safe = 0;
+
+	(void)PE_parse_boot_argn("icepcie_stopsafe", &safe, sizeof(safe));
+	return safe;
+}
+
+/* the run's end, from a thread: the driver's loop ends and stops the chip itself (5 s at most; 12 s with DUMP), then the undo */
 void
 hakios_iceland_pcie_stop(void)
 {
+	uint32_t safe;
+	int looks;
+
 	stop_req = 1;           /* first: a bring-up that has not begun yet must not begin after this */
 	if (done == 0 || down_once) {
 		return;
 	}
-	for (int i = 0; i < 100 && (up_busy || (drv_run && !drv_done)); i++) {
+	safe = pcie_stop_safe();
+	looks = safe ? 240 : 100;       /* 50 ms each: 12 s (DUMP) or 5 s */
+	for (int i = 0; i < looks && (up_busy || (drv_run && !drv_done)); i++) {
 		IOSleep(50);
+	}
+	if (safe && (up_busy || (drv_run && !drv_done))) {
+		printf("icepcie: stop: the driver did not end in %d ms: PCIe0 left up, put away by the quiesce once the other "
+		    "processors are off (icepcie_stopsafe)\n", looks * 50);
+		return;
 	}
 	pcie_down(drv_done || !drv_run ? "stop" : "stop, the driver did not end");
 	if (done & D_SN4) {

@@ -113,7 +113,7 @@ void uh11_look(const char *when);
 // too, so the leave gives the line back (gic_v3_spi_detach) and the next entry attaches it again (gRelease); and the I/O
 // interrupters' poll takes piano's tier rule (UniXNU-piano 5ba8df86 package/PianoDwc3/UsbIdle.h: busy while there was activity
 // in the last 200-odd ms, else a slower period; BSD-2-Clause-Patent, ported with attribution): gPollMs (4) while busy, gIdleMs
-// (iceusbh_ipoll_idle, default 20) after 250 ms with no interrupter-0 interrupt, no IMAN.IP on interrupter 1 or 2 and no
+// (20) after 250 ms with no interrupter-0 interrupt, no IMAN.IP on interrupter 1 or 2 and no
 // doorbell write of Apple's; a doorbell write while the poll idles re-arms it at gPollMs at once. Reads only (IMAN, RTSOFF,
 // DBOFF through our own map of the window); every interrupter is still served on every poll exactly as before.
 bool gRelease;
@@ -249,7 +249,7 @@ iceland_xhci_w32(void *self, uint64_t base, uint32_t offset, uint32_t value, uin
 // isochronousFilterInterrupt); the transfers' events go to interrupter 1 / 2. Our controller has ONE line (dwc_usb3 SPI 133;
 // QEMU: INTx, which only interrupter 0 raises), so with one source the I/O events were never served (QEMU uhc1: the stick's
 // bulk commands timed out after 10 s, "pipe stalled"). Source 0 stays the level line; sources 1 and 2 are edge sources
-// served on the same line after source 0, and by a poll every iceusbh_ipoll ms (default 4; 0: none) with interrupts off, as
+// served on the same line after source 0, and by a poll every 4 ms with interrupts off, as
 // the line would; one server at a time (the other skips).
 class IcelandUsbHostNub : public IOService {
 	OSDeclareDefaultStructors(IcelandUsbHostNub)
@@ -308,7 +308,7 @@ namespace {
 IcelandUsbHostNub *volatile gActive;            // the nub the line goes to (nullptr: masked)
 bool gLineAttached;
 thread_call_t gPoll;
-uint32_t gPollMs;                               // iceusbh_ipoll (default 4 ms; 0: no poll)
+uint32_t gPollMs;                               // the I/O interrupters' poll (4 ms)
 void poll(thread_call_param_t, thread_call_param_t);
 void
 arm_poll()
@@ -613,7 +613,6 @@ iceland_xhci_enter(void)
 	if (classes() < 0) return -1;
 	if (gNub) return -2;
 	gPollMs = 4;                                    // USBH-C: the I/O interrupters' poll (ms; 0: none)
-	PE_parse_boot_argn("iceusbh_ipoll", &gPollMs, sizeof(gPollMs));
 	uint32_t w = 0;                                 // UH10: this entry's WLOOK / NOU3 (Apple maps the controller anew)
 	PE_parse_boot_argn("iceusbh", &w, sizeof(w));
 	gUhBits = (w & 0x80) ? w & (kWlook | kNoU3 | kPmLook | kDevOn) : 0;     // UH11: + PMLOOK's look, DEVON
@@ -621,7 +620,6 @@ iceland_xhci_enter(void)
 	gTries = gSaid = gUnsaid = gPsWrites = gHeld = gCalls[0] = gCalls[1] = gCalls[2] = 0;
 	gDevN = gEp0Slot = gGraceSaid = gDevLast = 0;
 	gEnterAt = mach_absolute_time();
-	if (gPollMs > 1000) gPollMs = 1000;
 	// USB1 (iceusb_irq=1): the line given back at the leave; the poll's idle period and its activity hints (reads only)
 	uint32_t ui = 0;
 	PE_parse_boot_argn("iceusb_irq", &ui, sizeof(ui));
@@ -633,9 +631,6 @@ iceland_xhci_enter(void)
 	gPollsIdle = gIpHits = gRearms = 0;
 	if (gRelease && gPollMs) {
 		gIdleMs = 20;
-		PE_parse_boot_argn("iceusbh_ipoll_idle", &gIdleMs, sizeof(gIdleMs));
-		if (gIdleMs > 1000) gIdleMs = 1000;
-		if (gIdleMs <= gPollMs) gIdleMs = 0;            // no slower period asked: the fixed poll
 		nanoseconds_to_absolutetime(250ull * 1000000ull, &gHoldAbs);
 		const uint64_t core = gBaseSet ? gBaseSet : kCore;
 		const uint32_t size = gSizeSet ? gSizeSet : 0x8000;

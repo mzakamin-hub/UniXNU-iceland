@@ -35,6 +35,10 @@
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern "C" uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 
@@ -168,7 +172,7 @@ void report(void *, wait_result_t)
 		    gCopies ? ticksToUs(gCopyTicks) / gCopies : 0ULL, ticksToUs(gCopyMax), gRetired, gClients, gClientFails,
 		    s[1], s[3], s[4], gVsync[4], gVsync[0], gVsync[1], gVsync[2]);
 		if (strcmp(line, last)) {
-			IOLog("disp: %u s: %s\n", round * 10, line);
+			icequiet_stat(IOLog, "disp: %u s: %s\n", round * 10, line);
 			strlcpy(last, line, sizeof(last));
 		}
 		// A line of its own (the first one stays as the runs' tools know it; their evidence keeps 240 columns of a line): the late
@@ -188,7 +192,7 @@ void report(void *, wait_result_t)
 		    native_legacy_notify_types(gDisplay), gapMin, gaps ? gapSum / gaps : 0ULL, gapMax, gaps, holds ? holdSum / holds : 0ULL,
 		    ph[1] / n, ticksToUs(ph[2]) / n, ticksToUs(ph[3]) / n, ticksToUs(ph[4]) / n, ph[0], ph[5]);
 		if (strcmp(pace, lastPace)) {
-			IOLog("disp: %u s: pace: %s\n", round * 10, pace);
+			icequiet_stat(IOLog, "disp: %u s: pace: %s\n", round * 10, pace);
 			strlcpy(lastPace, pace, sizeof(lastPace));
 		}
 		// fb-view=1's kept views, every round once one was mapped (a leak would show as live views or mapped bytes growing):
@@ -197,7 +201,7 @@ void report(void *, wait_result_t)
 		// dpu-direct=1: flips, surfaces mapped / failed, latch mean / longest, fallbacks to the copy, GPU fence waits (mean, cut at 50 ms)
 		const volatile uint32_t *x = native_legacy_direct;
 		if (x[0] || x[2]) {
-			IOLog("disp: %u s: direct: %u flips, %u mapped (%u failed, %u let go), latch %u/%u us, %u copied instead, "
+			icequiet_stat(IOLog, "disp: %u s: direct: %u flips, %u mapped (%u failed, %u let go), latch %u/%u us, %u copied instead, "
 			    "fence waits %u (%u us mean, %u cut)\n", round * 10, x[0], x[1], x[2], x[6], x[0] ? x[5] / x[0] : 0, x[4], x[7],
 			    x[9], x[9] ? x[10] / x[9] : 0, x[12]);
 		}
@@ -213,14 +217,14 @@ void report(void *, wait_result_t)
 			    k[3], k[4], ps / 1000000, (ps / 1000) % 1000, centiHz / 100, centiHz % 100, k[6], k[8] ? k[7] / k[8] : 0ULL, k[8],
 			    k[0] ? k[9] / k[0] : 0ULL, k[10], k[11] ? "; phase dropped" : "");
 			if (strcmp(lock, lastLock)) {
-				IOLog("disp: %u s: %s\n", round * 10, lock);
+				icequiet_stat(IOLog, "disp: %u s: %s\n", round * 10, lock);
 				strlcpy(lastLock, lock, sizeof(lastLock));
 			}
 		}
 		// gpu: the copies that waited for the GPU's fence, their mean wait, the waits cut at 50 ms (all since the start)
 		const volatile uint64_t *v = native_legacy_views, *g = native_legacy_gpuwait;
 		if (v[2]) {
-			IOLog("disp: %u s: views %llu live, %llu MB mapped; %llu mapped, %llu dropped (%llu freed, %llu idle); wired %llu MB; "
+			icequiet_stat(IOLog, "disp: %u s: views %llu live, %llu MB mapped; %llu mapped, %llu dropped (%llu freed, %llu idle); wired %llu MB; "
 			    "gpu waits %llu (%llu us mean, %llu cut)\n", round * 10, v[0], v[1] >> 20, v[2], v[3], v[4], v[5],
 			    ((uint64_t)vm_page_wire_count * PAGE_SIZE) >> 20, g[0], g[0] ? g[1] / g[0] : 0ULL, g[2]);
 		}
@@ -580,6 +584,13 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
 
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t)
 {
+}
+
+/* NMR (b): the swaps this display accepted so far (iokit/Kernel/AGXAccelerator.cpp, agx-nmfb) */
+extern "C" uint32_t native_gop_swaps_accepted(void);
+uint32_t native_gop_swaps_accepted(void)
+{
+	return gAccepted;
 }
 
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *, const void *)

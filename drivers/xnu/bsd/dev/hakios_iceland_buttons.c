@@ -1666,6 +1666,87 @@ icepon_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+/*
+ * ---- the lid (APP3 R4, icelid=1 built in; icelid=0 on a line = off) --------------------------------------------------
+ *
+ * STEP 1, READ ONLY: the cover's hall switch level on TLMM gpio98, logged at boot and on each change. Nothing is written:
+ * no CTL (pull / function / drive / OE), no IO, no INTR_CFG / INTR_STATUS, no RPMh / L1B vote, no sleep or wake action.
+ * Our facts (the owner's Linux DT q92j f4a7ee29 / tree 514b9c4 "add the lid switch", GPL, facts only, read by object in
+ * build/survey/surv7-2026-12-05 PLAN.md §0 / §1b row 4): gpio-keys switch-lid <&tlmm 98 GPIO_ACTIVE_LOW> SW_LID, debounce
+ * 15 ms (dts:196-205); pinctrl lid_default gpio98 function gpio, 2 mA, bias-disable (dts:2321-2326); a BU52053NVX hall
+ * (dts:191-205) on vreg_l1b_1p8 (dts:602-608); "the line reads high with the cover open, no pull" (514b9c4). 98 is outside
+ * gpio-reserved-ranges <36 8>, <74 1>, <119 2>, <144 4> (dts:2268/2274). So: level 1 = open, 0 = closed (active low).
+ * Register layout as this tree already reads it (pinctrl-kaanapali.c facts): pin n's page at 0x0f100000 + 0x1000 * n
+ * (osfmk/arm64/iceirq_tlmm.c:11-12, 44-46; IcelandSleep.cpp:114-115), CTL +0 (pull 1:0, function 5:2, drive 8:6, OE 9:
+ * hakios_iceland_camera.c:19, hakios_iceland_touch.c:15, :223 drive = mA / 2 - 1), IO +4 with the input level in bit 0
+ * (hakios_iceland_touch.c:195, :239; hakios_iceland_dp.c:741-744 gpio60), INTR_CFG +8 (iceirq_tlmm.c:12).
+ * The method (the pin as the lid, a change believed after looks that agree) is sheng's lid path (UniXNU-sheng 2061710
+ * ShengSleep / LidClamshell.h, bc00259 the latch fix; BSD-2-Clause-Patent), reference only: none of its values (its
+ * TLMM 171, SPI 208, SM8550 target bits) are used. Polled every 100 ms (one 32-bit read; the pin's interrupt is not
+ * taken: that would be an INTR_CFG write, step 2), a change believed after two looks that agree (>= 100 ms, above the
+ * DT's 15 ms debounce). Still to measure on the tablet: which level open / closed really reads, and whether L1B (the
+ * hall's supply) is on under macOS at all -- a level that never changes with the cover says it is not.
+ * Lines: "icelid: TLMM 98 ctl 0x%x (pull %u, function %u, drive %u mA, oe %u) intr_cfg 0x%x level %u (%s)" at start,
+ * "icelid: TLMM 98 -> %u (%s) after %llu ms, change %u" on each believed change (the first 64, then every 64th), and
+ * "icelid: PSCI over hvc: not the Pad, TLMM 98 not mapped or read" on QEMU.
+ */
+#define LID_GPIO                98u
+#define LID_PAGE_PHYS           (0x0f100000UL + 0x1000UL * LID_GPIO)
+#define LID_POLL_MS             100u
+
+static const char *
+lid_name(uint32_t level)
+{
+	return level ? "open" : "closed";       /* active low: the magnet (cover closed) pulls the line low */
+}
+
+static void
+icelid_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	vm_offset_t page;
+	uint32_t ctl, cfg, level, seen, changes = 0;
+	uint64_t since, now, ns;
+
+	if (psci_smp_hvc != 0) {
+		printf("icelid: PSCI over hvc: not the Pad, TLMM 98 not mapped or read\n");
+		return;
+	}
+	page = ml_io_map(LID_PAGE_PHYS, PAGE_SIZE);
+	if (page == 0) {
+		printf("icelid: TLMM 98 (%#lx) does not map: no lid reading this boot\n", LID_PAGE_PHYS);
+		return;
+	}
+	ctl = rd(page + 0x0);
+	cfg = rd(page + 0x8);
+	level = rd(page + 0x4) & 1u;
+	printf("icelid: TLMM 98 ctl 0x%x (pull %u, function %u, drive %u mA, oe %u) intr_cfg 0x%x level %u (%s)\n", ctl,
+	    ctl & 3u, (ctl >> 2) & 0xfu, (((ctl >> 6) & 7u) + 1) * 2, (ctl >> 9) & 1u, cfg, level, lid_name(level));
+	since = mach_absolute_time();
+	seen = level;
+	for (;;) {
+		delay_for_interval(LID_POLL_MS, NSEC_PER_MSEC);
+		const uint32_t v = rd(page + 0x4) & 1u;
+
+		if (v == level) {
+			seen = v;
+			continue;
+		}
+		if (v != seen) {
+			seen = v;               /* the first look at a new level: believed only if the next one agrees */
+			continue;
+		}
+		level = v;
+		changes++;
+		now = mach_absolute_time();
+		absolutetime_to_nanoseconds(now - since, &ns);
+		since = now;
+		if (changes <= 64 || (changes % 64) == 0) {
+			printf("icelid: TLMM 98 -> %u (%s) after %llu ms, change %u\n", level, lid_name(level), ns / NSEC_PER_MSEC,
+			    changes);
+		}
+	}
+}
+
 /* the threads start once, whichever of the two boot args is on (redwood_input_init calls this once) */
 static volatile uint32_t started;
 
@@ -1694,6 +1775,14 @@ hakios_iceland_buttons_init(void)
 
 		(void)PE_parse_boot_argn("icepon", &pn, sizeof(pn));
 		if (pn == 1 && kernel_thread_start(icepon_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
+	{
+		uint32_t lid = 0;       /* APP3 R4: icelid=1 (built in) reads the lid level, read only; icelid=0 off */
+
+		(void)PE_parse_boot_argn("icelid", &lid, sizeof(lid));
+		if (lid == 1 && kernel_thread_start(icelid_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
 	}

@@ -82,6 +82,10 @@
 #include "hakios_iceland_charger_plan.h"
 
 #define say(...) printf("icebatt: " __VA_ARGS__)
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 #define LESSER(a, b) ((a) < (b) ? (a) : (b))
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1179,6 +1183,81 @@ static struct {
 	uint32_t n;
 } mean;
 
+/*
+ * K3 R11 (5 Dec), icebat_avg=1 (built in; icebat_avg=0 = before): the power source's times (AvgTimeToEmpty / ToFull,
+ * TimeRemaining in RedwoodBattery.cpp) from the mean current of the gauge readings of the last 60 s instead of the
+ * round's mean, and that window emptied when the charger comes or goes (the round that sees the change keeps only its
+ * own reading). The readings are the ones this driver already takes: every 5 s between the rounds (icebatt_s, default
+ * 30 s), fewer while dark with icebatt_dark=S; nothing new is asked of the SoCCP. Amperage, the status and the rest
+ * still follow the round's mean. Source: the idea of oosexgang 5b1f065b (no licence: facts only), written here.
+ * Lines "icebatt: icebat_avg: ..." (the first 8 rounds and at each plug change).
+ */
+#define AVG_WINDOW_S    60
+#define AVG_SLOTS       16
+static bool icebat_avg, icebat_hlth;    /* the K3 words, read once by the thread */
+static struct {
+	int32_t ma[AVG_SLOTS];
+	uint32_t at_s[AVG_SLOTS];       /* uptime, s */
+	uint32_t next, used;
+} avg;
+
+static uint32_t
+uptime_s(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return (uint32_t)(ns / NSEC_PER_SEC);
+}
+
+static void
+avg_push(int32_t ma)
+{
+	if (!icebat_avg) {
+		return;
+	}
+	avg.ma[avg.next] = ma;
+	avg.at_s[avg.next] = uptime_s();
+	avg.next = (avg.next + 1) % AVG_SLOTS;
+	if (avg.used < AVG_SLOTS) {
+		avg.used++;
+	}
+}
+
+/* the mean of the readings of the last AVG_WINDOW_S seconds (at least the newest one); *n = how many */
+static int32_t
+avg_mean(uint32_t *n)
+{
+	uint32_t now = uptime_s(), k = 0;
+	int64_t sum = 0;
+
+	for (uint32_t i = 0; i < avg.used; i++) {
+		uint32_t slot = (avg.next + AVG_SLOTS - 1 - i) % AVG_SLOTS;
+
+		if (i != 0 && now - avg.at_s[slot] > AVG_WINDOW_S) {
+			break;
+		}
+		sum += avg.ma[slot];
+		k++;
+	}
+	*n = k;
+	return k != 0 ? (int32_t)(sum / (int64_t)k) : 0;
+}
+
+/* a plug change: only the newest reading stays */
+static void
+avg_reset(void)
+{
+	if (avg.used != 0) {
+		uint32_t newest = (avg.next + AVG_SLOTS - 1) % AVG_SLOTS;
+
+		avg.ma[0] = avg.ma[newest];
+		avg.at_s[0] = avg.at_s[newest];
+		avg.next = 1 % AVG_SLOTS;
+		avg.used = 1;
+	}
+}
+
 static bool
 read_gauge(void)
 {
@@ -1202,6 +1281,7 @@ read_gauge(void)
 	}
 	mean.sum += ma;
 	mean.n++;
+	avg_push(ma);
 	return true;
 }
 
@@ -1684,7 +1764,7 @@ battery_round(unsigned round)
 	high = mean.high;
 	mean.sum = 0;
 	mean.n = 0;
-	say("round %u: gauge (%u bytes): %u.%02u %%, %u mV, %d mA (charging > 0), %d.%u C, full %u mAh, cycles %u, "
+	icequiet_stat(say, "round %u: gauge (%u bytes): %u.%02u %%, %u mV, %d mA (charging > 0), %d.%u C, full %u mAh, cycles %u, "
 	    "health %u %%; status %u%s, usb online %u%s\n", round, gauge_bytes, g[3] / 100, g[3] % 100, g[2],
 	    now_ma, (int32_t)g[0] / 10, (uint32_t)((int32_t)g[0] < 0 ? -(int32_t)g[0] : (int32_t)g[0]) % 10, g[6], g[5], g[8],
 	    status, have_status ? "" : "?", online,
@@ -1704,7 +1784,7 @@ battery_round(unsigned round)
 	(void)get_property(OP_BAT_PROPERTY_GET, BATT_CHG_TYPE, &chg_type);
 	in_mw = have_v && have_i ? (int32_t)((int64_t)(usb_uv / 1000) * (int32_t)usb_ua / 1000000) : 0;
 	batt_mw = (int32_t)((int64_t)mean_ma * g[2] / 1000);
-	say("power %u: usb %u mV, %d mA%s (limit %u mA, source max %u mA, type %u, adapter %u) = %d mW in; battery mean "
+	icequiet_stat(say, "power %u: usb %u mV, %d mA%s (limit %u mA, source max %u mA, type %u, adapter %u) = %d mW in; battery mean "
 	    "%d mA of %u samples (%d .. %d) = %d mW; the tablet takes %d mW; charge limit %u mA, charge type %u\n", round,
 	    usb_uv / 1000, (int32_t)usb_ua / 1000, have_v && have_i ? "" : " ?", usb_limit / 1000, usb_max / 1000, usb_type,
 	    adapter, in_mw, mean_ma, n, low, high, batt_mw, in_mw - batt_mw, fcc / 1000, chg_type);
@@ -1739,6 +1819,60 @@ battery_round(unsigned round)
 		b.usb_type = have_adapter ? (int32_t)usb_type_of(adapter) : 0;
 		b.usb_voltage_uv = have_v ? (int32_t)usb_uv : 0;
 		b.usb_current_ua = have_i ? (int32_t)usb_ua : 0;
+	}
+	if (icebat_hlth) {
+		/*
+		 * K3 R9 (5 Dec), icebat_hlth=1 (built in; icebat_hlth=0 = before: [5] and [6] passed as read, [8] unused):
+		 * the gauge's [5] cycles, [6] full charge mAh and [8] health % (the OPLUS gauge read above, battery.c's own
+		 * words; which of them this firmware fills is still to be measured on the tablet) are handed on only when
+		 * they look like this battery: cycles 1..9999, full 50..110 % of the 13380 mAh design (6690..14718 mAh),
+		 * health 1..100 %. A value outside is NOT published (0: RedwoodBattery leaves its key alone) and said. Reads
+		 * only: nothing more is asked of the SoCCP than the gauge read it already answers.
+		 */
+		static uint32_t said_mask = ~0u, said_n;
+		uint32_t ok = 0;
+
+		if (g[5] >= 1 && g[5] < 10000) {
+			ok |= 1;
+		} else {
+			b.cycles = 0;
+		}
+		if ((uint64_t)g[6] * 1000 * 100 >= (uint64_t)DESIGN_UAH * 50 && (uint64_t)g[6] * 1000 * 100 <= (uint64_t)DESIGN_UAH * 110) {
+			ok |= 2;
+		} else {
+			b.full_uah = 0;
+			b.charge_uah = 0;
+		}
+		if (g[8] >= 1 && g[8] <= 100) {
+			ok |= 4;
+			b.health_pct = (int32_t)g[8];
+		}
+		if (ok != said_mask && said_n < 16) {
+			said_mask = ok;
+			said_n++;
+			say("icebat_hlth: cycles %u%s, full %u mAh%s, design %u mAh, health %u %%%s\n", g[5],
+			    ok & 1 ? "" : " (not published)", g[6], ok & 2 ? "" : " (not published)", (unsigned)(DESIGN_UAH / 1000), g[8],
+			    ok & 4 ? "" : " (not published)");
+		}
+	}
+	if (icebat_avg) {
+		static int last_external = -1;
+		static uint32_t said_r;
+		uint32_t n = 0;
+		bool change = last_external >= 0 && last_external != b.external;
+
+		if (change) {
+			avg_reset();
+		}
+		last_external = b.external;
+		b.avg_ua = avg_mean(&n) * 1000;
+		b.avg_n = (int32_t)n;
+		if (said_r < 8 || change) {
+			said_r++;
+			say("icebat_avg: round %u: %d mA over %u reading%s of the last %u s (round mean %d mA)%s\n", round,
+			    b.avg_ua / 1000, n, n == 1 ? "" : "s", AVG_WINDOW_S, mean_ma,
+			    change ? (b.external ? "; charger attached: window reset" : "; charger removed: window reset") : "");
+		}
 	}
 	redwood_battery_report(&b);
 }
@@ -2167,6 +2301,18 @@ icebatt_thread(void *parameter, __unused wait_result_t result)
 	}
 	every_s -= every_s % 5;
 	PE_parse_boot_argn("icebatt_load", &load_s, sizeof(load_s));
+	{
+		/* K3 R9 / R11 (built in =1; name=0 on a line = before). Said before the RAM check, so QEMU shows it too. */
+		uint32_t h = 0, a = 0;
+
+		(void)PE_parse_boot_argn("icebat_hlth", &h, sizeof(h));
+		(void)PE_parse_boot_argn("icebat_avg", &a, sizeof(a));
+		icebat_hlth = h != 0;
+		icebat_avg = a != 0;
+		if (icebat_hlth || icebat_avg) {
+			say("words: icebat_hlth=%u icebat_avg=%u\n", (unsigned)icebat_hlth, (unsigned)icebat_avg);
+		}
+	}
 	(void)PE_parse_boot_argn("iceusbh", &usbh_bits, sizeof(usbh_bits));
 	usbh_apple = (usbh_bits & ICEUSBH_APPLE) && (usbh_bits & ICEUSBH_HOST);   /* USBH-B: the own-bus guard's word */
 	usbh_bits &= ICEUSBH_TC | ICEUSBH_DP | ICEUSBH_VBUS | ICEUSBH_VBUSNOW;   /* (this thread's bits; VBUS needs the rounds: icebatt>=4) */

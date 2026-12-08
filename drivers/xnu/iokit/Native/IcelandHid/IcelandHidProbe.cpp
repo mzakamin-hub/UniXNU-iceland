@@ -102,7 +102,7 @@
 //
 // w4-sensors (icehid_sns=1), a fourth device: the motion sensor as the Sensor page's own shape (IcelandHidReports.h's
 // kSensorDescriptor, product 4), made beside the keyboard and independent of the touch screen's two. bsd/dev/
-// hakios_iceland_sensors.c already streams the hub's accelerometer at icesns_rate Hz (kern.iceaccel_*, kern.iceorient) and
+// hakios_iceland_sensors.c already streams the hub's accelerometer at 5 Hz (kern.iceaccel_*, kern.iceorient) and
 // hands each sample on through iceland_hid_sensor(): mm/s2 on the three axes, and which edge of the Pad is up (-1 while the
 // hub has not decided, else 0..3). The samples wait in a ring of their own for the report thread, which sends one 12-byte
 // report a sample: the axes as milli-g (mm * 1000 / 9807, clamped to 16 bits), tiltX and tiltY 0, tiltZ the edge as 0..270
@@ -127,6 +127,10 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include "IcelandHidReports.h"
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern "C" uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 
@@ -884,7 +888,9 @@ hidThread(void *, wait_result_t)
 		if (gC.commands - gC.pointerCommands != reportedCommands && now - reported > 10000) {   // counts only, at most every 10 s
 			reported = now;
 			reportedCommands = gC.commands - gC.pointerCommands;
-			status("activity");
+			if (!hakios_icequiet(ICEQUIET_STATS)) {
+				status("activity");
+			}
 		}
 	}
 }
@@ -1740,6 +1746,9 @@ extern "C" volatile uint64_t hakios_ui_htouch_at;
 // WS1 (01 Dec), iceramp=1 (bsd/dev/hakios_iceland_cpu.c): the first finger-down frame after a quiet spell runs the CPU governor's
 // and the GPU DCVS's tick at once (nothing without the word)
 extern "C" void hakios_ui_kick(uint64_t before);
+// FPAC (06 Dec), icetouchlat (osfmk/arm64/hakios_touchlat.c; built in, icetouchlat=0 turns it off): each frame's finger set
+// and its lowest finger's place, for the stamp of a touch's first moving frame
+extern "C" void hakios_tl_touch(uint32_t mask, uint32_t x, uint32_t y);
 
 void
 iceland_hid_touch(uint32_t mask, const uint16_t *xs, const uint16_t *ys)
@@ -1759,6 +1768,10 @@ iceland_hid_touch(uint32_t mask, const uint16_t *xs, const uint16_t *ys)
 			frame.x[slot] = xs[slot];
 			frame.y[slot] = ys[slot];
 		}
+	}
+	{
+		const unsigned low = frame.mask ? unsigned(__builtin_ctz(frame.mask)) : 0;
+		hakios_tl_touch(frame.mask, frame.x[low], frame.y[low]);          // FPAC icetouchlat
 	}
 	IOLockLock(gLock);
 	gC.touchFrames++;

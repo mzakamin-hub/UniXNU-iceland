@@ -49,6 +49,15 @@ def define(name):
     sys.exit('wl_test: no #define %s' % name)
 
 
+def block_to(last):
+    """The block that ends with the line `last`, from the nearest line before it that opens a block at column 0."""
+    j = lines.index(last)
+    i = j
+    while not lines[i].endswith('{') or lines[i].startswith(('\t', ' ')):
+        i -= 1
+    return '\n'.join(lines[i:j + 1])
+
+
 def decl(text):
     if text not in lines:
         sys.exit('wl_test: no line %r' % text)
@@ -89,16 +98,17 @@ checks.append(('hakios_iceland_ufs_win_write_cached is win_write_fua, FUA only w
                re.search(r'PE_parse_boot_argn\("data-fua"[\s\S]*return win_write_fua\(lba, blocks, src, fua != 0\);',
                          func('hakios_iceland_ufs_win_write_cached')) is not None))
 checks.append(('nat_start returns at once without iceufs_native=1|2',
-               re.search(r'\{\n\tuint32_t want = 0,[^\n]*\n(\t[^\n]*\n)*?\n\tif \(!PE_parse_boot_argn\("iceufs_native", &want, '
+               re.search(r'\{\n(\tconst [^\n]*\n)?\tuint32_t want = 0,[^\n]*\n(\t[^\n]*\n)*?\n\tif \(!PE_parse_boot_argn\("iceufs_native", &want, '
                          r'sizeof\(want\)\) \|\| want == 0 \|\| want > 2\) \{\n\t\treturn;', func('nat_start')) is not None))
 
 parts = [
     '#include <stdbool.h>', '#include <stdint.h>', '#include <stdio.h>', '#include <stdlib.h>', '#include <string.h>',
     '#define bzero(p, n) memset((p), 0, (n))',
     '#define __unused __attribute__((unused))',
+    'typedef uintptr_t vm_offset_t;',
 ]
 for d in ('BLOCK', 'BUF_SIZE', 'BUF_BLOCKS', 'W_DATA', 'W_LOG', 'W_END', 'WLUN_UFS_DEVICE', 'VAR_EXT_AT', 'VAR_MAX_EXT',
-          'U_FIRST', 'W_TEST'):
+          'U_FIRST', 'W_TEST', 'TRIM_LIST', 'TRIM_MOST'):
     parts.append(define(d))
 parts.append(block('struct cmd {', '};'))
 parts.append(block('struct var_ext {', '} var;'))
@@ -106,8 +116,12 @@ parts.append(decl('static volatile bool win_armed;         /* iceufs_write=1 and
                   'inside one window */'))
 parts.append('static volatile bool closing, dead;')
 parts.append('static bool waking;')
+parts.append(decl('static bool wb_setting;                 /* kit2 g-hw: native-ufs-wb=1\'s SET FLAG is in the slot (dev_state) */'))
+parts.append(decl('static volatile bool nat_on;'))
+parts.append(decl('static vm_offset_t buffer;              /* BUF_SIZE of ours, one PRDT entry per page */'))
+parts.append(block_to('} trim;'))
 for f in ('put_be32', 'be32', 'be64', 'var_inside', 'var_write_permitted', 'win_inside', 'win_permitted', 'make',
-          'ufs_permitted', 'win_cmd', 'nat_read16'):
+          'query_permitted', 'unmap_permitted', 'trim_cmd', 'ufs_permitted', 'win_cmd', 'nat_read16'):
     parts.append(func(f))
 parts.append('#include "%s"' % nat_h.resolve())
 parts.append(r'''
@@ -137,6 +151,138 @@ judged(const struct cmd *c, uint32_t t, bool irq)
 	return ufs_permitted(u, dw0);
 }
 
+/* stor-1: the UNMAP rule, said independently: only the driver's own command in tag 0 (now), armed, not closing, the native
+ * list, 1..max blocks, wholly inside [lo, hi), and [lo, hi) inside the data window above its first two blocks */
+static bool
+oracle_unmap(uint32_t tag, uint64_t lba, uint64_t n)
+{
+	return trim.now && win_armed && !closing && nat_on && tag == 0 && trim.lo >= W_DATA + 2 && trim.hi <= W_LOG &&
+	       trim.lo < trim.hi && n >= 1 && n <= trim.max && lba >= trim.lo && lba <= trim.hi && n <= trim.hi - lba &&
+	       lba >= W_DATA + 2 && lba + n <= W_LOG;
+}
+
+static unsigned
+unmap_tests(void)
+{
+	static uint8_t list[64];
+	const uint64_t los[] = { W_DATA + 2, W_DATA + 490, W_LOG - 1, W_DATA + 1, W_DATA, 1, 0, W_LOG, U_FIRST };
+	const uint64_t his[] = { W_LOG, W_LOG - 7, W_DATA + 491, W_LOG + 1, W_END, 0xffffffffffffffffULL };
+	const uint32_t maxes[] = { 1, 8, TRIM_MOST };
+	unsigned passed = 0;
+	struct cmd c;
+
+	buffer = (vm_offset_t)list;
+	for (unsigned a = 0; a < sizeof(los) / sizeof(los[0]); a++) {
+		for (unsigned b = 0; b < sizeof(his) / sizeof(his[0]); b++) {
+			for (unsigned m = 0; m < 3; m++) {
+				const uint64_t edges[] = { 0, 1, U_FIRST, W_DATA, W_DATA + 2, los[a], his[b], W_LOG, W_END, 0xffffffffULL,
+					                   0x100000000ULL + W_DATA + 490, 0xffffffffffffffffULL };
+				const uint32_t ns[] = { 0, 1, 2, 7, 8, 9, maxes[m] - 1, maxes[m], maxes[m] + 1, 0x7fffffffu, 0xffffffffu };
+
+				trim.lo = los[a];
+				trim.hi = his[b];
+				trim.max = maxes[m];
+				for (unsigned e = 0; e < sizeof(edges) / sizeof(edges[0]); e++) {
+					for (int d = -9; d <= 9; d++) {
+						uint64_t lba = edges[e] + (uint64_t)(int64_t)d;
+
+						for (unsigned k = 0; k < sizeof(ns) / sizeof(ns[0]); k++) {
+							for (unsigned f = 0; f < 32; f++) {
+								uint32_t tag = (f & 16) ? 1 + (uint32_t)(lba % 31) : 0;
+								bool want, got;
+
+								trim.now = (f & 1) != 0;
+								win_armed = (f & 2) != 0;
+								closing = (f & 4) != 0;
+								nat_on = (f & 8) != 0;
+								trim_cmd(&c, list, lba, ns[k]);
+								want = oracle_unmap(tag, lba, ns[k]);
+								got = judged(&c, tag, (lba & 1) != 0);
+								CHECK(got == want, "unmap lba %llu n %u lo %llu hi %llu max %u flags %#x: got %d want %d",
+								    (unsigned long long)lba, ns[k], (unsigned long long)trim.lo, (unsigned long long)trim.hi,
+								    trim.max, f, got, want);
+								passed += got;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	/* every other shape of the command is refused: one byte of the CDB or of the list changed, the UPIU's flags, LUN,
+	 * length, the data direction */
+	trim.lo = W_DATA + 490;
+	trim.hi = W_LOG;
+	trim.max = TRIM_MOST;
+	trim.now = win_armed = nat_on = true;
+	closing = false;
+	trim_cmd(&c, list, trim.lo + 5, 100);
+	CHECK(judged(&c, 0, true) && judged(&c, 0, false), "the plain unmap refused");
+	for (unsigned i = 0; i < 32; i++) {
+		for (unsigned v = 1; v < 256; v += (i == 3 ? 1 : 37)) {
+			uint8_t keep = c.upiu[i];
+
+			if (i == 3) {
+				continue;       /* (the task tag is nat_prepare's: judged() sets it) */
+			}
+			c.upiu[i] ^= (uint8_t)v;
+			/* bytes 4..11 of a COMMAND UPIU are not the whitelist's (as for WRITE): everything else must refuse */
+			CHECK(!judged(&c, 0, true) || (i >= 4 && i <= 11), "unmap with UPIU byte %u ^ %#x passed", i, v);
+			c.upiu[i] = keep;
+		}
+	}
+	for (unsigned i = 0; i < TRIM_LIST; i++) {
+		for (unsigned bit = 0; bit < 8; bit++) {
+			uint8_t keep = list[i];
+			uint64_t lba;
+			uint32_t n;
+
+			list[i] ^= (uint8_t)(1u << bit);
+			lba = be64(list + 8);
+			n = be32(list + 16);
+			CHECK(judged(&c, 0, true) == (i >= 8 && i < 20 && oracle_unmap(0, lba, n)), "unmap with list byte %u bit %u", i, bit);
+			list[i] = keep;
+		}
+	}
+	{
+		uint32_t dw0 = 1u << 28;
+		uint8_t u[32];
+
+		memcpy(u, c.upiu, 32);
+		CHECK(ufs_permitted(u, dw0 | 1u << 25), "unmap, host to device, refused");
+		CHECK(!ufs_permitted(u, dw0 | 2u << 25) && !ufs_permitted(u, dw0) && !ufs_permitted(u, dw0 | 3u << 25),
+		    "unmap with another data direction passed");
+		CHECK(!ufs_permitted(u, 1u << 25) && !ufs_permitted(u, 2u << 28 | 1u << 25), "unmap with another command type passed");
+		buffer = 0;
+		CHECK(!ufs_permitted(u, dw0 | 1u << 25), "unmap with no buffer passed");
+		buffer = (vm_offset_t)list;
+	}
+	/* random runs inside the page area, cut as the driver cuts them */
+	for (int k = 0; k < 200000; k++) {
+		uint64_t n = 1 + rnd() % 400000, lba = trim.lo + rnd() % (trim.hi - trim.lo - n), left = n, at = lba;
+
+		while (left > 0) {
+			uint32_t b = left < trim.max ? (uint32_t)left : trim.max;
+
+			trim_cmd(&c, list, at, b);
+			CHECK(judged(&c, 0, true), "run %llu+%llu: a piece refused", (unsigned long long)lba, (unsigned long long)n);
+			at += b;
+			left -= b;
+		}
+		trim_cmd(&c, list, W_DATA + rnd() % (trim.lo - W_DATA), 1);
+		CHECK(!judged(&c, 0, true), "unmap of the store's header or bitmap passed");
+		trim_cmd(&c, list, rnd() % W_DATA, 1 + (uint32_t)(rnd() % TRIM_MOST));
+		CHECK(!judged(&c, 0, true), "unmap below the data window passed");
+		trim_cmd(&c, list, W_LOG + rnd() % (W_END - W_LOG), 1);
+		CHECK(!judged(&c, 0, true), "unmap in the log window passed");
+		trim_cmd(&c, list, trim.hi - 1 - rnd() % 64, 65);
+		CHECK(!judged(&c, 0, true), "unmap across the data window's end passed");
+	}
+	/* left for the tests below: the page area open and a valid list in the buffer, the command in the slot not ours */
+	trim.now = false;
+	return passed;
+}
+
 int
 main(void)
 {
@@ -144,12 +290,15 @@ main(void)
 	static const uint32_t ns[] = { 0, 1, 2, 3, 127, 128, 129, 255, 256 };
 	uint64_t edges[] = { 0, 1, U_FIRST, U_FIRST + 1, W_DATA, W_LOG, W_END, W_TEST, 0xffffffffULL };
 	struct cmd c;
-	unsigned passed_writes = 0;
+	unsigned passed_writes = 0, passed_unmaps;
 
+	passed_unmaps = unmap_tests();
 	for (int armed = 0; armed < 2; armed++) {
 		for (int cl = 0; cl < 2; cl++) {
 			win_armed = armed;
 			closing = cl;
+			nat_on = true;
+			trim.now = armed;       /* (even with an UNMAP of ours "in the slot": win_cmd's 0x42 is not that command) */
 			for (unsigned o = 0; o < sizeof(ops); o++) {
 				for (unsigned e = 0; e < sizeof(edges) / sizeof(edges[0]); e++) {
 					for (int64_t d = -260; d <= 260; d++) {
@@ -251,8 +400,8 @@ main(void)
 		win_armed = true;
 		CHECK(judged(&c, 0, false), "sync armed refused");
 	}
-	printf("wl_test: %u checks (%u permitted writes), %u failed: %s\n", checks, passed_writes, fails,
-	    fails ? "FAIL" : "PASS");
+	printf("wl_test: %u checks (%u permitted writes, %u permitted unmaps), %u failed: %s\n", checks, passed_writes,
+	    passed_unmaps, fails, fails ? "FAIL" : "PASS");
 	return fails != 0;
 }
 ''')

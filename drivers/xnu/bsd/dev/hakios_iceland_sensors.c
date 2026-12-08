@@ -8,13 +8,11 @@
  * facts (field numbers, message numbers) are those of hakios_iceland_adsp.c's level 11, which read them from libssc's
  * .proto files (no libssc code, it is GPL-3.0).
  *
- *   icesns=1        (with iceadsp=1) the accelerometer, streaming at icesns_rate Hz (default 5), and the light sensor,
+ *   icesns=1        (with iceadsp=1) the accelerometer, streaming at 5 Hz, and the light sensor,
  *                   reporting on change; gyro, proximity, hall and mag are looked up only (found or not)
  *   icesns=2        also for information: proximity and hall enabled on change, gyro and mag streamed for
  *                   icesns_info s (default 6), their first samples in the log
  *   icesns_at=S     the client starts S s after this init (default 15)
- *   icesns_secs=S   the client stops its sensors and releases the DSP after S s of running (default 0: never; the
- *                   run's end stops them through the service)
  *   icesns_fake_orient=N   nobody holds the Pad: icesns_fake_at s after the start (default 150) made-up accelerometer
  *                   samples step the orientation through the edges 0, 1, 2, 3, 0, N s each, through the same path
  *                   as the hub's (the sysctls, the HID reports); the real samples are left out meanwhile. No DSP
@@ -38,6 +36,10 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include "hakios_iceland_adsp.h"
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 
 void hakios_iceland_sensors_init(void);
 #if defined(XNU_TARGET_OS_OSX)
@@ -86,7 +88,7 @@ struct sns_state {
 	uint32_t responses, bad_results, indications, unknown;
 	unsigned step, idx, tries;
 	int cand, cand_n;
-	bool server, info_off, want_stop, stopped;
+	bool server, info_off, stopped;
 	volatile bool fake_active;     /* icesns_fake_orient: the made-up samples own the orientation */
 };
 static struct sns_state *sns;           /* (from kalloc: the kernel's __DATA is at its limit) */
@@ -484,7 +486,7 @@ sns_body(uint64_t low, uint64_t high, uint32_t msg_id, const uint8_t *m, uint32_
 
 		mlux = mlux < 0 ? 0 : mlux;
 		iceadsp_sns_lux(mlux, (int)accuracy);
-		if (sns->s[i].samples <= 10 || sns->s[i].samples % 250 == 0) {
+		if (sns->s[i].samples <= 10 || (sns->s[i].samples % 250 == 0 && !hakios_icequiet(ICEQUIET_STATS))) {
 			say("< LIGHT %u: %d.%03d lux (accuracy %u)\n", sns->s[i].samples, mlux / 1000, mlux % 1000, accuracy);
 		}
 		return;
@@ -495,7 +497,7 @@ sns_body(uint64_t low, uint64_t high, uint32_t msg_id, const uint8_t *m, uint32_
 		if (i == S_ACCEL && !sns->fake_active) {
 			sns_feed_accel(x, y, z);
 		}
-		if (sns->s[i].samples <= (i == S_ACCEL ? 10u : 5u) || (i == S_ACCEL && sns->s[i].samples % 1500 == 0)) {
+		if (sns->s[i].samples <= (i == S_ACCEL ? 10u : 5u) || (i == S_ACCEL && sns->s[i].samples % 1500 == 0 && !hakios_icequiet(ICEQUIET_STATS))) {
 			say("< %s %u: x %d y %d z %d (milli-units, accuracy %u)\n", i == S_ACCEL ? "ACCEL" : sns_kind[i].type,
 			    sns->s[i].samples, x, y, z, accuracy);
 		}
@@ -684,13 +686,9 @@ sns_tick(__unused struct iceadsp_client *c)
 		}
 		if (now - sns->status_at > 60000000ull) {
 			sns->status_at = now;
-			sns_status("status");
-		}
-		if (sns->want_stop) {
-			sns_all_off();
-			sns_status("stopped (icesns_secs)");
-			sns->step = 4;
-			sns->at = now;
+			if (!hakios_icequiet(ICEQUIET_STATS)) {
+				sns_status("status");
+			}
 		}
 		break;
 	case 4:         /* 300 ms for the answers, then the thread releases */
@@ -810,10 +808,9 @@ sns_selftest(void)
 static void
 sns_main(void *parameter, __unused wait_result_t result)
 {
-	uint32_t at_s = (uint32_t)(uintptr_t)parameter, secs = 0;
+	uint32_t at_s = (uint32_t)(uintptr_t)parameter;
 	int r;
 
-	PE_parse_boot_argn("icesns_secs", &secs, sizeof(secs));
 	delay_for_interval(at_s * 1000, NSEC_PER_MSEC);
 	sns->client.name = "icesns";
 	sns->client.ready = sns_ready;
@@ -832,22 +829,7 @@ sns_main(void *parameter, __unused wait_result_t result)
 	(void)iceadsp_frpc_serve(&sns->client, NULL);
 	say("level %u: accel at %u Hz + light on change%s; waiting for the DSP\n", sns->level, sns->rate, sns->level >= 2 ?
 	    "; gyro, proximity, hall and mag for information" : "");
-	if (secs == 0) {
-		return;         /* (the run's end stops the sensors through the service) */
-	}
-	for (uint32_t s = 0; s < secs + 120 && sns->step < 3 && !sns->stopped; s++) {
-		delay_for_interval(1000, NSEC_PER_MSEC);
-	}
-	for (uint32_t s = 0; s < secs && !sns->stopped; s++) {
-		delay_for_interval(1000, NSEC_PER_MSEC);
-	}
-	if (!sns->stopped) {
-		sns->want_stop = true;
-		for (int i = 0; i < 300 && !sns->stopped; i++) {
-			delay_for_interval(10, NSEC_PER_MSEC);
-		}
-		iceadsp_release(&sns->client);
-	}
+	/* (the run's end stops the sensors through the service) */
 }
 
 /*
@@ -899,9 +881,7 @@ hakios_iceland_sensors_init(void)
 	sns->info_s = 6;
 	sns->txn = 1;
 	sns->cand = -1;
-	PE_parse_boot_argn("icesns_rate", &sns->rate, sizeof(sns->rate));
 	PE_parse_boot_argn("icesns_info", &sns->info_s, sizeof(sns->info_s));
-	sns->rate = sns->rate < 1 ? 1 : sns->rate > 50 ? 50 : sns->rate;
 	sns->hold = sns->rate;          /* an edge must hold for about a second */
 	if (test != 0) {
 		sns_selftest();

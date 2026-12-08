@@ -44,7 +44,6 @@
 
 #define say(...) printf("icewlan: " __VA_ARGS__)
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
-extern bool redwood_wifi_radio_address(uint8_t *address);
 extern const char *redwood_apple80211_driver_name;      /* redwood_apple80211.c (DRIVER_VERSION / HARDWARE_VERSION) */
 
 /* the driver object's station interface (Ath12kWifi include/nw_abi.h; by hand, plain C) -- weak, as in hakios_iceland_ath12k.c */
@@ -162,12 +161,56 @@ address_from_file(uint8_t *a)
 	return k == 12 && !(a[0] & 1) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0;
 }
 
+/*
+ * The radio's own address from boot-arg wifi_mac (six bytes in hexadecimal with colons between), if one was given and it is
+ * a station's (not multicast, not zero). The log says that one was given and how long it was, not which. K4b (R34): moved
+ * here from redwood_wifi.c's redwood_wifi_radio_address (gone with that file); its lines were "wifi: N: ...".
+ */
+static bool
+wlan_mac_word(uint8_t *out)
+{
+	char text[32] = "";
+	uint8_t bytes[6];
+	unsigned count = 0, digits = 0, value = 0;
+	bool good;
+
+	if (!PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) || text[0] == 0) {
+		say("the driver asks for the radio's address: none was given (wifi_mac)\n");
+		return false;
+	}
+	good = true;
+	for (const char *c = text;; c++) {
+		int digit = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : *c >= 'A' && *c <= 'F' ?
+		    *c - 'A' + 10 : -1;
+
+		if (digit >= 0 && digits < 2) {
+			value = value << 4 | (unsigned)digit;
+			digits++;
+		} else if ((*c == ':' || *c == 0) && digits != 0 && count < 6) {
+			bytes[count++] = (uint8_t)value;
+			digits = value = 0;
+		} else {
+			good = false;
+		}
+		if (*c == 0 || !good) {
+			break;
+		}
+	}
+	good = good && count == 6 && !(bytes[0] & 1) && (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
+	say("the driver asks for the radio's address: one was given, %lu characters, %s\n", (unsigned long)strlen(text),
+	    good ? "six bytes: it is the radio's for this run" : "WHICH IS NOT A STATION'S ADDRESS: not used");
+	if (good) {
+		memcpy(out, bytes, sizeof(bytes));
+	}
+	return good;
+}
+
 /* en0's and the radio's address, the same: decided once (wifi_mac=, else md1 fw/wlan_mac.bin, else a local one) */
 static void
 address(uint8_t *out)
 {
 	if (!wlan_have_address) {
-		if (redwood_wifi_radio_address(wlan_address)) {
+		if (wlan_mac_word(wlan_address)) {
 			say("the radio's address: given (wifi_mac)\n");
 		} else if (address_from_file(wlan_address)) {
 			say("the radio's address: the tablet's own (fw/wlan_mac.bin)\n");

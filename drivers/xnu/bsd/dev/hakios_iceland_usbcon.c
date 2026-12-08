@@ -12,9 +12,7 @@
  *   iceusb=1        bring-up and console. Needs the tablet: on any CPU that is not Qualcomm's (MIDR implementer 0x51,
  *                   the tablet reads 0x512f0021) nothing is mapped or touched; a bring-up that stops removes the tap
  *   iceusb=2        read only: the power, clock and controller census lines; nothing is written
- *   iceusb_smmu=1   with 1 or 2: also read stream 0x40's SMMU route from global page 0 (ID0, SMR, S2CR) and its context
- *                   bank's own page (SCTLR, TCR, TTBR0). Never Global Register Space 1: it aborts from EL1 on SM8850
- *   iceusb_steps=M  bring-up parts, default 7: 1 the controller's block reset (GCC_USB30_PRIM_BCR), 2 the M31 eUSB2
+ *   the bring-up, all three parts: 1 the controller's block reset (GCC_USB30_PRIM_BCR), 2 the M31 eUSB2
  *                   PHY's reset and init, 4 power-up writes (GDSC, branch clocks, TCSR reference) where they read off
  *   iceusb_trace=N  the first N controller events after each bus reset go to the log (default 24)
  *   iceusb_tiers=1  USB1: the USB thread's wait follows the link (piano's tiers), not 1 / 4 ms forever (default 0)
@@ -223,6 +221,11 @@ static uint32_t in_op;                  /* the USB thread is inside the gadget: 
 
 enum { PH_IDLE, PH_SETUP, PH_DATA, PH_WAIT_STATUS, PH_STATUS };
 
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics; 0x40 = the console */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
+#define ICEQUIET_USBCON 0x40u
 /* ---- the console tap and its ring ------------------------------------------------------------------------- */
 static void
 iceusb_tap(char c)
@@ -814,6 +817,9 @@ pump(void)
 static void
 monitor_byte(uint8_t c)
 {
+	if (hakios_icequiet(ICEQUIET_USBCON)) {
+		return;         /* QUIET8: an installed system takes no monitor or keyboard command from the port */
+	}
 	if (c != '\r' && c != '\n') {
 		if (u.mon_len < sizeof(u.mon) - 1) {
 			u.mon[u.mon_len++] = (char)c;
@@ -1624,7 +1630,7 @@ static struct {
 	bool nogrst;
 	int drst_ms;
 	uint32_t tr_n, tr_ps[8];                /* UH10: 8 ports (QEMU's keyboard is on its port 5) */
-	/* UH10 0x4000000: resumes this entry, iceusbh_u3ms, each port's last time in reset (PR) */
+	/* UH10 0x4000000: resumes this entry, the window (3000 ms), each port's last time in reset (PR) */
 	uint32_t u3_n, u3ms;
 	uint64_t pr_at[8];
 } h;
@@ -2907,7 +2913,7 @@ uh9_trace(void)
 
 /*
  * UH10 0x4000000 RESUME, a diagnostic and a new kind of write (hakios_iceland_usbh.h): an enabled root port in U3 within
- * iceusbh_u3ms of the host entry or of its last reset goes back to U0 as Linux takes a port out of suspend (9045ca65 xhci-hub.c
+ * 3000 ms of the host entry or of its last reset goes back to U0 as Linux takes a port out of suspend (9045ca65 xhci-hub.c
  * xhci_set_link_state :794-805, xhci_port_state_to_neutral :444-448 = this file's PS_KEEP; USB 2: Resume, 40 ms, U0
  * :1546-1572; USB 3: U0 :1412-1428), then EP0 of the live slot on that port is rung (Linux's xhci_ring_device, :1572).
  * Every pass of the USB thread (4 ms), at most 32 an entry.
@@ -3217,7 +3223,7 @@ usb1_say(uint64_t now)
 	if (now - t1.said < 60000) {
 		return;
 	}
-	note("iceusb: tiers %llu s: %llu s: passes busy %u open %u configured %u no-host %u, host %u; waits irq %u kick %u timeout %u; "
+	icequiet_stat(note, "iceusb: tiers %llu s: %llu s: passes busy %u open %u configured %u no-host %u, host %u; waits irq %u kick %u timeout %u; "
 	    "mode %s\n", now / 1000, (now - t1.said) / 1000, t1.pass[U1_BUSY], t1.pass[U1_OPEN], t1.pass[U1_CONF], t1.pass[U1_IDLE],
 	    t1.host, t1.w_irq, t1.w_kick, t1.w_to, t1.irq != NULL && !iceirq_polling(t1.irq) ? "irq" : t1.want ? "polled (irq off)" :
 	    "polled");
@@ -3677,7 +3683,7 @@ usb_thread(__unused void *arg, __unused wait_result_t wr_)
  * (loader_log_tap_write): not into the loader log, the kept lines or the message buffer, whose few hundred KB hold the
  * run's own lines. The sender waits for room in the ring before each line (the console's own lines keep 16 KB), so
  * nothing of the file is dropped there; a line that finds no room for 5 s is given up and counted, and the whole file
- * goes twice (icedrop_passes=N, 1 .. 4) for a reader that was away. What the log gets: one line when the file is
+ * goes twice for a reader that was away. What the log gets: one line when the file is
  * closed (bytes, SHA-256) and one when it has been sent (lines, passes, time, waits, lines given up).
  * The node is made with icedrop=1 or icerec=1 on the line. icedrop=2 (QEMU, where there is no USB console): the same
  * lines through printf instead, into the serial log. Without a console and without icedrop=2 nothing is sent; the
@@ -3919,8 +3925,6 @@ hakios_iceland_drop_init(void)
 	if (drop_mode != 1 && drop_mode != 2) {
 		return;
 	}
-	PE_parse_boot_argn("icedrop_passes", &drop_passes, sizeof(drop_passes));
-	drop_passes = drop_passes < 1 ? 1 : drop_passes > 4 ? 4 : drop_passes;
 	major = cdevsw_add(-1, &drop_cdevsw);
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0622, "icedrop") == NULL) {
 		printf("icedrop: /dev/icedrop cannot be made\n");
@@ -3944,7 +3948,6 @@ hakios_iceland_usbcon_init(void)
 		PE_parse_boot_argn("iceusbh_back", &h.back_s, sizeof(h.back_s));
 		PE_parse_boot_argn("iceusbh_at", &h.at_s, sizeof(h.at_s));
 		h.u3ms = 3000;                          /* UH10 0x4000000: the window after an entry or a reset */
-		PE_parse_boot_argn("iceusbh_u3ms", &h.u3ms, sizeof(h.u3ms));
 		if ((h.bits & ICEUSBH_QEMU) && ((__builtin_arm_rsr64("MIDR_EL1") >> 24) & 0xff) != 0x51 && h.mem == NULL) {
 			h.qemu = true;
 			h.bits &= ~ICEUSBH_OTG;
@@ -3971,15 +3974,10 @@ hakios_iceland_usbcon_init(void)
 		h.source = -1;
 		if ((h.bits & ICEUSBH_APPLE) && (h.bits & ICEUSBH_HOST)) {
 			/* USBH-B: macOS's stack in the host role; Apple's HID drivers take keyboards, so not our HID lines */
-			uint32_t v = 1;
-
 			h.apple = true;
 			h.bits &= ~ICEUSBH_HID;
-			PE_parse_boot_argn("iceusbh_smmu", &v, sizeof(v));
-			h.smmu_on = v != 0;
-			v = 0;
-			PE_parse_boot_argn("iceusbh_sinkhost", &v, sizeof(v));
-			h.sinkhost = v != 0;
+			h.smmu_on = true;
+			h.sinkhost = false;
 			note("iceusbh: apple: macOS host stack (%s rule, smmu %u, sinkhost %u), no VBUS write\n",
 			    (h.bits & ICEUSBH_OTG) ? "gate" : "time", h.smmu_on, h.sinkhost);
 		}
@@ -4016,8 +4014,6 @@ hakios_iceland_usbcon_init(void)
 	}
 	u.steps = 7;
 	u.trace = 24;
-	PE_parse_boot_argn("iceusb_smmu", &u.smmu, sizeof(u.smmu));
-	PE_parse_boot_argn("iceusb_steps", &u.steps, sizeof(u.steps));
 	PE_parse_boot_argn("iceusb_trace", &u.trace, sizeof(u.trace));
 	if (u.level == 1) {
 		/* USB1: piano's wait tiers and the core's interrupt (both off by default) */
@@ -4036,7 +4032,16 @@ hakios_iceland_usbcon_init(void)
 			return;
 		}
 		ring = (char *)r;
-		loader_log_tap_install(iceusb_tap);     /* the log so far first, then every character as it comes */
+		if (hakios_icequiet(ICEQUIET_USBCON)) {
+			/*
+			 * QUIET8 (owner, 5 Dec: "Ssh should be the only live service in installed"): iceusb=1 stays on the line
+			 * (the kit builder's word; the host role needs this bring-up), but the log has no tap: the ring stays
+			 * empty, nothing is sent, and monitor_byte() takes nothing.
+			 */
+			note("iceusb: icequiet: the console carries no log and takes no command; the port's device and host roles are as before\n");
+		} else {
+			loader_log_tap_install(iceusb_tap);     /* the log so far first, then every character as it comes */
+		}
 	}
 	note("iceusb: iceusb=%u smmu %u steps %#x trace %u: the USB thread starts\n", u.level, u.smmu, u.steps, u.trace);
 	if (kernel_thread_start(usb_thread, NULL, &thread) != KERN_SUCCESS) {

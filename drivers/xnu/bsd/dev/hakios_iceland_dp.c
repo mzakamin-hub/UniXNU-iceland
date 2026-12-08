@@ -5093,3 +5093,13 @@ hakios_iceland_dp_stream(bool on)
 	}
 	lck_mtx_unlock(d->mtx);
 }
+
+/* kit2 APP2 #11 (hakios_iceland_cpu.c, iceddr_disp): an external display is being fed (the DPU's stream is on); a read only */
+bool hakios_iceland_dp_lit(void);
+bool
+hakios_iceland_dp_lit(void)
+{
+	struct dp4 *d = dp;
+
+	return d != NULL && d->dpu_on != 0;
+}

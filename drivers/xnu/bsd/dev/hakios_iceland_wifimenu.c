@@ -89,6 +89,19 @@ extern int nw_wifi_bss_get(int i, struct nw_bss_info *out) __attribute__((weak))
 extern int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak));
 extern void nw_wifi_disconnect(void) __attribute__((weak));
 extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
+/*
+ * WIFIRACE W1 icewifi_phy (built in =1; 0 = the fixed answers below, as sheng's WifiNet.cpp:682): the station's own
+ * snapshot of its link (hakios wifirace tools/ath12k-phy.py, a new call: struct nw_wifi_status cannot grow). mode: 0 none,
+ * 1 a, 2 b, 3 g, 4 n, 5 ac; rate_from: 1 the driver's transmit rate, 2 the last unicast data frame received.
+ * Apple80211's PHY mode bits (apple80211_var.h as itlwm and piano carry it): 0x1 auto, 0x2 11a, 0x4 11b, 0x8 11g,
+ * 0x10 11n, 0x80 11ac. Supported = what this station negotiates (no 11ax: it sends no HE element).
+ */
+struct nw_wifi_phy {
+	uint32_t size; uint8_t mode, nss, mcs, gi; uint16_t width_mhz; uint8_t rate_from, pad;
+	uint32_t rate_100kbps, tx_100kbps, rx_100kbps;
+};
+extern void nw_wifi_phy_get(struct nw_wifi_phy *p) __attribute__((weak));
+extern int hakios_iceland_wifi_phy(void);
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4 };
 
@@ -448,6 +461,19 @@ wm_in(const struct wm_req *rq, void *dst, size_t size)
 		return 0;
 	}
 	return copyin((user_addr_t)rq->data, dst, n);
+}
+
+/* W1 icewifi_phy: the link as the station has it; false = the word is off, or no link is known */
+static bool
+wm_phy(struct nw_wifi_phy *p)
+{
+	bzero(p, sizeof(*p));
+	if (!hakios_iceland_wifi_phy() || nw_wifi_phy_get == NULL) {
+		return false;
+	}
+	p->size = sizeof(*p);
+	nw_wifi_phy_get(p);
+	return p->mode >= 1 && p->mode <= 5;
 }
 
 static uint32_t
@@ -928,9 +954,26 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		}
 		return wm_bytes(rq, k->o.raw, (w->gaps & GAP_CAPS) ? 23 : 12);
 	}
-	case kPhyMode:
+	case kPhyMode: {
+		static const uint8_t bit[6] = { 0, 0x2, 0x4, 0x8, 0x10, 0x80 };
+		static const char *const name[6] = { "none", "802.11a", "802.11b", "802.11g", "802.11n", "802.11ac" };
+		static uint32_t told = 0xffffffffu;
+		struct nw_wifi_phy ph;
+
 		v[0] = 1; v[1] = 0x7f; v[2] = st->state == NW_STA_UP ? 0x8 : 0;
+		if (hakios_iceland_wifi_phy()) {
+			v[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80;
+			if (st->state == NW_STA_UP && wm_phy(&ph)) {
+				v[2] = bit[ph.mode];
+				if (told != (v[2] | (uint32_t)ph.width_mhz << 16 | (uint32_t)ph.nss << 12)) {
+					told = v[2] | (uint32_t)ph.width_mhz << 16 | (uint32_t)ph.nss << 12;
+					say("icewifi_phy=1: PHY mode answered 0x%x (%s, %u MHz, %u stream%s); supported 0x%x\n", v[2],
+					    name[ph.mode], ph.width_mhz, ph.nss, ph.nss == 1 ? "" : "s", v[1]);
+				}
+			}
+		}
 		return wm_out(rq, v, 12);
+	}
 	case kSsid:
 		return st->state < NW_STA_ASSOC ? ENOENT : wm_bytes(rq, st->ssid, st->ssid_len > 32 ? 32 : st->ssid_len);
 	case kBssid:
@@ -955,8 +998,24 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		}
 		return wm_out(rq, v, 13 * 4);
 	}
-	case kRate:
+	case kRate: {
+		static uint32_t asked, told;
+		struct nw_wifi_phy ph;
+
+		if (st->state == NW_STA_UP && wm_phy(&ph)) {
+			uint32_t mbit = (ph.rate_100kbps + 5) / 10;
+
+			asked++;
+			if (asked <= 4 || (asked & 63) == 0 || (told == 0) != (mbit == 0)) {
+				say("icewifi_phy=1: rate answered %u Mbit/s (the station's %u.%u, from %s) (%u so far)\n", mbit,
+				    ph.rate_100kbps / 10, ph.rate_100kbps % 10, ph.rate_from == 1 ? "the driver's transmit rate" :
+				    ph.rate_from == 2 ? "the last received data frame" : "nothing yet", asked);
+			}
+			told = mbit;
+			return wm_value(rq, mbit);
+		}
 		return wm_value(rq, st->state == NW_STA_UP ? wm_u32(u.raw + 64) / 10 : 0);
+	}
 	case kTxPower:
 		return wm_value(rq, 15);
 	case kDriverVersion:

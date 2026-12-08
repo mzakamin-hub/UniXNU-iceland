@@ -8,7 +8,7 @@
  * borrows that slot for one command at a time: its 32-byte descriptor and the parts of the command descriptor used are
  * saved, the command is put in, the doorbell rung and polled, then everything saved is written back -- so the
  * controller and U-Boot's memory are as U-Boot left them when the loader returns. Nothing else is changed: no reset,
- * no UIC command (but the wake path's HIBERN8 exit when the link is found asleep: iceufs_wake, by wake_if_asleep), no
+ * no UIC command (but the wake path's HIBERN8 exit when the link is found asleep, by wake_if_asleep), no
  * list base (but with iceufs_ownlist=1, below), no interrupt enable, no clock or power setting, no task management;
  * IS's completion bit is written back to clear only if this command set it.
  *
@@ -25,13 +25,11 @@
  *   iceufs=1  read only: the controller's registers (capabilities, version, status, enable, interrupts, list base,
  *             doorbell, run-stop, MCQ config) and U-Boot's slot 0 descriptor
  *   iceufs=2  ... and TEST UNIT READY, INQUIRY, READ CAPACITY(10/16) on LUN 0
- *   iceufs=3  ... and READ: blocks 0-1 (the GPT header at block 1: "EFI PART"), then iceufs_mb (64) MB from block 0
+ *   iceufs=3  ... and READ: blocks 0-1 (the GPT header at block 1: "EFI PART"), then 64 MB from block 0
  *             in 512 KB reads: speed and a checksum
  *   iceufs=4  ... and a READ-ONLY BLOCK DEVICE for iOS: the GPT of LUN 0 (header and table CRCs checked) and
  *             /dev/iceufs0 (the whole LUN), /dev/iceufs0sN (GPT entry N, numbered from 1 as on macOS), their
  *             character twins /dev/riceufs0, /dev/riceufs0sN; then a self-test through those nodes (below)
- *             iceufs_name=PFX  the nodes' prefix instead of "iceufs" (letters and digits; e.g. "disk" for
- *                              /dev/disk0sN -- iOS daemons know /dev/disk0 as the system disk: not the default)
  *             iceufs_part=NAME the partition the self-test reads (default "userdata"; else entry 1)
  *
  * The block device never writes: open for writing gives EROFS, the strategy routine refuses any buffer that is not a
@@ -65,7 +63,7 @@
  *                  UFS's stream 0x60: its stream match registers and their S2CRs (dma_census). The DMA targets (the
  *                  data buffer's physical runs, U-Boot's descriptors) are said at every stage >= 2 without it.
  *   iceufs_native=1  (lane B, OFF by default) the native path: our own 32-slot list, the root's reads and the windows'
- *                  writes on up to iceufs_qd (8) queued tags, completions by GIC SPI 265 (iceufs_irq=0: polled), UTRLCLR
+ *                  writes on up to 8 queued tags, completions by GIC SPI 265 (iceufs_irq=0: polled), UTRLCLR
  *                  recovery, auto-hibern8 (iceufs_ah8=0: none); iceufs_native=2 the same and a read-only bench. Every
  *                  command is judged by the same whitelist. See "the native path" below. Without it nothing of it runs.
  *
@@ -95,8 +93,9 @@
  *                   Without it (the default) nothing is armed and the whitelist refuses every WRITE, as before S8-5.
  *
  * kit2 g-hw (D4): with the unit up, one "state:" line (query reads + DME_GET; iceufs_state=0 leaves it out) and, only with
- * native-ufs-wb=1 (off by default), WriteBooster's three flags set: see dev_state(). The whitelist takes those query
- * requests and nothing else of their kind (query_permitted).
+ * native-ufs-wb (STOR-2: built in =1, native-ufs-wb=0 off), WriteBooster's three flags set when the Device descriptor
+ * reports WriteBooster: see dev_state(). The whitelist takes those query requests (and STOR-2's READ DESCRIPTOR of the
+ * Device descriptor) and nothing else of their kind (query_permitted).
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -148,6 +147,8 @@ int hakios_iceland_ufs_root_read(uint64_t lba, uint32_t blocks, void *dst);
 int hakios_iceland_ufs_win_data(uint64_t *first, uint64_t *blocks);
 int hakios_iceland_ufs_win_write(uint64_t lba, uint32_t blocks, const void *src);
 int hakios_iceland_ufs_win_sync(void);
+int hakios_iceland_ufs_win_unmap_open(uint64_t first, uint64_t blocks, uint32_t *most);
+int hakios_iceland_ufs_win_unmap(uint64_t lba, uint64_t blocks);
 unsigned hakios_iceland_ufs_gpt_check(void);
 
 #define UFSHC_PHYS              0x01d84000UL
@@ -165,7 +166,7 @@ unsigned hakios_iceland_ufs_gpt_check(void);
 #define REG_MEM_CFG             0x300
 #define IS_UTRCS                (1u << 0)
 #define HCS_UTRLRDY             (1u << 1)
-/* the wake path (iceufs_wake): UFSHCI's UIC registers and bits, as Linux's include/ufs/ufshci.h names them */
+/* the wake path: UFSHCI's UIC registers and bits, as Linux's include/ufs/ufshci.h names them */
 #define REG_AHIT                0x18    /* REG_AUTO_HIBERNATE_IDLE_TIMER (logged only) */
 #define REG_UICCMD              0x90
 #define REG_UCMDARG1            0x94
@@ -441,7 +442,88 @@ make(struct cmd *c, const uint8_t *cdb, unsigned cdb_len, uint32_t length)
 }
 
 static bool waking;                     /* the wake path's START STOP UNIT is in the slot (wake) */
+/* iceufs_native=1 (see "the native path" below): our own list is in; false (the default) = everything as before */
+static volatile bool nat_on;
+
+/*
+ * stor-1 (6 Dec 2026): UNMAP of the Data store's freed pages. STORAGE WRITE: IT DISCARDS BLOCKS. iceufs_trim=1 turns it on;
+ * K4T (8 Dec): built in =1 (pexpert/arm/pe_builtin_args.c), iceufs_trim=0 on a line turns it off, and then nothing here ever
+ * passes the whitelist.
+ * Port of yzddmr6/onepluspad-2pro-macos c7c8bc3 "storage: unmap the Data store's freed pages on UFS" (yzddmr6,
+ * BSD-2-Clause-Patent: drivers/soc/ufs/RootUnmap.h ufsUnmapSupport / ufsUnmapCommand / ufsUnmapAllowed, RootCommands.h
+ * hostIssue's check of the UNMAP in the slot, NativeUfs.cpp native_ufs_store_unmap_open / _unmap), written for this
+ * driver's whitelist. The command is SBC-4 UNMAP (42h) with PARAMETER LIST LENGTH 24 and ONE block descriptor.
+ *   The range: hakios_iceland_ufs_win_unmap_open(first, blocks) is given the store's page area by the Data store (the
+ *     archive's NativeRamBlock: window block persist::pageBlock(pages, 0) and up) ONCE; it is kept only when it lies in
+ *     [W_DATA + 2, W_LOG): inside the data window (userdata's inner GPT entry "data", bound to the disk by win_check),
+ *     above the store's header block and at least one bitmap block. Never the log window, never anything below W_DATA
+ *     (LUN 0's GPT, the boot-chain partitions, Linux's, the owner's other data), never another LUN (the whitelist
+ *     refuses every command to a LUN other than 0; the boot LUNs are never addressed).
+ *   The whitelist (unmap_permitted, on the command as it sits in the slot AND on the parameter list as it sits in the
+ *     one buffer the controller sends it from): only while hakios_iceland_ufs_win_unmap has it in tag 0 (trim.now, under
+ *     iceufs_mtx), the windows armed (iceufs_write=1 and every GPT check passed), not closing, the native list, LUN 0,
+ *     flags W only, data host to device, exactly 24 bytes, the CDB all zero but its opcode and list length (no ANCHOR, no
+ *     group), the list's lengths 22 / 16 and its reserved bytes zero, 1..trim.max blocks, and the descriptor's blocks
+ *     wholly inside [trim.lo, trim.hi). Anything else is refused before the doorbell and said ("REFUSED: op 0x42 ...").
+ *   Support is asked of LUN 0 as Linux's sd asks it (facts: READ CAPACITY(16) byte 14 bit 7 LBPME; Block Limits VPD B0h
+ *     MAXIMUM UNMAP LBA COUNT / BLOCK DESCRIPTOR COUNT nonzero; Logical Block Provisioning VPD B2h LBPU when the page is
+ *     there). Per command: the unit's MAXIMUM UNMAP LBA COUNT, at most TRIM_MOST blocks (128 MiB: our cap, so one command
+ *     stays short; iceufs_tmo's write deadline, 30 s, is its wait).
+ * The self-tests' UNMAP (win_selftest, nat_selftest: op 0x42 at W_TEST) stays refused in every boot.
+ */
+#define TRIM_LIST               24u
+#define TRIM_MOST               32768u
+static struct {
+	uint64_t lo, hi;                /* LUN 0 blocks an UNMAP may name: [lo, hi); lo 0: closed */
+	uint32_t max;                   /* blocks per command */
+	bool now;                       /* hakios_iceland_ufs_win_unmap's command is in tag 0 (iceufs_mtx) */
+	uint64_t n_failed;
+} trim;
+
+static bool
+unmap_permitted(const uint8_t *u, uint32_t dw0, const uint8_t *list)
+{
+	uint64_t lba;
+	uint32_t n;
+
+	if (!trim.now || !win_armed || closing || !nat_on || trim.lo < W_DATA + 2 || trim.hi > W_LOG || trim.lo >= trim.hi ||
+	    list == NULL || (dw0 >> 25 & 3) != 1 || u[1] != 0x20 || u[3] != 0 || be32(u + 12) != TRIM_LIST) {
+		return false;
+	}
+	for (unsigned i = 17; i < 32; i++) {            /* the CDB after its opcode: PARAMETER LIST LENGTH 24, the rest 0 */
+		if (u[i] != (i == 24 ? TRIM_LIST : 0)) {
+			return false;
+		}
+	}
+	if (be32(list) != ((TRIM_LIST - 2) << 16 | 16) || be32(list + 4) != 0 || be32(list + 20) != 0) {
+		return false;
+	}
+	lba = be64(list + 8);
+	n = be32(list + 16);
+	return n != 0 && n <= trim.max && lba >= trim.lo && lba < trim.hi && n <= trim.hi - lba;
+}
+
+/* the UNMAP of n blocks at lba: the command, and its 24-byte parameter list (one block descriptor) into list */
+static void
+trim_cmd(struct cmd *c, uint8_t *list, uint64_t lba, uint32_t n)
+{
+	bzero(list, TRIM_LIST);
+	list[1] = TRIM_LIST - 2;                /* UNMAP DATA LENGTH */
+	list[3] = 16;                           /* UNMAP BLOCK DESCRIPTOR DATA LENGTH: one descriptor */
+	put_be32(list + 8, (uint32_t)(lba >> 32));
+	put_be32(list + 12, (uint32_t)lba);
+	put_be32(list + 16, n);
+	bzero(c, sizeof(*c));
+	c->upiu[0] = 0x01;                      /* COMMAND */
+	c->upiu[1] = 0x20;                      /* W */
+	put_be32(c->upiu + 12, TRIM_LIST);
+	c->upiu[16] = 0x42;                     /* UNMAP */
+	c->upiu[16 + 8] = TRIM_LIST;            /* PARAMETER LIST LENGTH */
+	c->length = TRIM_LIST;
+	c->write = true;
+}
 static bool wb_setting;                 /* kit2 g-hw: native-ufs-wb=1's SET FLAG is in the slot (dev_state) */
+static uint8_t *desc_out;               /* STOR-2: where run() copies a READ DESCRIPTOR's data (128 B; dev_state only) */
 
 /*
  * kit2 g-hw (D4): a QUERY REQUEST UPIU (transaction 0x16) as it sits in the slot. Layout and codes: JESD220, as the owner's
@@ -466,6 +548,10 @@ query_permitted(const uint8_t *u, uint32_t dw0)
 	}
 	if (u[5] == 0x01 && op == 0x05) {
 		return idn == 0x04 || (idn >= 0x0e && idn <= 0x10);
+	}
+	if (u[5] == 0x01 && op == 0x01) {
+		/* STOR-2: READ DESCRIPTOR of the Device descriptor (IDN 0) only, at most 128 bytes (its data come in the response) */
+		return idn == 0x00 && u[16] == 0 && u[17] == 0 && u[18] == 0 && u[19] != 0 && u[19] <= 128;
 	}
 	return u[5] == 0x81 && op == 0x06 && wb_setting && idn >= 0x0e && idn <= 0x10;
 }
@@ -494,6 +580,9 @@ ufs_permitted(const uint8_t *u, uint32_t dw0)
 	if (op == 0x35) {               /* SYNCHRONIZE CACHE(10): icevar=2 or S8-5 armed only, no data */
 		return (var.write_armed || win_armed) && dir == 0 && (u[1] & 0x60) == 0;
 	}
+	if (op == 0x42) {               /* UNMAP: iceufs_trim=1's, tag 0, the Data store's page area only (unmap_permitted) */
+		return unmap_permitted(u, dw0, (const uint8_t *)buffer);
+	}
 	if ((u[1] & 0x20) || dir == 1 /* host to device */) {
 		return false;
 	}
@@ -513,8 +602,6 @@ ufs_permitted(const uint8_t *u, uint32_t dw0)
 
 static unsigned said_fail;
 
-/* iceufs_native=1 (see "the native path" below): our own list is in; false (the default) = everything as before */
-static volatile bool nat_on;
 static const char *nat_run0(const struct cmd *c, uint8_t *response);
 static int nat_rw(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap);
 static int nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, bool fua);
@@ -637,6 +724,12 @@ run(const struct cmd *c, uint8_t *response)
 	for (unsigned i = 0; i < 64; i++) {
 		response[i] = *(volatile uint8_t *)(ucd + UCD_RESP + i);
 	}
+	if (desc_out != NULL && c->upiu[0] == 0x16 && c->upiu[12] == 0x01) {
+		/* STOR-2: the descriptor's data segment follows the 32-byte response header (the area is 512 B) */
+		for (unsigned i = 0; i < 128; i++) {
+			desc_out[i] = *(volatile uint8_t *)(ucd + UCD_RESP + 32 + i);
+		}
+	}
 	if (ocs != 0) {
 		problem = "the controller reports an error (OCS)";
 	} else if (response[6] != 0 || response[7] != 0) {
@@ -669,19 +762,15 @@ restore_soft:
 }
 
 /*
- * ---- the wake path (iceufs_wake; S8 survey section 4 row 2) -------------------------------------------------------
+ * ---- the wake path (S8 survey section 4 row 2) -------------------------------------------------------
  * pudding (Xiaomi 17, SM8850; scripts/pudding_ufs.c.txt:1775-1832, 1994-2050) wakes the unit before its first command:
  * HIBERN8 exit, START STOP UNIT (ACTIVE) to the UFS device W-LU 0xd0, TEST UNIT READY retries, then READ CAPACITY.
  * Re-implemented here from the UFSHCI register layout (Linux include/ufs/ufshci.h, ufshcd.c ufshcd_uic_pwr_ctrl and
  * ufshcd_set_dev_pwr_mode: cmd[4] = UFS_ACTIVE_PWR_MODE << 4), used ONLY when the controller's own record says the
  * link is asleep: IS shows a HIBERN8 enter (UHES) and no exit since (UHXS), with the device present and UIC ready.
  * U-Boot leaves the link active (S8-2 on the tablet: IS 0, HCS 0x10f), so on today's route this never runs.
- *   iceufs_wake=1  (default) the wake path when the link is found asleep; TEST UNIT READY retried up to 5 times
- *   iceufs_wake=0  never: as before
- *   iceufs_wake=2  QEMU's test only (refused on the Pad's controller): DME_HIBERNATE_ENTER first, then as 1
+ * TEST UNIT READY retried up to 5 times.
  */
-static uint32_t wake_mode = 1;
-
 /* one UIC power-mode command (HIBERN8 enter / exit) and its completion; 0 or why not; iceufs_mtx held */
 static const char *
 uic(uint32_t cmd, uint32_t *result)
@@ -768,27 +857,18 @@ wake(void)
 	return problem;
 }
 
-/* before the first command: the wake path if the link is asleep (and iceufs_wake=2's enter first); iceufs_mtx held */
+/* before the first command: the wake path if the link is asleep ; iceufs_mtx held */
 static void
 wake_if_asleep(void)
 {
 	uint32_t hcs, is, result;
 	const char *problem;
 
-	PE_parse_boot_argn("iceufs_wake", &wake_mode, sizeof(wake_mode));
-	if (wake_mode == 2) {
-		if (hc_pa == UFSHC_PHYS) {
-			say(WAKE_CMD_LINE, "=2 is QEMU's, not the Pad's: as 1", "-", 0);
-		} else {
-			problem = uic(UIC_DME_HIBER_ENTER, &result);
-			say(WAKE_UIC_LINE, "test H8 enter", problem ? problem : "ok", result, rd(hc + REG_HCS), rd(hc + REG_IS));
-		}
-	}
 	hcs = rd(hc + REG_HCS);
 	is = rd(hc + REG_IS);
-	if (wake_mode == 0 || !(hcs & HCS_DP) || !(hcs & HCS_UCRDY) || !(is & IS_UHES) || (is & IS_UHXS)) {
+	if (!(hcs & HCS_DP) || !(hcs & HCS_UCRDY) || !(is & IS_UHES) || (is & IS_UHXS)) {
 		/* "awake": no UIC command is sent */
-		say(WAKE_STATE_LINE, wake_mode == 0 ? "off" : "awake", hcs, is, rd(hc + REG_AHIT));
+		say(WAKE_STATE_LINE, "awake", hcs, is, rd(hc + REG_AHIT));
 		return;
 	}
 	/* asleep: device present, UIC ready, IS shows a HIBERN8 enter and no exit since */
@@ -807,7 +887,8 @@ wake_if_asleep(void)
  * UIC_ARG_MIB = attribute << 16, DME_GET 0x01; ufshcd.c:4442 ufshcd_dme_get_attr: the value in UCMDARG3). One line,
  * "iceufs: state: ...". Reads only: the device's state is not changed.
  *   iceufs_state=0  no state line (default 1, with iceufs=2 or more and the unit up: piano logs it every boot)
- *   native-ufs-wb=1 (OFF by default: a device-configuration write, the owner decides) WriteBooster on as Linux
+ *   native-ufs-wb   (STOR-2: built in =1, owner yes 7 Dec; native-ufs-wb=0 off; only when the Device descriptor reports
+ *                   WriteBooster, see below) WriteBooster on as Linux
  *                   ufshcd_configure_wb (ufshcd.c:396-407): SET FLAG fWriteBoosterEn 0x0E, then fWBBufferFlushDuringHibernate
  *                   0x10, then fWriteBoosterBufferFlushEn 0x0F, index 0 (the shared buffer: WB_BUF_MODE_SHARED, ufs.h:380-381),
  *                   each only when it reads 0 and read back after. Refused (nothing written) unless all three flags read
@@ -870,7 +951,7 @@ dev_state(void)
 	static const uint8_t idns[11] = { 0x02, 0x03, 0x05, 0x04, 0x0e, 0x0f, 0x10, 0x1c, 0x1d, 0x1e, 0x1f };
 	static const uint16_t pa[5] = { 0x1568, 0x1560, 0x1583, 0x1580, 0x1571 };
 	static const uint8_t wb_idn[3] = { 0x0e, 0x10, 0x0f }, wb_at[3] = { 4, 6, 5 };
-	uint32_t v[11], l[5], failed = 0, want = 0, on = 1, sets = 0, bad = 0, before[3], after[3];
+	uint32_t v[11], l[5], failed = 0, want = 0, on = 1, sets = 0, bad = 0, before[3], after[3], wb_type = ~0u, wb_units = ~0u;
 
 	if (PE_parse_boot_argn("iceufs_state", &on, sizeof(on)) && on == 0) {
 		return;
@@ -891,13 +972,64 @@ dev_state(void)
 	say("state: power %#x icc %#x bkops %#x/%#x wb %#x flush %#x flush-h8 %#x wb-flush-st %#x avail %#x life %#x size %#x; "
 	    "link tx G%d x%d rx G%d x%d mode %#x (unread %#x)\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10],
 	    (int)l[0], (int)l[1], (int)l[2], (int)l[3], l[4], failed);
-	if (!PE_parse_boot_argn("native-ufs-wb", &want, sizeof(want)) || want != 1) {
+	/*
+	 * STOR-2 (7 Dec, owner: "yes for writebooster"): built in =1, native-ufs-wb=0 the off switch (the house word; the
+	 * built-in list's native-ufs-wb=1 says the same). Sheng's way first: ShengUfs (02a67a7 main, 57f031c feat/macos,
+	 * f020bd6, 9d527ae) has no WriteBooster code at all, its query path is RootCommands.h hostQuery; so the method is
+	 * lenzhang f51637c9 docs/drivers/ufs.md section 14 (native-ufs-wb=1: the three flags, index 0, each read first and
+	 * read back) and JESD220 (UFS 3.1 / 4.0). The device's support is read first, from the Device descriptor (READ
+	 * DESCRIPTOR IDN 0): dExtendedUFSFeaturesSupport at 0x4F bit 8 (WriteBooster), bWriteBoosterBufferType at 0x54
+	 * (0 LU-dedicated, 1 shared), dNumSharedWriteBoosterBufferAllocUnits at 0x55. Runtime flags only: no buffer is
+	 * configured, nothing provisioned (no WRITE DESCRIPTOR / ATTRIBUTE: the whitelist has none).
+	 */
+	want = 1;
+	(void)PE_parse_boot_argn("native-ufs-wb", &want, sizeof(want));
+	if (want == 0) {
+		say("wb: native-ufs-wb=0: WriteBooster left as found (wb %#x flush %#x flush-h8 %#x)\n", v[4], v[5], v[6]);
 		return;
 	}
-	if ((failed & 0x470) != 0 || v[10] == 0) {
-		say("native-ufs-wb=1: nothing set: %s\n", (failed & 0x470) ? "a flag or the buffer size unread" :
-		    "no shared WriteBooster buffer (size 0 at index 0)");
-		return;
+	{
+		uint8_t d[128], q[32];
+		uint32_t ext = ~0u, units = ~0u, type = ~0u, dlen = 0;
+		const char *dp;
+		struct cmd c;
+
+		bzero(d, sizeof(d));
+		bzero(&c, sizeof(c));
+		c.upiu[0] = 0x16;               /* QUERY REQUEST: standard read, READ DESCRIPTOR, Device (IDN 0), 128 B at most */
+		c.upiu[5] = 0x01;
+		c.upiu[12] = 0x01;
+		c.upiu[13] = 0x00;
+		c.upiu[19] = 128;
+		desc_out = d;
+		dp = dead ? "the slot is dead" : run(&c, q);
+		desc_out = NULL;
+		if (dp == NULL && (q[0] != 0x36 || q[12] != 0x01 || q[13] != 0x00)) {
+			dp = "not its QUERY RESPONSE";
+		}
+		if (dp == NULL) {
+			dlen = (uint32_t)q[10] << 8 | q[11];    /* the data segment's length */
+			dlen = dlen < d[0] ? dlen : d[0];       /* and the descriptor's own bLength */
+			if (dlen >= 0x59) {
+				ext = be32(d + 0x4f);
+				type = d[0x54];
+				units = be32(d + 0x55);
+			}
+		}
+		if (dp != NULL || dlen < 0x59 || !(ext & (1u << 8))) {
+			say("wb: supported 0 (%s; descriptor %u B, ext features %#x): enabled 0, nothing set (native-ufs-wb=1)\n",
+			    dp != NULL ? dp : dlen < 0x59 ? "descriptor too short for WriteBooster" : "the device reports no WriteBooster",
+			    dlen, ext);
+			return;
+		}
+		if ((failed & 0x470) != 0 || v[10] == 0) {
+			say("wb: supported 1, buffer type %u (%s), shared units %u, current buffer %#x: enabled 0, nothing set: %s\n", type,
+			    type == 1 ? "shared" : "LU-dedicated", units, v[10], (failed & 0x470) ? "a flag or the buffer size unread" :
+			    "no shared WriteBooster buffer (size 0 at index 0)");
+			return;
+		}
+		wb_type = type;
+		wb_units = units;
 	}
 	for (unsigned k = 0; k < 3; k++) {
 		uint32_t x = 0;
@@ -923,6 +1055,10 @@ dev_state(void)
 	}
 	say("native-ufs-wb=1: wb %u->%u flush-h8 %u->%u flush %u->%u, %u set, %u failed\n", before[0], after[0], before[1],
 	    after[1], before[2], after[2], sets, bad);
+	/* STOR-2: the one summary line (avail: bAvailableWriteBoosterBufferSize 0x1D, in 10 % steps; life 0x1E) */
+	say("wb: supported 1, enabled %u, buffer type %u (%s), shared units %u, current buffer %#x, avail %u0 %%, life %#x, "
+	    "flush %u, flush-h8 %u (native-ufs-wb=1)\n", after[0] == 1 && bad == 0 ? 1u : 0u, wb_type, wb_type == 1 ? "shared" :
+	    "LU-dedicated", wb_units, v[10], v[8] & 0xff, v[9], after[2], after[1]);
 }
 
 /* READ(16) of blocks [lba, lba + blocks) of LUN 0 into the buffer (fua: from the medium); iceufs_mtx held */
@@ -1006,7 +1142,7 @@ static uint32_t bsize[MAX_PARTS + 1];           /* the block size each device is
 static uint32_t used_parts;
 static int bmajor = -1, cmajor = -1;
 static bool dev_ready;
-static char pfx[16] = "iceufs";
+static const char pfx[16] = "iceufs";
 
 /* bytes [off, off + len) of minor m into dst (kernel memory), whatever their alignment */
 static int
@@ -2380,6 +2516,172 @@ hakios_iceland_ufs_win_sync(void)
 }
 
 /*
+ * stor-1: LUN 0's Block Limits VPD page (B0h), asked once (an INQUIRY: a read the whitelist has always allowed), for the
+ * transfer limit the storage archive publishes (hakios_iceland_ufs_xfer_most) and for UNMAP (trim_probe). The fields are
+ * SBC-4's: MAXIMUM TRANSFER LENGTH (bytes 8..11), OPTIMAL TRANSFER LENGTH (12..15), MAXIMUM UNMAP LBA COUNT (20..23),
+ * MAXIMUM UNMAP BLOCK DESCRIPTOR COUNT (24..27), in the LU's 4096-byte blocks; 0 = the device names no limit. iceufs_mtx held.
+ */
+static struct {
+	uint8_t asked, ok;
+	uint32_t max_xfer, opt_xfer, unmap_lbas, unmap_descs;
+} blim;
+
+static void
+limits_probe(void)
+{
+	static const uint8_t b0[6] = { 0x12, 1, 0xb0, 0, 64, 0 };
+	const uint8_t *b = (const uint8_t *)buffer;
+	uint8_t response[64];
+	struct cmd c;
+
+	LCK_MTX_ASSERT(&iceufs_mtx, LCK_MTX_ASSERT_OWNED);
+	if (blim.asked) {
+		return;
+	}
+	blim.asked = 1;
+	bzero((void *)buffer, 64);
+	make(&c, b0, 6, 64);
+	if (run(&c, response) == NULL && b[1] == 0xb0 && ((uint32_t)b[2] << 8 | b[3]) >= 60) {
+		blim.ok = 1;
+		blim.max_xfer = be32(b + 8);
+		blim.opt_xfer = be32(b + 12);
+		blim.unmap_lbas = be32(b + 20);
+		blim.unmap_descs = be32(b + 24);
+	}
+	say("stor: LUN 0 block limits (VPD B0h): %s; transfer most %u, optimal %u blocks; unmap %u blocks, %u descriptors\n",
+	    blim.ok ? "ok" : "not given", blim.max_xfer, blim.opt_xfer, blim.unmap_lbas, blim.unmap_descs);
+}
+
+/*
+ * stor-1, icestor_lim (the storage archive's RootWindows.cpp and RamBlock ice3 publish it as IOMaximumByteCountRead/Write):
+ * the bytes one request may carry. The host's part is this controller's as the owner's Linux drives it (facts: linux
+ * a2e1ea44d3c3 drivers/ufs/core/ufshcd.c:9774-9776, the UFS host template: max_sectors SZ_1M / SECTOR_SIZE = 1 MiB a
+ * command, max_segment_size PRDT_DATA_BYTE_COUNT_MAX = 256 KiB (include/ufs/ufshci.h:473), sg_tablesize SG_ALL = 128, our
+ * PRDT_MAX); the device's part is LUN 0's MAXIMUM TRANSFER LENGTH (VPD B0h) when it names one. 1 MiB is also one
+ * iceufs_wave round: NAT_WAVE_TAGS commands of NAT_SEG. Before the unit is up (or on a host without it: QEMU) the host's
+ * 1 MiB alone.
+ */
+#define STOR_XFER_HOST          (1024u * 1024u)
+uint32_t hakios_iceland_ufs_xfer_most(void);
+
+uint32_t
+hakios_iceland_ufs_xfer_most(void)
+{
+	uint32_t most = STOR_XFER_HOST;
+
+	if (root_state != 1) {
+		return most;
+	}
+	lck_mtx_lock(&iceufs_mtx);
+	limits_probe();
+	if (blim.max_xfer != 0 && (uint64_t)blim.max_xfer * BLOCK < most) {
+		most = blim.max_xfer * BLOCK;
+	}
+	lck_mtx_unlock(&iceufs_mtx);
+	return most;
+}
+
+/* stor-1, iceufs_trim=1: does LUN 0 take UNMAP (see "UNMAP of the Data store's freed pages")? iceufs_mtx held; reads only */
+static const char *
+trim_probe(uint32_t *most)
+{
+	static const uint8_t cap16[16] = { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0 };
+	static const uint8_t b2[6] = { 0x12, 1, 0xb2, 0, 8, 0 };
+	const uint8_t *b = (const uint8_t *)buffer;
+	uint8_t response[64];
+	struct cmd c;
+	uint32_t max;
+
+	bzero((void *)buffer, 64);
+	make(&c, cap16, 16, 32);
+	if (run(&c, response) != NULL || !(b[14] & 0x80)) {
+		return "no LBPME";
+	}
+	limits_probe();
+	if (!blim.ok || blim.unmap_lbas == 0 || blim.unmap_descs == 0) {
+		return "no unmap limits (VPD B0h)";
+	}
+	max = blim.unmap_lbas;
+	bzero((void *)buffer, 64);
+	make(&c, b2, 6, 8);
+	if (run(&c, response) == NULL && b[1] == 0xb2 && ((uint32_t)b[2] << 8 | b[3]) >= 4 && !(b[5] & 0x80)) {
+		return "no LBPU (VPD B2h)";
+	}
+	*most = max < TRIM_MOST ? max : TRIM_MOST;
+	return NULL;
+}
+
+/*
+ * stor-1, iceufs_trim=1 (STORAGE WRITE; K4T: built in, iceufs_trim=0 on a line is off): the Data store names its page area, LUN 0 blocks
+ * [first, first + blocks), once. 0 with the blocks per command in *most when UNMAP may be used there; else an errno and
+ * nothing is ever unmapped. The area is kept only inside [W_DATA + 2, W_LOG).
+ */
+int
+hakios_iceland_ufs_win_unmap_open(uint64_t first, uint64_t blocks, uint32_t *most)
+{
+	const char *problem = NULL;
+	uint32_t want = 0, max = 0;
+
+	*most = 0;
+	if (!PE_parse_boot_argn("iceufs_trim", &want, sizeof(want)) || want != 1) {
+		return ENOTSUP;         /* iceufs_trim=0 (or any value but 1) on the line: no command */
+	}
+	lck_mtx_lock(&iceufs_mtx);
+	if (root_state != 1 || win_checked != 7 || !win_armed || !nat_on) {
+		problem = "the windows are not armed on the native path";
+	} else if (trim.lo != 0) {
+		problem = "already open";
+	} else if (blocks == 0 || first < W_DATA + 2 || first >= W_LOG || blocks > W_LOG - first) {
+		problem = "the page area is not inside the data window";
+	} else {
+		problem = trim_probe(&max);
+	}
+	if (problem == NULL) {
+		trim.max = max;
+		trim.hi = first + blocks;
+		trim.lo = first;
+		*most = max;
+	}
+	lck_mtx_unlock(&iceufs_mtx);
+	say("trim: %s%s; LUN 0 blocks %llu+%llu, %u a command\n", problem ? "off: " : "ON (iceufs_trim=1)", problem ? problem : "",
+	    first, blocks, max);
+	return problem == NULL ? 0 : EPERM;
+}
+
+/* stor-1, iceufs_trim=1: UNMAP of LUN 0 blocks [lba, lba + blocks), inside the opened page area: 0, EPERM (refused), EIO */
+int
+hakios_iceland_ufs_win_unmap(uint64_t lba, uint64_t blocks)
+{
+	if (trim.lo == 0 || !win_armed || !nat_on || blocks == 0 || lba < trim.lo || lba >= trim.hi || blocks > trim.hi - lba) {
+		n_refusals++;
+		say("REFUSED: op %#x LUN %#x LBA %llu, %llu blocks\n", 0x42, 0, lba, blocks);
+		return EPERM;
+	}
+	while (blocks > 0) {
+		uint32_t n = (uint32_t)LESSER_U64(blocks, trim.max);
+		uint8_t response[64];
+		const char *problem;
+		struct cmd c;
+
+		lck_mtx_lock(&iceufs_mtx);
+		trim_cmd(&c, (uint8_t *)buffer, lba, n);
+		trim.now = true;
+		problem = run(&c, response);
+		trim.now = false;
+		lck_mtx_unlock(&iceufs_mtx);
+		if (problem != NULL) {
+			if (trim.n_failed++ < 4) {
+				say("unmap %llu+%u: %s\n", lba, n, problem);
+			}
+			return EIO;
+		}
+		lba += n;
+		blocks -= n;
+	}
+	return 0;
+}
+
+/*
  * ---- S8-5: the log window (SHLOG001 version 5, sheng's layout) ------------------------------------------------------
  * The log partition's last 8192 blocks (L_WIN = 61844992..61853183; mk-userdata.py wrote the header at W1) in sheng's
  * BootLog.c layout, version 5 (prior art UniXNU-sheng c5ffb46 package/BootLog.c:1-14 and 380-399): block 0 the header,
@@ -2785,7 +3087,7 @@ win_start(void)
  *       same way): 32 descriptors, then 32 command descriptors of 4 KB, contiguous. Tag 0 is run()'s: every command
  *       made one at a time (the log, SYNCHRONIZE CACHE, the GPT checks, /dev reads, iceufs_sha) goes there, under
  *       iceufs_mtx as before; nothing is read from or written to U-Boot's memory any more.
- *   S5  tags 1..iceufs_qd (default 8, at most 31) carry the root's reads (READ(16), 1 MB each) and the windows' writes
+ *   S5  tags 1..8 carry the root's reads (READ(16), 1 MB each) and the windows' writes
  *       (WRITE(10) FUA, 512 KB each, built by win_cmd), up to qd at a time, through bounce buffers of ours.
  *   S4  on the Pad's controller only (never with iceufs_hc), iceufs_irq=1 (default): completions by GIC SPI 265 through
  *       the kernel's GIC driver (gic_v3_spi_attach); the handler clears IS.UTRCS (and auto-hibern8's two bits while
@@ -2857,7 +3159,41 @@ struct nat {
 	uint32_t spin_us, zc, fifo;     /* iceufs_spin_us, iceufs_zc, iceufs_fifo */
 	uint32_t tk_next, tk_serve;     /* iceufs_fifo: the takers' tickets (nat_mtx) */
 	uint64_t n_spun, n_zc, n_bounced, n_fifo_waits;
+	/* stor-1 (see "the native path's transfer shape" below) */
+	uint32_t wave, aspin, wkeep;    /* iceufs_wave, iceufs_aspin, iceufs_wkeep */
+	uint32_t tmo_rd, tmo_wr;        /* iceufs_tmo: a queued read's and a write's deadline, us */
+	uint64_t n_wave, n_nospin;
 };
+/*
+ * The native path's transfer shape (stor-1, 6 Dec 2026). Method: UniXNU-caihong 881a079 "v110" and e529d5d "v111"
+ * (breezecz, BSD-2-Clause-Patent; drivers/ufs: a request cut into 256 KiB commands sent as a wave over free slots, a
+ * per-request share of the slots, longer command deadlines, a spin that gives way when the queue is busy). The values are
+ * this host's and this driver's, not caihong's: 256 KiB is NAT_SEG, one UFSHCI PRDT entry (an 18-bit byte count); the
+ * queue is tags 1..8 of the 32 slots (nat_start's qd). All of it lives in nat_*, so none acts without iceufs_native; each
+ * has a word whose 0 is the behaviour before, and icestor=0 is 0 for all of them (a word of its own on the line wins).
+ * The whitelist is untouched: every command is still judged in its slot before its doorbell. THIS PATH CARRIES THE
+ * WINDOWS' WRITES TOO (the Data store's and the log's WRITE(10), inside W_DATA..W_END-1 as before): a STORAGE WRITE path.
+ *   iceufs_wave=1   a request of more than 64 blocks through the queue goes as commands of 64 blocks (256 KiB, NAT_WAVE)
+ *                   rung together, at most NAT_WAVE_TAGS (4, half the queue) per request and round, so a second request
+ *                   finds tags. 0: READ(16) of 1 MiB, WRITE(10) of 512 KiB, up to 8 at once, as before. Callers that
+ *                   ask for depth 1 (the self-test's single commands, the bench's QD1 rows) are not cut.
+ *   iceufs_tmo=1    a queued read waits 10 s for its doorbell bit (tried 3 times: 30 s), a write (queued, or tag 0's:
+ *                   WRITE, SYNCHRONIZE CACHE, UNMAP) 30 s, then UTRLCLR as before. 30 s is the SCSI disk command timeout
+ *                   this unit runs under in the owner's Linux (sd.h SD_TIMEOUT 30 * HZ; a fact, no text taken); caihong's
+ *                   15 s / 10 s are its own unit's. Before: 2 s for everything, and a write that took longer was an EIO
+ *                   the Data store never recovers from in that boot. Once the run is closing the wait is 2 s again (the
+ *                   close waits 3 s for the queue). 0: 2 s.
+ *   iceufs_aspin=1  with more than NAT_WAVE_TAGS tags in flight a waiter sleeps on the interrupt at once instead of
+ *                   spinning iceufs_spin_us first (completions then arrive faster than the spin pays for; caihong's
+ *                   adaptive spin, our threshold: not measured on the tablet). 0: always the spin.
+ *   iceufs_wkeep=1  (ShengUfs c1ec2b5 "keep the data of a write in the cache after the command", rponeawa,
+ *                   BSD-2-Clause-Patent: RootCommands.h hostAwait invalidates only data the device wrote) a write's data
+ *                   are cleaned to memory before the doorbell (dc cvac) and no longer invalidated (dc civac): the device
+ *                   does not change them, so the caller's pages (zero copy) or the bounce buffer stay in the cache.
+ *                   Reads are invalidated before and after as before. 0: clean + invalidate, as before.
+ */
+#define NAT_WAVE                (NAT_SEG / BLOCK)
+#define NAT_WAVE_TAGS           4u
 /*
  * The native path's kit1 extras (25 Nov; ShengUfs main f020bd6 / refs shengufs 16b: README.md:34-62, NativeUfs.cpp:1000-1205,
  * CompletionWait.h; runs/k1/sheng/SHENG-K1.md section 9). All of them live in nat_*, so none acts without iceufs_native;
@@ -3040,7 +3376,11 @@ nat_prepare(uint32_t t, const struct cmd *c, vm_offset_t va)
 			}
 			off += chunk;
 		}
-		nat_inval(va, c->length);       /* (a write's data reach memory here: clean + invalidate) */
+		if (c->write && nat->wkeep != 0) {
+			nat_clean(va, c->length);       /* stor-1, iceufs_wkeep: a write's data reach memory and stay cached */
+		} else {
+			nat_inval(va, c->length);       /* (a write's data reach memory here: clean + invalidate) */
+		}
 	}
 	memcpy((void *)(u + UCD_CMD), c->upiu, 32);
 	((uint8_t *)u)[UCD_CMD + 3] = (uint8_t)t;      /* the task tag = the slot */
@@ -3070,12 +3410,12 @@ nat_prepare(uint32_t t, const struct cmd *c, vm_offset_t va)
 }
 
 /*
- * The tags of `mask` rung together and waited for, 2 s at most (sleeping on the interrupt when it is in use, else polled,
+ * The tags of `mask` rung together and waited for, `us` at most (2 s once the run is closing; sleeping on the interrupt when it is in use, else polled,
  * sleeping 1 ms at a time after the first ms when this thread may sleep); each one still rung then cleared (UTRLCLR,
  * 100 ms at most). done: the tags that completed by themselves; cleared: those UTRLCLR cleared; the rest are stuck.
  */
 static void
-nat_ring_wait(uint32_t mask, uint32_t *done, uint32_t *cleared)
+nat_ring_wait(uint32_t mask, uint64_t us, uint32_t *done, uint32_t *cleared)
 {
 	uint32_t left;
 	uint64_t t0;
@@ -3089,13 +3429,18 @@ nat_ring_wait(uint32_t mask, uint32_t *done, uint32_t *cleared)
 		uint64_t waited = now_us() - t0;
 		bool irq = nat->irq_use && !nat->irq_masked;
 
-		if (waited > 2000000) {
+		if (waited > us || (closing && waited > 2000000)) {
 			__asm__ volatile ("dsb sy" ::: "memory");       /* one more sample after the deadline (151ub) */
 			left = rd(hc + REG_UTRLDBR) & mask;
 			break;
 		}
 		/* kit1, iceufs_spin_us (sheng's native-ufs-spin-us): first a short spin, one WFE a poll, then the sleep below */
-		if (irq && waited < nat->spin_us && nat_can_sleep()) {
+		if (irq && waited < nat->spin_us && nat->aspin != 0 && nat->in_flight > NAT_WAVE_TAGS) {
+			if (!spun) {
+				spun = true;            /* stor-1, iceufs_aspin: the queue is busy, no spin for this wait */
+				NAT_ADD(n_nospin, 1);
+			}
+		} else if (irq && waited < nat->spin_us && nat_can_sleep()) {
 			if (!spun) {
 				spun = true;
 				NAT_ADD(n_spun, 1);
@@ -3163,11 +3508,12 @@ nat_run0(const struct cmd *c, uint8_t *response)
 		return problem;
 	}
 	n_rung++;
-	nat_ring_wait(1u, &done, &cleared);
+	/* stor-1, iceufs_tmo: tag 0's commands that change the medium get the write deadline */
+	nat_ring_wait(1u, c->write || c->upiu[16] == 0x35 ? nat->tmo_wr : 2000000, &done, &cleared);
 	if (!(done & 1)) {
 		if (!(cleared & 1)) {
 			dead = true;
-			return "no completion within 2 s, and UTRLCLR did not clear it";
+			return "no completion in time, and UTRLCLR did not clear it";
 		}
 		nat_slot_reset(0);
 		return "timed out: the slot was cleared (UTRLCLR)";
@@ -3217,8 +3563,13 @@ nat_rw(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap)
 static int
 nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, bool fua)
 {
-	const uint32_t per = write ? NAT_WCHUNK : NAT_RCHUNK;
+	/* stor-1, iceufs_wave: 256 KiB commands, NAT_WAVE_TAGS of them a round (not for depth 1) */
+	const bool wave = nat->wave != 0 && cap > 1 && blocks > NAT_WAVE;
+	const uint32_t per = wave ? NAT_WAVE : write ? NAT_WCHUNK : NAT_RCHUNK;
+	const uint32_t most = wave ? NAT_WAVE_TAGS : NAT_QD_MOST;
 	int error = 0;
+
+	NAT_ADD(n_wave, wave);
 
 	while (blocks > 0 && error == 0) {
 		uint32_t tags[NAT_SLOTS], cnt[NAT_SLOTS], tries[NAT_SLOTS], n = 0, pending = 0, held = 0, direct = 0, ticket;
@@ -3230,7 +3581,7 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 		while (n == 0 && !dead && !closing && nat_on) {
 			if (nat->fifo == 0 || ticket == nat->tk_serve) {
 				n = nat_take(&nat->busy, LESSER_U32(nat->qd, cap),
-				    (uint32_t)LESSER_U64(nat_chunks(blocks, per), NAT_QD_MOST), tags);
+				    (uint32_t)LESSER_U64(nat_chunks(blocks, per), most), tags);
 			}
 			if (n == 0) {
 				nat->n_fifo_waits += nat->fifo != 0 && ticket != nat->tk_serve;
@@ -3307,7 +3658,7 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 				break;
 			}
 			NAT_ADD(n_cmds, (uint64_t)__builtin_popcount(mask));     /* (queued commands only: tag 0 counts in n_rung) */
-			nat_ring_wait(mask, &done, &cleared);
+			nat_ring_wait(mask, write ? nat->tmo_wr : nat->tmo_rd, &done, &cleared);
 			for (uint32_t i = 0; i < n; i++) {
 				uint32_t bit = 1u << tags[i];
 				uint8_t response[64], ocs = 0;
@@ -3480,7 +3831,7 @@ nat_selftest(uint8_t *mem, uint64_t ref, char *line, size_t size)
 
 /*
  * iceufs_native=2 (test only): the native path's speed, read only, from LUN 0 block 0 on: tag 0 (512 KB, one at a time:
- * today's shape), the queue at depth 1 and at iceufs_qd (1 MB commands, 4 MB a call), random 4 KB at depth 1.
+ * today's shape), the queue at depth 1 and at 8 (1 MB commands, 4 MB a call), random 4 KB at depth 1.
  */
 static void
 nat_bench(uint8_t *mem)
@@ -3550,7 +3901,9 @@ nat_back(void)
 static void
 nat_start(bool ownlist)
 {
-	uint32_t want = 0, qd = 8, irq = 1, ah8 = 1, bench = 0, spin_us = 200, wclist = 1, zc = 1, fifo = 1;
+	const uint32_t qd = 8;
+	uint32_t want = 0, irq = 1, ah8 = 1, bench = 0, spin_us = 200, wclist = 1, zc = 1, fifo = 1;
+	uint32_t stor = 1, wave, tmo, aspin, wkeep;
 	vm_offset_t mem = 0;
 	uint64_t ref;
 	const char *problem = NULL;
@@ -3560,7 +3913,6 @@ nat_start(bool ownlist)
 	if (!PE_parse_boot_argn("iceufs_native", &want, sizeof(want)) || want == 0 || want > 2) {
 		return;                 /* the default: nothing of the native path */
 	}
-	(void)PE_parse_boot_argn("iceufs_qd", &qd, sizeof(qd));
 	(void)PE_parse_boot_argn("iceufs_irq", &irq, sizeof(irq));
 	(void)PE_parse_boot_argn("iceufs_ah8", &ah8, sizeof(ah8));
 	/* kit1: sheng's extras (the block above struct nat's statics); each word's 0 is lane B's behaviour */
@@ -3569,10 +3921,14 @@ nat_start(bool ownlist)
 	(void)PE_parse_boot_argn("iceufs_zc", &zc, sizeof(zc));
 	(void)PE_parse_boot_argn("iceufs_fifo", &fifo, sizeof(fifo));
 	spin_us = spin_us > 2000 ? 2000 : spin_us;
+	/* stor-1: the transfer shape (the block below struct nat); icestor=0 is every word's 0, a word of its own wins */
+	(void)PE_parse_boot_argn("icestor", &stor, sizeof(stor));
+	wave = tmo = aspin = wkeep = stor != 0;
+	(void)PE_parse_boot_argn("iceufs_wkeep", &wkeep, sizeof(wkeep));
+	(void)PE_parse_boot_argn("iceufs_wave", &wave, sizeof(wave));
+	(void)PE_parse_boot_argn("iceufs_tmo", &tmo, sizeof(tmo));
+	(void)PE_parse_boot_argn("iceufs_aspin", &aspin, sizeof(aspin));
 	bench = want == 2;      /* (one word: the tablet test line has 8 bytes to spare) */
-	if (qd == 0 || qd > NAT_QD_MOST) {
-		qd = 8;
-	}
 	if (ownlist || dead || closing || lun_blocks < 2 * NAT_TEST_BLOCKS) {
 		say("native: not used (%s)\n", ownlist ? "iceufs_ownlist=1" : "the unit");
 		return;
@@ -3587,6 +3943,11 @@ nat_start(bool ownlist)
 	n->spin_us = spin_us;
 	n->zc = zc;
 	n->fifo = fifo;
+	n->wave = wave;
+	n->aspin = aspin;
+	n->wkeep = wkeep;
+	n->tmo_rd = tmo != 0 ? 10000000 : 2000000;
+	n->tmo_wr = tmo != 0 ? 30000000 : 2000000;
 	n->size = round_page(NAT_LIST_BYTES);
 	if (kmem_alloc_contig(kernel_map, &n->va, n->size, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -3685,6 +4046,8 @@ nat_start(bool ownlist)
 	say("native: kit1: descriptors %s, spin %u us (spun %llu), zero-copy %s (%llu commands, %llu bounced), FIFO %s\n",
 	    n->wc != 0 ? "write-combined" : wclist != 0 ? "cached (no WC view)" : "cached", n->spin_us, n->n_spun,
 	    n->zc ? "on" : "off", n->n_zc, n->n_bounced, n->fifo ? "on" : "off");
+	say("native: stor: wave %u (%llu), deadlines %u/%u s, aspin %u, wkeep %u\n", n->wave, n->n_wave, n->tmo_rd / 1000000,
+	    n->tmo_wr / 1000000, n->aspin, n->wkeep);
 	if (problem == NULL && bench != 0) {
 		nat_bench((uint8_t *)mem);
 	}
@@ -4084,26 +4447,10 @@ iceufs_thread(void *parameter, __unused wait_result_t result)
 static void
 iceufs_run(uint32_t stage)
 {
-	uint32_t mb = 64, cfg, ownlist = 0;
+	const uint32_t mb = 64;
+	uint32_t cfg, ownlist = 0;
 	bool device;
 
-	PE_parse_boot_argn("iceufs_mb", &mb, sizeof(mb));
-	if (mb == 0 || mb > 4096) {
-		mb = 64;
-	}
-	{
-		char name[sizeof(pfx)];
-		bool good = true;
-
-		if (PE_parse_boot_argn("iceufs_name", name, sizeof(name)) && name[0] != 0) {
-			for (const char *s = name; *s; s++) {
-				good &= (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9');
-			}
-			if (good) {
-				strlcpy(pfx, name, sizeof(pfx));
-			}
-		}
-	}
 	delay_for_interval(3000, NSEC_PER_MSEC);
 	if (PE_parse_boot_argn("iceufs_hc", &hc_pa, sizeof(hc_pa)) && (hc_pa == 0 || (hc_pa & 0xfff) != 0)) {
 		say("iceufs_hc %#llx is not a page address: not used\n", hc_pa);
@@ -4243,7 +4590,7 @@ hakios_iceland_ufs_root_read(uint64_t lba, uint32_t blocks, void *dst)
 		return EINVAL;
 	}
 	if (nat_on) {
-		/* iceufs_native=1: READ(16) of 1 MB per queued tag, up to iceufs_qd at a time */
+		/* iceufs_native=1: READ(16) of 1 MB per queued tag, up to 8 at a time */
 		n_root_reads++;
 		return nat_rw(lba, blocks, out, false, NAT_QD_MOST);
 	}

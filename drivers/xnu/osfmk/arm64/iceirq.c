@@ -554,6 +554,10 @@ iceirq_child_ctx(iceirq_t *t)
 	return t != NULL ? t->maskctx : NULL;
 }
 
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
+extern uint32_t hakios_icequiet(uint32_t family);
+#define ICEQUIET_STATS  0x02u
+#define icequiet_stat(print, ...) do { if (!hakios_icequiet(ICEQUIET_STATS)) { print(__VA_ARGS__); } } while (0)
 /* the minute line (thread call): one line per live client, the counts since the last one; and a storm said once */
 static void
 iceirq_minute(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
@@ -569,7 +573,8 @@ iceirq_minute(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		}
 	}
 	if (iceirq_log_s != 0xffffffffu && iceirq_log_s != 0) {
-		for (struct iceirq *t = os_atomic_load(&iceirq_all, acquire); t != NULL; t = t->all) {
+		/* (QUIET8: no client lines; the storm line above and the timer stay) */
+		for (struct iceirq *t = hakios_icequiet(ICEQUIET_STATS) ? NULL : os_atomic_load(&iceirq_all, acquire); t != NULL; t = t->all) {
 			const uint64_t irqs = t->irqs, kicks = os_atomic_load(&t->kicks, relaxed), tos = os_atomic_load(&t->timeouts, relaxed);
 			uint64_t empty = 0;
 

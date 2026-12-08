@@ -76,7 +76,6 @@ static TUNABLE(uint32_t, psci_reset_after, "reset-after", 0);
 
 extern uint64_t loader_stub_slot[4];    /* start.s: [1] is the loader's return stub, 0 when no loader listens */
 extern void redwood_adreno_stop(void);
-extern void redwood_wifi_stop(void);
 void psci_panic_reset_wait(void);
 #if defined(XNU_TARGET_OS_OSX)
 extern void hakios_iceland_dpu_panic_show(void);        /* bsd/dev/hakios_iceland_dpu.c (dpu-direct=1) */
@@ -581,7 +580,6 @@ psci_reset_after_fire(__unused thread_call_param_t p0, __unused thread_call_para
 		hakios_iceland_tsens_irq_stop();        /* the TSENS masks, thresholds, INT_EN as found, lines given back */
 	}
 	redwood_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
-	redwood_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 	{
 		extern void hakios_iceland_adsp_stop(void);     /* bsd/dev/hakios_iceland_adsp.c (icedsp=) */
 

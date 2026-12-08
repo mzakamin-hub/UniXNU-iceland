@@ -75,6 +75,8 @@ extern uint32_t psci_smp_hvc;          /* osfmk/arm64/psci_smp.c: 1 = QEMU's vir
  * GLINK / GPR traffic; "icekit: " starts with "ice", so the loader also keeps them through a ring wrap.
  */
 extern void loader_log_line(const char *line);
+/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet family 0x10 = no second copy (about 1,100 lines at every boot) */
+extern uint32_t hakios_icequiet(uint32_t family);
 static void kit_line(const char *prefix, const char *fmt, ...) __printflike(2, 3);
 
 static void
@@ -94,7 +96,7 @@ kit_line(const char *prefix, const char *fmt, ...)
 	for (size_t i = 0; !kit && i < sizeof(kits) / sizeof(kits[0]); i++) {
 		kit = strncmp(line + n, kits[i], strlen(kits[i])) == 0;
 	}
-	if (kit) {
+	if (kit && !hakios_icequiet(0x10u)) {
 		char out[420];
 
 		snprintf(out, sizeof(out), "icekit: %s", line);
@@ -104,11 +106,10 @@ kit_line(const char *prefix, const char *fmt, ...)
 #define say(...) kit_line("icedsp: ", __VA_ARGS__)
 /* per-message lines (GLINK / GPR traffic), left out while the tone's buffers stream (level D: g_quiet) */
 static bool g_quiet;
-/* ... and, with iceadsp=1, from the service's READY on (iceadsp_chat=1 keeps them): a stream is thousands of packets */
+/* ... and, with iceadsp=1, from the service's READY on: a stream is thousands of packets */
 static bool g_svc_quiet;
 /* the run's end (hakios_iceland_adsp_stop / _quiesce): every long loop of the kit and the service looks at it */
 static volatile uint32_t adsp_stop_req;
-static bool snd_force_tone;           /* 17t2: audio_tone plays the plain tone even with icesnd=1 (the mic's cue) */
 struct gchan;
 static bool audio_tone(struct gchan *apps, uint32_t mode, uint32_t audio, uint32_t smmu);
 static void dsp_stop_first(void);       /* STAB (B-S2): icedsp_stopfirst=1, before the GLINK CLOSEs */
@@ -120,15 +121,16 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
-extern lck_mtx_t redwood_aop_mailbox_lock;
-extern lck_mtx_t redwood_smem_alloc_lock;
+/* K4b (R34): the AOP mailbox's and the SMEM allocator's locks, shared with redwood_wifi.c until it went: this file's own */
+static LCK_GRP_DECLARE(redwood_shared_lck_grp, "iceland-aop-smem");
+static LCK_MTX_DECLARE(redwood_aop_mailbox_lock, &redwood_shared_lck_grp);
+static LCK_MTX_DECLARE(redwood_smem_alloc_lock, &redwood_shared_lck_grp);
 extern processor_t thread_bind(processor_t processor);
 extern processor_t cpu_to_processor(int cpu);
 extern int ml_get_max_cpu_number(void);
 extern wait_result_t thread_block(thread_continue_t continuation);
-/* DSP1 (01 Dec): the LLCC island before the DSP starts (hakios_iceland_llcc.c, icellcc_island=), the IPCC doorbells by
- * interrupt (hakios_iceland_ipcc.c, icedsp_irq=1); both off by default */
-extern void hakios_iceland_llcc_island(const char *when);
+/* the LLCC island's words, read only, when the DSP goes fatal (hakios_iceland_llcc.c); the IPCC doorbells by interrupt
+ * (hakios_iceland_ipcc.c, icedsp_irq=1, off by default) */
 extern void hakios_iceland_llcc_island_look(const char *when);
 extern bool hakios_iceland_ipcc_start(void);
 extern void hakios_iceland_ipcc_dsp_wait(uint32_t poll_ms, bool idle, bool (*pending)(void));
@@ -1168,7 +1170,7 @@ rpmh_write2(uint32_t a0, uint32_t v0, uint32_t a1, uint32_t v1)
 #define BCM_VALID               (1u << 29)
 #define BCM_VOTE_MAX            0x3fffu
 static uint32_t ce0_addr, lp0_addr;
-static bool ce_held, ce_wanted = true, lp0_held, lp0_wanted = true;
+static bool ce_held, lp0_held;
 
 /* one BCM at peak (up) or no vote (down), as tcs_cmd_gen; *held follows what RPMh took */
 static bool
@@ -1193,7 +1195,7 @@ bcm_vote(const char *name, const char *what, uint32_t addr, bool up, bool *held)
 static bool
 crypto_vote(bool up)
 {
-	return !ce_wanted || bcm_vote("CE0", "crypto engine bus", ce0_addr, up, &ce_held);
+	return bcm_vote("CE0", "crypto engine bus", ce0_addr, up, &ce_held);
 }
 
 /*
@@ -1203,12 +1205,12 @@ crypto_vote(bool up)
  * qnm_lpass_lpinoc / qns_lpass_aggnoc .. gem noc .. llcc .. ebi) BCM "LP0" is the only one that is not keep-alive,
  * apart from ACV (DDR's one-hot "active" mask): SH0 and MC0 are keep-alive and already voted by the boot chain for
  * the display, and are left alone, as is ACV (a release would take the boot chain's vote away too). data-a-live
- * (same SoC, patch 0228): without this vote the DSP never says ready. icedsp_ddr=0: none.
+ * (same SoC, patch 0228): without this vote the DSP never says ready.
  */
 static bool
 lpass_bus_vote(bool up)
 {
-	return !lp0_wanted || bcm_vote("LP0", "LPASS bus to DDR", lp0_addr, up, &lp0_held);
+	return bcm_vote("LP0", "LPASS bus to DDR", lp0_addr, up, &lp0_held);
 }
 
 /*
@@ -2047,7 +2049,7 @@ struct gchan {
 	} ri[G_REMOTE_INTENTS];
 };
 
-/* the channels this answers (level 8) and their share of the 48 intents (FastRPC's only with icefrpc >= 2) */
+/* the channels this answers (level 8) and their share of the 48 intents (FastRPC's with the service) */
 static struct {
 	const char *name;
 	uint32_t intents;
@@ -2763,7 +2765,7 @@ qrtr_hello(struct gchan *ch)
  * APM_CMD_RSP_GET_SPF_STATE carries the state in its first word (q6apm_callback; non-zero = ready). The first query is
  * sent again after 1 s if unanswered (data-a-live, same SoC: the first is often lost). q6prm only requests / releases
  * resources (clocks, LPR); "no change" = APM_CMD_GET_CFG to the PRM module for PARAM_ID_RSC_HW_CORE (q6prm's own
- * param, hw block 0): any answer (data or GPR_BASIC_RSP_RESULT with a status) shows PRM serving. icedsp_prm=0: not sent.
+ * param, hw block 0): any answer (data or GPR_BASIC_RSP_RESULT with a status) shows PRM serving.
  */
 #define GPR_DOMAIN_ADSP         2
 #define GPR_DOMAIN_APPS         3
@@ -2940,7 +2942,7 @@ gpr_prm_query(struct gchan *ch)
  *   {1 string data_type, 2 bool enable_updates = 0, 3 bool only_default_values = 1}, answered by 768 {1 data_type,
  *   2 repeated uid}; 513 = enable continuous {1 float sample_rate} (answer 768 = config), 10 = disable, 1025 =
  *   measurement; accel {1 repeated float acceleration m/s^2 [x, y, z], 2 int32 accuracy}.
- * Steps: SUID for "accel" and "ambient_light", accel enabled at icedsp_rate (10) Hz, samples for 5 s, disabled, our
+ * Steps: SUID for "accel" and "ambient_light", accel enabled at 10 Hz, samples for 5 s, disabled, our
  * port closed (DEL_CLIENT, as qrtr_port_remove). RESUME_TX sent for every packet that asks (confirm_rx).
  */
 #define QRTR_TYPE_RESUME_TX_    7
@@ -3498,7 +3500,7 @@ lux_selftest(uint32_t mode)
  *      (FL FR FC LFE LS RS LB RB); LOG: module enable, then log code 0x19ab, tap point 1, mode 0; TDM:
  *      PARAM_ID_TDM_INTF_CFG {LPAIF 0, PRIMARY 0, sync internal, data out, slot mask 0xff, 8 slots, 32 bit, long
  *      sync, no inversion, delay 1} + HW_EP_MF {48000, 32, 8, fixed point} + frame size factor 1;
- *   5. GRAPH_PREPARE, GRAPH_START; held iceaudio_hold (3) s while the clock and frame-sync pads are sampled;
+ *   5. GRAPH_PREPARE, GRAPH_START; held 3 s while the clock and frame-sync pads are sampled;
  *   6. GRAPH_STOP, GRAPH_CLOSE, the clock released, the pins given back as found.
  * Nothing feeds the MFC: the TDM sink sends zeros. The amplifiers are not touched (level B left them powered down,
  * muted). Checked against the m4-expanded topology (device24: SG 0x4006 perf 0x2 dir 0x1 sid 0x1; container 0x4006
@@ -3514,9 +3516,8 @@ lux_selftest(uint32_t mode)
  * slots 0/2/4 (top, bottom, middle left) and right = slots 1/3/5 (stock tfa98xx container)"), before the media format
  * goes to the MFC. With the default map the MFC puts a stereo stream on slots 0 and 1 only: the amplifiers' TDM
  * registers (0x21) give TopLeft / TopRight slots 0 / 1, the bottom pair 2 / 3, the middle pair 4 / 5. Now Linux's map:
- * all six play, each at the level the top pair had (the same samples; no register changes). icesnd_six=0: the old map.
+ * all six play, each at the level the top pair had (the same samples; no register changes).
  */
-static uint32_t au_six = 1;
 #define AU_SG                   0x4006u
 #define AU_CONT                 0x4006u
 #define AU_IID_LOG              0x6060u
@@ -3715,8 +3716,8 @@ au_sample(vm_offset_t tlmm, const char *when)
 }
 
 /*
- * KIT3 G1, boot-arg icedsp_holdclk=1 (default 0: released at every close, as before): while the LLCC island is not set up
- * (icellcc_island absent or 0: we never set it up), the TDM PRM clock vote (PRI_TDM_IBIT) and the microphone's PRM votes are
+ * KIT3 G1, boot-arg icedsp_holdclk=1 (default 0: released at every close, as before): the LLCC island is never set up
+ * here (K4 C4: no LLCC write), so the TDM PRM clock vote (PRI_TDM_IBIT) and the microphone's PRM votes are
  * held across graph closes instead of PRM_RELEASE_HW_RSC, and a later back end does not ask the held clock again. After
  * yzddmr6/onepluspad-2pro-macos 5c5f671 drivers/soc/audio/ErhaiAudio.cpp:137-186 ("holding TDM PRM clock across closes
  * (LLCC ISLAND1 not reserved)"), CapturePipeline.cpp:73 (closeClocks) and erhai-audioreach.patch ar_speaker_steps_held, from
@@ -3731,17 +3732,15 @@ dsp_holdclk(void)
 	static int on = -1;
 
 	if (on < 0) {
-		uint32_t w = 0, island = 0, k3 = 0;
+		uint32_t w = 0, k3 = 0;
 
 		(void)PE_parse_boot_argn("icedsp_holdclk", &w, sizeof(w));
 		if (w == 0 && PE_parse_boot_argn("icekit3", &k3, sizeof(k3)) && (k3 & 1)) {
 			w = 1;          /* KIT3 icekit3 bit 0 */
 		}
-		(void)PE_parse_boot_argn("icellcc_island", &island, sizeof(island));
-		on = w != 0 && island == 0;
+		on = w != 0;
 		if (w != 0) {
-			say("icedsp_holdclk=%u: PRM clock votes %s\n", w, on ? "held across graph closes (LLCC ISLAND1 not set up)" :
-			    "released as before (icellcc_island set)");
+			say("icedsp_holdclk=%u: PRM clock votes held across graph closes (LLCC ISLAND1 not set up)\n", w);
 		}
 	}
 	return on == 1;
@@ -3762,10 +3761,6 @@ audio_c1(struct gchan *apps, uint32_t tone, bool *tone_ok)
 	bool clock = false, opened = false, ok = true, fe_first = false;
 	int32_t s;
 
-	PE_parse_boot_argn("iceaudio_hold", &hold_s, sizeof(hold_s));
-	if (hold_s > 10) {
-		hold_s = 10;
-	}
 	tlmm = ml_io_map(0x0f100000UL, 0xb0000UL);
 	if (tlmm == 0) {
 		return false;
@@ -3810,18 +3805,11 @@ audio_c1(struct gchan *apps, uint32_t tone, bool *tone_ok)
 		o = b;
 		au_param(&o, AU_IID_MFC, 0x08001024, 24);
 		au_put(&o, 48000); au_put16(&o, 32); au_put16(&o, 8);
-		PE_parse_boot_argn("icesnd_six", &au_six, sizeof(au_six));
-		if (au_six) {           /* FL FR four times: every amplifier's slot carries its side */
-			for (unsigned i = 0; i < 4; i++) {
-				au_put16(&o, 1); au_put16(&o, 2);
-			}
-		} else {                /* (until round 6) FL FR FC LFE LS RS LB RB: only slots 0 / 1 carry sound */
-			au_put16(&o, 1); au_put16(&o, 2); au_put16(&o, 3); au_put16(&o, 6);
-			au_put16(&o, 4); au_put16(&o, 5); au_put16(&o, 8); au_put16(&o, 9);
-		}
-		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, (uint32_t)(o - b), 0xffffffffu, au_six ?
-		    "APM: MFC output 48 kHz / 32 bit / 8 ch, map FL FR x 4 (all six amplifiers fed, as Linux and stock)" :
-		    "APM: MFC output 48 kHz / 32 bit / 8 ch, map FL FR FC LFE LS RS LB RB (icesnd_six=0: the top pair only)") == 0;
+		for (unsigned i = 0; i < 4; i++) {
+			au_put16(&o, 1); au_put16(&o, 2);
+		}                       /* FL FR four times: every amplifier's slot carries its side */
+		ok = gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, (uint32_t)(o - b), 0xffffffffu,
+		    "APM: MFC output 48 kHz / 32 bit / 8 ch, map FL FR x 4 (all six amplifiers fed, as Linux and stock)") == 0;
 	}
 	if (ok) {
 		o = b;
@@ -5201,12 +5189,8 @@ frpc_listener_probe(struct gchan *ch)
 	int32_t r;
 	static uint8_t ret_enc[FRPC_READ_MAX + 256] __attribute__((section("__BOOTDATA,__icekeep")));   /* SIZE1 R6 */
 
-	PE_parse_boot_argn("icefrpc_reqs", &reqs, sizeof(reqs));
-	PE_parse_boot_argn("icefrpc_serve", &serve, sizeof(serve));
 	if (frpc_serve_forced) {
 		serve = 1;              /* (the service: its root is set by iceadsp_frpc_serve) */
-	} else {
-		PE_parse_boot_argn("icefrpc_root", frpc_root, sizeof(frpc_root));
 	}
 	if (serve) {
 		uint32_t idle_s = 5;
@@ -5214,10 +5198,6 @@ frpc_listener_probe(struct gchan *ch)
 		reqs = reqs < 4000 ? 4000 : reqs;
 		secs = 60;
 		/* 22e: 22c3 / 22d's PD went quiet for 5 s after the two lists and was released at once (0 sensors): wait longer */
-		PE_parse_boot_argn("icefrpc_idle", &idle_s, sizeof(idle_s));
-		PE_parse_boot_argn("icefrpc_secs", &secs, sizeof(secs));
-		idle_s = idle_s < 1 ? 1 : idle_s > 120 ? 120 : idle_s;
-		secs = secs < 10 ? 10 : secs > 600 ? 600 : secs;
 		idle_ms = idle_s * 1000;
 		frpc_opens = frpc_open_fails = frpc_reads = frpc_bytes = 0;
 		say("frpc: 22c3: serving the DSP's apps_std calls read-only from %s (%u requests / %u s at most)\n", frpc_root,
@@ -5365,10 +5345,8 @@ frpc_level_22a(uint32_t level)
 			} else if (level >= 3) {
 				say("frpc: 22c REFUSED: no attach\n");
 			}
-			uint32_t keep = 0;
+			uint32_t keep = frpc_keep_forced ? 1u : 0u;
 
-			PE_parse_boot_argn("icefrpc_keep", &keep, sizeof(keep));
-			keep |= frpc_keep_forced ? 1u : 0u;
 			if (attached && keep) {
 				/* 22e: the sensors PD stays attached (the SNS steps that follow need its registry): no release */
 				leave = true;
@@ -5453,7 +5431,7 @@ audio_c2(struct gchan *apps)
  *      is found as gpio or already swr_tx), qcom_swrm_init for v2 (FRAME_CTRL_BANK(0) rows 50 / cols 16 = 0xf, auto
  *      enumeration on, MCP_CFG no-pings 0x1f, LINK_MANAGER_EE CPU, V2 CLK_CTRL start, CMD_FIFO_CFG 7 | continue, COMP_CFG
  *      1 / 2, INTERRUPT_CLEAR all, COMP_CFG 3) -- except INTERRUPT_CPU_EN: left as found (no handler here: polled);
- *      the frame generator awaited (LINK_STATUS bit 0), then MCP_SLV_STATUS polled icemic_ms (500) ms; each attached
+ *      the frame generator awaited (LINK_STATUS bit 0), then MCP_SLV_STATUS polled 500 ms; each attached
  *      device's ENUMERATOR_SLAVE_DEV_ID_1/2 read and decoded as sdw_extract_slave_id. Not done: the SCP writes the
  *      SoundWire core makes after an attach, any WCD9395 register, the codec's reset pin (gpio161: read only) or supplies
  *      -- unless icemic_power=1 (OFF by default): then mic_codec_power (below) first, before the PRM votes;
@@ -5828,7 +5806,7 @@ static const struct mic_cdc_step mic_cdc_up_list[] = {
 		 * tablet reads 1) the bandgap's fine adjustment, BIAS_VBG_FINE_ADJ 0x3029 = 0xa5 -- the reference of the
 		 * analog biases, the microphone's among them. Tablet runs had a raw floor near -56 dBFS RMS where Fedora's UCM
 		 * notes -64 .. -70 at the same gains; whether this trim is the difference is not known. Not fatal if it does
-		 * not read back, skipped on version 1.0 and with icemic_vbg=0 (mic_cdc_up).
+		 * not read back, skipped on version 1.0 (mic_cdc_up).
 		 */
 		{ 0x3029, "BIAS_VBG_FINE_ADJ 0xa5 (wcd939x_io_init, version >= 1.1)", 0xff, 0xa5 },
 		{ 0x3140, "HPH RDAC_HD2_CTL_L RES_DIV", 0x3f, 0x15 }, { 0x3141, "HPH RDAC_HD2_CTL_R RES_DIV", 0x3f, 0x15 },
@@ -5883,14 +5861,12 @@ mic_cdc_up(const struct mic_blk *swr, unsigned dev)
 			continue;
 		}
 		if (up[i].reg == 0x3029) {              /* round 6: the bandgap trim (see the list) */
-			uint32_t vbg = 1;
 			int32_t id1 = mic_cmd_read(swr, dev, 0x3402), was = mic_cmd_read(swr, dev, 0x3029);
 			unsigned bad = mic_cdc_bad;
 
-			PE_parse_boot_argn("icemic_vbg", &vbg, sizeof(vbg));
-			if (vbg == 0 || id1 <= 0) {
+			if (id1 <= 0) {
 				mic("%s: BIAS_VBG_FINE_ADJ 0x3029 found %#x: NOT written (%s)\n", mic_tag, was < 0 ? 0 : (uint32_t)was,
-				    vbg == 0 ? "icemic_vbg=0" : "DIGITAL_CHIP_ID1 0 or not read: version 1.0 or unknown");
+				    "DIGITAL_CHIP_ID1 0 or not read: version 1.0 or unknown");
 				continue;
 			}
 			if (!mic_cdc_field(swr, dev, up[i].reg, up[i].name, up[i].mask, up[i].field)) {
@@ -5974,7 +5950,7 @@ mic_cdc_bringup(const struct mic_blk *swr, unsigned dev)
  *      0x1224/0x1264 = off1 << 8 | off2 << 16 | si = 0x1, DP_PORT_CTRL_2_BANK 0x1228/0x1268 = lane 2, DP_PORT_HCTRL_BANK
  *      0x1234/0x1274 = 0xf0 (no hstart / hstop: SWR_HSTOP_MAX_VAL << 4 | SWR_HSTART_MIN_VAL), then qcom_swrm_port_params:
  *      SWRM_DPn_BLOCK_CTRL_1(0x112c, p_params->num) = p_params->bps - 1 with the never-filled port_params (num 0, bps
- *      0): 0x102c <- 0xffffffff -- Linux's write exactly as it happens on this board (icemic_bc1=0 leaves it out);
+ *      0): 0x102c <- 0xffffffff -- Linux's write exactly as it happens on this board;
  *      sdw_notify_config -> wcd_bus_config: slave SCP_HOST_CLK_DIV2_CTL_Bb 0xe0/0xf0 = 0x01;
  *      do_bank_switch: qcom_swrm_pre_bank_switch: MCP_FRAME_CTRL_BANK(b) 0x101c/0x105c [7:0] = rows 50 / cols 16
  *      (0x0f); sdw_bank_switch: SCP_FrameCtrl_Bb 0x60/0x70 = 0x0f BROADCAST (device 15, command id 15,
@@ -5989,7 +5965,7 @@ mic_cdc_bringup(const struct mic_blk *swr, unsigned dev)
  *      no SEC2 gate clear), CFG0 HPF_CUT [6:5] = 2 (150 Hz) unless already, SEC2 0x418 [1:0] = 2 then 1, 6 ms, TX_VOL_CTL
  *      rewritten (gain after enable); then a's tx_swr_ctrl; tx_macro_digital_mute(0): PGA_MUTE 0;
  *      tx_macro_tx_hpf_corner_freq_callback at 300 ms: HPF_CUT back as found, SEC2 [1:0] = 2 then 1;
- *   e. held icemic_hold (1000) ms from the enable: swr2 LINK_STATUS / MCP_STATUS / INT_STATUS / CMD_FIFO_STATUS, port 2's
+ *   e. held 1000 ms from the enable: swr2 LINK_STATUS / MCP_STATUS / INT_STATUS / CMD_FIFO_STATUS, port 2's
  *      bank registers, the slave's DP1 interrupt / prepare / channel-enable and SCP frame registers, the decimator's
  *      registers read; [icemic_cmd=4: 17r2 runs here, the path running];
  *   f. down: tx_macro_digital_mute(1); sdw_disable_stream (ports off in the next bank, program, switch, ports off in the
@@ -6254,19 +6230,9 @@ mic_gain_args(void)
 	 * round 6: a recording run (icerec=1) takes stock's total by default, +14 dB in the decimator (TX_DEC0 98), what
 	 * Linux 0.27r6 - 0.28-3 had there and what Fedora's default source ("voice processing", 61-iceland-mic-gain.conf)
 	 * adds after its canceller: the raw path's ADC1 14 / TX_DEC0 84, read on the tablet's Fedora 16 Nov, are this
-	 * kernel's defaults already. Never above it (the cap below); icemic_decvol on the line still says otherwise.
+	 * kernel's defaults already. Never above it.
 	 */
 	if (ice_rec()) {
-		d = 14;
-	}
-	PE_parse_boot_argn("icemic_adcvol", &a, sizeof(a));
-	PE_parse_boot_argn("icemic_decvol", &d, sizeof(d));
-	if (a > 14) {
-		mic("gain: icemic_adcvol %u above stock's 14: capped at 14\n", a);
-		a = 14;
-	}
-	if (d > 14) {
-		mic("gain: icemic_decvol %u dB above stock's +14 dB (DSP gain): capped at 14\n", d);
 		d = 14;
 	}
 	mic_adcvol = a;
@@ -7274,22 +7240,17 @@ static bool
 mic_r1c(const struct mic_blk *swr, const struct mic_blk *txm, const struct mic_blk *va, unsigned dev, uint32_t cmd,
     struct gchan *apps)
 {
-	uint32_t params = mic_rd(swr, SWR_COMP_PARAMS), din = (params >> 5) & 0x1f, hold = 1000, bc1 = 1, svc = 0;
+	uint32_t params = mic_rd(swr, SWR_COMP_PARAMS), din = (params >> 5) & 0x1f, hold = 1000, svc = 0;
 	unsigned bad0 = mic_bad;
 	int32_t f_ch1;
 	uint64_t t_en;
 	bool ok = true, stream = false, dec = false, down, r2_ok = false, swr_tried = false, dec_tried = false;
 	bool dsp = false, dsp_tried = false, metered = false, hpf_done = false;
 
-	PE_parse_boot_argn("icemic_hold", &hold, sizeof(hold));
-	PE_parse_boot_argn("icemic_bc1", &bc1, sizeof(bc1));
 	PE_parse_boot_argn("icemic_svc", &svc, sizeof(svc));
 	if (svc && cmd < 4) {
 		mic("r2: service REFUSED: icemic_svc=1 runs only on icemic_cmd=4's path (here icemic_cmd=%u)\n", cmd);
 		svc = 0;
-	}
-	if (hold < 300 || hold > 5000) {
-		hold = 1000;
 	}
 	mic_tag = "r1c";
 	mic("r1c: the SoundWire capture stream for ADC1 (WCD9395 TX port 1 -> swr2 port 2, lane 2) and the TX macro's DEC0 "
@@ -7300,7 +7261,7 @@ mic_r1c(const struct mic_blk *swr, const struct mic_blk *txm, const struct mic_b
 		return false;
 	}
 	bzero(&mr, sizeof(mr));
-	mr.bc1 = bc1 != 0;
+	mr.bc1 = true;
 	mr.curr = mr.start = mic_rd(swr, SWR_MCP_STATUS) & 1;
 	for (uint32_t b = 0; b < 2; b++) {
 		mr.f_pc[b] = mic_rd(swr, SWR_DP_PORT_CTRL(MIC_M_PORT, b));
@@ -7312,7 +7273,7 @@ mic_r1c(const struct mic_blk *swr, const struct mic_blk *txm, const struct mic_b
 	mic("r1c: swr2 found: bank %u, DP2 PORT_CTRL %#x / %#x, PORT_CTRL_2 %#x / %#x, HCTRL %#x / %#x, BLOCK_CTRL_1(2) %#x, "
 	    "0x102c %#x, FRAME_CTRL_BANK %#x / %#x, INT_STATUS %#x; Linux's 0x102c write %s\n", mr.curr, mr.f_pc[0], mr.f_pc[1],
 	    mr.f_pc2[0], mr.f_pc2[1], mr.f_hc[0], mr.f_hc[1], mic_rd(swr, 0x122c), mr.f_bc1, mr.f_frame[0], mr.f_frame[1],
-	    mic_rd(swr, SWR_INT_STATUS), mr.bc1 ? "ON" : "OFF (icemic_bc1=0)");
+	    mic_rd(swr, SWR_INT_STATUS), "ON");
 	f_ch1 = mic_cmd_read(swr, dev, 0x300e);
 	if (f_ch1 < 0) {
 		mic("r1c REFUSED: ANA_TX_CH1 not read: nothing written\n");
@@ -7464,11 +7425,6 @@ mic_level_e(struct gchan *apps)
 		cmd = 0;
 	}
 	PE_parse_boot_argn("icemic_fsgen", &fsgen, sizeof(fsgen));
-	PE_parse_boot_argn("icemic_pins", &pins, sizeof(pins));
-	PE_parse_boot_argn("icemic_ms", &poll_ms, sizeof(poll_ms));
-	if (poll_ms < 50 || poll_ms > 2000) {
-		poll_ms = 500;
-	}
 	mic_writes = mic_bad = 0;
 	mark(M_AUDIO, MARK_BUSY);
 	mic("level E: the microphones' bus (swr2 + the WCD9395 TX device), reads beyond the votes only; fsgen %s, pads %s, "
@@ -7816,14 +7772,11 @@ glink_listen(uint32_t level, uint32_t seconds)
 	struct gchan *ipcrtr = NULL, *apps = NULL;
 	uint32_t gpr_step = 0, prm_wanted = 1, sns_step = 0, rate_hz = 10, audio_wanted = 0, smmu_wanted = 0, tone_wanted = 0;
 	uint32_t sns_stream_s = 5, lux_wanted = 0;
-	uint32_t mic_wanted = 0, frpc_wanted = 0, mic_then_snd = 0, mic_at_s = 0, mic_cue = 0;
-	bool audio_done = false, smmu_done = false, mic_done = true, frpc_done = true, snd_then_mic = false;
+	uint32_t mic_wanted = 0, mic_then_snd = 0, mic_at_s = 0;
+	bool audio_done = false, smmu_done = false, mic_done = true, snd_then_mic = false;
 	uint64_t sns_at = 0;
 	bool ok;
 
-	PE_parse_boot_argn("icedsp_prm", &prm_wanted, sizeof(prm_wanted));
-	PE_parse_boot_argn("icedsp_rate", &rate_hz, sizeof(rate_hz));
-	PE_parse_boot_argn("icesns_secs", &sns_stream_s, sizeof(sns_stream_s));    /* 28a: how long accel streams */
 	PE_parse_boot_argn("icelux", &lux_wanted, sizeof(lux_wanted));             /* the light sensor too (kern.icelux) */
 	PE_parse_boot_argn("iceaudio", &audio_wanted, sizeof(audio_wanted));
 	PE_parse_boot_argn("icesmmu", &smmu_wanted, sizeof(smmu_wanted));
@@ -7837,9 +7790,6 @@ glink_listen(uint32_t level, uint32_t seconds)
 		tone_wanted = PE_iceland_laned('4') ? 1 : 0;
 	}
 	PE_parse_boot_argn("icemic", &mic_wanted, sizeof(mic_wanted));
-	if (rate_hz == 0 || rate_hz > 100) {
-		rate_hz = 10;
-	}
 	/* icemic=1 (microphone level E, OFF by default): alone, at exactly icedsp=10, with PRM asked */
 	/*
 	 * 17t: icemic_then_snd=1 lets level E (with its capture service) run FIRST and level D's sound service (icesnd=1,
@@ -7848,7 +7798,6 @@ glink_listen(uint32_t level, uint32_t seconds)
 	 */
 	PE_parse_boot_argn("icemic_then_snd", &mic_then_snd, sizeof(mic_then_snd));
 	PE_parse_boot_argn("icemic_at", &mic_at_s, sizeof(mic_at_s));
-	PE_parse_boot_argn("icemic_cue", &mic_cue, sizeof(mic_cue));
 	/* round 6: icerec=1 (see ice_rec): the sound service first, the microphone after it */
 	if (ice_rec()) {
 		if (tone_wanted == 1 && audio_wanted == 1 && smmu_wanted == 1 && (mic_wanted == 0 || mic_wanted == 1) &&
@@ -7876,25 +7825,6 @@ glink_listen(uint32_t level, uint32_t seconds)
 			    "nothing touched\n", mic_wanted, level, prm_wanted, audio_wanted, smmu_wanted, tone_wanted);
 		} else {
 			mic_done = false;
-		}
-	}
-	/*
-	 * icefrpc=1 (sensor level 22a, OFF by default): at icedsp=10 or 11, not with icemic. With iceaudio / icesmmu /
-	 * icetone since the shared ADSP layer: FastRPC's bank 8 (SMR 11/12) and audio's bank 7 (SMR 9/10) are separate
-	 * (fx_setup refuses 7 and 9/10), both inside the UFS census, the blocks below run one after the other on this one
-	 * thread, and the stop hook puts both back after the DSP's shutdown.
-	 */
-	PE_parse_boot_argn("icefrpc", &frpc_wanted, sizeof(frpc_wanted));
-	if (frpc_wanted != 0) {
-		if (frpc_wanted > 3 || (level != 10 && level != 11) || mic_wanted) {
-			say("frpc: REFUSED: icefrpc=1..3 runs only with icedsp=10 or 11 and not with icemic "
-			    "(here icefrpc=%u, icedsp=%u, icemic=%u): nothing touched\n", frpc_wanted, level, mic_wanted);
-		} else {
-			frpc_done = false;
-			if (frpc_wanted >= 2) {         /* the DSP's FastRPC channel answered: 4 of IPCRTR's 24 intents */
-				g_wanted[0].intents = 20;
-				g_wanted[3].intents = 4;
-			}
 		}
 	}
 	/* laneD: the share (iceadsp_share=1) wants IPCRTR and FastRPC's intents as the service's own life does */
@@ -8000,20 +7930,13 @@ glink_listen(uint32_t level, uint32_t seconds)
 			(void)audio_c2(apps);
 		}
 		/* icemic=1 (microphone level E): once the APM is ready and the PRM has answered; refused otherwise */
-		/* 17t2: icemic_at=N holds the mic's start until N s of uptime (userland up); icemic_cue=1 plays level D's tone
-		 * (-40 dBFS, 1 s) right before, as the cue to speak */
+		/* 17t2: icemic_at=N holds the mic's start until N s of uptime (userland up); */
 		if (!mic_done && level == 10 && gpr_step == 9 && now_us() >= (uint64_t)mic_at_s * 1000000ull &&
 		    (!snd_then_mic || audio_done)) {
 			mic_done = true;
 			if (snd_then_mic) {
 				mic("icerec=1: the sound service's part is over (everything put back): the microphone starts now, at "
 				    "%llu s\n", now_us() / 1000000ull);
-			}
-			if (mic_cue && mic_then_snd && apps != NULL && gpr_apm_answers && gpr_apm_state != 0) {
-				mic("17t2: the cue beep (level D's tone) at %llu s, then the microphone\n", now_us() / 1000000ull);
-				snd_force_tone = true;
-				(void)audio_tone(apps, 1, 1, 1);
-				snd_force_tone = false;
 			}
 			if (apps != NULL && gpr_apm_answers && gpr_apm_state != 0 && gpr_prm_answers) {
 				(void)mic_level_e(apps);
@@ -8024,13 +7947,8 @@ glink_listen(uint32_t level, uint32_t seconds)
 				mark(M_AUDIO, MARK_FAIL);
 			}
 		}
-		/* icefrpc=1 (sensor level 22a): once GPR is up (the DSP runs); alone */
-		if (!frpc_done && (level == 10 || level == 11) && gpr_step == 9) {
-			frpc_done = true;
-			(void)frpc_level_22a(frpc_wanted);
-		}
 		/* level 11: SNS (steps 0 find the service, 1/2 SUIDs, 3 samples, 4 disabled, 5 done) */
-		if (level >= 11 && sns_step != 5 && frpc_done) {        /* (22d: after the file server, when asked) */
+		if (level >= 11 && sns_step != 5) {
 			uint64_t since = now_us() - sns_at;
 
 			if (q_resume_due != 0) {
@@ -8076,7 +7994,7 @@ glink_listen(uint32_t level, uint32_t seconds)
 				}
 				sns_step = accel_on || s_light_on ? 3 : 5;
 				sns_at = now_us();
-			} else if (sns_step == 3 && since > (uint64_t)sns_stream_s * 1000000ull) {   /* 28a: icesns_secs */
+			} else if (sns_step == 3 && since > (uint64_t)sns_stream_s * 1000000ull) {   /* 28a: 5 s of samples */
 				if (s_accel) {
 					(void)ssc_request(s_accel_low, s_accel_high, SSC_REQ_DISABLE, NULL, 0, "accel disable");
 				}
@@ -8101,10 +8019,10 @@ glink_listen(uint32_t level, uint32_t seconds)
 		 */
 		hakios_iceland_ipcc_dsp_wait(2, (level < 9 || q_hello_sent) && (level < 10 || gpr_step == 9) &&
 		    (!tone_wanted || audio_done) && (!audio_wanted || audio_done) && (smmu_wanted != 1 || smmu_done) && mic_done &&
-		    frpc_done && (level < 11 || sns_step == 5) && q_resume_due == 0, dsp_glink_waiting);
+		    (level < 11 || sns_step == 5) && q_resume_due == 0, dsp_glink_waiting);
 	}
 	/*
-	 * The run ends (adsp_stop_req) while the sensors stream: their client stops first, as at the end of icesns_secs --
+	 * The run ends (adsp_stop_req) while the sensors stream: their client stops first, as at the end of the stream's 5 s --
 	 * accel and light disabled, DEL_CLIENT for our port -- with 500 ms at most for the DSP's answers; then GLINK closes
 	 * below, and the caller stops the DSP.
 	 */
@@ -8401,9 +8319,6 @@ adsp_down(const char *why, bool quiet)
 		say("stop (%s): the DSP %s; banks 8 / 7 put back where they were set\n", why, was ? "stopped" :
 		    "was not running");
 	}
-	if (!quiet) {
-		hakios_iceland_llcc_island_look("the slice after the DSP's stop");      /* DSP1 (icellcc_island= only) */
-	}
 }
 
 void
@@ -8507,7 +8422,7 @@ adsp_prepare(bool copy)
 {
 	struct smp2p w;
 
-	if (lcx_addr == 0 || lmx_addr == 0 || lcx_top < 0 || lmx_top < 0 || (ce_wanted && ce0_addr == 0)) {
+	if (lcx_addr == 0 || lmx_addr == 0 || lcx_top < 0 || lmx_top < 0 || ce0_addr == 0) {
 		say("the rails or CE0 are not in cmd-db: stopping\n");
 		return false;
 	}
@@ -8632,27 +8547,21 @@ adsp_start(bool glink_next)
  *   8  + "IPCRTR", "adsp_apps", "glink_ssr" opened both ways, 48 receive intents offered (24/16/8), closed at the end
  *   9  + QRTR on IPCRTR: HELLO both ways, the DSP's NEW_SERVER list (mark 22)
  *  10  + GPR on adsp_apps: APM_CMD_GET_SPF_STATE (asked again after 1 s), then a PRM GET_CFG (mark 23; icedsp_glink_s 12)
- *  11  + sensors over SNS (QMI 400): SUID accel / ambient_light, accel at icedsp_rate (10) Hz for 5 s, disabled (mark 24; 22 s)
+ *  11  + sensors over SNS (QMI 400): SUID accel / ambient_light, accel at 10 Hz for 5 s, disabled (mark 24; 22 s)
  *   6  + the start as Linux's qcom_pas_start: power, dtb auth and reset, adsp.mbn init + copy + auth and reset,
- *        "ready" watched 10 s, held icedsp_hold (15) s, stopped (icedsp_keep=1: left running)
+ *        "ready" watched 10 s, held 15 s, stopped (icedsp_keep=1: left running)
  * Before run ipad16 (01:43, hung) there were three: 1 = today's 2, 2 = today's 4 (without the CE0 vote), 3 = 6.
- * icedsp_ce=0: no CE0 vote (as ipad16); icedsp_ddr=0: no LP0 vote (levels 5, 6; mark 9 covers it with AOSS "on").
  * All TZ calls under hakios_iceland_scm_lock (shared with the GPU kit). The thread runs bound to the highest-numbered processor, never the boot
  * processor (which loader_return_after's end of the run needs).
  */
 static void
 icedsp_levels(void *parameter)
 {
-	uint32_t stage = (uint32_t)(uintptr_t)parameter, hold_s = 15, keep = 0, ce = 1, ddr = 1;
+	uint32_t stage = (uint32_t)(uintptr_t)parameter, hold_s = 15, keep = 0;
 	int last = ml_get_max_cpu_number();
 	struct smp2p w;
 
-	PE_parse_boot_argn("icedsp_hold", &hold_s, sizeof(hold_s));
 	PE_parse_boot_argn("icedsp_keep", &keep, sizeof(keep));
-	PE_parse_boot_argn("icedsp_ce", &ce, sizeof(ce));
-	ce_wanted = ce != 0;
-	PE_parse_boot_argn("icedsp_ddr", &ddr, sizeof(ddr));
-	lp0_wanted = ddr != 0;
 	if (last > 0 && cpu_to_processor(last) != PROCESSOR_NULL) {
 		thread_bind(cpu_to_processor(last));
 		thread_block(THREAD_CONTINUE_NULL);
@@ -8665,10 +8574,9 @@ icedsp_levels(void *parameter)
 			smmu_survey();          /* read only, before anything else */
 		}
 	}
-	say("stage %u (hold %u s, keep %u, crypto vote %u), on cpu %d of 0..%d\n", stage, hold_s, keep, ce, cpu_number(),
+	say("stage %u (hold %u s, keep %u, crypto vote %u), on cpu %d of 0..%d\n", stage, hold_s, keep, 1u, cpu_number(),
 	    last);
-	/* DSP1 (01 Dec): both off by default; each refuses on QEMU by itself */
-	hakios_iceland_llcc_island("the audio kit's thread, before the DSP starts");    /* icellcc_island= */
+	/* DSP1 (01 Dec): off by default; refuses on QEMU by itself */
 	if (stage >= 7) {
 		(void)hakios_iceland_ipcc_start();      /* icedsp_irq=1: the SPI routed to this bound CPU */
 	}
@@ -9088,14 +8996,9 @@ amp_w(unsigned addr, uint8_t reg, uint16_t val)
  * GPIO -- shifts it out and lets SDA go), then a STOP (SDA low while SCL is low, SCL up, SDA up). No slave register is
  * written: 9 clocks with SDA high can only complete an address byte 0x7f/0xff, which no amplifier answers.
  */
-static uint32_t amp_clear_on = 1;      /* boot-arg iceamp_clear=0: no bus clear (the retries stay) */
-
 static void
 amp_bus_clear(void)
 {
-	if (!amp_clear_on) {
-		return;
-	}
 	amp_release(amp_sda);
 	amp_wait();
 	for (int i = 0; i < 9; i++) {
@@ -9286,11 +9189,7 @@ amp_gain_fields(unsigned d)
 	unsigned a = amp_dev[d].addr;
 	int32_t g = amp_read(a, 0x5f), v = amp_read(a, 0x76);
 	bool g_low = g >= 0 && ((g >> 5) & 0x1f) < 5, v_high = v >= 0 && ((v >> 8) & 0xff) > 0xf0;
-	uint32_t dcvos = 0xf0;
 
-	if (PE_parse_boot_argn("iceamp_dcvos", &dcvos, sizeof(dcvos)) && dcvos >= 0xa0 && dcvos <= 0xf0) {
-		amp_dcvos = dcvos;
-	}
 	say("amp: %s: level fields: 0x5f %#x (attenuation %d; stock 5), 0x76 %#x (boost voltage field %#x; stock 0xf0)%s%s%s\n",
 	    amp_dev[d].name, g, g < 0 ? -1 : (g >> 5) & 0x1f, v, v < 0 ? 0 : (v >> 8) & 0xff,
 	    g < 0 || v < 0 ? ": A READ FAILED" : "", g_low ? ": attenuation UNDER stock, set to 5" : "",
@@ -9410,12 +9309,11 @@ amp_pins_report(const char *when)
 static void
 iceamp_thread(void *parameter, __unused wait_result_t result)
 {
-	uint32_t level = (uint32_t)(uintptr_t)parameter, found = 0, ready = 0, kpbs = 100, verbose = 1;
+	uint32_t level = (uint32_t)(uintptr_t)parameter, found = 0, ready = 0, verbose = 1;
 
-	PE_parse_boot_argn("iceamp_khz", &kpbs, sizeof(kpbs));
 	PE_parse_boot_argn("iceamp_log", &verbose, sizeof(verbose));
 	amp_log_writes = verbose != 0;
-	amp_set_khz(kpbs >= 10 && kpbs <= 400 ? kpbs : 100);
+	amp_set_khz(100);
 	sleep_ms(4000);
 	amp_tlmm = ml_io_map(AMP_TLMM_PHYS, AMP_TLMM_SIZE);
 	if (amp_tlmm == 0) {
@@ -10618,7 +10516,6 @@ static uint32_t amp_stat = 1;
  * after it came up (0xff = not known), the failed reads in a row, and the notes already logged since the last power-up
  * (bits 0-5, see amp_guard_poll).
  */
-static uint32_t amp_guard = 2;          /* boot-arg iceamp_guard: 0 off, 1 report only, 2 stop on an alarm (default) */
 static uint8_t amp_guard_manstate[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static uint8_t amp_guard_bad_reads[6];
 static uint16_t amp_guard_noted[6];
@@ -10665,7 +10562,7 @@ amp_status(unsigned d, const char *when)
 	 * w4-audio-r5c-quiet-1, 48 of r5c-stock-1) where run r5a had 0x7eaf; 0x11 up is 0x881 plus mode bits (0x899, 0xe89,
 	 * 0xea1, 0x4ec1 seen). The line says "as expected" for those and no longer "NOT AS RUN r5a" for every healthy read.
 	 */
-	bool known = (s0 == 0x7eaf || (amp_guard != 0 && s0 == 0x7e8e)) && (s1 == 0x18 || (s1 & ~(int32_t)AMP_MODE_BITS) == 0x881) &&
+	bool known = (s0 == 0x7eaf || s0 == 0x7e8e) && (s1 == 0x18 || (s1 & ~(int32_t)AMP_MODE_BITS) == 0x881) &&
 	    i0 == 0 && i1 == 0 && i2 == 0;
 
 	say("amp: status %s: %s: 0x10 %#x 0x11 %#x 0x13 %#x 0x1b %#x 0x1c %#x 0x40-0x42 %#x %#x %#x (raw; 0x11: 0x18 "
@@ -10863,7 +10760,7 @@ tone_amps_power(bool up)
 				}
 			}
 		}
-		if (!up && amp_guard != 0) {            /* round 6: what the guard's polls saw of each one's mode */
+		if (!up) {                              /* round 6: what the guard's polls saw of each one's mode */
 			for (unsigned d = 0; d < 6; d++) {
 				if (amp_dev[d].bus == b && amp_mode_polls[d] != 0) {
 					say("amp: mode: %s: engaged in %u of %u polls, boost mode in %u%s\n", amp_dev[d].name,
@@ -10908,7 +10805,7 @@ tone_amps_power(bool up)
 			}
 		}
 		sleep_ms(10);
-		if (up && amp_guard != 0) {             /* round 5c: what is read below happened in this power cycle */
+		if (up) {                               /* round 5c: what is read below happened in this power cycle */
 			for (unsigned d = 0; d < 6; d++) {
 				if (amp_dev[d].bus == b) {
 					amp_guard_clear(d);
@@ -11010,8 +10907,6 @@ static uint32_t snd_wanted, snd_secs = 60, snd_selftest, snd_cap = SND_CAP_DEFAU
  * piece of zeros keeps the stream from starving (icesnd_feed, the default). Both 0: the amplifiers come up with the
  * first sound and no piece of zeros is made.
  */
-static uint32_t snd_iogate = 1;
-static uint32_t snd_feed = 1;
 /*
  * CH2 item 3 (30 Nov, owner "Go for 1, 2, 3"), boot-arg icesnd_clkfirst=1 (default 0: as before): the TDM clock before the
  * amplifiers leave power-down, and still running when they go down. UniXNU-caihong 9977d5de package/PadAudio.cpp:713 and
@@ -11066,7 +10961,7 @@ static inline bool
 snd_io_running(void)
 {
 #if XNU_TARGET_OS_OSX
-	return snd_iogate != 0 && (iceland_audio_dev_running & 1) != 0;
+	return (iceland_audio_dev_running & 1) != 0;
 #else
 	return false;
 #endif
@@ -11140,14 +11035,12 @@ snd_sink(const int16_t *frames, uint32_t count)
  * 600 Hz in turn, 125 ms each (6000 frames: whole cycles of both, so the phase runs on), instead of one steady 440 Hz.
  * The PC microphone's records of two runs have each 1 s tone as 0.35 s, 0.8 s of nothing and 0.1 s, while the DSP took the
  * pieces evenly: what a noise suppressor makes of a steady tone, most likely. A tone that changes four times a second gives
- * it nothing steady. icesnd_trill=0: the plain 440 Hz. 10 ms fades at both ends, as the tone.
+ * it nothing steady. 10 ms fades at both ends, as the tone.
  */
-static uint32_t snd_trill = 1;
-
 static int32_t
 snd_test_sample(uint32_t n)
 {
-	uint32_t step = snd_trill && ((n / 6000u) & 1) ? 15u : 11u, k = ((n % 6000u) * step) % 1200u;
+	uint32_t step = ((n / 6000u) & 1) ? 15u : 11u, k = ((n % 6000u) * step) % 1200u;
 	int32_t v = k <= 300 ? tone_q[k] : k <= 600 ? tone_q[600 - k] : k <= 900 ? -tone_q[k - 600] : -tone_q[1200 - k];
 
 	if (n < TONE_FADE) {
@@ -11197,21 +11090,14 @@ snd_args(void)
 {
 	PE_parse_boot_argn("icesnd_hp", &snd_hp_on, sizeof(snd_hp_on));
 	PE_parse_boot_argn("icesnd_clkfirst", &snd_clkfirst, sizeof(snd_clkfirst));      /* CH2 item 3 */
-	PE_parse_boot_argn("icesnd_trill", &snd_trill, sizeof(snd_trill));
-	PE_parse_boot_argn("icesnd_preroll", &snd_preroll, sizeof(snd_preroll));
-	snd_preroll = LESSER(snd_preroll, 1000u);
-	PE_parse_boot_argn("icesnd_iogate", &snd_iogate, sizeof(snd_iogate));
-	PE_parse_boot_argn("icesnd_feed", &snd_feed, sizeof(snd_feed));
 	PE_parse_boot_argn("icesnd", &snd_wanted, sizeof(snd_wanted));
 	PE_parse_boot_argn("icesnd_secs", &snd_secs, sizeof(snd_secs));
 	if (ice_rec()) {        /* round 6: the microphone needs the path after it (icesnd_secs is built in: its own word) */
 		snd_secs = 215;
-		PE_parse_boot_argn("icerec_snd", &snd_secs, sizeof(snd_secs));
 		say("snd: icerec=1: the sound service runs %u s, the microphone's service comes after it\n", snd_secs);
 	}
 	PE_parse_boot_argn("icesnd_selftest", &snd_selftest, sizeof(snd_selftest));
 	PE_parse_boot_argn("iceamp_stat", &amp_stat, sizeof(amp_stat));
-	PE_parse_boot_argn("iceamp_guard", &amp_guard, sizeof(amp_guard));
 	snd_secs = snd_secs < 10 ? 10 : snd_secs > 3600 ? 3600 : snd_secs;
 	{
 		/* w4 (macOS): the service ends 12 s before reset-after's end of the run, so the amplifiers are down, the graphs
@@ -11287,9 +11173,9 @@ snd_service(struct gchan *apps)
 	say("snd: high-pass 150 Hz %s, %u ms of quiet after the amplifiers come up; the self-test's tones climb 4 dB each, "
 	    "the last one at the cap\n", snd_hp_on ? "on" : "OFF (icesnd_hp=0)", snd_preroll);
 	say("snd: amplifiers follow the audio server's IO: %s; silence pieces while they are up: %s\n",
-	    snd_iogate != 0 ? "yes" : "NO (icesnd_iogate=0)", snd_feed != 0 ? "yes" : "NO (icesnd_feed=0)");
+	    "yes", "yes");
 	say("snd: amplifier guard: %s (iceamp_guard=%u): latches cleared at power-up, six amplifiers read every 250 ms "
-	    "while up\n", amp_guard >= 2 ? "stops on an alarm" : amp_guard == 1 ? "reports only" : "OFF", amp_guard);
+	    "while up\n", "stops on an alarm", 2u);
 	bzero(snd_hp_state, sizeof(snd_hp_state));
 	g_quiet = true;
 	while (ok && !g_broken && !adsp_stop_req && now_us() - t0 < (uint64_t)snd_secs * 1000000ull) {
@@ -11323,7 +11209,7 @@ snd_service(struct gchan *apps)
 			if (fed == 0 && due != 0) {
 				g_quiet = false;
 				say("snd: self-test tone %llu of %u: %s, 1 s, %u dB under full scale (peak %u of 32767 after the cap)\n",
-				    selftest_k + 1, last + 1, snd_trill ? "440 / 600 Hz in turn, 125 ms each" : "440 Hz",
+				    selftest_k + 1, last + 1, "440 / 600 Hz in turn, 125 ms each",
 				    4 * LESSER(down, 5u), (uint32_t)(((uint64_t)snd_cap * (uint32_t)step) >> 15));
 				g_quiet = true;
 			}
@@ -11435,10 +11321,10 @@ snd_service(struct gchan *apps)
 		 * round 5c: the guard, four times a second while the amplifiers are up. A fresh now_us(): in a pass in which
 		 * they have just come up, last_guard was taken after `now`, and the difference would wrap round.
 		 */
-		if (ok && amps && amp_guard != 0 && now_us() - last_guard >= 250000ull) {
+		if (ok && amps && now_us() - last_guard >= 250000ull) {
 			last_guard = now;
 			guard_polls++;
-			if (!amp_guard_poll(&clips) && amp_guard >= 2) {
+			if (!amp_guard_poll(&clips)) {
 				g_quiet = false;
 				amp_guard_silence();
 				say("snd: GUARD: an amplifier alarm at %llu ms: silenced, powering down, the service stops\n",
@@ -11468,7 +11354,7 @@ snd_service(struct gchan *apps)
 			 * clock and the path running the same way), and at most two pieces (43 ms) stand before the next real
 			 * frame.
 			 */
-			if (avail == 0 && !(amps && snd_feed != 0 && sent - done < 2)) {
+			if (avail == 0 && !(amps && sent - done < 2)) {
 				break;
 			}
 			if (avail < SND_PIECE_FRAMES) {
@@ -11782,7 +11668,6 @@ audio_tone(struct gchan *apps, uint32_t mode, uint32_t audio, uint32_t smmu)
 	bool c1 = false, played = false;
 	uint32_t amp = TONE_AMP_MAX;
 
-	PE_parse_boot_argn("icetone_amp", &amp, sizeof(amp));
 	mark(M_AUDIO, MARK_BUSY);
 	say("tone: level D (icetone=%u, %s order): 440 Hz for 1 s, 48 kHz, 2 ch x 16 bit, amplitude %u of 32767 (%s), "
 	    "10 ms fades; stream volume %u (Q13; 0 dB = the topology's cap %u); back end 8 x 32 bit TDM; amplifier gain: "
@@ -11803,20 +11688,8 @@ audio_tone(struct gchan *apps, uint32_t mode, uint32_t audio, uint32_t smmu)
 	}
 	tone_amp = (int32_t)amp;
 	snd_args();
-	if (snd_force_tone) {           /* 17t2: the mic's cue beep is level D's plain tone, not the service */
-		snd_wanted = 0;
-		snd_cap = TONE_AMP_MAX;
-	}
 	if (snd_wanted == 1) {
 		say("snd: icesnd=1: level D's path becomes the sound service (stage 3 forced; no tone of its own)\n");
-		tone_stage = 3;
-	}
-	PE_parse_boot_argn("icetone_stage", &tone_stage, sizeof(tone_stage));
-	if (snd_wanted == 1) {
-		tone_stage = 3;
-	}
-	PE_parse_boot_argn("iceamp_clear", &amp_clear_on, sizeof(amp_clear_on));
-	if (tone_stage < 1 || tone_stage > 3) {
 		tone_stage = 3;
 	}
 	say("tone: STAGE %u of 3 (icetone_stage): %s\n", tone_stage, tone_stage == 1 ? "the amplifiers only, up 200 ms and "
@@ -12231,7 +12104,7 @@ svc_serve(void)
  * (glink_listen, and the sound service's when it runs) call svc_shared_poll after their pump: once QRTR's HELLO is out,
  * the service is READY on the kit's IPCRTR channel and the same svc_serve() as the service's own life runs (clients'
  * ready / tick, replays, RESUME_TX, FastRPC's sensors PD on bank 8 beside audio's bank 7). The kit's GLINK stays up until
- * the run's end instead of its 30 s look (icedsp_hold no longer stops the DSP), and at the end the clients are stopped
+ * the run's end instead of its 30 s look (the hold no longer stops the DSP), and at the end the clients are stopped
  * (or told of a crash) before GLINK closes. Not with icemic (its capture service and FastRPC are kept apart, as icefrpc).
  * The share's flag is a bit of svc_fails: no new __DATA (at its limit), and svc_main never runs while it is set.
  */
@@ -12383,12 +12256,7 @@ svc_life(void)
 			q_ch = ipcrtr;
 			svc_ready = true;
 			say("service: READY: GLINK up, IPCRTR open, HELLO sent (the DSP is node %#x)\n", q_remote);
-			{
-				uint32_t keep_chat = 0;
-
-				PE_parse_boot_argn("iceadsp_chat", &keep_chat, sizeof(keep_chat));
-				g_svc_quiet = keep_chat == 0;   /* (the per-message GLINK / QRTR lines end here) */
-			}
+			g_svc_quiet = true;     /* (the per-message GLINK / QRTR lines end here) */
 		}
 		if (svc_ready) {
 			svc_serve();
@@ -12427,7 +12295,6 @@ svc_start(void)
 		say("service: PSCI is over hvc here: QEMU, not the Pad: the DSP's blocks are not touched\n");
 		return false;
 	}
-	hakios_iceland_llcc_island("the ADSP service, before the DSP starts");  /* DSP1: icellcc_island= (once a boot) */
 	if (!adsp_reads() || !adsp_prepare(true)) {
 		finish(false);
 		return false;
