@@ -1,10 +1,10 @@
-# GPU user-space add-on pins of install 7.3 (2 Dec 2026). The files are NOT in this repository: they are built by
-# the public CI repository mzakamin-hub/iceland-gpu-userland, branch kit2-g3 at
-# 7ca67e82c93a55fc057a47a251000d00b97be70f (KIT3 G-1: compositor worker QoS after AdrenoMetal #84 and UniXNU #346),
-# run https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/46836621099, packed by
-# tools/host/mk-gpu-addon.py and tools/host/mk-trustcache-bundle.py (add-on addon-kit2-g3-1). The install kit refuses
-# anything that does not match a line below.
+# GPU user-space add-on pins of install 7.6k (8 Dec 2026). The files are NOT in this repository: they are built by
+# the public CI repository mzakamin-hub/iceland-gpu-userland, branch nm-a840-fast at 8e51fc4235b4 (NativeMetal for the
+# Adreno 840: patch 0044 shader immediates through the preamble, 0045 WindowServer render targets in system memory,
+# 0046 FastSync on), run https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/47951210986 (bundle tag
+# bbc9d8a9de97), packed by tools/host/mk-gpu-addon.py and tools/host/mk-trustcache-bundle.py onto install 7.3's base
+# add-on (addon-kit2-fast-1, 60 members). The install kit refuses anything that does not match a line below.
 #
 # <sha256>                                                            <bytes>   <name>
-63de8aab1787fd01b0ce24ea596aebe2751ae8fc296bb972594a57164b30e360  17479432  gpu.addon
-a70bb0834f84e727ba660bf3f36c50545c7a1ba580e5ef46cdcc29763903e369  451628  trustcache.bin
+229fa14cfa27906ebcde733dd2ee91e9b6fa6d13e87198aa5128372f86d55272  20601784  gpu.addon
+7e201ad6f208d088cc98a435e2bc3b5ac136e843df3b5783401d7adf61ca5fd9  451724  trustcache.bin

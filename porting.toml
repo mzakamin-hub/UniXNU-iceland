@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.3 (written 2 Dec 2026, not yet booted from storage): this repository's kernel (kit2-dpa3, DisplayPort audio added), the GPU add-on addon-kit2-g3-1 and the GPU UI floor at 1000 MHz. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.6k (written 8 Dec 2026): this repository's kernel (kern-4 f0c52b1b), the GPU add-on addon-kit2-fast-1 (NativeMetal for the Adreno 840 with the picture-glitch fix) and the 952-byte line. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
@@ -20,7 +20,10 @@ features = [
     { id = "leak", feature = "Kernel memory leak after desktop", status = "device-verified", estimate_pct = 100 },
     { id = "pagefix", feature = "4 KB-page table-size fix (sound/sensors panic)", status = "device-verified", estimate_pct = 100 },
     { id = "datagrow", feature = "Kernel data-space limit raised", status = "in-progress", estimate_pct = 50 },
-    { id = "irq", feature = "Interrupt-driven drivers instead of polling loops", status = "device-verified", estimate_pct = 85 },
+    { id = "iceunion-lower", feature = "Union lookup skips lower-volume symlinks (iceunion_lower)", status = "device-verified", estimate_pct = 90 },
+    { id = "iceunion-rdeof", feature = "Union readdir end-of-directory fix (iceunion_rdeof)", status = "device-verified", estimate_pct = 90 },
+    { id = "iceunion-bulk", feature = "Union bulk directory reads (iceunion_bulk)", status = "device-verified", estimate_pct = 90 },
+    { id = "cleanup", feature = "Code cleanup (other-device code out, no LLCC access)", status = "in-progress", estimate_pct = 80 },
 ]
 
 [[area.evidence]]
@@ -32,13 +35,12 @@ next_action = "Find the flaky ABL fastboot hang"
 [[area.evidence]]
 kind = "device"
 feature = "boot-storage"
-result = "install 7.3 written 2 Dec 2026 ~10:26 (owner approved; kernel kit2-dpa3 83ad67cd as 7.2, GPU add-on addon-kit2-g3-1, line = 7.2 + icegpu_uifloor=1000): one range at the macOS boot slot, read back equal (a294439a), the rest of the storage unchanged; storage write protection re-armed; not yet booted from storage; install 7.2 kept as the rollback. Before it 7.2 (09:29), 7.1 and 7.0b (1-2 Dec) and 6.10 (30 Nov). Earlier: install-6.8.8 written 27 Nov 10:27 (0z341): macos-boot 01991690 = kit2-fix7 0077b846 + addon-kit2-cam2 + line 62721de3; 6.8.4 desktop proven, 6.8.8 not yet booted"
+result = "install 7.6k written 8 Dec 2026 (owner approved): one range at the macOS boot slot, read back equal (748715ce); the rest of the storage checked unchanged (the outside-the-slot hash; the two rows the post-write comparison flags are expected: the old whole-disk hash includes the slot, and LUN 0 enumerated under another device name); storage write protection re-armed. Kernel kern-4 f0c52b1b (kernel-dc 0b3ec7ab), GPU add-on addon-kit2-fast-1 (229fa14c / 7e201ad6), line 64bdd7a3 (952 B). Before it since 2 Dec: 7.4 (+ the App cryptex volume with Safari, its own write range), 7.4d and 7.4e (Safari diagnosis slots), 7.5 (5 Dec); each written and read back, the write protection re-armed. Install 7.5 is kept as the rollback."
 
 [[area.evidence]]
 kind = "device"
 feature = "cpus"
-result = "8 of 8 cores. icesched R1 now puts WindowServer on the fast cores cpu6-7 on hardware (0z150, 0z151); d1 UI floor while drawing works (0z162). Both in kits only, not in install-6.3"
-next_action = "Install r6g's icesched + d1 floor (survey A1); cluster idle votes (iceidle=3)"
+result = "8 of 8 cores (Qualcomm Oryon; the CPU ID read on the tablet 5 Dec: SVE2, SME, PAC, BTI). icecpu_fpoll (the CPU load polled every 8 ms while drawing; raises to 3628 MHz) and icesched_uitg (WindowServer's thread groups UI-critical) are in the kernel since install 7.5 (app2b, app3a, app3d PASS); the power saving of icecpu_fpoll is not proven (one sample)."
 
 [[area.evidence]]
 kind = "device"
@@ -49,37 +51,48 @@ next_action = "The ~80 s kernelmanagerd wait; seed auto-login at image time"
 [[area.evidence]]
 kind = "device"
 feature = "teardown"
-result = "The end-of-run Wi-Fi abort is gone (wifi1, allg1: \"stopped cleanly\", no abort); the audio DSP stop is acknowledged (g3dsp). Open: WindowServer exits with signal 11 ~0.2 s after the test-only reset-after timer stops the DisplayPort output (g3dsp, g3all, dpa2s). Earlier: Clean in every run"
+result = "The end-of-run Wi-Fi abort is gone (wifi1, allg1) and the use after free at a RAM run's end fixed (the station leaves before the driver exits; wifiend1 PASS); icepcie_stopsafe (built in since 7.6k): the run's end waits 12 s for the Wi-Fi driver and never powers PCIe0 down under it (rst1, rst2 PASS; kern-3 clean resets 5 of 5). Open: WindowServer exits with signal 11 after the GPU stops at a test run's end (test-only)."
 
 [[area.evidence]]
 kind = "device"
 feature = "stack"
 result = "Merged 82a4661a"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "leak"
 result = "Fix (b) RamBlock kmem pages in hakios macos e72a980; zones flat on tablet"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "pagefix"
 result = "6a834431 in macos (merge7); audio + sensors + merge7 runs no SMMU panic"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "datagrow"
 result = "Prelink fix 83f060b, unit tests pass"
-next_action = "Needed now: __DATA sits exactly at its ceiling since install-6 (0z126, 0z131), so every new gain must avoid __DATA"
 
 [[area.evidence]]
 kind = "device"
-feature = "irq"
-result = "iceirq (a port of piano's PianoIrq), every line routed to CPU0, shared level lines, TLMM and PMIC arbiter summaries. dsp1b: IPCC ~42-45 irq/s, DSP thread 800-870 -> 26-33 wakes/s, battery 95 -> 1.2; wifi1: PCIe iMSI, Wi-Fi pump 760-800 -> 34/s; usb1: DWC3 ~210 -> ~65 passes/s; btt1: Bluetooth 90 -> 5/s; pmt1: 7 TSENS controllers; irqa1: video interrupt and poll park. allg1: all ten built-in words attach."
-next_action = "Touch and button interrupts need an attended test (icetouch_irq, icebtn_irq off)."
+feature = "iceunion-lower"
+result = "Built in iceunion_lower=1 (`iceunion_lower=0` turns it off), kit2-saf2 dc8eb2fc (UniXNU native-union port, BSD-2-Clause-Patent). Proven by saf2b PASS (05 Dec 08:23, RAM boot): 'iceunion_lower=1' start line; iceunion_lower hid the lower symlinks of WebKit, SafariServices, JavaScriptCore and others (saf2a/saf2b); Safari launches."
+
+[[area.evidence]]
+kind = "device"
+feature = "iceunion-rdeof"
+result = "Built in iceunion_rdeof=1 (`iceunion_rdeof=0` turns it off), kit2-saf2 dc8eb2fc (UniXNU native-union port, BSD-2-Clause-Patent). Proven by saf2b PASS (05 Dec 08:23, RAM boot): 'iceunion_rdeof=1' start line; iceunion_rdeof lines in saf2b (e.g. CoreServices); Safari launches."
+
+[[area.evidence]]
+kind = "device"
+feature = "iceunion-bulk"
+result = "Built in iceunion_bulk=1 (`iceunion_bulk=0` turns it off), kit2-saf2 dc8eb2fc (UniXNU native-union port, BSD-2-Clause-Patent). Proven by saf2b PASS (05 Dec 08:23, RAM boot): 'iceunion_bulk=1' start line; iceunion_bulk lines in saf2b (QuartzCore.framework, Versions, Resources); Safari launches."
+
+[[area.evidence]]
+kind = "device"
+feature = "cleanup"
+result = "K4 / K5 proven on the tablet (app4b, app5a, app5b, app5c PASS, 5 Dec): the dormant POCO X5 Pro (redwood) drivers and 17 never-compiled files removed, 77 never-used words gone, no LLCC writes at all (only a wordless fatal snapshot stays), our own machine config ICELAND (config/MASTER.arm64.iceland) with Mac sizing and the MacOSX code-signing options."
+next_action = "K5 (O2 Mac sizing, D8, C3 cumulative, O1 last)"
 
 [[area]]
 id = "login-system"
@@ -90,9 +103,11 @@ features = [
     { id = "login", feature = "Password login to the desktop", status = "device-verified", estimate_pct = 90 },
     { id = "keychain", feature = "Keychain and password changes", status = "blocked", estimate_pct = 15 },
     { id = "settings", feature = "System Settings app", status = "device-verified", estimate_pct = 85 },
-    { id = "ramcpu", feature = "RAM and CPU use under load", status = "in-progress", estimate_pct = 65 },
+    { id = "ramcpu", feature = "RAM and CPU use under load", status = "in-progress", estimate_pct = 70 },
     { id = "idle", feature = "Low CPU use at idle", status = "in-progress", estimate_pct = 75 },
     { id = "idle-lock", feature = "Session survives idle (no lock, no restart)", status = "in-progress", estimate_pct = 40 },
+    { id = "safari", feature = "Safari", status = "device-verified", estimate_pct = 80 },
+    { id = "quiet", feature = "Quiet installed system (no debug output)", status = "device-verified", estimate_pct = 90 },
 ]
 
 [[area.evidence]]
@@ -122,20 +137,30 @@ next_action = "Owner touch-scroll check"
 [[area.evidence]]
 kind = "device"
 feature = "ramcpu"
-result = "r8g CPU placement and still wallpaper installed (compressor ~48 MB in r8g); loggers off in 6.5"
-next_action = "memdiag gate (6.6); login-burst wired spike"
+result = "Riders in the install-7.6k kernel without their own gain proof, present in the kgst1 / wb1 / rst runs with no regression: icelite (spindump, tailspind and ReportMemoryException refused at exec, a stand-in answers), the vnode table at sheng's 32768, icemem_cwarn (a daemon going clean at 80 % of its inactive limit is warned), vm.kmem_alloc_failures by name. K2 app2b: icevm_idlec ran, 0 jetsam kills."
+next_action = "Prove the silent app2 gains under memory pressure; memdiag gate; login-burst wired spike"
 
 [[area.evidence]]
 kind = "device"
 feature = "idle"
-result = "Interrupt conversions (dsp1b, wifi1, usb1, btt1, irqa1, pmt1; built in as argument set 2): the audio DSP, battery, Wi-Fi, USB, Bluetooth and video polls, 90-870 wakes a second each, now wait on interrupts; the GPU governor parks while idle. Earlier: iceidle=2: ~0.4-0.6 W less. Idle desktop calm: load < 1, no process > 1 % CPU (0z132), ~1 flip per minute (0z145). Touch doze: the chip refuses the command (0z128)"
-next_action = "Cluster votes (iceidle=3); system sleep (s2idle, piano model)"
+result = "Interrupt conversions (dsp1b, wifi1, usb1, btt1, irqa1, pmt1; built in as argument set 2): the audio DSP, battery, Wi-Fi, USB, Bluetooth and video polls, 90-870 wakes a second each, now wait on interrupts; the GPU governor parks while idle. icequiet built in, new in install 7.6k (int4q PASS): no periodic statistics lines, the USB console carries no log. Earlier: iceidle=2: ~0.4-0.6 W less. Idle desktop calm: load < 1, no process > 1 % CPU (0z132), ~1 flip per minute (0z145). Touch doze: the chip refuses the command (0z128)"
+next_action = "Cluster idle states (own row, D5 daytime soak); system sleep (s2idle, piano model)"
 
 [[area.evidence]]
 kind = "device"
 feature = "idle-lock"
 result = "install-6.7: display dims and sleeps at ~834 s as wanted, loginwindow is NOT restarted and apps stay open (one WindowServer pid), but the session still locks ~5 s after display sleep although the keybag answers grace 'never' (i67t/i67u 2/2, 0z218, 0z220). 6.5 restarted loginwindow; kit2 (0z275): kernel panel-dark timer armed at 10 min (iceidle_panel), wake not yet tested by hand"
 next_action = "New lane: find what makes loginwindow lock on display sleep despite gp=never"
+
+[[area.evidence]]
+kind = "device"
+feature = "safari"
+result = "saf2b PASS (5 Dec, RAM boot): Safari launches on macOS for the first time, through the union lookup fixes (iceunion_lower, iceunion_rdeof, iceunion_bulk; UniXNU native-union, BSD-2-Clause-Patent) and the App cryptex volume (install 7.4: its own write range). Safari, WebKit GPU, Networking and WebContent stay up through 3 launches; int3a (5 Dec) PASS with caveats. In the kernel since install 7.5."
+
+[[area.evidence]]
+kind = "device"
+feature = "quiet"
+result = "icequiet built in, new in install 7.6k (QUIET8 / QUIET9; icequiet=0 is the off switch): int4q PASS 6 Dec: the periodic statistics and summary lines off, no Wi-Fi statistics, no GPU register trace once the GPU serves, the USB console carries no log and takes no command; icekmsg=0 on the line. Diagnostics stay for RAM boots."
 
 [[area]]
 id = "storage"
@@ -149,14 +174,13 @@ features = [
 [[area.evidence]]
 kind = "device"
 feature = "ufs"
-result = "outside-v2 5c286e82 (skips macos-boot) unchanged in every run since S4; kit2 (0z275): WriteBooster on (wb/flush/flush-h8 0->1, 0 failed), state line G5 x2"
+result = "WriteBooster on by default when the device reports it (stor-2; wb1 PASS 7 Dec: supported 1, enabled 1, flush 1). TRIM: iceufs_trim=1 built in since install 7.6k (trim1 PASS 7 Dec: unmap on LUN 0, 382 calls, 9.24 M pages (36 GB) in 14.4 s, 0 failed); it costs ~8-10 s at each Data mount; iceufs_trim=0 on the line turns it off. The transfer limit from our UFS host and LUN 0 (stor-1, icestor). The outside-the-slot hash is unchanged across runs."
 next_action = "Faster: port the queued, interrupt-driven UFS driver from the iPadOS bench (3.4 GB/s; survey A6b)"
 
 [[area.evidence]]
 kind = "device"
 feature = "data-persist"
 result = "Install seed install61: 61 GiB Data, Cairo, auto-login, camera pre-approved; fresh + resume proven; RAM cost < 5 MB"
-next_action = "-"
 
 [[area]]
 id = "display-gpu"
@@ -165,44 +189,45 @@ status = "in-progress"
 features = [
     { id = "desktop", feature = "macOS desktop on the panel", status = "device-verified", estimate_pct = 100 },
     { id = "metal", feature = "Full GPU acceleration for all apps (Metal)", status = "in-progress", estimate_pct = 87 },
-    { id = "shader-cache", feature = "System shader cache and priming (Shader Cache app)", status = "in-progress", estimate_pct = 80 },
-    { id = "fps", feature = "Smooth motion (frames shown while moving)", status = "in-progress", estimate_pct = 75 },
+    { id = "shader-cache", feature = "System shader cache and priming (Shader Cache app)", status = "device-verified", estimate_pct = 85 },
+    { id = "fps", feature = "Smooth motion (frames shown while moving)", status = "in-progress", estimate_pct = 80 },
     { id = "hz120", feature = "120 Hz panel by default", status = "device-verified", estimate_pct = 100 },
     { id = "scanout", feature = "Direct scan-out (no per-frame copy)", status = "in-progress", estimate_pct = 85 },
-    { id = "glitch", feature = "No picture glitches while moving windows", status = "in-progress", estimate_pct = 25 },
+    { id = "glitch", feature = "No picture glitches while moving windows", status = "device-verified", estimate_pct = 85 },
     { id = "retina", feature = "Retina 2x (looks like 1696x1200)", status = "device-verified", estimate_pct = 100 },
     { id = "scaling", feature = "Other resolutions (scaled modes)", status = "deferred", estimate_pct = 30 },
-    { id = "gpu", feature = "A840 GPU service with Turnip and speed scaling", status = "device-verified", estimate_pct = 95 },
+    { id = "gpu", feature = "A840 GPU service with Turnip and speed scaling", status = "device-verified", estimate_pct = 100 },
     { id = "wallpaper", feature = "Still wallpaper (no Aerial video using RAM)", status = "device-verified", estimate_pct = 85 },
     { id = "icons", feature = "Icon cache refresh after GPU updates", status = "device-verified", estimate_pct = 95 },
     { id = "video-hw", feature = "Hardware video decode (QcomIris)", status = "in-progress", estimate_pct = 60 },
     { id = "transparency", feature = "Reduce Transparency (fewer blur waits)", status = "device-verified", estimate_pct = 95 },
-    { id = "dp-out", feature = "External display over USB-C (DisplayPort alt mode)", status = "device-verified", estimate_pct = 80 },
-    { id = "compositor-qos", feature = "Compositor worker QoS (KIT3 G-1)", status = "in-progress", estimate_pct = 40 },
+    { id = "dp-out", feature = "External display over USB-C DisplayPort (dock / TV)", status = "device-verified", estimate_pct = 90 },
+    { id = "nm-m4", feature = "NativeMetal draws on the A840 (M4, under tablet Linux)", status = "device-verified", estimate_pct = 100 },
+    { id = "nm-m5", feature = "NativeMetal Metal work inside macOS (M5 test client)", status = "device-verified", estimate_pct = 85 },
+    { id = "nm-ws", feature = "WindowServer on NativeMetal", status = "device-verified", estimate_pct = 85 },
+    { id = "compositor-qos", feature = "Compositor worker QoS (KIT3 G-1)", status = "in-progress", estimate_pct = 50 },
 ]
 
 [[area.evidence]]
 kind = "device"
 feature = "desktop"
 result = "Owner photos + webcam, every login run"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "metal"
-result = "Dock, menu bar, widgets on the GPU; WindowServer submit cost 5.4 to 0.87 ms (wcscan=2, 0z148). Known failure: Photo Booth's Core Image kernels still fail to compile for Metal (2 errors, 0z115, 0z119). Shader cache: system cache view + Shader Cache app + root priming job proven (shc1/shc2, 0z239/0z241: 5,744 pipelines in 22 min)"
-next_action = "Wave 0/1: complete the priming pass (list v2), fix the 638 refused pipelines; Photo Booth's 2 Core Image errors; Spotlight flashing (0z242)"
+result = "Dock, menu bar, widgets on the GPU; WindowServer submit cost 5.4 to 0.87 ms (wcscan=2, 0z148). Known failure: Photo Booth's Core Image kernels still fail to compile for Metal (2 errors, 0z115, 0z119). Shader cache: system cache view + Shader Cache app + root priming job proven (shc1/shc2, 0z239/0z241: 5,744 pipelines in 22 min) | 02 Dec: GPU address spaces 64 (icegpu_spaces, g3all); agx user client without default locking (g3all); nm2 cross-process shared events."
+next_action = "NativeMetal is the primary GPU route since 4 Dec (see the NativeMetal rows); Photo Booth's 2 Core Image errors; Spotlight flashing (0z242)"
 
 [[area.evidence]]
 kind = "device"
 feature = "shader-cache"
-result = "sc3a / sc3bq (1 Dec 2026): the cache settles at ~134 s and no ShaderCacheWorker runs on later boots (GPU add-on sc3-1 and later, nm2-1 on the install line). Earlier: Kernel view /private/var/tmp/NativeAdrenoMetal.cache shown read-only at /Library/GPUBundles (bindfs) and filled by WindowServer; /Applications/Shader Cache.app installed; root job primed 94/246 libraries (5,744 pipelines, 638 refused, 177 MB) in 22 min of shc2 (0z239, 0z241)"
+result = "sc3a / sc3bq PASS: the cache settles at ~134 s, no ShaderCacheWorker on later boots. NativeMetal's own disk cache is off on the line (nm-disk-cache=0, new in install 7.6k)."
 
 [[area.evidence]]
 kind = "device"
 feature = "fps"
-result = "ws1 (1 Dec 2026): 94.7 / 99.0 fps while drawing (fps1a 89.1 / 95.3) with iceramp and 120 Hz drags, both on the install line; fps1a / nxb2q: the late frames are late on WindowServer's side, the gesture test's whole-motion rate stays ~27-29 fps. Earlier: r8g speed gains installed with 6.4 (icesched R1, d1 floor, m2v1 userland): 46.1/44.8 fps in r8g moves (0z173); not re-measured on the installed system"
-next_action = "Gesture run on install-6.5 to confirm; glitch row"
+result = "move1 fps_draw (RAM boots, 6-7 Dec): standard path 71.0 / 67.9 fps; WindowServer on NativeMetal with its render targets in system memory (t2sys) ~69.9 fps; the NM-only kern-3 kernel with the import cache walks on (i76r) 27.1, off (i76r0) 35.6 fps (+31 %). Install 7.6k: walks off on the line (iceagx_impclean=0 iceagx_impinval=0), 0045 WindowServer all-sysmem, 0046 FastSync, the vblank interrupt, the refresh lock and the DWB boost. Earlier: all late frames are WindowServer-side (fps1a); the VSync latch fix (nxb2q, -1.4 ms)."
 
 [[area.evidence]]
 kind = "device"
@@ -219,14 +244,12 @@ next_action = "See the glitch row: log which hold exit releases each by-latch-wr
 [[area.evidence]]
 kind = "device"
 feature = "glitch"
-result = "Owner: any movement is glitchy, whole-desktop sideways jumps (0z136, 0z137). Cause seen on hardware: shown buffer redrawn while on screen (0z177). p5g hold costs 16 % fps and does not fix it (0z188)"
-next_action = "Hold-exit logging per by-latch write (survey A6), then a real fix (A25); do not ship icedirect_hold"
+result = "Root cause found and fixed: the A840 shader immediates were loaded with CP_LOAD_STATE6 instead of through the shader preamble. NativeMetal patch 0044 (after Mesa's load_shader_consts_via_preamble; filipnavara 4b41aac01a, breezecz b9c9743 / NativeMetal PR #69; MIT) in the GPU add-on. RAM-boot proofs 7-8 Dec: imp1 webcam CLEAN; imps1 9 of 9 scan-out shots CLEAN; imp0 (0044 off) brings the trails, the dark Settings background, woven menu leftovers and the frozen Finder bar back (A/B); i76g2 picture clean including 4 overview cycles. In install 7.6k (add-on fast-1)."
 
 [[area.evidence]]
 kind = "device"
 feature = "retina"
 result = "2x built in on macos (merge7 run: 315 dpi line)"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
@@ -237,8 +260,7 @@ next_action = "Parked by owner (keep 2x); notes in w4-scale PARKED.md"
 [[area.evidence]]
 kind = "device"
 feature = "gpu"
-result = "install 7.3 (2 Dec 2026): the GPU UI floor raised to 1000 MHz on the line (icegpu_uifloor=1000; the built-in default stays 726 MHz). Not run on the tablet before the install (owner's call); ws1 measured a 1200 MHz floor: a small fps gain for ~1-2 W while animating. Earlier: DCVS 160-1200 MHz, UI floor 726 MHz (merge6 default)"
-next_action = "-"
+result = "DCVS 160-1200 MHz; UI floor 1000 MHz on the line since 7.3 (built-in default 726); DCVS park (iceset set 2); icegpu_dwb built in (app3a, 5 Dec): the GPU held at 826 MHz or more for 200 ms after a swap missed its flip. Its power cost is one sample only (app3d / app3e: at most ~100 mA, a saving not proven)."
 
 [[area.evidence]]
 kind = "device"
@@ -250,7 +272,6 @@ next_action = "Mission Control still asks for the Aerial (refusals)"
 kind = "device"
 feature = "icons"
 result = "icons v2 in install-6.4/6.5: boot 1 recorded (unreadable paths skipped, not a failure), boot 2 stores kept (0z195)"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
@@ -267,14 +288,30 @@ next_action = "Measure the fps effect in a gesture run"
 [[area.evidence]]
 kind = "device"
 feature = "dp-out"
-result = "dp9s2 (1 Dec 2026, owner): link trained, the controller's test pattern on the monitor. all1dp / all1dp2 (1 Dec, owner, DP-to-HDMI dock): the macOS desktop extended to the monitor at 1920x1080 60 Hz, 2.7 and 5.4 Gbit/s (HBR2) x 2 lanes, both plug orientations, re-plug and unplug; no panic, no WindowServer crash. icedp_rate_try=hbr2 on the install line since 7.0b."
-next_action = "Other docks and sinks with a real EDID; higher modes."
+result = "macOS desktop on the TV at 1080p60: all1dp (HBR 2.7 x2) and all1dp2 / dpa runs (HBR2 5.4 x2), first plug and flipped replug every time; Linux-style rate choice (icedp_rate_try=hbr2, fallback kept); unplug seen (seq DOWN) in the driver capture."
+next_action = "Teardown WindowServer signal 11 after the planned reset (test-only); real-name EDID / other monitors untested (converter placeholder EDID)."
+
+[[area.evidence]]
+kind = "device"
+feature = "nm-m4"
+result = "m4kit2 (05 Dec 03:32, tablet Arch drm/msm): 10/10 cases bit-exact NativeMetal == Turnip == reference (lite 6 + tri_sysmem, tri_gmem, cs_ssbo, msaa4x within the documented tolerance), 0 protect/fault/hang. m4kit3: BC1/BC3/BC7 PASS bit-exact; its queue fault was reproduced and fixed (m4kit3b: patch 0012 + CP_WAIT_FOR_ME = 0013, PASS)."
+
+[[area.evidence]]
+kind = "device"
+feature = "nm-m5"
+result = "m5cg (05 Dec 06:19, RAM boot, add-on addon-kit2-m5-3g, bundle from CI 47474844692 = patches 0012+0013, nm-a840 3f659db): all 8 nmm5 steps PASS (device, buffer, blit, compute, queue 32 CBs / queue-one / queue-split / queue-serial 0 bad words) + window step 597 frames, 596 presented calls, 39/39 pixel checks; 0 nmm5 PAC kill; nmgb overall PASS but exits 137 (old client exit() PAC kill). Test clients only; WindowServer stays on AdrenoMetal. Not installed."
+next_action = "nmgb client: _exit instead of exit() (PAC kill); WindowServer on NativeMetal (own row)"
+
+[[area.evidence]]
+kind = "device"
+feature = "nm-ws"
+result = "The NM-only WindowServer route is the kernel default since kern-2 (agx-nmone; agx-nmone=0 restores the AdrenoMetal fallback): kgst1 PASS 7 Dec (WindowServer and every listed process on NMAdrenoMetal, GetStatus built in, no fallback, no agx words on the line); the picture clean with 0044 (imp1 / imps1). wsnm4 (5 Dec) was the first WindowServer on NativeMetal. Known: WindowServer exits with signal 11 after the GPU stops at a test run's end (every run; test teardown only)."
 
 [[area.evidence]]
 kind = "device"
 feature = "compositor-qos"
-result = "GPU add-on addon-kit2-g3-1 (iceland-gpu-userland kit2-g3 7ca67e82, CI run 46836621099, after AdrenoMetal #84 and UniXNU #346, MIT / BSD-2-Clause-Patent): the render server's runtime workers at user-interactive QoS, the encoder's real-time policy, Turnip's fence watcher at its caller's QoS. In install 7.3 (2 Dec 2026) without a tablet run (owner's call; gfl1 / g1u not run); the first boot re-primes the shader caches."
-next_action = "First boot of install 7.3: shader cache settle, gesture fps and power against 7.2."
+result = "In the GPU add-on base since install 7.3 (addon-kit2-g3-1, iceland-gpu-userland kit2-g3 7ca67e82; after AdrenoMetal #84 and UniXNU #346, MIT / BSD-2-Clause-Patent) and carried by fast-1: the render server's runtime workers at user-interactive QoS, the encoder's real-time policy, Turnip's fence watcher at its caller's QoS."
+next_action = "Its own A/B run (gfl1 / g1u were not run)."
 
 [[area]]
 id = "input"
@@ -291,7 +328,6 @@ features = [
 kind = "device"
 feature = "keyboard"
 result = "Keyboard ID fix: no Keyboard Setup Assistant"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
@@ -322,7 +358,7 @@ features = [
     { id = "ssh", feature = "SSH into macOS (key-only, over Wi-Fi)", status = "device-verified", estimate_pct = 95 },
     { id = "bt", feature = "Bluetooth", status = "device-verified", estimate_pct = 90 },
     { id = "bt-classic", feature = "Bluetooth classic pairing (phone, TV)", status = "device-verified", estimate_pct = 85 },
-    { id = "bt-le", feature = "BLE keyboard and mouse pairing", status = "device-verified", estimate_pct = 85 },
+    { id = "bt-le", feature = "BLE keyboard and mouse pairing", status = "device-verified", estimate_pct = 90 },
     { id = "usb-device", feature = "USB device mode (tablet as a USB device to the PC; console)", status = "device-verified", estimate_pct = 100 },
     { id = "usb-host", feature = "USB host / OTG, Type-C roles, USB-C DP out, USB HID", status = "device-verified", estimate_pct = 85 },
 ]
@@ -331,13 +367,12 @@ features = [
 kind = "device"
 feature = "wifi-kernel"
 result = "Joins every boot of install-6.2e/6.3; the 'radio address refused' DHCP race is fixed by a retry (7d548777, 0z132, 0z134)"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "wifi-macos"
-result = "DHCP and SSH over Wi-Fi every boot of install-6.2e/6.3 (0z134, 0z135); 2.4 GHz upload 23 Mbit/s survives queue-full (17 Nov); 27 Nov: macOS Wi-Fi menu (sheng IO80211 route) in 6.8.7, join gaps (TKIP/WPA caps, CHANNELS_INFO) in 6.8.8: owner: Wi-Fi connected normally on the 6.8.8 kernel base (uh4 RAM boot, 27 Nov)"
-next_action = "Confirm a fresh join from the menu on the installed 6.8.8"
+result = "Since 2 Dec, in the kernels of install 7.5 and 7.6k: the join race fix (icewifi_race), PHY mode and rate from the station (icewifi_phy), the driver loop never busy (icewifi_spin; wifi1d: 10 s step max ~15 k instead of ~595 k), peer id 0 lookups (iceath_pid0), the rx watchdog (icewifi_rxwd: joined with nothing received for 8 s is a lost link; wifi1f), the station leaves before the driver exits (wifiend1). Known: the WCN7860 firmware hangs in 3 of 203 runs (at the run's end it sometimes never answers WLAN mode OFF; icepcie_stopsafe keeps PCIe0 powered under it). Earlier: DHCP and SSH over Wi-Fi every boot of install-6.2e/6.3 (0z134, 0z135); 2.4 GHz upload 23 Mbit/s survives queue-full (17 Nov); 27 Nov: macOS Wi-Fi menu (sheng IO80211 route) in 6.8.7, join gaps (TKIP/WPA caps, CHANNELS_INFO) in 6.8.8: owner: Wi-Fi connected normally on the 6.8.8 kernel base (uh4 RAM boot, 27 Nov) | 05 Dec: K3 app3d icewifi_ps=1 (power save on, 100 ms) PASS on the tablet (RAM boot); R33: our 4 live defaults already equal the owner's Linux -> rename only. | Known failure (intermittent): saf2a (05 Dec 08:01) Wi-Fi rejoin by airportd at 118 s left rx dead (bytes in stuck at 772, DHCP failed, self-assigned); same path fine in app4b and saf2b."
+next_action = "Confirm a fresh join from the menu; R7 peer-id-0 fix (iceath_pid0) building, case wifi1a; R12 icewifi_phy deferred; find the intermittent rejoin dead-rx fault seen in saf2a (app3w lane)"
 
 [[area.evidence]]
 kind = "device"
@@ -361,41 +396,41 @@ next_action = "LE data (bt-le row); merge BT fixes into render1 (__TEXT room, 0z
 kind = "device"
 feature = "bt-classic"
 result = "A Pixel 8 Pro and a Samsung TV paired (link key, encryption on, 'Connected') on install-6.3's kernel (0z136); classic links receive data (0z137)"
-next_action = "Check the bond survives a reboot; audio/HID profiles untested"
+next_action = "Check the bond survives a reboot; audio profiles untested; K3 R2 Classic BT HID kexts are in the collection but unproven (no Classic HID device in the run)"
 
 [[area.evidence]]
 kind = "device"
 feature = "bt-le"
-result = "l7bt3 (25 Nov, 0z242): owner paired a BLE keyboard and mouse and both work; macOS shows 'Wireless Keyboard' connected, HID over BLE, no panic. The l7bt2 _Block_copy panic is fixed (libclosure signed descriptors, 2311a987) | GAINS-28 C (kit2-fix8 7d87d4a0): LE event mask 0x0086fa7f ORed in, LE 2M kept (default lemask 0x31); held i689t. | i689c on the tablet: 'lemask 49' (LE mask in), no BLE device paired in that run. | INSTALLED in 6.8.9: LE event mask 0x0086fa7f (lemask 49)."
-next_action = "Into install-6.8: BT kit on (iceld=1 or default) + the patched bluetoothd members; the libclosure fix is already in w0"
+result = "btm1a (5 Dec, owner present): a BLE mouse (BT 5.0 mode) pairs, moves the pointer and clicks with icebt_lerdy=1 (built in, new in install 7.6k): an LE peer with data length extension reaches GATT. Earlier: l7bt3 (25 Nov, 0z242): owner paired a BLE keyboard and mouse and both work; macOS shows 'Wireless Keyboard' connected, HID over BLE, no panic. The l7bt2 _Block_copy panic is fixed (libclosure signed descriptors, 2311a987) | GAINS-28 C (kit2-fix8 7d87d4a0): LE event mask 0x0086fa7f ORed in, LE 2M kept (default lemask 0x31); held i689t. | i689c on the tablet: 'lemask 49' (LE mask in), no BLE device paired in that run. | INSTALLED in 6.8.9: LE event mask 0x0086fa7f (lemask 49)."
 
 [[area.evidence]]
 kind = "device"
 feature = "usb-device"
 result = "XNU's own driver on the tablet's DWC3 (usbcon-1, 14 Nov); iceusb=1 in every build; it carries the USB console every tablet run is read from"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "usb-host"
-result = "uh11 / uh11d (29 Nov 2026, owner present): a USB 3 stick enumerated at 5 Gbps and showed on the desktop, a keyboard at 12 Mbps; port-power floor (PORTON) alone suffices; on every install line since 6.9. Type-C display out: see the external display row (dp-out). Earlier: Root ports fixed (uh3: 2 of 2). uh4-uh6: macOS sees an attach on USB 2 but the port gets no power, even with the charger-firmware VBUS request accepted at 500 / 2000 mA. Fedora (9045ca65) hosts the same stick at USB 3 with 5079 mV on the bus. Lane USBH-D (kit2-usbh3 278e3c0b): our VBUS commands already match Fedora's; added Fedora's missing host steps behind iceusbh 0x100 (VBUS at once + bus mV), 0x200 (eUSB2 repeater tuning), 0x400 (DWC3 host bits), 0x800 (QMP USB3 PHY, never powered before). QEMU OFF bar clean. | uh7 (28 Nov, 0z371): POWER FIXED, bus 5074 mV (Fedora 5079); USB3 PHY up, repeater tuned, DWC3 bits set; the stick appears on BOTH the USB 2 and USB 3 ports but its first exchange fails (Address Device completion code 4 on USB 2, GET_DESCRIPTOR transaction error x5 on USB 3); stick no light, keyboard never seen as connected. | Code in install-6.8.9 but inert (line iceusbh=3)."
+result = "uh11 / uh11d (29 Nov 2026, owner present): a USB 3 stick enumerated at 5 Gbps and showed on the desktop, a keyboard at 12 Mbps; USB poll tiers and the DWC3 interrupt built in (usb1 PASS). Type-C display out: see the external display row (dp-out)."
+next_action = "Optimisation only."
 
 [[area]]
 id = "audio"
 title = "Audio"
 status = "in-progress"
 features = [
-    { id = "audio", feature = "Sound from the speakers", status = "device-verified", estimate_pct = 80 },
+    { id = "audio", feature = "Sound from the speakers", status = "device-verified", estimate_pct = 85 },
     { id = "mic", feature = "Microphone", status = "device-verified", estimate_pct = 70 },
     { id = "timebase", feature = "24 MHz timebase (sheng way)", status = "device-verified", estimate_pct = 100 },
-    { id = "dp-audio", feature = "DisplayPort / HDMI audio output", status = "in-progress", estimate_pct = 65 },
+    { id = "dp-audio", feature = "Sound to the TV over DisplayPort / HDMI", status = "in-progress", estimate_pct = 75 },
     { id = "dsp-stop", feature = "Audio DSP stops cleanly (no fatal at the timed-sound stop)", status = "device-verified", estimate_pct = 95 },
 ]
 
 [[area.evidence]]
 kind = "device"
 feature = "audio"
-result = "Speakers through the audio DSP with per-stream ownership and volume (AUD2, on the line since 6.10); the DSP stop crash fixed by icedsp_holdclk (g3dsp, g3all). DisplayPort audio: see dp-audio. Earlier: 6.8 / k1v / k2t: the sound service refused (ADSP SMMU slots taken by the video driver, 0z282); fixed in 6.8.2 (slots picked at setup, 0z286), not yet heard"
+result = "Speakers through the audio DSP with per-stream ownership and volume (AUD2); the DSP stop crash fixed by icedsp_holdclk (g3dsp, g3all; stop acknowledged in 98 ms); no LLCC access at all (K4)."
+next_action = "The DisplayPort and speaker volumes move together (check)."
 
 [[area.evidence]]
 kind = "device"
@@ -407,18 +442,17 @@ next_action = "Back mic (2nd channel); level difference B2 vs B3; earlier record
 kind = "device"
 feature = "timebase"
 result = "icetb24=1 built in (macos e355b611): 24 MHz over 19.2 MHz; tablet run m8-tb24-login-1 PASS with no word on the line; fixed the recording dropouts; kit2 K5 timebase-user on the tablet (0z275): user routines changed 4, 0 traps/min, time correct"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "dp-audio"
-result = "dpa1s: the sink offers 2-channel LPCM 48 kHz, the audio engine on and off cleanly. dpa2s (2 Dec 2026, owner, TV): PASS, a kernel tone (10 beeps) through the ADSP DISPLAY_PORT_RX_0 graph at both plugs. dpa3s (2 Dec, owner): PARTIAL, in the log: macOS's \"DisplayPort\" device published as the default output, two playbacks on plug 1 (3.3 s / 3.9 s, 47-48 k frames/s, 0 late, 0 lost), the volume slider drives it (-16 .. -39.75 dB), clean unpublish at HPD low, no ADSP stop / PRM release, 0 panics. icedpa=79 on the install line since 7.2."
-next_action = "Log continuous play >= 10 s, mute, unplug while playing, plug 2 playback and the speaker switch; check that the DisplayPort and speaker volumes are separate; then multichannel formats and more sinks."
+result = "dpa1s: converter offers LPCM 2ch 32/44.1/48 kHz; dpa2s: kernel tone through ADSP DISPLAY_PORT_RX_0, 10 clear beeps at both plugs (owner); dpa3s: macOS \"DisplayPort\" output in Sound settings (transport DisplayPort, default output), real Mac audio played (3-4 s alert sounds, 0 lost), volume slider drives it, clean unpublish at unplug; no ADSP stop / PRM release. Installed in 7.2/7.3 (icedpa=79)."
+next_action = "Not yet in a log: continuous play >= 10 s, mute, unplug while playing, playback on replug, speaker switch; DP/Speaker volume coupling."
 
 [[area.evidence]]
 kind = "device"
 feature = "dsp-stop"
-result = "g3dsp / g3all (2 Dec 2026): icedsp_holdclk holds the TDM clock across graph closes while the LLCC island is not set up (after yzddmr6 ErhaiAudio): \"stop asked first ... acknowledged after 98 ms\" instead of \"Island SCID 12 is not configured\" (the island cannot be programmed under the hypervisor: dsp1a, dsp2a). On the install line since 7.1 (icekit3=59)."
+result = "g3dsp / g3all (2 Dec 2026): icedsp_holdclk holds the TDM clock across graph closes (after yzddmr6 ErhaiAudio): \"stop asked first ... acknowledged after 98 ms\" instead of \"Island SCID 12 is not configured\". On the install line since 7.1 (icekit3=59)."
 
 [[area]]
 id = "sensors"
@@ -427,6 +461,7 @@ status = "in-progress"
 features = [
     { id = "lux", feature = "Ambient light sensor", status = "in-progress", estimate_pct = 60 },
     { id = "motion", feature = "Motion sensors and rotation", status = "in-progress", estimate_pct = 45 },
+    { id = "lid", feature = "Lid / cover sensor (read only)", status = "in-progress", estimate_pct = 40 },
 ]
 
 [[area.evidence]]
@@ -441,22 +476,30 @@ feature = "motion"
 result = "Accel, gyro, mag, proximity, hall read on tablet (16 Nov); left off the installed line with the light sensor (ADSP shared with audio, 0z96, 0z123)"
 next_action = "Shared-DSP fix; then fake rotation (icesns_fake_orient) and WindowServer rotation"
 
+[[area.evidence]]
+kind = "device"
+feature = "lid"
+result = "K3 app3a (05 Dec, RAM boot): icelid reads TLMM 98, level 1 = open; read only, no writes. Closed state not seen; no macOS clamshell action yet."
+next_action = "Close the cover during a run; then decide what macOS does on close"
+
 [[area]]
 id = "power"
 title = "Power"
 status = "in-progress"
 features = [
-    { id = "battery", feature = "Battery in macOS + charging under macOS", status = "in-progress", estimate_pct = 65 },
+    { id = "battery", feature = "Battery in macOS + charging under macOS", status = "in-progress", estimate_pct = 70 },
     { id = "dsleep", feature = "Display sleep and touch wake", status = "in-progress", estimate_pct = 75 },
     { id = "ssleep", feature = "System sleep", status = "in-progress", estimate_pct = 10 },
     { id = "thermal", feature = "Performance and thermals", status = "device-verified", estimate_pct = 90 },
+    { id = "irq-power", feature = "Polls turned into interrupts (sheng / piano way)", status = "device-verified", estimate_pct = 90 },
+    { id = "cluster-idle", feature = "Cluster idle states (our PSCI, iceidle=3)", status = "in-progress", estimate_pct = 35 },
+    { id = "battery-health", feature = "Battery health and cycle count", status = "device-verified", estimate_pct = 70 },
 ]
 
 [[area.evidence]]
 kind = "device"
 feature = "battery"
-result = "icebatt=6 turned charging on: +0.3-0.5 A on the PC port, +1.19 A while dark (0z96). 'Gauge never answers' was our observer bug, fixed in install-6.3's kernel, not yet read on the tablet (0z135)"
-next_action = "Read the gauge on install-6.3; a USB-C PD charger run"
+result = "icebatt=6 turned charging on: +0.3-0.5 A on the PC port, +1.19 A while dark (0z96). Gauge read on the tablet in K3 app3a (05 Dec, RAM boot): icebat_hlth and icebat_avg lines seen (see the battery-health row). Battery floor for test runs now 10 % (owner, 05 Dec)."
 
 [[area.evidence]]
 kind = "device"
@@ -473,8 +516,24 @@ next_action = "After idle states; needs new hardware-write kinds (survey A27)"
 [[area.evidence]]
 kind = "device"
 feature = "thermal"
-result = "Ceiling built in: die <90 C (was 101 C); skin/board/xo thermistors armed (52 approved writes); stock shell gears from the front model; moderate pressure seen by thermalmonitord"
+result = "Ceiling built in: die <90 C (was 101 C); skin/board/xo thermistors armed (52 approved writes); stock shell gears from the front model; moderate pressure seen by thermalmonitord. K3 app3a (05 Dec, RAM boot): icetsens_rr line seen, 0 panics."
 next_action = "Owner: body-temperature gears by default?"
+
+[[area.evidence]]
+kind = "device"
+feature = "irq-power"
+result = "iceset set 2 built in (install 7.0b+): DSP IPCC (~900 fewer wakes/s), Wi-Fi iMSI, USB tiers + irq (~65/s), BT irq (~6-7 wakes/s), thermal TSENS irq, video park + irq, GPU DCVS park, ramp. allg1 PASS (all ten attach)."
+next_action = "Touch IRQ and key IRQ owner-present tests still open."
+
+[[area.evidence]]
+kind = "device"
+feature = "cluster-idle"
+result = "D5 code and QEMU bars PASS (05 Dec 07:49): kit2-d5 aafd0857 on 41d62b17, opt-in iceidle=3, our PSCI states only (CL5 0x01000054 from our DT, SS3 never asked); kernel.macho 7efe624f. Cluster entries are only provable on the tablet; d5soak (line 949 B, iceidle=3 iceidle_panel=1) held for the daytime slot."
+
+[[area.evidence]]
+kind = "device"
+feature = "battery-health"
+result = "K3 app3a (5 Dec, RAM boot): icebat_hlth cycles 5, full charge 13794, health 100 %; icebat_avg line seen; 0 panics. In the kernel since install 7.5."
 
 [[area]]
 id = "camera"
@@ -483,24 +542,22 @@ status = "in-progress"
 features = [
     { id = "cam-detect", feature = "Camera sensors detected", status = "device-verified", estimate_pct = 100 },
     { id = "cam-frames", feature = "Camera frames (raw + colour)", status = "device-verified", estimate_pct = 100 },
-    { id = "cam-apps", feature = "Camera in macOS apps (FaceTime, Photo Booth)", status = "in-progress", estimate_pct = 90 },
+    { id = "cam-apps", feature = "Camera in macOS apps (FaceTime, Photo Booth)", status = "in-progress", estimate_pct = 88 },
 ]
 
 [[area.evidence]]
 kind = "device"
 feature = "cam-detect"
 result = "Both sensors answer"
-next_action = "-"
 
 [[area.evidence]]
 kind = "device"
 feature = "cam-frames"
 result = "Through macOS CoreMediaIO: 150 pictures in 4.1-4.3 s, JPEGs out (cam5/cam6; again in cam13-cam17, 0z105, 0z115)"
-next_action = "The camera kit is not in the installed add-on (0z121)"
 
 [[area.evidence]]
 kind = "device"
 feature = "cam-apps"
-result = "cam3o (30 Nov 2026, owner present): QuickTime Player live preview and recording work; Photo Booth captures, its viewfinder stays blank (Core Image refuses a texture without ShaderWrite); fix agx-cishaderwrite=1 clears every error in pbva, not on the install line; FaceTime needs an Apple ID sign-in. Earlier: Camera driver streams on the tablet (i687f + i688t on the 6.8.8 kernel, 27 Nov: ~29 fps, photo saved) after the ldr/str SMMU fix (0z330); Photo Booth still stops on the Core Image CIKL->Metal error | i689c (28 Nov, 0z373): Photo Booth CIKL FIXED: CIKL kernels and Photo Booth's fisheye.cikernel compile and render, 0 Sampler_h errors; Photo Booth's 7 distortion effects render (were blank on the old add-on), 15 of 16 effect files OK; Photo Booth stays up 45 s with no crash, camera streams under it (~28 fps). New: ~30/s CoreImage 'destination is nil' (preview target) | INSTALLED in install-6.8.9 (0z376): i689r RAM test 16 of 16 Photo Booth effect files render, Photo Booth stable."
+result = "Camera driver streams on the tablet (i687f + i688t on the 6.8.8 kernel, 27 Nov: ~29 fps, photo saved) after the ldr/str SMMU fix (0z330); Photo Booth still stops on the Core Image CIKL->Metal error | i689c (28 Nov, 0z373): Photo Booth CIKL FIXED: CIKL kernels and Photo Booth's fisheye.cikernel compile and render, 0 Sampler_h errors; Photo Booth's 7 distortion effects render (were blank on the old add-on), 15 of 16 effect files OK; Photo Booth stays up 45 s with no crash, camera streams under it (~28 fps). New: ~30/s CoreImage 'destination is nil' (preview target) | INSTALLED in install-6.8.9 (0z376): i689r RAM test 16 of 16 Photo Booth effect files render, Photo Booth stable."
 next_action = "Photo Booth preview 'destination is nil' (A/B i689s agx-surface64=1, owner: later); test FaceTime/QuickTime on 6.8.9"
 

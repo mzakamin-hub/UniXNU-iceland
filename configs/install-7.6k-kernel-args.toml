@@ -1,0 +1,8 @@
+# The install-7.6k line (8 Dec 2026): install 7.6's line (install 7.5's + nm-disk-cache=0 icekmsg=0) plus
+# iceagx_impclean=0 iceagx_impinval=0 (the kernel's import cache walks off). 65 words, 952 B (len + 18 = 970 of 970).
+# Kernel kern-4 f0c52b1b, whose built-in list (pexpert/arm/pe_builtin_args.c) carries the rest and ends
+# icestor=1 iceufs_trim=1 icepcie_stopsafe=1. GPU add-on addon-kit2-fast-1 (configs/gpu-addon.pins).
+# The private original of this file is 64bdd7a3 (the same [payload] table under another comment).
+[payload]
+size_mib = 240
+kernel_args = ["native-source-storage=1", "gpu-addon=1", "exec-log=0", "stderr-log=0", "iceusb=1", "icegpu=6", "icegpu_persist=1", "icegpu_metal=1", "iceagx_client=1", "gpu-addon-daemons=1", "agx-mac-profile=1", "ci-mps=0", "offline-legacy-gop=1", "iceset=10", "rtc-wait=1", "icehid=1", "icetouch=3", "icewl_root=8", "icessh=1", "iceautofix=1", "launchd-disable=2", "metal-flow=2", "ca-free-wakeup=1", "ca-triple-buffer=1", "iceidle_lock=0", "iceufs=4", "native-ufs-root=1", "iceufs_write=1", "data-persist=2", "iceufs_part=userdata", "icesnd_loud=1", "icetouch_doze=3", "agx-set=1", "agx-bindcache=0", "agx-cbsched=0", "m2v-discard-uncommitted=1", "iceeld=511", "icewi_ops=1", "icedpu_vblirq=2", "icesnd_clkfirst=1", "icewdt_apple=1", "-wdt-no-iokit", "icedsp_stopfirst=1", "icedsp_fwatch=3", "icepanic_owner=1", "icesysctl_eagain=1", "icesnd_volctl=1", "iceufs_ah8=2", "icebatt_dark=30", "icedp=191", "iceusbh=469237683", "icedp_s3=1", "icedp_out=3", "icedp_rate_try=hbr2", "agx-xpevent=1", "agx-failsignal=1", "icekit3=59", "icedpa=79", "icegpu_uifloor=1000", "winid=1", "icewk_map=1", "nm-disk-cache=0", "icekmsg=0", "iceagx_impclean=0", "iceagx_impinval=0"]
