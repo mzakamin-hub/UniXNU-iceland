@@ -66,7 +66,8 @@ extern "C" unsigned int vm_page_wire_count;     /* osfmk/vm/vm_resident.c (as io
 extern "C" volatile uint64_t native_legacy_gpuwait[3];
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" volatile uint64_t native_legacy_lock[12];       // w6-perf vsync-lock=1 (NativeLegacyDisplay.cpp)
-extern "C" bool hakios_iceland_gpu_agx_up(void);              /* bsd/dev/hakios_iceland_gpu.c (bsd/conf/files: standard) */
+extern "C" int hakios_iceland_dpout_lazy(void (*create)(void));   /* bsd/dev/hakios_iceland_dpu.c */
+extern "C" bool hakios_iceland_gpu_agx_up(void);             /* bsd/dev/hakios_iceland_gpu.c (bsd/conf/files: standard) */
 extern "C" uint32_t hakios_iceland_gpu_agx_last(void);
 extern "C" uint32_t hakios_iceland_gpu_agx_retired(void);
 
@@ -341,6 +342,13 @@ void startDpFake(unsigned mode, unsigned phase)
 	    dtAttached ? "dpfake-display" : "-", uuid ? uuid->getCStringNoCopy() : "-");
 }
 
+// icedpo_lazyreg: the DP-out display's start, called by the link's watch thread (bsd/dev/hakios_iceland_dpu.c) at the first link up
+unsigned gDpOutPhase;
+void createDpOut()
+{
+	startDpFake(4, gDpOutPhase);
+}
+
 void worker(void *, wait_result_t)
 {
 	native_wait_for_launchd("disp");
@@ -478,7 +486,19 @@ void worker(void *, wait_result_t)
 	}
 	// iceland DP2: the fake second display, only with icedpfake=1..3 (any other value: said, nothing made)
 	unsigned dpfake = 0;
-	if (PE_parse_boot_argn("icedpfake", &dpfake, sizeof(dpfake)) && dpfake) {
+	unsigned dpout = 0;
+	(void)PE_parse_boot_argn("icedpfake", &dpfake, sizeof(dpfake));
+	(void)PE_parse_boot_argn("icedp_out", &dpout, sizeof(dpout));
+	// S16 K6 DK-01 (icedpo_fakewin, built in =1; =0 off = the old order): icedp_out bit 0 WINS over icedpfake. dock1 (13 Dec) had
+	// icedp_out with icedpfake=4 on the line (the k1-2 README's dock line): the old test below ("not with icedpfake=") then made no
+	// DP-out display, no prep and no stream (:12373, the controller's checkered TPG held). With the word, icedp_out bit 0 makes the
+	// one DP-out instance (icedpfake=4) whatever icedpfake says (=4: the same instance; =1|2|3: not made, the DP-out display only).
+	unsigned fakewin = 1;
+	(void)PE_parse_boot_argn("icedpo_fakewin", &fakewin, sizeof(fakewin));
+	const bool outWins = fakewin != 0 && (dpout & 1) != 0 && dpfake != 0;
+	if (outWins) {
+		IOLog("dpfake: icedpo_fakewin: icedp_out=%u wins over icedpfake=%u: the DP-out display (icedpfake=4) only\n", dpout, dpfake);
+	} else if (dpfake) {
 		if (dpfake <= 3) {
 			startDpFake(dpfake, phase);
 		} else {
@@ -486,10 +506,26 @@ void worker(void *, wait_result_t)
 		}
 	}
 	// iceland DP10: icedp_out bit 0 (the desktop on a DisplayPort monitor): the second display as icedpfake=4, unplugged until
-	// bsd/dev/hakios_iceland_dpu.c's DP-out sees the link (NativeLegacyDisplay.cpp dpoPrep / dpoPlugCb); not with icedpfake=
-	unsigned dpout = 0;
-	if (!dpfake && PE_parse_boot_argn("icedp_out", &dpout, sizeof(dpout)) && (dpout & 1)) {
-		startDpFake(4, phase);
+	// bsd/dev/hakios_iceland_dpu.c's DP-out sees the link (NativeLegacyDisplay.cpp dpoPrep / dpoPlugCb); not with icedpfake=1..3
+	// unless icedpo_fakewin (above) lets icedp_out win
+	// icedpo_lazyreg (INST17R4: code default 0 = the old order, made here; =1 opts in): the DP-out display is made when the link first
+	// comes up with a sink (hakios_iceland_dpu.c dpo_thread), not here. Made here, WindowServer opened it beside the panel with nothing
+	// plugged (cinst17r1 1899 c-flips, 26.4 % late; icedp_out=0: 8, 17.2 %). Made late it is never opened at all: cdock3 (lazyreg 1) had
+	// the display started, registered, matched and attached 65 s after WindowServer, with 0 opens, 0 modes and no picture on the
+	// monitor, while cdock5 (lazyreg 0, the same kernel) had WindowServer open it at WindowServer's own start (21.0 s) and the
+	// picture came at the plug. Nothing differs in how the two are made (the same startDpFake, the same registerService in the
+	// family's start, registered / matched / active under the same nub in both ioreg dumps); WindowServer takes the displays that
+	// exist when it starts and does not look again. =1 stays for a boot where it is known to be wanted. No watch (no icedp_out bit 0
+	// start): made now, as before.
+	if ((!dpfake || outWins) && (dpout & 1)) {
+		unsigned lazy = 0;
+		(void)PE_parse_boot_argn("icedpo_lazyreg", &lazy, sizeof(lazy));
+		gDpOutPhase = phase;
+		if (lazy != 0 && hakios_iceland_dpout_lazy(&createDpOut) == 0) {
+			IOLog("dpfake: icedpo_lazyreg: the DP-out display (icedpfake=4) is made when the link first comes up\n");
+		} else {
+			startDpFake(4, phase);
+		}
 	}
 	thread_t thread = nullptr;
 	if (kernel_thread_start(report, nullptr, &thread) == KERN_SUCCESS) {

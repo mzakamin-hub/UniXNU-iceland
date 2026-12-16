@@ -79,6 +79,13 @@ int native_null_ethernet_input(const uint8_t *frame, uint32_t length);
 int native_null_ethernet_name(char *name, size_t size);
 int native_null_ethernet_address(const uint8_t *address);
 void native_null_ethernet_counts(uint64_t *enables, uint64_t *sent, uint64_t *dropped);
+int native_null_ethernet_input_csum(const uint8_t *frame, uint32_t length, uint32_t performed, uint32_t value);
+// icewifi_rxbatch (SURV11 HM-16): bsd/dev/hakios_iceland_net.c
+void native_null_ethernet_rxbatch(uint32_t frames);
+void native_null_ethernet_flush(void);
+void native_null_ethernet_rxstats(uint64_t *frames, uint64_t *flushes, uint32_t *max_held);
+// icewifi_csum (WIFI9 W6): bsd/dev/hakios_iceland_net.c (the word; 1 only with icewifi_net=1)
+int hakios_iceland_net_csum(void);
 // icewifi_menu: bsd/dev/hakios_iceland_wifimenu.c (the word), and for bsd/net and IOUserClient.cpp: is this en0's interface?
 int hakios_iceland_wifimenu_on(void);
 int native_null_ethernet_is_iface(const void *softc);
@@ -144,13 +151,36 @@ public:
 		++fTxFrames;
 		return kIOReturnOutputSuccess;
 	}
+	// icewifi_csum (WIFI9 W6, sheng's way: huanmeng d789c90 ShengEthernet getChecksumSupport, method only): out TCP / UDP
+	// over IPv4 and IPv6 by the radio (the IPv4 header's own sum stays the stack's), in IP + TCP / UDP checked by it.
+	// Off (icewifi_csum=0, or no icewifi_net=1): unsupported, the family's answer, as before.
+	IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput) override
+	{
+		if (checksumMask == nullptr) {
+			return kIOReturnBadArgument;
+		}
+		*checksumMask = 0;
+		if (checksumFamily != kChecksumFamilyTCPIP || !hakios_iceland_net_csum()) {
+			return kIOReturnUnsupported;
+		}
+		*checksumMask = isOutput ? UInt32(kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6) :
+		    UInt32(kChecksumIP | kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6);
+		return kIOReturnSuccess;
+	}
 	IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
 	IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
 	IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
 
 	// the carrier's side, for hakios_iceland_net.c (not virtual: the vtable stays the family's, slot for slot)
 	int carrierLink(bool up);
-	int carrierInput(const uint8_t *frame, uint32_t length);
+	void rxStats(uint64_t *frames, uint64_t *flushes, uint32_t *maxHeld) { *frames = fRxFrames; *flushes = fRxFlushes; *maxHeld = fRxMaxHeld; }
+	int carrierInput(const uint8_t *frame, uint32_t length, uint32_t performed = 0, uint32_t value = 0);
+	void rxFlush(void);
+	void rxLimit(uint32_t frames) { fRxLimit = frames; }
+	// icewifi_rxbatch (INST17R5C): frames queued on the interface's own input queue (kInputOptionQueuePacket), one flushInputQueue()
+	// per pass or at the cap; all fields are the driver thread's
+	uint32_t fRxHeld = 0, fRxLimit = 0, fRxMaxHeld = 0;
+	uint64_t fRxFrames = 0, fRxFlushes = 0;
 	int carrierName(char *name, size_t size);
 	void carrierAddress(const uint8_t *address) { memcpy(fAddress.bytes, address, sizeof(fAddress.bytes)); }
 	void carrierCounts(uint64_t *enables, uint64_t *sent, uint64_t *dropped) { *enables = fEnables; *sent = fTxFrames; *dropped = fTxDrops; }
@@ -188,13 +218,16 @@ native_null_ethernet_menu_ifalloc(const void *softc, const char *name, uint32_t 
 int
 NativeNullEthernet::carrierLink(bool up)
 {
+	if (!up) {
+		rxFlush();      // INST17R5C: nothing stays queued across a link down
+	}
 	fLinkUp = up;
 	return setLinkStatus(up ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, fMedium, up ? linkSpeed : 0) ? 0 : -1;
 }
 
 // A received frame (Ethernet header first, the caller's buffer), one at a time: into a packet of the family's and up.
 int
-NativeNullEthernet::carrierInput(const uint8_t *frame, uint32_t length)
+NativeNullEthernet::carrierInput(const uint8_t *frame, uint32_t length, uint32_t performed, uint32_t value)
 {
 	mbuf_t m = allocatePacket(length);
 	if (!m) {
@@ -204,8 +237,48 @@ NativeNullEthernet::carrierInput(const uint8_t *frame, uint32_t length)
 		freePacket(m);
 		return -3;
 	}
+	if (performed != 0) {
+		// icewifi_csum: what the radio checked (hakios_iceland_net.c decides per frame)
+		(void)mbuf_set_csum_performed(m, (mbuf_csum_performed_flags_t)performed, value);
+	}
+	if (fRxLimit != 0) {
+		// INST17R5C icewifi_rxbatch: each frame is its OWN packet on the interface's input queue (kInputOptionQueuePacket), one
+		// flushInputQueue() at the pass's end (hakios_iceland_net_poll) or when the held frames reach the cap. No mbuf chain: the
+		// family says submitting a chain is not supported (the chained HM-16 path gave 17 % ping loss and Oerrs in cwifi7).
+		// The interface counts input itself (non-Skywalk en0): nothing is added here. The driver's thread only (the queue is not
+		// locked). Method: yzddmr6/onepluspad-2pro-macos Sm8750WifiEthernet.cpp netRx / netFlush (BSD-2-Clause-Patent).
+		mbuf_setnextpkt(m, nullptr);
+		const UInt32 submitted = fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
+		++fRxFrames;
+		if (submitted != 0) {
+			fRxHeld = 0;    // the family went up with the queue by itself
+			++fRxFlushes;
+		} else if (++fRxHeld >= fRxLimit) {
+			if (fRxHeld > fRxMaxHeld) {
+				fRxMaxHeld = fRxHeld;
+			}
+			rxFlush();
+			return 0;
+		}
+		if (fRxHeld > fRxMaxHeld) {
+			fRxMaxHeld = fRxHeld;
+		}
+		return 0;
+	}
 	fInterface->inputPacket(m, length);
 	return 0;
+}
+
+// Hand over the chain held for the batch (nothing when empty).
+void
+NativeNullEthernet::rxFlush(void)
+{
+	if (fRxHeld == 0) {
+		return;
+	}
+	fRxHeld = 0;
+	++fRxFlushes;
+	(void)fInterface->flushInputQueue();
 }
 
 // The name macOS gave the interface (configd's InterfaceNamer through IONetworkStack; "en0"), once it has one.
@@ -232,6 +305,38 @@ int
 native_null_ethernet_input(const uint8_t *frame, uint32_t length)
 {
 	return gCarrier && frame && length >= 14 && length <= 1514 ? gCarrier->carrierInput(frame, length) : -1;
+}
+
+// icewifi_rxbatch (HM-16): hakios_iceland_net.c sets the batch size once, at its init (0 = per frame, as before) ...
+void
+native_null_ethernet_rxbatch(uint32_t frames)
+{
+	if (gCarrier) {
+		gCarrier->rxLimit(frames);
+	}
+}
+
+void
+native_null_ethernet_rxstats(uint64_t *frames, uint64_t *flushes, uint32_t *max_held)
+{
+	if (gCarrier) {
+		gCarrier->rxStats(frames, flushes, max_held);
+	}
+}
+
+// ... and hands over the held frames at the end of each driver pass and before the link goes down
+void
+native_null_ethernet_flush(void)
+{
+	if (gCarrier) {
+		gCarrier->rxFlush();
+	}
+}
+
+int
+native_null_ethernet_input_csum(const uint8_t *frame, uint32_t length, uint32_t performed, uint32_t value)
+{
+	return gCarrier && frame && length >= 14 && length <= 1514 ? gCarrier->carrierInput(frame, length, performed, value) : -1;
 }
 
 int

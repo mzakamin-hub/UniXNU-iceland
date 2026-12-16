@@ -317,6 +317,35 @@ set_locked(uint32_t lvl)
 	}
 	shown = sleep_dark ? 0 : lvl;
 	writes++;
+	/*
+	 * S16-K1 C2-M11 / OB S13-034, boot-arg icebl_vbl (code default 1, =0 off: as before): one frame is corrupted at each brightness
+	 * step; the two ICs are written one after the other (LSB, MSB, enable each, whole milliseconds of bit-banged I2C), so the write
+	 * lands anywhere in the scan and the panel's two halves are at different levels for a while. The write now starts just after
+	 * the panel's next vsync edge (hakios_iceland_dpu_vbl_in_us: from the VSYNC interrupt's last edge, 0 = not known: written at
+	 * once as before) and a step is not split by a wait in between. Only a change of the shown level waits (never the first
+	 * write, a dry run, or the sleep path), at most one refresh. Method: ours (the vblank-synchronised write; UniXNU-sheng /
+	 * UniXNU-caihong write the level from the display's own timing); values from our panel's measured period.
+	 */
+	{
+		static int vbl = -1;
+		if (vbl < 0) {
+			uint32_t v = 1;
+			(void)PE_parse_boot_argn("icebl_vbl", &v, sizeof(v));
+			vbl = v != 0;
+		}
+		extern uint32_t hakios_iceland_dpu_vbl_in_us(void);
+		if (vbl == 1 && !dry && writes > 1 && shown != level_now && !sleep_dark) {
+			const uint32_t us = hakios_iceland_dpu_vbl_in_us();
+
+			if (us != 0 && us <= 9000) {
+				delay_for_interval(us, NSEC_PER_USEC);
+				static uint32_t waits;
+				if (++waits <= 2) {
+					printf("icebl: icebl_vbl=1: the level write waited %u us for the vblank (%u so far)\n", us, waits);
+				}
+			}
+		}
+	}
 	for (unsigned i = 0; i < 2 && !dry; i++) {
 		ok &= reg_write(&buses[i], REG_BRT_LSB, shown & 0xf);
 		ok &= reg_write(&buses[i], REG_BRT_MSB, (shown >> 4) & 0xff);

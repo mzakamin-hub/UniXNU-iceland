@@ -596,6 +596,18 @@ reenter_uboot_now(void)
 				}
 			}
 		}
+		/*
+		 * S16-K5 EL-06 (icepram): the panic log, when the kernel panicked into its panic buffer (debug_buf_base .. debug_buf_ptr; the
+		 * buffer is empty on a clean re-entry, and then no section is made)
+		 */
+		{
+			static const char hp[] = "\n=== panic ===\n";
+
+			if (gPanicBase != 0 && debug_buf_ptr > debug_buf_base) {
+				n = a3_put(dst, n, a3.log_max, hp, sizeof(hp) - 1);
+				n = a3_put(dst, n, a3.log_max, debug_buf_base, (size_t)(debug_buf_ptr - debug_buf_base));
+			}
+		}
 		n = a3_put(dst, n, a3.log_max, h2, sizeof(h2) - 1);
 		n = a3_put(dst, n, a3.log_max, loader_log, loader_log_len);
 		n = a3_put(dst, n, a3.log_max, h3, sizeof(h3) - 1);

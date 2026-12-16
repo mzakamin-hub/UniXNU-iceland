@@ -41,6 +41,10 @@ IOService *native_iceland_hid_allocate_touch(void);
 bool native_iceland_hid_is_touch(IOService *device);
 IOService *native_iceland_hid_allocate_sensor(void);
 bool native_iceland_hid_is_sensor(IOService *device);
+IOService *native_iceland_hid_allocate_pen(void);     // S18-PEN: the stylus
+bool native_iceland_hid_is_pen(IOService *device);
+IOService *native_iceland_hid_allocate_mtp(void);
+bool native_iceland_hid_is_mtp(IOService *device);
 IOReturn native_iceland_hid_send(IOService *device, const uint8_t *bytes, uint32_t length);
 void native_iceland_hid_led_observed(uint32_t leds, uint32_t bytes);   // IcelandHidProbe.cpp
 extern volatile uint64_t hakios_ui_hid_at;     // K2 E-9: bsd/dev/hakios_iceland_cpu.c (icecpu_keyboost)
@@ -57,11 +61,17 @@ public:
 	bool fPointer = false;             // set right after the allocation, before init and start
 	bool fTouch = false;               // input step 4 (w4-touch): the touch screen as a digitizer; never with fPointer
 	bool fSensor = false;              // w4-sensors: the motion sensor; never with fPointer or fTouch
+	bool fMtp = false;                 // HM-15: the built-in Apple multitouch trackpad; never with the others
+	bool fPen = false;                 // S18-PEN: the stylus (a digitizer Pen collection); never with the others
 
 	IOReturn
 	newReportDescriptor(IOMemoryDescriptor **descriptor) const override
 	{
-		*descriptor = fSensor
+		*descriptor = fPen
+		    ? IOBufferMemoryDescriptor::withBytes(icelandhid::kPenDescriptor, sizeof(icelandhid::kPenDescriptor), kIODirectionNone)
+		    : fMtp
+		    ? IOBufferMemoryDescriptor::withBytes(icelandhid::kMtpDescriptor, sizeof(icelandhid::kMtpDescriptor), kIODirectionNone)
+		    : fSensor
 		    ? IOBufferMemoryDescriptor::withBytes(icelandhid::kSensorDescriptor, sizeof(icelandhid::kSensorDescriptor), kIODirectionNone)
 		    : fTouch
 		    ? IOBufferMemoryDescriptor::withBytes(icelandhid::kTouchDescriptor, sizeof(icelandhid::kTouchDescriptor), kIODirectionNone)
@@ -70,22 +80,57 @@ public:
 		    : IOBufferMemoryDescriptor::withBytes(icelandhid::kDescriptor, sizeof(icelandhid::kDescriptor), kIODirectionNone);
 		return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 	}
-	OSString *newTransportString() const override { return OSString::withCString(fPointer || fTouch || fSensor ? "SPI" : "USB"); }
+	OSString *newTransportString() const override { return OSString::withCString(fMtp ? "FIFO" : fPointer || fTouch || fSensor || fPen ? "SPI" : "USB"); }
 	// Never "Apple" on the digitizer: the collection's AppleMultitouchDriver personality "AppleMultitouchHIDService (0x0D,0x04)"
-	// takes a Touch Screen interface of that manufacturer and then expects Apple's multitouch protocol.
-	OSString *newManufacturerString() const override { return OSString::withCString("iceland"); }
-	OSString *newProductString() const override { return OSString::withCString(fPointer || fTouch ? "Iceland Touch Screen" : fSensor ? "Iceland Motion Sensors" : "Iceland Console Keyboard"); }
-	OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(fPointer || fTouch || fSensor ? icelandhid::kVendorId : icelandhid::keyboardVendorId(), 32); }
-	OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(fSensor ? icelandhid::kSensorProductId : fTouch ? icelandhid::kTouchProductId : fPointer ? icelandhid::kPointerProductId : icelandhid::kProductId, 32); }
-	OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(fSensor ? 0x49480003u : fTouch ? 0x49480002u : fPointer ? 0x49480001u : 0x49480000u, 32); }
-	OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(fSensor ? 0x20 : fTouch ? 0x0d : 1, 32); }   // Sensor : Digitizer : Generic Desktop
-	OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(fSensor ? 0x73 : fTouch ? 4 : fPointer ? 2 : 6, 32); }   // Accelerometer 3D : Touch Screen : Mouse : Keyboard
+	// takes a Touch Screen interface of that manufacturer and then expects Apple's multitouch protocol. The trackpad is a different
+	// device (HM-15, UniXNU-sheng f8e027fa ShengTrackpadCover, BSD-2-Clause-Patent): it answers "Apple Inc." with vendor/product 0,
+	// the pair Apple's own "Mac MTP MT - TopCase - MTP" personality matches.
+	OSString *newManufacturerString() const override { return OSString::withCString(fMtp ? "Apple Inc." : "iceland"); }
+	OSString *newProductString() const override { return OSString::withCString(fMtp ? "Apple Internal Keyboard / Trackpad" : fPen ? "Iceland Stylus" : fPointer || fTouch ? "Iceland Touch Screen" : fSensor ? "Iceland Motion Sensors" : "Iceland Console Keyboard"); }
+	OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(fMtp ? 0 : fPointer || fTouch || fSensor || fPen ? icelandhid::kVendorId : icelandhid::keyboardVendorId(), 32); }
+	OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(fMtp ? 0 : fPen ? icelandhid::kPenProductId : fSensor ? icelandhid::kSensorProductId : fTouch ? icelandhid::kTouchProductId : fPointer ? icelandhid::kPointerProductId : icelandhid::kProductId, 32); }
+	OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(fMtp ? icelandhid::kMtpLocation : fPen ? 0x49480005u : fSensor ? 0x49480003u : fTouch ? 0x49480002u : fPointer ? 0x49480001u : 0x49480000u, 32); }
+	OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(fSensor ? 0x20 : fTouch || fPen ? 0x0d : 1, 32); }   // Sensor : Digitizer : Generic Desktop (the trackpad too: 1)
+	OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(fSensor ? 0x73 : fPen ? 2 : fTouch ? 4 : fPointer || fMtp ? 2 : 6, 32); }   // Accelerometer 3D : Touch Screen : Mouse (pointer and trackpad) : Keyboard
+	using IOHIDDevice::getReport;
+	// HM-15: the trackpad's six Feature Reports (IcelandHidReports.h), by the report ID in options; every other device type and id
+	// is unsupported, as before.
+	IOReturn
+	getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override
+	{
+		if (!fMtp || !report || reportType != kIOHIDReportTypeFeature) {
+			return kIOReturnUnsupported;
+		}
+		const uint8_t *bytes = nullptr;
+		IOByteCount total = 0;
+		switch ((uint8_t)(options & 0xff)) {
+		case 0xd1: bytes = icelandhid::kMtpFeatureD1; total = sizeof(icelandhid::kMtpFeatureD1); break;
+		case 0xd3: bytes = icelandhid::kMtpFeatureD3; total = sizeof(icelandhid::kMtpFeatureD3); break;
+		case 0xd9: bytes = icelandhid::kMtpFeatureD9; total = sizeof(icelandhid::kMtpFeatureD9); break;
+		case 0xd0: bytes = icelandhid::kMtpFeatureD0; total = sizeof(icelandhid::kMtpFeatureD0); break;
+		case 0xa1: bytes = icelandhid::kMtpFeatureA1; total = sizeof(icelandhid::kMtpFeatureA1); break;
+		case 0x7f: bytes = icelandhid::kMtpFeature7F; total = sizeof(icelandhid::kMtpFeature7F); break;
+		default: return kIOReturnUnsupported;
+		}
+		if (IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, report)) {
+			if (buffer->getCapacity() < total) {
+				return kIOReturnNoSpace;
+			}
+			buffer->setLength(total);
+		} else if (report->getLength() < total) {
+			return kIOReturnNoSpace;
+		}
+		return report->writeBytes(0, bytes, total) == total ? kIOReturnSuccess : kIOReturnNoSpace;
+	}
 	// The keyboard's LED report (Caps Lock and the rest): taken, so macOS sees no error, and counted: it is macOS's own
 	// answer to a Caps Lock press, the one sign in the kernel log that a typed key reached the HID event system.
 	IOReturn
 	setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override
 	{
-		if (!report || reportType != kIOHIDReportTypeOutput || fPointer || fTouch || fSensor) {
+		if (fMtp) {	// HM-15: the trackpad takes Output and Feature reports and drops them (sheng's ShengTrackpadCover)
+			return report && (reportType == kIOHIDReportTypeOutput || reportType == kIOHIDReportTypeFeature) ? kIOReturnSuccess : kIOReturnUnsupported;
+		}
+		if (!report || reportType != kIOHIDReportTypeOutput || fPointer || fTouch || fSensor || fPen) {
 			return kIOReturnUnsupported;
 		}
 		uint8_t bytes[2] = {};
@@ -134,6 +179,26 @@ native_iceland_hid_allocate_sensor(void)
 	return hid;
 }
 
+IOService *
+native_iceland_hid_allocate_pen(void)
+{
+	NativeIcelandHid *hid = OSTypeAlloc(NativeIcelandHid);
+	if (hid) {
+		hid->fPen = true;
+	}
+	return hid;
+}
+
+IOService *
+native_iceland_hid_allocate_mtp(void)
+{
+	NativeIcelandHid *hid = OSTypeAlloc(NativeIcelandHid);
+	if (hid) {
+		hid->fMtp = true;
+	}
+	return hid;
+}
+
 bool
 native_iceland_hid_is_pointer(IOService *device)
 {
@@ -155,6 +220,20 @@ native_iceland_hid_is_sensor(IOService *device)
 	return hid && hid->fSensor;
 }
 
+bool
+native_iceland_hid_is_pen(IOService *device)
+{
+	NativeIcelandHid *hid = OSDynamicCast(NativeIcelandHid, device);
+	return hid && hid->fPen;
+}
+
+bool
+native_iceland_hid_is_mtp(IOService *device)
+{
+	NativeIcelandHid *hid = OSDynamicCast(NativeIcelandHid, device);
+	return hid && hid->fMtp;
+}
+
 // One input report to the family (IOHIDDevice::handleReport, through the vtable: the collection's own entry).
 IOReturn
 native_iceland_hid_send(IOService *device, const uint8_t *bytes, uint32_t length)
@@ -163,7 +242,7 @@ native_iceland_hid_send(IOService *device, const uint8_t *bytes, uint32_t length
 	if (!hid) {
 		return kIOReturnNotAttached;
 	}
-	if (!hid->fTouch && !hid->fSensor && !hid->fPointer) {
+	if (!hid->fTouch && !hid->fSensor && !hid->fPointer && !hid->fMtp && !hid->fPen) {
 		// K2 E-9: a keyboard report (side keys, the USB console's keyboard lines) for icecpu_keyboost
 		// (bsd/dev/hakios_iceland_cpu.c); the pointer is the touch screen's, which the touch floor already has
 		const uint64_t before = hakios_ui_hid_at;

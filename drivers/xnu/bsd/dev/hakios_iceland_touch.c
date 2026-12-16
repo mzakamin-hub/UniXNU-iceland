@@ -68,7 +68,56 @@
  *                      so no touch is missed). The requests, the refused ones and the wakes after the last request
  *                      are counted and said every 30 s. The command on THIS chip's running firmware is the w8-gains
  *                      class of UNVERIFIED: a refusal is only counted (touch keeps working), and icetouch_doze=0
- *                      on a line turns the whole thing off.
+ *                      on a line turns the whole thing off. Bit 4 added to the seconds (T1-touch, sheng #164
+ *                      method, BSD-2-Clause-Patent): icetouch_doze=7 is 3 s with a refused ask retried at
+ *                      +50/+200/+1000 ms while still idle, =3 is 3 s without; word absent: retries on, doze
+ *                      itself off as today (0 s).
+ *   icetouch_drain=1   (PEER1 3.4, built in) stale-IRQ handling in IRQ mode: an edge-triggered read that brings
+ *                      nothing new with no finger down (a handshake, or a report identical to the last) counts
+ *                      stale; at 8 one queued report is drained, at 16+ the pin is masked across one re-doze
+ *                      ask and a 16->32 ms back-off, IRQ mode kept (sheng 0b165bd via huanmeng 22e2e6d method).
+ *                      icetouch_drain=0 on a line turns it off (the thread then behaves exactly as before).
+ *   icetouch_noise=1   (HM-17, built in) widespread new-contact frames isolated at report level (method of
+ *                      ShengNovatekTouch c5987b8, Apache-2.0; hakios_iceland_touch_noise.h): 7+ valid fingers
+ *                      out of <= 3 the frame before, twice in a row, isolates -- held fingers get one clean
+ *                      lift, frames are dropped until 4 consecutive non-widespread frames, the 4th processed
+ *                      normally. icetouch_noise=0 on a line turns it off (reports then as before).
+ *   icetouch_short=1   (S12-015, built in) cheaper report reads: the first 19 bytes only (the header and finger slots
+ *                      0..2); the other 42 bytes (slots 3..9) are read only when slot 2 holds a finger. Our report
+ *                      is already finger-only (61 bytes, no pen, nothing allocated), so the method of yz abbf51fc
+ *                      (BSD-2-Clause-Patent, Nt36536.cpp: a short read when nothing needs the rest) is adapted to
+ *                      the finger slots. It assumes the firmware fills slots from 0 up: every 16th short read is
+ *                      checked by also reading the tail, and a finger found there turns the short read off for the
+ *                      rest of the boot ("short: ... miss"). The counts and the mean read time are said every 30 s.
+ *                      icetouch_short=0 on a line turns it off (every read is 61 bytes, as before).
+ *   icetouchrl=1       (S12-017, built in) recovery after a display wake (disp-sleep): ~30 ms after the display comes
+ *                      back on (the thread notices it at its next turn, within the idle backstop) the chip's firmware
+ *                      info is read; if it is broken (the chip lost its firmware with the panel) the chip is reset and
+ *                      the firmware downloaded again, as bring-up does. =2 is the test: the first wake forces that
+ *                      recovery once. icetouchrl=0 on a line turns it off. Method: sheng 18528b1930
+ *                      package/TouchProbe.cpp (BSD-2-Clause-Patent if merged), with this chip's registers.
+ *   icepen=1           (S18-PEN, built in; macOS with icetouch_dig=1 only) the stylus. The DT says novatek,pen-support, and
+ *                      our Linux nt36xxx.c reads the pen block after the fingers: report bytes 66..79 (register 65..78),
+ *                      the same SPI read -- format id (0x01 a pen, 0xf0 the pen's id, 0xff none), x and y (16 bits each,
+ *                      big endian, the finger frame's panel units), tip pressure (16 bits, 0..16384), tilt x and y (signed
+ *                      bytes, +-60 degrees), hover distance (16 bits, 0/1), the buttons (bit 0 the first, bit 1 the
+ *                      second), the pen's battery, and an additive checksum of the 14 bytes (0 when right; checked as
+ *                      yzddmr6's NT36536 pen decode does, and given up for the boot when 16 blocks in a row fail with none
+ *                      ever good). The pen is published as a stylus HID device (IcelandHid, product 5): in range, tip,
+ *                      barrel and second barrel, x, y, pressure, tilt; a block that is "none" or has no pressure and no
+ *                      distance lifts it. The read grows by the 14-byte block (a second SPI transfer after the head when
+ *                      icetouch_short is on, else 80 bytes). Facts from OUR Linux tree and DT; the packet's use follows
+ *                      yzddmr6/onepluspad-2pro-macos 7cd482ef03 (BSD-2-Clause-Patent, PR 242) as a method only.
+ *                      icepen=0 on a line: no pen read, nothing changes from before.
+ *   icepen_palm=1      (built in) while the pen's tip is on the glass, and 300 ms after, no finger frame reaches macOS (the
+ *                      held fingers lift once; they come back at the first report after). Hovering never blocks a finger.
+ *                      icepen_palm=0 on a line: fingers always pass.
+ *   icepen_flip=B      a chip-frame correction of the pen: 1 mirror x, 2 mirror y (default 0: our Linux registers the pen
+ *                      with no flip; the fingers' own y flip is not applied -- UNVERIFIED on the tablet, see READY.md)
+ *   icepen_scan=N      (default 0: nothing sent, as our Linux) 1..6: the pen scan mode as a host command, 0x7f then
+ *                      0x10/0x12/0x13/0x15/0x18/0x19 (yzddmr6's table from the OnePlus Pad 2 Pro's ColorOS driver; UNVERIFIED
+ *                      on this chip), sent after the download and after every re-download. Only for a boot where the pen
+ *                      counters stay 0 with a pen held to the glass.
  * Lines go to the kernel log, prefixed "icetouch:".
  */
 #include <kern/clock.h>
@@ -81,6 +130,7 @@
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include "hakios_iceland_touch_noise.h"	/* HM-17: the noise-isolation state machine (host-tested) */
 
 #define say(...) printf("icetouch: " __VA_ARGS__)
 /* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
@@ -133,12 +183,21 @@ extern void iceland_hid_pointer(uint32_t buttons, uint32_t x, uint32_t y);
 extern void iceland_hid_touch(uint32_t mask, const uint16_t *xs, const uint16_t *ys);
 static uint32_t dig_on;                 /* icetouch_dig=1 */
 static uint32_t dig_last_mask;          /* the finger set last handed to the digitizer */
+/* S18-PEN: the stylus device of the same file (flags: bit 0 tip, 1 barrel, 2 in range, 3 second barrel; x, y in 0..32767;
+ * pressure 0..16384; tilts in degrees; returns at once without a pen device) */
+extern void iceland_hid_pen(uint32_t flags, uint32_t x, uint32_t y, uint32_t pressure, int32_t tilt_x, int32_t tilt_y);
+#define pen_hid(...)            iceland_hid_pen(__VA_ARGS__)
 /* kit2 g-hw (U1, iceidle_panel=<min>): a touch is input for the idle timer; one that lit the idle-dark panel is dropped */
 extern int hakios_iceland_backlight_input(void);       /* bsd/dev/hakios_iceland_backlight.c */
 static bool idle_swallow;
 #define TOUCH_SINK              (dig_on ? "the HID digitizer (pointer off)" : "the HID pointer")
+/* S12-017: the primary display's off -> on edges so far (iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp) */
+extern uint32_t native_legacy_display_wakes(void);
+#define display_wakes()         native_legacy_display_wakes()
 #else
 #define TOUCH_SINK              "/dev/redwood-touch"
+#define display_wakes()         0u
+#define pen_hid(...)            ((void)0)       /* S18-PEN: no stylus device outside macOS */
 #endif
 
 /*
@@ -762,6 +821,25 @@ nvt_fw_info(void)
 	return false;
 }
 
+/* S12-017: the firmware info's version byte and its complement agree (what nvt_fw_info checks), three tries, nothing else touched */
+static bool
+nvt_fw_ok(void)
+{
+	uint8_t b[39];
+
+	for (int retry = 0; retry < 3; retry++) {
+		nvt_set_page(EVENT_BUF_ADDR);
+		bzero(b, sizeof(b));
+		b[0] = EVENT_MAP_FWINFO;
+		ctp_read(b, 39);
+		if ((uint8_t)(b[1] + b[2]) == 0xff) {
+			return true;
+		}
+		sleep_ms(5);
+	}
+	return false;
+}
+
 /*
  * The custom host command of the doze class (NvtProtocol.c:330-340, the same protocol our own Linux tree's nt36xxx.h
  * declares as nvt_set_custom_cmd): five bytes {0xbf, cmd, 0x00, value lo, value hi} written at the event page's
@@ -794,11 +872,17 @@ nvt_custom_cmd(uint8_t cmd, uint16_t value)
 /* ---- reports --------------------------------------------------------------------------------------------------- */
 
 static uint32_t rotate, flip, trace = 4;
+static struct tnoise noise;	/* HM-17 icetouch_noise: report-level noise isolation, zeroed */
+static uint32_t noise_on;	/* icetouch_noise=1, read once in the thread (default 0 in code) */
+static unsigned noise_iso_lines, noise_clean_lines;	/* HM-17: the first 12 lines of each transition kind */
+static unsigned noise_shown;	/* HM-17: frames_fing of the last noise statistics line */
 static bool down[TOUCH_MAX_FINGER_NUM + 1];
 static uint32_t last_x[TOUCH_MAX_FINGER_NUM + 1], last_y[TOUCH_MAX_FINGER_NUM + 1];
 static struct {
 	unsigned reads, reports, edges, handshakes, wdt, recoveries, bad, posted, downs, ups, pointer, frames;
 	unsigned rebases;              /* icetouch_rebase: idle baseline looks (w8-gains) */
+	unsigned shorts, tails, tailchk, tailmiss;      /* S12-015 icetouch_short */
+	uint64_t rd_us;                /* S12-015: microseconds spent in the SPI read of read_report, all reads */
 	uint32_t lx, ly, dx, dy;
 } seen;
 #if defined(XNU_TARGET_OS_OSX)
@@ -899,6 +983,225 @@ post(unsigned slot, bool touching, uint32_t lx, uint32_t ly)
 	}
 }
 
+/* ---- the stylus (S18-PEN) -------------------------------------------------------------------------------------- */
+
+/*
+ * The pen block of a report, as our Linux nt36xxx.c reads it (point_data[66..79]; here p[k] is register k - 1, so p[66] is
+ * register 65): [0] format id (0x01 pen, 0xf0 the pen's id, 0xff no pen), [1,2] x, [3,4] y (big endian, panel units: x
+ * along the 33920 side, y along the 24000), [5,6] tip pressure (0..PEN_PRESSURE_MAX 16384), [7] tilt x, [8] tilt y (signed
+ * bytes, +-60), [9,10] hover distance (PEN_DISTANCE_MAX 1), [11] buttons (bit 0, bit 1), [12] the pen's battery, [13] the
+ * additive checksum of the 14 (0 when right: yzddmr6's decode, which our Linux does not check).
+ */
+#define PEN_OFF                 66u
+#define PEN_LEN                 14u
+#define READ_LEN_PEN            (PEN_OFF + PEN_LEN)     /* 80: p[0..79] */
+#define PEN_PRESSURE_MAX        16384u
+#define PEN_TILT_MAX            60
+#define PEN_PALM_US             300000u                 /* palm rejection: while the tip is on the glass and this long after */
+#define PEN_STALE_US            500000u                 /* a pen in range with no block for this long is lifted */
+
+extern volatile uint64_t hakios_ui_touch_at;            /* defined below, at read_report */
+
+static uint32_t pen_on;                 /* icepen (built in 1): the pen block is read and published; needs icetouch_dig=1 */
+static uint32_t pen_palm = 1, pen_flip, pen_scan, pen_csum = 1;
+static struct {
+	unsigned blocks, samples, tips, releases, idblocks, unknown, badsum, goodsum, range, palmed, hidsent;
+	unsigned scan_ok, scan_fail, lines;
+	uint32_t x, y, pressure, pmax, btn, dx, dy;     /* the last sample: chip x, y; pressure; the largest; buttons; display */
+	int32_t tx, ty;
+	uint64_t at, tip_at;            /* now_us() of the last sample, and of the last one with the tip on the glass */
+	bool in, tip;
+} pen;
+
+static void
+pen_release(void)
+{
+	if (pen.in) {
+		pen.in = false;
+		pen.tip = false;
+		pen.releases++;
+		pen_hid(0, pen.dx, pen.dy, 0, 0, 0);
+		if (pen.lines < 40) {
+			pen.lines++;
+			say("pen: out of range at %u, %u\n", pen.dx, pen.dy);
+		}
+	}
+}
+
+/* a pen in range that stopped reporting (the thread's turn): lifted, so no stroke stays down */
+static void
+pen_tick(uint64_t now)
+{
+	if (pen.in && now - pen.at > PEN_STALE_US) {
+		say("pen: no block for %u ms with the pen in range: lifted\n", PEN_STALE_US / 1000u);
+		pen_release();
+	}
+}
+
+/* one report's pen block (p as read_report has it; p[PEN_OFF..READ_LEN_PEN - 1] valid) */
+static void
+pen_frame(const uint8_t *p)
+{
+	const uint8_t *b = p + PEN_OFF;
+	uint32_t x, y, pr, dist, dx, dy, flags;
+	int32_t tx, ty;
+
+	pen.blocks++;
+	if (b[0] == 0xff) {                     /* no pen */
+		pen_release();
+		return;
+	}
+	if (b[0] == 0xf0) {                     /* the pen's id: no sample in it */
+		pen.idblocks++;
+		return;
+	}
+	if (b[0] != 0x01) {
+		if (pen.unknown++ < 8) {
+			say("pen: block format %02x ignored\n", b[0]);
+		}
+		return;
+	}
+	if (pen_csum) {
+		uint8_t sum = 0;
+
+		for (unsigned i = 0; i < PEN_LEN; i++) {
+			sum = (uint8_t)(sum + b[i]);
+		}
+		if (sum != 0) {
+			pen.badsum++;
+			if (pen.badsum <= 8) {
+				say("pen: block checksum off by %02x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+				    sum, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]);
+			}
+			if (pen.goodsum == 0 && pen.badsum >= 16) {
+				pen_csum = 0;
+				say("pen: %u blocks and none with a good checksum: the sum is not checked from here (icepen_csum)\n",
+				    pen.badsum);
+			} else {
+				return;
+			}
+		} else {
+			pen.goodsum++;
+		}
+	}
+	x = (uint32_t)b[1] << 8 | b[2];
+	y = (uint32_t)b[3] << 8 | b[4];
+	pr = (uint32_t)b[5] << 8 | b[6];
+	dist = (uint32_t)b[9] << 8 | b[10];
+	tx = (int8_t)b[7];
+	ty = (int8_t)b[8];
+	if (pr > PEN_PRESSURE_MAX) {
+		pr = PEN_PRESSURE_MAX;
+	}
+	if (pr == 0 && dist == 0) {             /* neither on the glass nor over it: out */
+		pen_release();
+		return;
+	}
+	if (x > (uint32_t)abs_x_max - 1 || y > (uint32_t)abs_y_max - 1) {
+		pen.range++;
+		return;
+	}
+	tx = tx > PEN_TILT_MAX ? PEN_TILT_MAX : tx < -PEN_TILT_MAX ? -PEN_TILT_MAX : tx;
+	ty = ty > PEN_TILT_MAX ? PEN_TILT_MAX : ty < -PEN_TILT_MAX ? -PEN_TILT_MAX : ty;
+	if (pen_flip & 1) {
+		x = (uint32_t)abs_x_max - 1 - x;
+	}
+	if (pen_flip & 2) {
+		y = (uint32_t)abs_y_max - 1 - y;
+	}
+	to_display(x, y, &dx, &dy);
+	dx >>= 1;                               /* the digitizer's 0..32767 */
+	dy >>= 1;
+	flags = 4u | (pr ? 1u : 0u) | ((b[11] & 1u) ? 2u : 0u) | ((b[11] & 2u) ? 8u : 0u);
+	pen.samples++;
+	if (pr && !pen.tip) {
+		pen.tips++;
+	}
+	if (pr > pen.pmax) {
+		pen.pmax = pr;
+	}
+	if (pen.lines < 40 && (pen.samples <= 8 || (pr && !pen.tip))) {
+		pen.lines++;
+		say("pen: %s at chip %u, %u -> display %u, %u; pressure %u, tilt %d, %d, buttons %u, distance %u, battery %u\n",
+		    pr ? (pen.tip ? "tip moves" : "tip down") : "hover", x, y, dx, dy, pr, tx, ty, b[11] & 3u, dist, b[12]);
+	}
+	if (pr) {
+		extern void hakios_ui_kick(uint64_t);
+		extern void hakios_user_active(const char *why);
+		const uint64_t touch_before = hakios_ui_touch_at;
+
+		hakios_ui_touch_at = mach_absolute_time();      /* a pen on the glass is a touch for the CPU / GPU floors */
+		hakios_ui_kick(touch_before);
+		hakios_user_active("icepen");
+	}
+	pen.in = true;
+	pen.tip = pr != 0;
+	pen.at = now_us();
+	if (pr) {
+		pen.tip_at = pen.at;
+	}
+	pen.x = x;
+	pen.y = y;
+	pen.pressure = pr;
+	pen.btn = b[11] & 3u;
+	pen.dx = dx;
+	pen.dy = dy;
+	pen.tx = tx;
+	pen.ty = ty;
+	pen.hidsent++;
+	pen_hid(flags, dx, dy, pr, tx, ty);
+}
+
+/*
+ * icepen_scan=N: the pen scan mode as the extended host command (nt36xxx's mailbox as yzddmr6's nvt_ext_cmd drives it: 0x7f
+ * and the sub-command at the host-command register, up to five 20 ms looks until it reads 0). The table is the one of the
+ * OnePlus Pad 2 Pro's stock driver; our Linux sends nothing and gets pen blocks, so the default is not to send.
+ */
+static bool
+nvt_pen_scan(unsigned type)
+{
+	static const uint8_t sub[7] = { 0x11, 0x10, 0x12, 0x13, 0x15, 0x18, 0x19 };
+	uint8_t state = 0xff;
+
+	if (type == 0 || type > 6) {
+		return false;
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		uint8_t b[3] = { EVENT_MAP_HOST_CMD, 0x7f, sub[type] };
+
+		if (state != 0x7f) {
+			nvt_set_page(EVENT_BUF_ADDR);
+			ctp_write(b, 3);
+		}
+		sleep_ms(20);
+		b[1] = 0;
+		nvt_set_page(EVENT_BUF_ADDR);
+		ctp_read(b, 2);
+		state = b[1];
+		if (state == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* after a download (the firmware starts in its default scan mode): the scan mode asked for, if any */
+static void
+pen_rearm(void)
+{
+	if (!pen_on || pen_scan == 0) {
+		return;
+	}
+	if (nvt_pen_scan(pen_scan)) {
+		pen.scan_ok++;
+		say("icepen_scan=%u: the chip took the pen scan command\n", pen_scan);
+	} else {
+		pen.scan_fail++;
+		say("icepen_scan=%u: the chip did not answer the pen scan command (pen blocks stay as the firmware has them)\n", pen_scan);
+	}
+	nvt_set_page(EVENT_BUF_ADDR);
+}
+
 /*
  * icetouch_dig=1: the finger set as post() left it after a report (slots 0..9; the pen, when on, is slot 9), to the HID
  * digitizer. The display coordinates are 0..65535, the digitizer's 0..32767. An empty set is handed over once.
@@ -916,6 +1219,11 @@ touch_frame(void)
 		if (down[i]) {
 			mask |= 1u << i;
 		}
+	}
+	/* S18-PEN icepen_palm: no finger frame while the pen's tip is on the glass and for 300 ms after (hovering never blocks a finger); an empty set: the held fingers lift once */
+	if (mask != 0 && pen_on && pen_palm && pen.in && (pen.tip || now_us() - pen.tip_at < PEN_PALM_US)) {
+		mask = 0;
+		pen.palmed++;
 	}
 	/* kit2 g-hw (U1): a touch that lit the idle-dark panel goes nowhere until every finger is up (macOS never saw it) */
 	if (mask != 0 && hakios_iceland_backlight_input() && dig_on && dig_last_mask == 0) {
@@ -947,23 +1255,121 @@ release_all(void)
 }
 
 #define READ_LEN_FINGERS        (1 + 6 * TOUCH_MAX_FINGER_NUM)  /* the fingers: point_data[1..60] */
+#define HEAD_SLOTS              3                               /* S12-015: the slots a short read looks at */
+#define READ_LEN_HEAD           (1 + 6 * HEAD_SLOTS)            /* 19: point_data[1..18] */
+
+static bool short_on;                   /* icetouch_short (built in 1): head first, the tail when slot 2 has a finger */
+
+/* slot i of a report as read_report's decode sees it: an id 1..10 and a status of 1 (down) or 2 (move) */
+static inline bool
+slot_finger(const uint8_t *p, unsigned i)
+{
+	const unsigned id = p[1 + 6 * i] >> 3, status = p[1 + 6 * i] & 7;
+
+	return id >= 1 && id <= TOUCH_MAX_FINGER_NUM && (status == 1 || status == 2);
+}
 static unsigned wdt_count;
+/*
+ * PEER1 item 3.4 (8 Dec), icetouch_drain=1 (built in; =0 on a line: as before): how the last read_report() ended,
+ * for the thread's stale-IRQ accounting below. kind: 0 a report, 1 a handshake (0x77 x6: the chip signalled but
+ * sent no report), 2 the watchdog/download path. fresh: a report whose bytes differ from the previous report's
+ * (a hash, since the NT36536 frame here has no counter byte to peek -- sheng's nvt_peek_counter is its chip's THP
+ * header; ours is the whole 61-byte report this driver already reads). The thread's own struct, on its stack, so
+ * this adds no __DATA (the doze / IRQ state above's rule).
+ */
+struct touch_rep {
+	unsigned kind;
+	bool fresh, down, once;
+	uint32_t hash;
+};
 /* 20u: when a finger was last down on the screen (read by hakios_iceland_cpu.c / hakios_iceland_gpu.c for the touch floors) */
 volatile uint64_t hakios_ui_touch_at;
 
-/* nvt_ts_work_func, one report; false when it asks for the firmware to be downloaded again */
+/* nvt_ts_work_func, one report; false when it asks for the firmware to be downloaded again.
+ * rep (PEER1 3.4): filled with how this read ended; the thread passes its own, always. */
 static bool
-read_report(void)
+read_report(struct touch_rep *rep)
 {
-	uint8_t p[READ_LEN_FINGERS];
+	uint8_t p[READ_LEN_PEN];	/* S18-PEN: the pen block's 14 bytes after the finger slots (p[66..79]); zero when the pen is off */
 	bool pressed[TOUCH_MAX_FINGER_NUM] = { false };
 	const uint32_t len = READ_LEN_FINGERS;
 	unsigned fd = 0, hs = 0;
+	const uint64_t rd_t0 = now_us();
 
 	bzero(p, sizeof(p));
 	p[0] = 0x00;
-	ctp_read(p, len);
+	if (short_on) {
+		/*
+		 * S12-015 icetouch_short: the header and slots 0..2 first. The rest (slots 3..9, register offset 18 on) is read
+		 * when slot 2 holds a finger, and on every 16th empty-tailed read as a check that the firmware fills the slots
+		 * from 0 up (a finger found out there turns this off for the boot). A handshake / watchdog frame needs no tail.
+		 */
+		bool tail = false;
+
+		ctp_read(p, READ_LEN_HEAD);
+		for (int i = 1; i < 7; i++) {
+			fd += p[i] == 0xfd || p[i] == 0xfe;
+			hs += p[i] == 0x77;
+		}
+		if (fd != 6 && hs != 6) {
+			if (slot_finger(p, HEAD_SLOTS - 1)) {
+				tail = true;
+			} else if ((++seen.shorts & 15) == 0) {
+				tail = true;
+				seen.tailchk++;
+			}
+		}
+		if (tail) {
+			uint8_t t[READ_LEN_FINGERS - READ_LEN_HEAD + 1];
+
+			bzero(t, sizeof(t));
+			t[0] = (uint8_t)(READ_LEN_HEAD - 1);
+			ctp_read(t, sizeof(t));
+			memcpy(p + READ_LEN_HEAD, t + 1, READ_LEN_FINGERS - READ_LEN_HEAD);
+			seen.tails++;
+			if (!slot_finger(p, HEAD_SLOTS - 1)) {
+				for (unsigned i = HEAD_SLOTS; i < TOUCH_MAX_FINGER_NUM; i++) {
+					if (slot_finger(p, i)) {
+						seen.tailmiss++;
+						short_on = false;
+						say("short: a finger in slot %u with slot %u empty: the firmware does not fill slots from 0 up; "
+						    "short reads off\n", i, HEAD_SLOTS - 1);
+						break;
+					}
+				}
+			}
+		}
+		if (pen_on && fd != 6 && hs != 6) {
+			/* S18-PEN: the pen block, registers 65..78, a transfer of its own (a finger-only frame costs 19 bytes + 14) */
+			uint8_t q[PEN_LEN + 1];
+
+			bzero(q, sizeof(q));
+			q[0] = (uint8_t)(PEN_OFF - 1);
+			ctp_read(q, sizeof(q));
+			memcpy(p + PEN_OFF, q + 1, PEN_LEN);
+		}
+		fd = 0;
+		hs = 0;
+	} else {
+		ctp_read(p, pen_on ? READ_LEN_PEN : len);
+	}
 	seen.reads++;
+	seen.rd_us += now_us() - rd_t0;
+	{
+		uint32_t h = 5381;	/* PEER1 3.4: this report's fingerprint (see touch_rep above) */
+
+		for (uint32_t i = 0; i < (short_on ? READ_LEN_HEAD : len); i++) {
+			h = h * 33 + p[i];
+		}
+		for (uint32_t i = PEN_OFF; pen_on && i < READ_LEN_PEN; i++) {	/* S18-PEN: a pen that moves is a fresh report */
+			h = h * 33 + p[i];
+		}
+		rep->kind = 0;
+		rep->fresh = !rep->once || h != rep->hash;
+		rep->down = false;
+		rep->hash = h;
+		rep->once = true;
+	}
 	for (int i = 1; i < 7; i++) {
 		fd += p[i] == 0xfd || p[i] == 0xfe;
 		hs += p[i] == 0x77;
@@ -972,6 +1378,7 @@ read_report(void)
 	if (fd == 6) {
 		if (++wdt_count > 10) {
 			wdt_count = 0;
+			rep->kind = 2;	/* PEER1 3.4: the recovery path is not a stale read */
 			seen.wdt++;
 			say("the firmware has reset (%02x): history, then a new download\n", p[1]);
 			if (p[1] == 0xfe) {
@@ -980,20 +1387,80 @@ read_report(void)
 			}
 			read_history();
 			release_all();
+			pen_release();	/* S18-PEN: the chip lost its state; so did the stroke */
 			return false;
 		}
 	} else {
 		wdt_count = 0;
 	}
 	if (hs == 6) {
+		rep->kind = 1;			/* PEER1 3.4: signalled, but no report: a stale read */
+		rep->fresh = false;
 		seen.handshakes++;              /* ESD protection by handshake: not a report */
 		return true;
 	}
 	seen.reports++;
 	if (seen.reports <= trace) {
 		say("report %u: %02x | %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x | pen %02x %02x %02x %02x %02x\n",
-		    seen.reports, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[66], p[67],
-		    p[68], p[69], p[70]);
+		    seen.reports, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[PEN_OFF],
+		    p[PEN_OFF + 1], p[PEN_OFF + 2], p[PEN_OFF + 3], p[PEN_OFF + 4]);	/* S18-PEN: was p[66..70] of a 61-byte buffer */
+	}
+	if (pen_on && fd != 6) {
+		pen_frame(p);			/* S18-PEN: before the finger noise isolation: the pen is not a finger */
+		if (pen.in) {
+			rep->down = true;	/* a pen in range is never a stale read */
+		}
+	}
+	if (noise_on) {
+		/* HM-17: count the valid fingers first (the decode loop's validity test, no side effects) */
+		unsigned n = 0;
+		bool held = false, was = noise.isolated;
+		int r;
+
+		for (unsigned i = 0; i < TOUCH_MAX_FINGER_NUM; i++) {
+			unsigned pos = 1 + 6 * i, id = p[pos] >> 3, status = p[pos] & 7;
+			uint32_t lx, ly;
+
+			if (id == 0 || id > TOUCH_MAX_FINGER_NUM || (status != 1 && status != 2)) {
+				continue;
+			}
+			lx = (uint32_t)p[pos + 3] << 8 | p[pos + 4];
+			ly = (uint32_t)p[pos + 1] << 8 | p[pos + 2];
+			if (ly > (uint32_t)abs_y_max - 1 || lx > abs_x_max) {
+				continue;
+			}
+			n++;
+		}
+		for (unsigned i = 0; i <= TOUCH_MAX_FINGER_NUM; i++) {
+			held |= down[i];
+		}
+		r = tnoise_frame(&noise, n, held);
+		if (!was && noise.isolated) {
+			if (noise_iso_lines < 12) {
+				noise_iso_lines++;
+				say("noise: isolating (widespread frame twice, %u fingers): lift of held fingers %s\n", n, held ? "yes" : "no");
+			}
+		} else if (was && !noise.isolated) {
+			if (noise_clean_lines < 12) {
+				noise_clean_lines++;
+				say("noise: clean, back to reports\n");
+			}
+		}
+		/* frames_fing stands still on n == 0 reports: do not repeat the same line until it moves (a state change still prints) */
+		if (tnoise_print_due(&noise) && (noise.changed || noise.frames_fing != noise_shown)) {
+			say("noise: reports=%u fingerframes=%u n1=%u n2=%u n3-4=%u n5-6=%u n7+=%u wide=%u dropped=%u isolations=%u lifts=%u isolated=%u\n",
+			    seen.reports, noise.frames_fing, noise.hist[0], noise.hist[1], noise.hist[2], noise.hist[3],
+			    noise.hist[4], noise.wide, noise.dropped, noise.isolations, noise.lifts, noise.isolated ? 1 : 0);
+			noise_shown = noise.frames_fing;
+		}
+		noise.changed = false;
+		if (r == TNOISE_LIFT) {
+			release_all();
+			return true;	/* rep->down stays false */
+		}
+		if (r == TNOISE_DROP) {
+			return true;
+		}
 	}
 	for (unsigned i = 0; i < TOUCH_MAX_FINGER_NUM; i++) {
 		unsigned pos = 1 + 6 * i, id = p[pos] >> 3, status = p[pos] & 7;
@@ -1014,7 +1481,19 @@ read_report(void)
 			continue;
 		}
 		pressed[id - 1] = true;
-		hakios_ui_touch_at = mach_absolute_time();      /* 20u: a finger is down (the CPU / GPU touch floors) */
+		rep->down = true;		/* PEER1 3.4: a finger in this report is never stale */
+		{
+			/* KERNPERF #6: kick the CPU governor's tick here, at the raw finger-down stamp -- the pointer
+			 * route (!dig_on) and the idle-swallow route never reach iceland_hid_touch's kick, and this is
+			 * the earliest in-kernel evidence either way. hakios_ui_kick keeps its 50 ms throttle and its
+			 * want-gating (bsd/dev/hakios_iceland_cpu.c), so a held finger's later reports cost nothing. */
+			extern void hakios_ui_kick(uint64_t);
+
+			const uint64_t touch_before = hakios_ui_touch_at;
+
+			hakios_ui_touch_at = mach_absolute_time();  /* 20u: a finger is down (the CPU / GPU touch floors) */
+			hakios_ui_kick(touch_before);
+		}
 		{
 			extern void hakios_user_active(const char *why);
 
@@ -1167,10 +1646,28 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	uint32_t doze_s = 0, doze_reqs = 0, doze_refused = 0;
 	uint64_t doze_wakes = 0;
 	bool doze_asked = false;
+	/* T1-touch retry state (sheng #164 method, BSD-2-Clause-Patent; written fresh here): the next retry
+	 * (1..3, 0 = none) and its deadline, the refusal it retries from, and their counts (+left awake) */
+	uint32_t doze_retried = 0, doze_left = 0, doze_retry_lines = 0, doze_retry_k = 0;
+	uint64_t doze_refused_at = 0, doze_retry_at = 0;
+	bool doze_retry_on = true;
+	const uint32_t doze_retry_ms[3] = { 50, 200, 1000 };
 	/* BTT1 icetouch_irq: the pin's interrupt (NULL: the latch poll), the idle backstop and the counts, on the stack as well */
 	iceirq_t *tirq = NULL;
 	const uint32_t irq_ms = 1000;
 	uint32_t irq_waits = 0, irq_edges = 0, irq_backstops = 0;
+	/* PEER1 3.4 icetouch_drain: the stale-IRQ run, on the stack as well (method: sheng 0b165bd via
+	 * huanmeng 22e2e6d, BSD-2-Clause-Patent, TouchProbe.cpp: 8 consecutive stale peeks drain one frame,
+	 * 16+ mask the pin across one re-doze and a 16->32 ms back-off, IRQ mode kept -- here the fallback
+	 * to polling is iceirq's own storm/miss guard, which this does not touch) */
+	uint32_t drain_on = 0, stale_run = 0, stale_total = 0, drains = 0, backoffs = 0;
+	bool stale_drained = false, stale_redozed = false;
+	uint64_t contact_at = 0;	/* PEER1 3.4: last turn with a finger down (sheng's last_contact) */
+	struct touch_rep rep = { 0 };	/* PEER1 3.4: the last read's outcome, this stack only */
+	/* S12-017 icetouchrl: the display wake count last seen, when the check is due (0 = none), the counts, all on the stack */
+	uint32_t rl_mode = 0, rl_seen = 0, rl_checks = 0, rl_bad = 0, rl_recov = 0, rl_failed = 0;
+	uint64_t rl_at = 0;
+	bool rl_forced = false;
 
 	PE_parse_boot_argn("icetouch_flip", &flip, sizeof(flip));
 	PE_parse_boot_argn("icetouch_trace", &trace, sizeof(trace));
@@ -1179,13 +1676,67 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	if (rebase_s > 3600) {
 		rebase_s = 3600;
 	}
-	PE_parse_boot_argn("icetouch_doze", &doze_s, sizeof(doze_s));
+	/* T1-touch: bit 4 of the word's value is the retry switch, the rest stays the idle seconds
+	 * (icetouch_doze=7: 3 s + retries; =3: 3 s, no retries, as before). Word absent: today's
+	 * default (0 s, doze off) with the retry switch on. */
+	doze_retry_on = !PE_parse_boot_argn("icetouch_doze", &doze_s, sizeof(doze_s)) || (doze_s & 4);
+	doze_s &= ~4u;
 	if (doze_s > 3600) {
 		doze_s = 3600;
+	}
+	PE_parse_boot_argn("icetouch_drain", &drain_on, sizeof(drain_on));	/* PEER1 3.4, read once */
+	drain_on = drain_on == 1;
+	if (drain_on) {
+		say("icetouch_drain=1: 8 stale edge reads drain one report, 16+ mask the pin across one re-doze "
+		    "and a 16->32 ms back-off (IRQ mode kept; sheng 0b165bd via huanmeng 22e2e6d method)\n");
+	}
+	PE_parse_boot_argn("icetouch_noise", &noise_on, sizeof(noise_on));	/* HM-17, read once */
+	noise_on = noise_on == 1;
+	if (noise_on) {
+		say("icetouch_noise=1: a burst of 7+ fingers out of <= 3 twice in a row isolates (one clean lift of held "
+		    "fingers), frames dropped until 4 clean in a row (method of ShengNovatekTouch c5987b8, Apache-2.0)\n");
+	}
+	{
+		uint32_t sh = 0;
+
+		PE_parse_boot_argn("icetouch_short", &sh, sizeof(sh));	/* S12-015: built in 1; =0 off */
+		short_on = sh == 1;
+		if (short_on) {
+			say("icetouch_short=1: reads of %u bytes (header + slots 0..%u); the other %u bytes only when slot %u has a "
+			    "finger, and as a check on every 16th read (yz abbf51fc method, adapted); icetouch_short=0 turns it off\n",
+			    READ_LEN_HEAD, HEAD_SLOTS - 1, READ_LEN_FINGERS - READ_LEN_HEAD, HEAD_SLOTS - 1);
+		}
+		PE_parse_boot_argn("icetouchrl", &rl_mode, sizeof(rl_mode));	/* S12-017: built in 1; 2 = test; 0 off */
+		if (rl_mode > 2) {
+			rl_mode = 1;
+		}
+		if (rl_mode) {
+			say("icetouchrl=%u: ~30 ms after the display comes back on (seen at the thread's next turn) the firmware info "
+			    "is read; broken: reset, identify and download again%s; icetouchrl=0 turns it off\n", rl_mode,
+			    rl_mode == 2 ? " (TEST: the first wake forces that recovery once)" : "");
+		}
 	}
 #if defined(XNU_TARGET_OS_OSX)
 	PE_parse_boot_argn("icetouch_dig", &dig_on, sizeof(dig_on));
 	dig_on = dig_on == 1;
+	/* S18-PEN: the stylus needs the digitizer path (its device is made beside it); built in 1, =0 off */
+	PE_parse_boot_argn("icepen", &pen_on, sizeof(pen_on));
+	pen_on = pen_on == 1 && dig_on;
+	if (pen_on) {
+		PE_parse_boot_argn("icepen_palm", &pen_palm, sizeof(pen_palm));
+		pen_palm = pen_palm != 0;
+		PE_parse_boot_argn("icepen_flip", &pen_flip, sizeof(pen_flip));
+		PE_parse_boot_argn("icepen_scan", &pen_scan, sizeof(pen_scan));
+		if (pen_scan > 6) {
+			pen_scan = 0;
+		}
+		PE_parse_boot_argn("icepen_csum", &pen_csum, sizeof(pen_csum));
+		pen_csum = pen_csum != 0;
+		say("icepen=1: the pen block (report bytes %u..%u, %u pressure steps) is read%s and published as a stylus; palm %s, "
+		    "flip %u, scan command %u, checksum %s; icepen=0 turns it off\n", PEN_OFF, READ_LEN_PEN - 1, PEN_PRESSURE_MAX,
+		    short_on ? " in a transfer of its own" : " with the finger slots", pen_palm ? "on" : "off", pen_flip & 3, pen_scan,
+		    pen_csum ? "checked" : "not checked");
+	}
 #endif
 	say("stage %u; first look in %u s (fbrotate %u, flip %u, pen %u, poll %u us, interrupt latch %u, half %u ns%s)\n",
 	    stage, delay_s, rotate, flip, 0u, poll_us, 1u, 0u, rebase_s ? ", rebase at idle" : "");
@@ -1195,8 +1746,9 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	}
 	if (doze_s) {
 		say("icetouch_doze=%u: after %u s with no finger down the chip is asked back into doze (ShengNovatekTouch's "
-		    "device-verified return, ~0.38 s/s of CPU to none; a refusal is only counted, and the idle read cadence "
-		    "is kept so no touch is missed)\n", doze_s, doze_s);
+		    "device-verified return, ~0.38 s/s of CPU to none; a refusal is only counted%s, and the idle read cadence "
+		    "is kept so no touch is missed)\n", doze_s, doze_s,
+		    doze_retry_on ? ", retried at +50/+200/+1000 ms" : "");
 	}
 	sleep_ms(delay_s * 1000);
 
@@ -1261,14 +1813,76 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	pins_report("touch screen ready");
 	say("touch screen ready: axes %u x %u, %s chip; reports to %s\n", abs_x_max, abs_y_max,
 	    cascade ? "cascade" : "single", TOUCH_SINK);
+	pen_rearm();	/* S18-PEN: icepen_scan (default 0: nothing is sent) */
 	clock_interval_to_deadline(30, NSEC_PER_SEC, &next_status);
 	idle_since = now_us();
+	contact_at = idle_since;	/* PEER1 3.4 */
 	for (;;) {
 		uint64_t now = now_us();
 		bool any_down = false, edge = false, due;
 
 		for (unsigned i = 0; i <= TOUCH_MAX_FINGER_NUM; i++) {
 			any_down |= down[i];
+		}
+		if (pen_on) {
+			pen_tick(now);		/* S18-PEN */
+			any_down |= pen.in;	/* a pen in range: the 25 ms read cadence, no doze ask */
+		}
+		if (any_down) {
+			contact_at = now;	/* PEER1 3.4 */
+		}
+		/*
+		 * S12-017 icetouchrl: the display came back on (NativeLegacyDisplay counts its off -> on edges). ~30 ms later (the
+		 * TDDI's own DISPON settle, sheng 18528b1930's wait) the chip's firmware info is read: a broken one means the chip
+		 * lost its state with the panel, and it is reset, identified and given the firmware again. Our report has no
+		 * frame counter, so "frames advance" cannot be asked; the firmware info (version byte and its complement) is the
+		 * health sign here. =2: the first wake forces the recovery once, to prove it on the tablet.
+		 */
+		if (rl_mode) {
+			const uint32_t w = display_wakes();
+
+			if (w != rl_seen) {
+				rl_seen = w;
+				rl_at = now + 30000u;
+			}
+			if (rl_at != 0 && now >= rl_at) {
+				bool bad;
+
+				rl_at = 0;
+				rl_checks++;
+				if (rl_mode == 2 && !rl_forced) {
+					rl_forced = true;
+					bad = true;
+					say("icetouchrl: wake %u: TEST, recovery forced\n", rl_seen);
+				} else {
+					bad = !nvt_fw_ok();
+					if (rl_checks <= 40) {
+						say("icetouchrl: wake %u: firmware info %s\n", rl_seen, bad ? "BROKEN" : "ok");
+					}
+				}
+				if (bad) {
+					rl_bad++;
+					nvt_write_addr(ENG_RST_ADDR, 0x5a);
+					sleep_ms(11);
+					if (nvt_identify() && nvt_download()) {
+						nvt_fw_info();
+						nvt_set_page(EVENT_BUF_ADDR);
+						release_all();
+						pen_release();
+						pen_rearm();
+						doze_asked = false;
+						doze_retry_k = 0;
+						rl_recov++;
+						say("icetouchrl: wake %u: chip reset, identified, firmware downloaded again (%u so far)\n", rl_seen,
+						    rl_recov);
+					} else {
+						rl_failed++;
+						nvt_set_page(EVENT_BUF_ADDR);
+						say("icetouchrl: wake %u: the recovery FAILED (%u so far); touch may be dead until the next wake\n",
+						    rl_seen, rl_failed);
+					}
+				}
+			}
 		}
 		if (tirq != NULL) {
 			if (iceirq_tlmm_latched(tirq)) {
@@ -1284,7 +1898,7 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 		due = edge || now - last_read >= (any_down ? 25000u : 200000u);
 		if (due) {
 			last_read = now;
-			if (!read_report()) {
+			if (!read_report(&rep)) {
 				if (downloads >= 4) {
 					say("four downloads: giving up\n");
 					release_all();
@@ -1302,7 +1916,49 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 				}
 				nvt_fw_info();
 				nvt_set_page(EVENT_BUF_ADDR);
+				pen_rearm();                   /* S18-PEN */
 				doze_asked = false;            /* the re-downloaded firmware starts active: the doze is asked again */
+				doze_retry_k = 0;              /* T1-touch: a re-download cancels the pending retries too */
+			}
+		}
+		/*
+		 * PEER1 3.4 icetouch_drain (sheng 0b165bd / huanmeng 22e2e6d method, adapted to this driver):
+		 * a stale read is an edge-triggered read that brought nothing new while no finger is down --
+		 * a handshake, or a report byte-identical to the previous one (rep.fresh / rep.kind above;
+		 * sheng's chip has a peek counter, ours does not, and a stationary finger's reports must never
+		 * count, hence the no-finger gate). At 8 in a row, drain one queued report. The 16+ back-off
+		 * is in the wait below. A fresh report, a finger down, or the recovery path ends the run, as
+		 * sheng's counter change does. Polling mode (no tirq, or iceirq's guards fell back) has no
+		 * stale peeks to count: nothing here runs then, exactly as before.
+		 */
+		if (drain_on && due) {
+			bool stale = tirq != NULL && !iceirq_polling(tirq) && edge && !any_down && !rep.down &&
+			    (rep.kind == 1 || (rep.kind == 0 && !rep.fresh));
+
+			if (stale) {
+				stale_run++;
+				stale_total++;
+				if (stale_run == 8 && !stale_drained) {
+					stale_drained = true;
+					drains++;
+					if (drains <= 8) {
+						say("icetouch_drain: 8 stale edge reads with no finger down: draining one report (%u so far)\n",
+						    drains);
+					}
+					if (!read_report(&rep)) {	/* the drain: a queued frame, read once */
+						stale_run = 0;	/* recovery path: the run is over */
+						stale_drained = false;
+						stale_redozed = false;
+					} else if (rep.kind == 0 && (rep.fresh || rep.down)) {
+						stale_run = 0;
+						stale_drained = false;
+						stale_redozed = false;
+					}
+				}
+			} else if ((rep.kind == 0 && (rep.fresh || rep.down)) || rep.kind == 2) {
+				stale_run = 0;
+				stale_drained = false;
+				stale_redozed = false;
 			}
 		}
 		/*
@@ -1339,7 +1995,8 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 		 * once three seconds pass without a finger, and on their hardware the touch thread then has no CPU time.
 		 * The ask is sent once per idle stretch (doze_asked stays set until a finger is seen, so the frames a wake
 		 * announces before the finger's first one do not send the chip straight back); a new download resets it, a
-		 * refusal is only counted. While the chip is asked into doze and nothing touches, the latch poll stretches
+		 * refusal is counted and (bit 4, T1-touch below) retried while the idle stretch holds. While the chip is asked
+		 * into doze and nothing touches, the latch poll stretches
 		 * to 100 ms: the edge latch keeps any arriving touch, and the 200-ms idle read cadence above is unchanged,
 		 * so the first touch is still caught as today.
 		 */
@@ -1347,6 +2004,46 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 			if (any_down) {
 				idle_since = now;
 				doze_asked = false;
+				doze_retry_k = 0;	/* T1-touch: a touch cancels the pending retries */
+			} else if (doze_retry_k != 0) {
+				/*
+				 * T1-touch (sheng #164, TouchDoze.h touch_doze_result, BSD-2-Clause-Patent, method;
+				 * written fresh here): a refused ask is asked again through nvt_custom_cmd at
+				 * +50/+200/+1000 ms (doze_retry_ms[k - 1]) while the idle stretch that started it
+				 * still holds. A finger down -- looked for on the slots again, past this turn's
+				 * read -- or an idle stretch that no longer holds cancels what is left.
+				 */
+				bool touching = false;
+
+				for (unsigned i = 0; i <= TOUCH_MAX_FINGER_NUM; i++) {
+					touching |= down[i];
+				}
+				if (touching || now - idle_since < (uint64_t)doze_s * 1000000u) {
+					doze_retry_k = 0;
+				} else if (now >= doze_retry_at) {
+					uint32_t k = doze_retry_k;
+
+					if (k == 1) {
+						doze_retried++;
+						if (doze_retry_lines < 16) {
+							doze_retry_lines++;
+							say("doze retry %u after %u ms\n", k, doze_retry_ms[k - 1]);
+						}
+					}
+					if (nvt_custom_cmd(0x01, 0x02) == 0) {
+						doze_retry_k = 0;
+						say("icetouch_doze: after %llu s idle the chip is asked back into doze (request %u, retry %u)\n",
+						    (now - idle_since) / 1000000u, doze_reqs, k);
+					} else if (k < 3) {
+						doze_retry_k = k + 1;
+						doze_retry_at = doze_refused_at + (uint64_t)doze_retry_ms[k] * 1000u;
+					} else {
+						doze_retry_k = 0;
+						doze_left++;
+					}
+				} else {
+					doze_wakes++;
+				}
 			} else if (!doze_asked && now - idle_since >= (uint64_t)doze_s * 1000000u) {
 				doze_asked = true;
 				doze_reqs++;
@@ -1355,8 +2052,13 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 					    (now - idle_since) / 1000000u, doze_reqs);
 				} else {
 					doze_refused++;
+					doze_refused_at = now_us();
 					say("icetouch_doze: request %u was not taken (touch continues; the chip may not know doze)\n",
 					    doze_reqs);
+					if (doze_retry_on) {
+						doze_retry_k = 1;
+						doze_retry_at = doze_refused_at + (uint64_t)doze_retry_ms[0] * 1000u;
+					}
 				}
 			} else if (doze_asked) {
 				doze_wakes++;
@@ -1369,26 +2071,101 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 			    seen.edges, seen.handshakes, seen.wdt, seen.bad, seen.posted, seen.pointer, seen.frames,
 			    rebase_s ? ", %u rebase looks" : "", rebase_s ? seen.rebases : 0, seen.lx, seen.ly,
 			    seen.dx, seen.dy);
+			if (seen.reads != 0) {	/* S12-015: the same line with the word off is the A/B baseline (all reads 61 bytes) */
+				icequiet_stat(say, "short: %s, %u short reads, %u tail reads, %u checks, %u misses; mean read %llu us over %u reads\n",
+				    short_on ? "on" : "off", seen.shorts, seen.tails, seen.tailchk, seen.tailmiss, seen.rd_us / seen.reads,
+				    seen.reads);
+			}
+			if (pen_on) {	/* S18-PEN: the self-test counters (also kern.icepen) */
+				icequiet_stat(say, "pen: %u blocks, %u samples, %u tip downs, %u lifts, %u id blocks, %u unknown, %u bad sums "
+				    "(%u good), %u out of range, %u fingers dropped by palm, %u to HID; in %u, tip %u, last chip %u, %u pressure %u "
+				    "(max %u); scan %u ok %u failed\n", pen.blocks, pen.samples, pen.tips, pen.releases, pen.idblocks,
+				    pen.unknown, pen.badsum, pen.goodsum, pen.range, pen.palmed, pen.hidsent, pen.in, pen.tip, pen.x, pen.y,
+				    pen.pressure, pen.pmax, pen.scan_ok, pen.scan_fail);
+			}
+			if (rl_mode) {	/* S12-017 */
+				icequiet_stat(say, "icetouchrl: %u display wakes seen, %u checks, %u broken, %u recovered, %u failed\n", rl_seen,
+				    rl_checks, rl_bad, rl_recov, rl_failed);
+			}
 			if (doze_s) {
-				icequiet_stat(say, "doze: %u requests, %u refused, %llu wakes after the last, idle %llu s\n", doze_reqs,
-				    doze_refused, doze_wakes, (now - idle_since) / 1000000u);
+				if (doze_retry_on) {
+					icequiet_stat(say, "doze: %u requests, %u refused, %llu wakes after the last, idle %llu s, retried %u, "
+					    "left awake %u\n", doze_reqs, doze_refused, doze_wakes, (now - idle_since) / 1000000u, doze_retried,
+					    doze_left);
+				} else {
+					icequiet_stat(say, "doze: %u requests, %u refused, %llu wakes after the last, idle %llu s\n", doze_reqs,
+					    doze_refused, doze_wakes, (now - idle_since) / 1000000u);
+				}
 			}
 			if (tirq != NULL) {
 				icequiet_stat(say, "irq: %u waits, %u ended by a frame-ready edge, %u by the backstop; mode %s\n", irq_waits, irq_edges,
 				    irq_backstops, iceirq_polling(tirq) ? "poll (the latch poll as before)" : "irq");
 			}
+			if (drain_on) {	/* PEER1 3.4 */
+				icequiet_stat(say, "drain: %u stale edge reads, %u drains, %u back-offs, run %u\n", stale_total,
+				    drains, backoffs, stale_run);
+			}
 		}
 		if (tirq != NULL && !iceirq_polling(tirq)) {
 			/*
-			 * BTT1: acknowledged at the turn's start, read, now looked at again: an edge that came during the read is the
-			 * next turn's at once; else the pin unmasked (enable on) and the thread asleep until the next edge or the
-			 * backstop: 25 ms while a finger is down (now, after this turn's report), 1000 ms idle.
+			 * PEER1 3.4 (above): 16+ stale in a row with no finger down: mask the pin across one
+			 * re-doze ask (once per run, after icetouch_doze's idle or 3 s without one -- sheng's
+			 * dozeAfter; on our firmware the ask has historically been refused, counted and said,
+			 * and touch continues) and a 16 ms (32+ stale: 32 ms) sleep, then unmask. IRQ mode is
+			 * kept: iceirq's own storm/miss guards still own the fallback to polling. An edge
+			 * latched during the masked sleep is the next turn's at once (the latch check at the
+			 * turn's start), which is sheng's post-unmask header peek in this driver's terms; a
+			 * real touch still lands within the back-off.
 			 */
-			if (!iceirq_tlmm_latched(tirq)) {
+			if (drain_on && stale_run >= 16 && !any_down) {
+				iceirq_mask(tirq);
+				if (!stale_redozed) {
+					uint64_t need = (uint64_t)(doze_s ? doze_s : 3) * 1000000u;
+
+					stale_redozed = true;
+					if (now - contact_at >= need) {
+						int rc = nvt_custom_cmd(0x01, 0x02);
+
+						if (backoffs < 8) {
+							say("icetouch_drain: %u stale edge reads: pin masked, chip asked back into doze (%s)\n",
+							    stale_run, rc == 0 ? "taken" : "not taken");
+						}
+					}
+				}
+				sleep_ms(stale_run >= 32 ? 32 : 16);
+				backoffs++;
+				iceirq_tlmm_ack(tirq);
+				iceirq_unmask(tirq);
+			} else if (!iceirq_tlmm_latched(tirq)) {
+				/*
+				 * BTT1: acknowledged at the turn's start, read, now looked at again: an edge that came during the read is the
+				 * next turn's at once; else the pin unmasked (enable on) and the thread asleep until the next edge or the
+				 * backstop: 25 ms while a finger is down (now, after this turn's report), 1000 ms idle.
+				 */
 				uint32_t ms = irq_ms;
 
 				for (unsigned i = 0; i <= TOUCH_MAX_FINGER_NUM; i++) {
 					ms = down[i] ? 25 : ms;
+				}
+				ms = pen_on && pen.in ? 25 : ms;	/* S18-PEN */
+				if (rl_at != 0) {	/* S12-017: wake for the recovery check, not past it */
+					uint64_t t = now_us();
+					uint32_t remain = rl_at > t ? (uint32_t)((rl_at - t) / 1000u) + 1 : 1;
+
+					if (remain < ms) {
+						ms = remain;
+					}
+				}
+				if (doze_retry_k != 0) {	/* T1-touch: the idle backstop wakes for the next retry */
+					uint64_t t = now_us();
+					uint32_t remain = doze_retry_at > t ? (uint32_t)((doze_retry_at - t) / 1000u) : 0;
+
+					if (remain == 0) {
+						remain = 1;
+					}
+					if (remain < ms) {
+						ms = remain;
+					}
 				}
 				irq_waits++;
 				iceirq_unmask(tirq);
@@ -1400,7 +2177,19 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 				}
 			}
 		} else {
-			delay_for_interval(doze_asked && !any_down ? 100000u : poll_us, NSEC_PER_USEC);
+			uint32_t us = doze_asked && !any_down ? 100000u : poll_us;
+
+			if (doze_retry_k != 0) {	/* T1-touch: wake for the next retry, not past it */
+				uint64_t t = now_us();
+				uint64_t remain = doze_retry_at > t ? doze_retry_at - t : 0;
+
+				if (remain == 0) {
+					us = poll_us;
+				} else if (remain < us) {
+					us = (uint32_t)remain;
+				}
+			}
+			delay_for_interval(us, NSEC_PER_USEC);
 		}
 	}
 }
@@ -1440,6 +2229,38 @@ sysctl_icetouchlat SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, icetouchlat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_icetouchlat, "A", "");
+
+/*
+ * S18-PEN: kern.icepen, the stylus counters as one line (read only, by name): the RAM test's self-test counter. "off" without
+ * icepen=1 and icetouch_dig=1. blocks = pen blocks read, samples = decoded pen samples, hid = samples handed to the stylus
+ * device, tips = tip downs, pmax = the largest pressure seen (0..16384).
+ */
+static int
+sysctl_icepen SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[256];
+	int n;
+
+	if (!pen_on) {
+		n = snprintf(text, sizeof(text), "off");
+	} else {
+		n = snprintf(text, sizeof(text), "on blocks=%u samples=%u hid=%u tips=%u lifts=%u pmax=%u in=%u tip=%u x=%u y=%u "
+		    "pressure=%u badsum=%u goodsum=%u id=%u unk=%u range=%u palmed=%u scan_ok=%u scan_fail=%u",
+		    pen.blocks, pen.samples, pen.hidsent, pen.tips, pen.releases, pen.pmax, pen.in ? 1u : 0u, pen.tip ? 1u : 0u,
+		    pen.x, pen.y, pen.pressure, pen.badsum, pen.goodsum, pen.idblocks, pen.unknown, pen.range, pen.palmed,
+		    pen.scan_ok, pen.scan_fail);
+	}
+	if (n < 0) {
+		n = 0;
+	} else if ((size_t)n >= sizeof(text)) {
+		n = (int)sizeof(text) - 1;
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icepen, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_icepen, "A", "");
 
 /*
  * FPAC (06 Dec): icewsmt=1 (osfmk/arm64/hakios_wsmt.c), a RAM-boot probe: kern.icewsmt_go=<1..10> runs the render server's

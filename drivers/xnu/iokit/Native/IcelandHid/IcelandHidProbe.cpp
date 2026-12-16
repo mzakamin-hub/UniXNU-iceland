@@ -100,6 +100,15 @@
 //                       apart (default 60) of a tap, a drag of one finger and a two-finger touch, through iceland_hid_touch();
 //                       icehid_touch_delay=S (0..900) waits S s more before the first round
 //
+// HM-15 (icetouch_mtp=1, built in; icetouch_mtp=0 on a line turns it off): beside the digitizer, a second built-in
+// device that looks like an Apple built-in multitouch trackpad (IcelandHidReports.h's kMtpDescriptor, MTCompactV7
+// report 0x31, packed by IcelandMtp.h, a port of UniXNU-sheng f8e027fa (zus12873), BSD-2-Clause-Patent), fed from
+// the same touch frames but only for gestures with 2+ fingers: a frame with 2+ fingers outside a session starts
+// one (the digitizer is sent one all-up frame, so its held fingers lift), every frame of the session goes to the
+// trackpad and none to the digitizer, and the session ends on the frame with no finger down. One-finger touches
+// stay on the digitizer exactly as before. No personality of ours is added: Apple's own AppleTopCaseDriverV2
+// personality ("Mac MTP MT - TopCase - MTP") must match it (Built-In, transport FIFO, vendor/product 0).
+//
 // w4-sensors (icehid_sns=1), a fourth device: the motion sensor as the Sensor page's own shape (IcelandHidReports.h's
 // kSensorDescriptor, product 4), made beside the keyboard and independent of the touch screen's two. bsd/dev/
 // hakios_iceland_sensors.c already streams the hub's accelerometer at 5 Hz (kern.iceaccel_*, kern.iceorient) and
@@ -127,6 +136,7 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include "IcelandHidReports.h"
+#include "IcelandMtp.h"
 /* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
 extern "C" uint32_t hakios_icequiet(uint32_t family);
 #define ICEQUIET_STATS  0x02u
@@ -144,6 +154,10 @@ extern "C" IOService *native_iceland_hid_allocate_touch(void);
 extern "C" bool native_iceland_hid_is_touch(IOService *device);
 extern "C" IOService *native_iceland_hid_allocate_sensor(void);
 extern "C" bool native_iceland_hid_is_sensor(IOService *device);
+extern "C" IOService *native_iceland_hid_allocate_pen(void);
+extern "C" bool native_iceland_hid_is_pen(IOService *device);
+extern "C" IOService *native_iceland_hid_allocate_mtp(void);
+extern "C" bool native_iceland_hid_is_mtp(IOService *device);
 extern "C" IOReturn native_iceland_hid_send(IOService *device, const uint8_t *bytes, uint32_t length);
 extern "C" void native_wait_for_launchd(const char *who);   // NativeGopDisplayProbe.cpp
 extern "C" void proc_selfname(char *, int);
@@ -156,6 +170,7 @@ void iceland_hid_button(uint32_t button, int pressed);
 void iceland_hid_pointer(uint32_t buttons, uint32_t x, uint32_t y);
 void iceland_hid_touch(uint32_t mask, const uint16_t *xs, const uint16_t *ys);
 void iceland_hid_sensor(int ax_mm, int ay_mm, int az_mm, int orient);
+void iceland_hid_pen(uint32_t flags, uint32_t x, uint32_t y, uint32_t pressure, int32_t tilt_x, int32_t tilt_y);
 int hakios_iceland_backlight_step(int steps);   // bsd/dev/hakios_iceland_backlight.c: the level set, or -errno
 int hakios_iceland_backlight_power(int on);     // ... off (the level kept) / on again: 0, or ENODEV without icebl=2
 uint32_t hakios_iceland_backlight_level(void);  // ... the level now (0: off, or no icebl=2)
@@ -181,6 +196,7 @@ struct Counts {
 	uint32_t powerShort, powerLong, powerChordKeys, brightnessSteps, brightnessRefused, powerDark, powerLight;
 	uint32_t touchFrames, touchReports, touchErrors, touchLifts, touchAutoLifts, touchOverrun;
 	uint32_t sensorSamples, sensorReports, sensorErrors, sensorOverrun;
+	uint32_t penFrames, penReports, penErrors, penOverrun, penLifts, penTips;
 };
 
 // One report's finger set, as hakios_iceland_touch.c hands it in: bit n of mask = slot n is down, at x[n], y[n] (0..0x7fff)
@@ -197,6 +213,15 @@ struct SensorFrame {
 	int32_t orient;
 };
 enum { kSensorRing = 8 };
+
+// S18-PEN: one pen sample, as bsd/dev/hakios_iceland_touch.c hands it in (flags: kPenTip / kPenBarrel / kPenInRange / kPenBarrel2;
+// x, y in 0..0x7fff over the display; pressure 0..16384; tilts in degrees). flags 0 = the pen left.
+struct PenFrame {
+	uint16_t x, y, pressure;
+	uint8_t flags;
+	int8_t tx, ty;
+};
+enum { kPenRing = 64 };
 
 IOLock *gLock;                             // the ring, the wanted states and the sleep of the thread
 char(*gRing)[kLineBytes];
@@ -231,6 +256,19 @@ SensorFrame *gSensorRing;
 uint32_t gSensorHead, gSensorTail;
 uint32_t gSns, gSensorTest, gSensorWait = 300;
 volatile bool gSensorDriverSeen;
+// S18-PEN: the stylus device (icepen=1 with icetouch_dig=1), its samples (under gLock) and its self-test
+IOService *gPen;                           // once started (read with __atomic_load_n)
+PenFrame *gPenRing;
+uint32_t gPenHead, gPenTail;
+uint32_t gPenOn, gPenTest, gPenWait = 300;
+volatile bool gPenDriverSeen;
+// HM-15: the trackpad device (icetouch_mtp=1), beside the digitizer; its packer's state and the session's counters
+// (all the report thread's, gMtpSession included: one thread feeds it, no locks)
+IOService *gMtp;
+uint32_t gMtpOn;
+icelandmtp::State gMtpState;
+bool gMtpSession;
+uint32_t mtpFrames, mtpReports, mtpErrors, mtpSessions;
 
 uint64_t
 nowMs(void)
@@ -418,6 +456,10 @@ touchStatus(void)
 	IOLog("icehid: touch: frames=%u reports=%u errors=%u lifts=%u auto-lifts=%u overrun=%u driver=%u clients=%u display=%s\n",
 	    gC.touchFrames, gC.touchReports, gC.touchErrors, gC.touchLifts, gC.touchAutoLifts, gC.touchOverrun,
 	    gTouchDriverSeen ? 1 : 0, touchClients(false), gTouchDisplay[0] ? gTouchDisplay : "none");
+	if (__atomic_load_n(&gMtp, __ATOMIC_ACQUIRE)) {	// HM-15: the trackpad beside the digitizer, one counts line
+		IOLog("icehid: mtp: frames=%u reports=%u errors=%u sessions=%u session=%u\n", mtpFrames, mtpReports, mtpErrors,
+		    mtpSessions, gMtpSession ? 1 : 0);
+	}
 }
 
 unsigned
@@ -433,6 +475,21 @@ sensorStatus(void)
 {
 	IOLog("icehid: sensor: samples=%u reports=%u errors=%u overrun=%u driver=%u clients=%u\n", gC.sensorSamples,
 	    gC.sensorReports, gC.sensorErrors, gC.sensorOverrun, gSensorDriverSeen ? 1 : 0, sensorClients(false));
+}
+
+unsigned
+penClients(bool say)
+{
+	unsigned lines = 0;
+	IOService *pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+	return pen ? describe(pen, 0, say, &lines) : 0;
+}
+
+void
+penStatus(void)
+{
+	IOLog("icehid: pen: samples=%u reports=%u tips=%u lifts=%u errors=%u overrun=%u driver=%u clients=%u\n", gC.penFrames,
+	    gC.penReports, gC.penTips, gC.penLifts, gC.penErrors, gC.penOverrun, gPenDriverSeen ? 1 : 0, penClients(false));
 }
 
 void
@@ -650,6 +707,50 @@ touchReport(const TouchFrame &frame, TouchFrame *held)
 	}
 }
 
+// HM-15: one touch frame to the trackpad, when a 2+ finger gesture owns it. True when the frame went to the
+// trackpad (the caller then sends nothing to the digitizer), false outside a session with under 2 fingers (the
+// caller sends it to the digitizer as before). The report thread is the only caller, so gMtpSession and the
+// packer's state need no lock; held is the digitizer's record, lifted with one all-up frame as a session starts.
+bool
+mtpFeed(const TouchFrame &frame, TouchFrame *held)
+{
+	IOService *mtp = __atomic_load_n(&gMtp, __ATOMIC_ACQUIRE);
+	if (!mtp) {
+		return false;
+	}
+	const unsigned fingers = (unsigned)__builtin_popcount(frame.mask);
+	if (!gMtpSession) {
+		if (fingers < 2) {
+			return false;
+		}
+		gMtpSession = true;
+		mtpSessions++;
+		if (mtpSessions <= 3) {
+			IOLog("icehid: mtp session %u started: %u fingers\n", mtpSessions, fingers);
+		}
+		const TouchFrame none = {};
+		touchReport(none, held);	// the digitizer's held fingers lift; from here it gets no frame of this gesture
+	}
+	mtpFrames++;
+	uint8_t out[2][icelandmtp::kReportMax];
+	uint32_t len[2] = {};
+	const unsigned reports = icelandmtp::frame(gMtpState, frame.mask, frame.x, frame.y, (uint32_t)nowMs(), out, len);
+	for (unsigned i = 0; i < reports; i++) {
+		const IOReturn result = native_iceland_hid_send(mtp, out[i], len[i]);
+		mtpReports++;
+		if (result != kIOReturnSuccess && ++mtpErrors <= 5) {
+			IOLog("icehid: mtp handleReport %#x\n", result);
+		}
+		if (mtpReports <= 6) {	// the first reports: what the trackpad is given
+			IOLog("icehid: mtp report %u: %u bytes, %u fingers\n", mtpReports, len[i], fingers);
+		}
+	}
+	if (!frame.mask) {
+		gMtpSession = false;	// after this frame's liftoff reports (and its empty frame) were sent
+	}
+	return true;
+}
+
 // The motion sensor's report for one sample (no report ID): the three axes in milli-g (the sample is mm/s2, the gsensor's,
 // 1 g = 9807), then the tilt: the edge that is up as tiltZ, in quarter turns of 90 degrees; tiltX and tiltY stay 0 (the hub
 // reports no tilt of its own, only which edge is up, which is what Orientation: Device Orientation carries here).
@@ -677,6 +778,49 @@ sensorReport(const SensorFrame &sample)
 	}
 }
 
+// The stylus's report for one sample (no report ID, 9 bytes: IcelandHidReports.h). held is the report thread's record of
+// whether the pen is in range and the last place it was; a sample with no flags is the pen leaving: one report, in range off,
+// at the last place, pressure 0 (sent once).
+void
+penReport(const PenFrame &frame, PenFrame *held)
+{
+	IOService *pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+	if (!pen) {
+		return;
+	}
+	PenFrame f = frame;
+	if (!(f.flags & kPenInRange)) {
+		if (!(held->flags & kPenInRange)) {
+			return;                                                     // already out: nothing to say
+		}
+		f = *held;
+		f.flags = 0;
+		f.pressure = 0;
+		f.tx = f.ty = 0;
+		gC.penLifts++;
+	} else {
+		f.x = f.x > kPenMax ? uint16_t(kPenMax) : f.x;
+		f.y = f.y > kPenMax ? uint16_t(kPenMax) : f.y;
+		f.pressure = f.pressure > kPenPressureMax ? uint16_t(kPenPressureMax) : f.pressure;
+		f.flags &= uint8_t(kPenTip | kPenBarrel | kPenInRange | kPenBarrel2);
+		if ((f.flags & kPenTip) && !(held->flags & kPenTip)) {
+			gC.penTips++;
+		}
+	}
+	const uint8_t report[kPenReportBytes] = {f.flags, uint8_t(f.x), uint8_t(f.x >> 8), uint8_t(f.y), uint8_t(f.y >> 8),
+	    uint8_t(f.pressure), uint8_t(f.pressure >> 8), uint8_t(f.tx), uint8_t(f.ty)};
+	*held = f;
+	const IOReturn result = native_iceland_hid_send(pen, report, sizeof(report));
+	gC.penReports++;
+	if (result != kIOReturnSuccess && ++gC.penErrors <= 5) {
+		IOLog("icehid: pen handleReport %#x\n", result);
+	}
+	if (gC.penReports <= 6 || (!f.flags && gC.penLifts <= 6)) {          // the first reports, and the first lifts
+		IOLog("icehid: pen report %u: flags %#x at %#x, %#x, pressure %u, tilt %d, %d (%#x)\n", gC.penReports, f.flags, f.x, f.y,
+		    f.pressure, f.tx, f.ty, result);
+	}
+}
+
 void
 hidThread(void *, wait_result_t)
 {
@@ -686,6 +830,8 @@ hidThread(void *, wait_result_t)
 	uint8_t pb = 0;                    // the pointer's buttons held, and where
 	uint16_t px = 0, py = 0;
 	TouchFrame held = {};              // the digitizer's fingers down, and where
+	PenFrame penHeld = {};             // the stylus: in range or not, and where
+	uint64_t penLast = 0;
 	uint64_t touchLast = 0;
 	uint32_t buttonsSent = 0, reportedCommands = 0;
 	// w3-keys: the side keys as the button driver has them (buttonsSent is what the consumer report shows of them), the
@@ -698,9 +844,9 @@ hidThread(void *, wait_result_t)
 		char line[kLineBytes];
 		bool have = false;
 		IOLockLock(gLock);
-		if (gHead == gTail && !gReleaseWanted && gButtons == buttonsRaw && gTouchHead == gTouchTail && gSensorHead == gSensorTail) {
+		if (gHead == gTail && !gReleaseWanted && gButtons == buttonsRaw && gTouchHead == gTouchTail && gSensorHead == gSensorTail && gPenHead == gPenTail) {
 			// 100 ms only while a command holds something (the auto-release); else a line, a key or a closed port wakes us
-			const uint32_t waitMs = keys || pc || pb || held.mask ? 100 :
+			const uint32_t waitMs = keys || pc || pb || held.mask || gMtpSession || (penHeld.flags & kPenInRange) ? 100 :
 			    gC.commands - gC.pointerCommands != reportedCommands ? 1000 : 60000;
 			AbsoluteTime deadline;
 			clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
@@ -725,6 +871,13 @@ hidThread(void *, wait_result_t)
 			gSensorTail++;
 			haveSample = true;
 		}
+		PenFrame penFrame = {};
+		bool havePen = false;
+		if (gPenHead != gPenTail) {
+			penFrame = gPenRing[gPenTail % kPenRing];
+			gPenTail++;
+			havePen = true;
+		}
 		const bool release = gReleaseWanted;
 		gReleaseWanted = false;
 		const uint32_t buttons = gButtons;
@@ -745,16 +898,32 @@ hidThread(void *, wait_result_t)
 			status("port closed");
 		}
 		if (haveFrame) {
-			touchReport(frame, &held);
+			if (!mtpFeed(frame, &held)) {	// HM-15: outside a trackpad session the digitizer gets the frame, as before
+				touchReport(frame, &held);
+			}
 			touchLast = nowMs();
 		} else if (held.mask && nowMs() - touchLast > gHoldMs) {   // the touch thread went quiet with fingers down
 			const TouchFrame none = {};
 			touchReport(none, &held);
 			gC.touchAutoLifts++;
 			touchStatus();
+		} else if (gMtpSession && nowMs() - touchLast > gHoldMs) {   // HM-15: the same, for a trackpad session (held is already lifted there)
+			const TouchFrame none = {};
+			mtpFeed(none, &held);
+			gC.touchAutoLifts++;
+			touchStatus();
 		}
 		if (haveSample) {
 			sensorReport(sample);
+		}
+		if (havePen) {
+			penReport(penFrame, &penHeld);
+			penLast = nowMs();
+		} else if ((penHeld.flags & kPenInRange) && nowMs() - penLast > gHoldMs) {   // the touch thread went quiet with the pen in range
+			const PenFrame none = {};
+			penReport(none, &penHeld);
+			gC.touchAutoLifts++;
+			penStatus();
 		}
 		if (buttons != buttonsRaw) {
 			const uint32_t changed = buttons ^ buttonsRaw, pressed = changed & buttons;
@@ -863,6 +1032,10 @@ hidThread(void *, wait_result_t)
 				if (__atomic_load_n(&gSensor, __ATOMIC_ACQUIRE)) {
 					sensorStatus();
 					sensorClients(true);
+				}
+				if (__atomic_load_n(&gPen, __ATOMIC_ACQUIRE)) {
+					penStatus();
+					penClients(true);
 				}
 				break;
 			default:
@@ -1368,6 +1541,54 @@ sensorTestThread(void *, wait_result_t)
 	thread_terminate(current_thread());
 }
 
+// ---- the stylus's self-test (icehid_pen_test=N), through the entry the touch screen's pen block uses -------------------------
+// Each round is a stroke: hover in, the tip down with the pressure rising 0 to 16384 while moving across the middle of the display
+// (barrel button on for the last third), lifted, the pen out. A pressure test app (Preview markup, or any app that draws with a
+// stylus) shows the stroke without a pen at the glass.
+void
+penTestThread(void *, wait_result_t)
+{
+	unsigned waited = 0;
+	for (; !gPenDriverSeen && waited < 300; waited += 2) {
+		IOSleep(2000);
+	}
+	unsigned seen = 0, t = 0;
+	for (; t < gPenWait && !(seen = penClients(false)); t += 2) {   // a client of the event service: macOS listens
+		IOSleep(2000);
+	}
+	IOLog("icehid: pen self-test: driver %u after %u s, %u clients after %u s more; %u rounds\n", gPenDriverSeen ? 1 : 0, waited,
+	    seen, t, gPenTest);
+	for (unsigned round = 1; round <= gPenTest; round++) {
+		const Counts before = gC;
+		for (unsigned i = 0; i < 3; i++) {                      // hover
+			iceland_hid_pen(kPenInRange, 0x2000 + i * 0x100, 0x4000, 0, 10, -10);
+			IOSleep(16);
+		}
+		const unsigned steps = 30;
+		for (unsigned i = 0; i <= steps; i++) {                 // the stroke: pressure up, then down again
+			const uint32_t up = i <= steps / 2 ? i : steps - i;
+			const uint32_t pressure = up * 2 * kPenPressureMax / steps;
+			const uint32_t flags = kPenInRange | kPenTip | (i * 3 >= steps * 2 ? kPenBarrel : 0);
+			iceland_hid_pen(flags, 0x2000 + i * 0x180, 0x4000 + (i % 2) * 0x40, pressure, int32_t(i) - 15, 15 - int32_t(i));
+			IOSleep(16);
+		}
+		iceland_hid_pen(kPenInRange, 0x2000 + steps * 0x180, 0x4000, 0, 0, 0);   // lifted, still in range
+		IOSleep(100);
+		iceland_hid_pen(0, 0, 0, 0, 0, 0);                      // out
+		IOSleep(200);
+		iceland_hid_line("?");
+		IOSleep(1000);
+		IOLog("icehid: pen self-test round %u: %u samples, %u reports (%u expected), %u tip downs (1 expected), %u lifts (1 expected), "
+		    "%u errors, %u overrun\n", round, gC.penFrames - before.penFrames, gC.penReports - before.penReports, steps + 1 + 3 + 2,
+		    gC.penTips - before.penTips, gC.penLifts - before.penLifts, gC.penErrors - before.penErrors,
+		    gC.penOverrun - before.penOverrun);
+		if (round < gPenTest) {
+			IOSleep(30 * 1000);
+		}
+	}
+	thread_terminate(current_thread());
+}
+
 // ---- the start --------------------------------------------------------------------------------------------------------------
 bool
 eventServicePublished(void *, void *, IOService *service, IONotifier *)
@@ -1375,8 +1596,10 @@ eventServicePublished(void *, void *, IOService *service, IONotifier *)
 	for (IOService *provider = service->getProvider(); provider; provider = provider->getProvider()) {
 		if (provider->metaCast("NativeIcelandHid")) {
 			const bool pointer = native_iceland_hid_is_pointer(provider), touch = native_iceland_hid_is_touch(provider);
-			const bool sensor = native_iceland_hid_is_sensor(provider);
-			if (sensor) {
+			const bool sensor = native_iceland_hid_is_sensor(provider), pen = native_iceland_hid_is_pen(provider);
+			if (pen) {
+				gPenDriverSeen = true;
+			} else if (sensor) {
 				gSensorDriverSeen = true;
 			} else if (touch) {
 				gTouchDriverSeen = true;
@@ -1386,7 +1609,7 @@ eventServicePublished(void *, void *, IOService *service, IONotifier *)
 				gDriverSeen = true;
 			}
 			IOLog("icehid: event service %s published on the %s: macOS has it\n", service->getMetaClass()->getClassName(),
-			    sensor ? "motion sensor" : touch ? "touch digitizer" : pointer ? "pointer" : "keyboard");
+			    pen ? "stylus" : sensor ? "motion sensor" : touch ? "touch digitizer" : pointer ? "pointer" : "keyboard");
 			break;
 		}
 	}
@@ -1546,6 +1769,78 @@ startTouch(void)
 	}
 }
 
+// HM-15: the trackpad device, beside the digitizer. No personality of ours: Apple's own AppleTopCaseDriverV2
+// personality "Mac MTP MT - TopCase - MTP" must match it (Built-In set here; transport FIFO and vendor/product 0
+// are the device's own answers in NativeIcelandHid.cpp). A failure here leaves the digitizer as it is.
+void
+startMtp(void)
+{
+	IOService *device = native_iceland_hid_allocate_mtp();
+	IOService *parent = IOService::getResourceService();
+	int step = 0;
+	if (!device || !device->metaCast("IOHIDDevice") || !device->init(nullptr) || !parent) {
+		step = 4;
+	} else {
+		device->setProperty("Built-In", true);
+		if (!device->attach(parent)) {
+			step = 5;
+		} else if (!device->start(parent)) {
+			device->detach(parent);
+			step = 6;
+		}
+	}
+	if (step) {
+		OSSafeReleaseNULL(device);
+		IOLog("icehid: mtp trackpad not started (step %d)\n", step);
+		return;
+	}
+	__atomic_store_n(&gMtp, device, __ATOMIC_RELEASE);	// held for the life of the system
+	IOLog("icehid: mtp trackpad started: %u-byte descriptor, registry ID %#llx\n", (unsigned)sizeof(kMtpDescriptor),
+	    device->getRegistryEntryID());
+}
+
+// S18-PEN: the stylus, beside the touch digitizer (same display tie: gTouchDisplay is the UUID startTouch found). A failure here
+// leaves the digitizer as it is.
+void
+startPen(void)
+{
+	const bool personality = addPersonality(kVendorId, kPenProductId);
+	IOService *device = native_iceland_hid_allocate_pen();
+	IOService *parent = IOService::getResourceService();
+	int step = 0;
+	if (!device || !device->metaCast("IOHIDDevice") || !device->init(nullptr) || !parent) {
+		step = 4;
+	} else {
+		device->setProperty("Built-In", true);
+		device->setProperty("DisplayIntegrated", true);
+		if (gTouchDisplay[0]) {
+			device->setProperty("displayUUID", gTouchDisplay);
+			device->setProperty("kUSBContainerID", gTouchDisplay);
+		}
+		if (!device->attach(parent)) {
+			step = 5;
+		} else if (!device->start(parent)) {
+			device->detach(parent);
+			step = 6;
+		}
+	}
+	if (step) {
+		OSSafeReleaseNULL(device);
+		IOLog("icehid: stylus not started (step %d)\n", step);
+		return;
+	}
+	__atomic_store_n(&gPen, device, __ATOMIC_RELEASE);   // held for the life of the system
+	IOLog("icehid: stylus started: product %#x, %u-byte descriptor, registry ID %#llx, personality %s, displayUUID %s\n",
+	    kPenProductId, (unsigned)sizeof(kPenDescriptor), device->getRegistryEntryID(), personality ? "added" : "NOT added",
+	    gTouchDisplay[0] ? gTouchDisplay : "NOT set");
+	if (gPenTest) {
+		thread_t thread = nullptr;
+		if (kernel_thread_start(penTestThread, nullptr, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
+}
+
 // w4-sensors: the motion sensor (icehid_sns=1), beside the keyboard and independent of the touch screen's two devices. A
 // failure here leaves the keyboard as it is.
 void
@@ -1659,6 +1954,12 @@ worker(void *, wait_result_t)
 	if (gDig) {
 		IOLog("icehid: touch as digitizer (pointer off): icetouch_dig=1\n");
 		startTouch();
+		if (gPenOn) {	// S18-PEN: the stylus beside it (icepen=1, built in; icepen=0 turns it off)
+			startPen();
+		}
+		if (gMtpOn) {	// HM-15: the trackpad beside it (icetouch_mtp=1, built in; icetouch_mtp=0 turns it off)
+			startMtp();
+		}
 	} else if (gPtr) {
 		IOLog("icehid: touch as pointer (digitizer off): no icetouch_dig=1\n");
 		startPointer();
@@ -1704,10 +2005,16 @@ iceland_hid_port_closed(void)
 	IOLockUnlock(gLock);
 }
 
+extern "C" void hakios_ui_kick(uint64_t before);   /* bsd/dev/hakios_iceland_cpu.c (KERNPERF #6 below; also declared by iceland_hid_touch) */
+
 // A side key changed (bsd/dev/hakios_iceland_buttons.c's thread): button is sys/redwood_input.h's REDWOOD_BUTTON_*.
 void
 iceland_hid_button(uint32_t button, int pressed)
 {
+	/* KERNPERF #6: a side key is HID activity like a key report (fuxi wakes its governor on its button
+	 * events): run the CPU governor's tick at once (hakios_ui_kick's want-gating and throttle apply;
+	 * before=0 skips the throttle -- a button press/release is discrete, not a report stream). */
+	hakios_ui_kick(0);
 	if (button < kButtonPower || button > kButtonVolumeDown || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
 		return;
 	}
@@ -1810,6 +2117,39 @@ iceland_hid_sensor(int ax_mm, int ay_mm, int az_mm, int orient)
 	IOLockUnlock(gLock);
 }
 
+// The stylus (the touch screen's thread, bsd/dev/hakios_iceland_touch.c's pen block, and the self-test): one sample. flags: bit 0
+// tip, bit 1 barrel, bit 2 in range, bit 3 second barrel (0 = the pen left); x, y in 0..0x7fff over the display; pressure
+// 0..16384; the tilts in degrees (-60..60). Queued for the report thread; returns at once without a stylus device. When the ring
+// is full the newest sample is replaced: the last state always arrives.
+void
+iceland_hid_pen(uint32_t flags, uint32_t x, uint32_t y, uint32_t pressure, int32_t tilt_x, int32_t tilt_y)
+{
+	if (!__atomic_load_n(&gPen, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	const auto tilt = [](int32_t v) {
+		    return int8_t(v < -icelandhid::kPenTiltMax ? -icelandhid::kPenTiltMax : v > icelandhid::kPenTiltMax ? icelandhid::kPenTiltMax : v);
+	    };
+	PenFrame frame = {};
+	frame.flags = uint8_t(flags & 0xf);
+	frame.x = uint16_t(x > icelandhid::kPenMax ? icelandhid::kPenMax : x);
+	frame.y = uint16_t(y > icelandhid::kPenMax ? icelandhid::kPenMax : y);
+	frame.pressure = uint16_t(pressure > icelandhid::kPenPressureMax ? icelandhid::kPenPressureMax : pressure);
+	frame.tx = tilt(tilt_x);
+	frame.ty = tilt(tilt_y);
+	IOLockLock(gLock);
+	gC.penFrames++;
+	if (gPenHead - gPenTail >= kPenRing) {
+		gC.penOverrun++;
+		gPenRing[(gPenHead - 1) % kPenRing] = frame;
+	} else {
+		gPenRing[gPenHead % kPenRing] = frame;
+		gPenHead++;
+	}
+	IOLockWakeup(gLock, &gRing, true);
+	IOLockUnlock(gLock);
+}
+
 // macOS wrote the keyboard's LED report (NativeIcelandHid::setReport, in the writer's context)
 void
 native_iceland_hid_led_observed(uint32_t leds, uint32_t bytes)
@@ -1862,6 +2202,8 @@ native_iceland_hid_probe(void)
 	/* input step 4: the digitizer in the pointer's place (icetouch_dig=1): then no pointer device at all */
 	PE_parse_boot_argn("icetouch_dig", &gDig, sizeof(gDig));
 	gDig = gDig == 1;
+	PE_parse_boot_argn("icetouch_mtp", &gMtpOn, sizeof(gMtpOn));	// HM-15: default 0 here; the built-in boot string sets 1
+	gMtpOn = gMtpOn != 0;
 	if (gDig) {
 		gPtr = 0;
 		gPtrTest = 0;
@@ -1876,6 +2218,15 @@ native_iceland_hid_probe(void)
 	gTouchDelay = gTouchDelay > 900 ? 900 : gTouchDelay;
 	PE_parse_boot_argn("icehid_touch_gap", &gTouchGap, sizeof(gTouchGap));
 	gTouchGap = gTouchGap < 5 ? 5 : gTouchGap > 600 ? 600 : gTouchGap;
+	/* S18-PEN: the stylus beside the digitizer (icepen=1, built in; only with icetouch_dig=1) and its self-test */
+	PE_parse_boot_argn("icepen", &gPenOn, sizeof(gPenOn));
+	gPenOn = gPenOn == 1 && gDig;
+	PE_parse_boot_argn("icehid_pen_test", &gPenTest, sizeof(gPenTest));
+	if (gPenTest > 8) {
+		gPenTest = 8;
+	}
+	PE_parse_boot_argn("icehid_pen_wait", &gPenWait, sizeof(gPenWait));
+	gPenWait = gPenWait > 900 ? 900 : gPenWait;
 	/* w4-sensors: the motion sensor beside the keyboard (icehid_sns=1); laneD: also on with the sensor share's umbrella id */
 	if (!PE_parse_boot_argn("icehid_sns", &gSns, sizeof(gSns))) {
 		gSns = PE_iceland_laned('2') ? 1 : 0;
@@ -1891,8 +2242,9 @@ native_iceland_hid_probe(void)
 	gRing = static_cast<char(*)[kLineBytes]>(IOMallocZeroData(kRingLines * kLineBytes));
 	gTouchRing = static_cast<TouchFrame *>(IOMallocZeroData(kTouchRing * sizeof(TouchFrame)));
 	gSensorRing = static_cast<SensorFrame *>(IOMallocZeroData(kSensorRing * sizeof(SensorFrame)));
+	gPenRing = static_cast<PenFrame *>(IOMallocZeroData(kPenRing * sizeof(PenFrame)));
 	thread_t thread = nullptr;
-	if (!gLock || !gRing || !gTouchRing || !gSensorRing) {
+	if (!gLock || !gRing || !gTouchRing || !gSensorRing || !gPenRing) {
 		gStage = -8;
 	} else if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

@@ -124,6 +124,7 @@
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include "hakios_iceland_ufs_nat.h"
+#include "hakios_iceland_ufs_reset.h"     /* S2: iceufs_reset host reset (yz 94a0e4a5) */
 
 /* (the prefix once, not in every format: the kernel's __TEXT must fit the collection's hole) */
 #define say(fmt, ...) printf("%s" fmt, "iceufs: ", ##__VA_ARGS__)
@@ -442,6 +443,9 @@ make(struct cmd *c, const uint8_t *cdb, unsigned cdb_len, uint32_t length)
 }
 
 static bool waking;                     /* the wake path's START STOP UNIT is in the slot (wake) */
+static bool rst_active(void);           /* S2: a host reset runs now (defined with the native path) */
+static bool rst_can_recover(void);      /* S2: native on, snapshot taken, not dead/running */
+static bool nat_recover_locked(void);   /* S2: iceufs_mtx held; false when off / already running / failed */
 /* iceufs_native=1 (see "the native path" below): our own list is in; false (the default) = everything as before */
 static volatile bool nat_on;
 
@@ -547,13 +551,14 @@ query_permitted(const uint8_t *u, uint32_t dw0)
 		return idn == 0x02 || idn == 0x03 || idn == 0x05 || (idn >= 0x1c && idn <= 0x1f);
 	}
 	if (u[5] == 0x01 && op == 0x05) {
-		return idn == 0x04 || (idn >= 0x0e && idn <= 0x10);
+		return idn == 0x04 || (idn == 0x01 && rst_active()) || (idn >= 0x0e && idn <= 0x10);
 	}
 	if (u[5] == 0x01 && op == 0x01) {
 		/* STOR-2: READ DESCRIPTOR of the Device descriptor (IDN 0) only, at most 128 bytes (its data come in the response) */
 		return idn == 0x00 && u[16] == 0 && u[17] == 0 && u[18] == 0 && u[19] != 0 && u[19] <= 128;
 	}
-	return u[5] == 0x81 && op == 0x06 && wb_setting && idn >= 0x0e && idn <= 0x10;
+	return (u[5] == 0x81 && op == 0x06 && wb_setting && idn >= 0x0e && idn <= 0x10) ||
+	       (u[5] == 0x81 && op == 0x06 && rst_active() && idn == 0x01); /* S2: SET FLAG fDeviceInit */
 }
 
 /* the whitelist: the UPIU as it sits in the slot, and the descriptor's dword 0 */
@@ -565,6 +570,10 @@ ufs_permitted(const uint8_t *u, uint32_t dw0)
 
 	if (u[0] == 0x16) {
 		return query_permitted(u, dw0);         /* kit2 g-hw (D4) */
+	}
+	if (u[0] == 0x00) {
+		/* S2: NOP OUT (zero UPIU, no CDB, no data) on tag 0, only while a reset runs */
+		return rst_active();
 	}
 	if (u[0] != 0x01 || (dw0 >> 28) != 1) {
 		return false;
@@ -605,6 +614,9 @@ static unsigned said_fail;
 static const char *nat_run0(const struct cmd *c, uint8_t *response);
 static int nat_rw(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap);
 static int nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, bool fua);
+static bool nat_q31(void);                       /* GAIN8 item 8, iceufs_q31 (the block above nat_barrier_enter) */
+static void nat_barrier_enter(void);
+static void nat_barrier_leave(bool synced);
 
 /* one command through slot 0, U-Boot's descriptors saved and put back; 0 or why not. Called with iceufs_mtx held. */
 static const char *
@@ -831,7 +843,12 @@ wake(void)
 	problem = uic(UIC_DME_HIBER_EXIT, &result);
 	say(WAKE_UIC_LINE, "H8 exit", problem ? problem : "ok", result, rd(hc + REG_HCS), rd(hc + REG_IS));
 	if (problem != NULL) {
-		return problem;
+		/* S2: a failed Hibern8 exit goes to the host reset when the native path has a snapshot */
+		if (rst_can_recover() && nat_recover_locked()) {
+			printf("ufsrst: H8 exit recovered by reset\n");
+		} else {
+			return problem;
+		}
 	}
 	make(&c, ssu, 6, 0);
 	c.upiu[2] = WLUN_UFS_DEVICE;
@@ -2506,12 +2523,20 @@ hakios_iceland_ufs_win_sync(void)
 {
 	const char *problem;
 
+	bool barrier = nat_q31();       /* GAIN8 item 8: the flush barrier (iceufs_q31=1 with the native path) */
+
 	if (!win_armed) {
 		return EPERM;
+	}
+	if (barrier) {
+		nat_barrier_enter();    /* every queued command started before this sync ends first; no new one starts */
 	}
 	lck_mtx_lock(&iceufs_mtx);
 	problem = win_sync_locked();
 	lck_mtx_unlock(&iceufs_mtx);
+	if (barrier) {
+		nat_barrier_leave(problem == NULL);
+	}
 	return problem == NULL ? 0 : EIO;
 }
 
@@ -3110,6 +3135,9 @@ win_start(void)
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid),
     void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);    /* S2: the line back after a recovery */
+/* S2 fatal IS bits: UE plus DFES/UTPES/HCFES/SBFES group (lenzhang TransferPoll.h mask 0x71880, facts) */
+#define IS_FATAL_RST    (IS_UE | 0x71880u)
 extern void gic_v3_spi_detach(uint32_t intid);
 extern uint64_t gic_v3_spi_count(uint32_t intid);
 extern int get_preemption_level(void);
@@ -3161,8 +3189,19 @@ struct nat {
 	uint64_t n_spun, n_zc, n_bounced, n_fifo_waits;
 	/* stor-1 (see "the native path's transfer shape" below) */
 	uint32_t wave, aspin, wkeep;    /* iceufs_wave, iceufs_aspin, iceufs_wkeep */
+	uint32_t qos;                   /* PERF1 item 8: iceufs_qos (the block above nat_qos_hold) */
+	uint64_t n_qos;                 /* its hold spells */
 	uint32_t tmo_rd, tmo_wr;        /* iceufs_tmo: a queued read's and a write's deadline, us */
 	uint64_t n_wave, n_nospin;
+	/* GAIN8 item 8, iceufs_q31 (the block above nat_barrier_enter) */
+	uint32_t q31, barrier;          /* the word; syncs waiting for or holding the queue (nat_mtx) */
+	uint64_t n_barriers, wsince;    /* flush barriers so far; blocks written through the queue since the last sync */
+	/* S2 (iceufs_reset): host-reset recovery state, all heap (no new statics) */
+	uint32_t rst_on;                        /* iceufs_reset=1 */
+	volatile uint32_t rst_want, rst_running, rst_epoch, fatal_is, wr_flight;
+	uint32_t ahit_saved;                    /* AHIT as found, for the recovery's restore when AH8 off */
+	uint64_t n_rst, n_rst_fail;
+	struct ufsrst_snap snap;                /* vendor + UniPro snapshot taken in nat_start */
 };
 /*
  * The native path's transfer shape (stor-1, 6 Dec 2026). Method: UniXNU-caihong 881a079 "v110" and e529d5d "v111"
@@ -3223,6 +3262,110 @@ static struct nat *nat;                 /* allocated by nat_start only */
 static const char nat_noprdt[] = "no PRDT for this memory";
 static LCK_MTX_DECLARE(nat_mtx, &iceufs_grp);
 static int nat_tag_event, nat_irq_event;
+
+/*
+ * PERF1 item 8 (8 Dec, PORTQ O4), boot-arg iceufs_qos=1 (built in =1, pexpert/arm/pe_builtin_args.c; iceufs_qos=0 on a line =
+ * as before): while the native queue has commands in flight (nat->in_flight > 0, under nat_mtx) the cores stay out of
+ * retention -- every idle is WFI (osfmk/arm64/hakios_cpu_idle.c hakios_iceland_idle_hold_bit, bit 0x2; the USB host role
+ * keeps bit 0x1). Our retention exit is 129 / 130 us (kaanapali.dtsi:252-270), against completions of tens of us that the
+ * waiter sleeps for on the interrupt. Sheng's way first: UniXNU-sheng / ShengUfs have no CPU-idle hold for storage (all refs
+ * of refs-surv3/UniXNU_UniXNU-sheng, refs/shengufs-2026-11-16b and -27b searched) -- sheng has none. Method: lenzhang
+ * 9646151 NativeUfs CpuQos.h (BSD-2-Clause-Patent at that commit: piano_cpuidle_latency_hold from the first wait until
+ * 10 ms after the last); ours holds exactly while commands are in flight (no linger), no new write kind (the idle path's own
+ * choice of WFI). Inert without iceufs_native. Line "iceufs: native: qos: ..." at the start (with the spells so far).
+ */
+extern int hakios_iceland_idle_hold_bit(uint32_t bit, int on);
+static void
+nat_qos_hold(uint32_t before, uint32_t after)
+{
+	if (nat->qos == 0 || (before == 0) == (after == 0)) {
+		return;
+	}
+	if (after != 0) {
+		nat->n_qos++;
+	}
+	(void)hakios_iceland_idle_hold_bit(0x2, after != 0);
+}
+
+/*
+ * GAIN8 item 8 (8 Dec, survey surv8 GAINS.md rank 20, owner-approved storage-path change), boot-arg iceufs_q31=1 (built in
+ * =1, pexpert/arm/pe_builtin_args.c; iceufs_q31=0 on a line = as before: tags 1..8, no barrier). Sheng's way first:
+ * ShengUfs is the 32-slot base this path already follows (one list of 32, tag 0 for single commands); it has no deeper
+ * async queue or flush barrier of its own. Method: yzddmr6 onepluspad-2pro-macos fa7326e + ecd21f9 (BSD-2-Clause-Patent;
+ * from lenzhang UniXNU-piano 223b22cc / e6b67916): all 31 queued slots in use, and a cache flush that is a barrier --
+ * the commands started before it end first, none starts while it runs. Re-implemented here; values are this host's
+ * (CAP.NUTRS + 1 = 32 slots, NAT_QD_MOST 31), nothing of their text taken.
+ *   depth      nat_start: tags 1..31 (bounce buffers for 9..31 too: 23 MiB more wired; if one cannot be had the
+ *              depth stays where the buffers stop, never below 8). Per request and round the cut is unchanged
+ *              (NAT_WAVE_TAGS / NAT_QD_MOST): the deeper queue lets more requests run side by side.
+ *   barrier    hakios_iceland_ufs_win_sync (RamBlock's "pages, sync, bitmap, sync"): new takers wait, the queued
+ *              commands in flight end, then SYNCHRONIZE CACHE on tag 0 as before, then the takers go on. A sync
+ *              therefore covers every write that had started, whichever thread started it.
+ *   close      close_now with the lock held (reset-after's thread, close_before_jump): writes since the last sync are
+ *              drained (3 s at most) and SYNCHRONIZE CACHE is sent BEFORE closing is set (run() refuses after it).
+ *              Line "iceufs: closing: q31 flush ...". Not from a panic / interrupt context (no lock there).
+ * UNTOUCHED: win_armed, win_inside, the whitelist (win_permitted, judged in each slot before its doorbell), the GPT
+ * checks and the seat belt; this changes how many commands run at once and when a sync runs, not which are allowed.
+ * Inert without iceufs_native.
+ */
+static bool
+nat_q31(void)
+{
+	return nat_on && nat != NULL && nat->q31 != 0;
+}
+
+static void
+nat_barrier_enter(void)
+{
+	lck_mtx_lock(&nat_mtx);
+	nat->barrier++;
+	nat->n_barriers++;
+	while (nat->in_flight != 0 && !dead && !closing) {
+		(void)lck_mtx_sleep(&nat_mtx, LCK_SLEEP_DEFAULT, (event_t)&nat_tag_event, THREAD_UNINT);
+	}
+	lck_mtx_unlock(&nat_mtx);
+}
+
+static void
+nat_barrier_leave(bool synced)
+{
+	lck_mtx_lock(&nat_mtx);
+	if (synced) {
+		nat->wsince = 0;        /* (no queued write ran while the barrier was held: in_flight 0, no taker) */
+	}
+	nat->barrier--;
+	thread_wakeup((event_t)&nat_tag_event);
+	lck_mtx_unlock(&nat_mtx);
+}
+
+/* close_now, iceufs_mtx held, before closing: the queue drained (3 s at most), then SYNCHRONIZE CACHE; one line */
+static void close_say(const char *line);
+static void
+nat_close_flush(void)
+{
+	const char *problem = "the queue did not drain in 3 s";
+	uint64_t deadline, blocks;
+	char line[120];
+
+	lck_mtx_lock(&nat_mtx);
+	nat->barrier++;                 /* kept: closing follows, nothing more is queued */
+	nat->n_barriers++;
+	lck_mtx_unlock(&nat_mtx);
+	clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
+	while (nat->in_flight != 0 && !dead && mach_absolute_time() < deadline) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	blocks = nat->wsince;
+	if (nat->in_flight == 0 && !dead) {
+		problem = win_sync_locked();
+		if (problem == NULL) {
+			nat->wsince = 0;
+		}
+	}
+	snprintf(line, sizeof(line), "iceufs: closing: q31 flush: %llu blocks since the last sync, SYNCHRONIZE CACHE %s\n",
+	    blocks, problem == NULL ? "done" : problem);
+	close_say(line);
+}
 static const char nat_refused[] = "REFUSED by the whitelist (nothing rung)";
 #define NAT_ADD(field, v)       __atomic_fetch_add(&nat->field, (v), __ATOMIC_RELAXED)
 
@@ -3257,6 +3400,9 @@ nat_irq(__unused void *context, uint32_t intid)
 	uint32_t is = rd(hc + REG_IS);
 
 	nat->n_irq++;
+	if (nat->rst_on != 0 && (is & IS_FATAL_RST)) {
+		nat->fatal_is |= is & IS_FATAL_RST;   /* S2: the waiters abort to nat_recover */
+	}
 	if (is & IS_UTRCS) {
 		wr(hc + REG_IS, IS_UTRCS);
 		nat->n_irq_done++;
@@ -3415,19 +3561,33 @@ nat_prepare(uint32_t t, const struct cmd *c, vm_offset_t va)
  * 100 ms at most). done: the tags that completed by themselves; cleared: those UTRLCLR cleared; the rest are stuck.
  */
 static void
-nat_ring_wait(uint32_t mask, uint64_t us, uint32_t *done, uint32_t *cleared)
+nat_ring_wait(uint32_t mask, uint64_t us, uint32_t *done, uint32_t *cleared, bool *aborted)
 {
-	uint32_t left;
+	uint32_t left, epoch = nat->rst_epoch;
 	uint64_t t0;
 	boolean_t intr;
 	bool spun = false;
 
+	*aborted = false;
 	intr = ml_set_interrupts_enabled(FALSE);
 	wr(hc + REG_UTRLDBR, mask);                     /* write 1 to set: these tags' bits only */
 	(void)ml_set_interrupts_enabled(intr);
 	for (t0 = now_us(); (left = rd(hc + REG_UTRLDBR) & mask) != 0;) {
 		uint64_t waited = now_us() - t0;
 		bool irq = nat->irq_use && !nat->irq_masked;
+
+		if (nat->rst_on != 0 && !nat->rst_running) {
+			/* S2: a recovery was asked for, finished meanwhile, or a fatal IS bit is up */
+			if (nat->fatal_is != 0 || nat->rst_want != 0 || nat->rst_epoch != epoch) {
+				*aborted = true;
+				break;
+			}
+			if (rd(hc + REG_IS) & IS_FATAL_RST) {
+				nat->fatal_is |= rd(hc + REG_IS) & IS_FATAL_RST;
+				*aborted = true;
+				break;
+			}
+		}
 
 		if (waited > us || (closing && waited > 2000000)) {
 			__asm__ volatile ("dsb sy" ::: "memory");       /* one more sample after the deadline (151ub) */
@@ -3460,7 +3620,7 @@ nat_ring_wait(uint32_t mask, uint64_t us, uint32_t *done, uint32_t *cleared)
 	}
 	*done = mask & ~left;
 	*cleared = 0;
-	for (uint32_t m = left; m != 0; m &= m - 1) {
+	for (uint32_t m = *aborted ? 0 : left; m != 0; m &= m - 1) {
 		uint32_t bit = m & (~m + 1);
 
 		NAT_ADD(n_timeouts, 1);
@@ -3492,31 +3652,405 @@ nat_collect(uint32_t t, uint8_t *response)
 	return (uint8_t)(d[2] & 0xff);
 }
 
+/*
+ * ---- S2: the host reset and requeue (iceufs_reset=1) ---------------------------------------------------------------
+ * On a fatal IS bit, a stuck slot, a write's missed deadline, or a failed Hibern8 exit on wake: the finished tags are
+ * completed (their done bits stand), the IRQ is masked (IE 0 in the header, the GIC line here), the rest is taken back
+ * and the reset runs on a thread (hakios_iceland_ufs_reset.h: HCE 0->1, the snapshot's vendor registers and UniPro
+ * attributes, DME_LINKSTARTUP, the snapshot's power mode, the request list, NOP OUT, fDeviceInit, unit-attention TUR).
+ * Each taken-back command is then re-judged by nat_prepare (ufs_permitted / win_permitted, exactly as a fresh command)
+ * and re-rung, at most UFS_RST_TRIES rings in all. A write is requeued only because it is idempotent: the same WRITE(10)
+ * of the same bytes (the caller's buffer, or the tag's bounce copy, still held) to the same LBA range, and nothing that
+ * depends on it was acknowledged (a FUA write is on the medium when acknowledged; a cached write's order is the sync's).
+ * No write kind outside the S8-5 windows can pass the re-judgement. A failed reset sets `dead` (today's behaviour).
+ * One recovery at a time: rst_want asks, the iceufs_mtx holder runs it (nat_recover_locked), queued waiters abort
+ * their waits and ask (nat_recover); a wait entered before the reset sees the epoch change and judges nothing across
+ * it. iceufs_reset=0: none of this.
+ */
+static bool
+rst_active(void)
+{
+	return nat != NULL && nat->rst_running != 0;
+}
+
+static bool
+rst_can_recover(void)
+{
+	return nat_on && nat != NULL && nat->rst_on != 0 && nat->snap.taken && !dead && !closing &&
+	       nat->rst_running == 0;
+}
+
+static uint32_t
+rst_rd(__unused void *ctx, uint32_t off)
+{
+	return rd(hc + off);
+}
+
+static void
+rst_wr(__unused void *ctx, uint32_t off, uint32_t v)
+{
+	wr(hc + off, v);
+}
+
+static void
+rst_delay_us(__unused void *ctx, uint32_t us)
+{
+	uint64_t t0 = now_us();
+
+	while (now_us() - t0 < us) {
+	}
+}
+
+static void
+rst_sleep_ms(__unused void *ctx, uint32_t ms)
+{
+	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+static bool
+rst_wait_reg(__unused void *ctx, uint32_t off, uint32_t mask, uint32_t val, uint32_t ms)
+{
+	uint64_t t0 = now_us();
+
+	while ((rd(hc + off) & mask) != val) {
+		if (now_us() - t0 > (uint64_t)ms * 1000) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+rst_uic(__unused void *ctx, uint32_t cmd, uint32_t a1, uint32_t a3, uint32_t *val, uint32_t follow,
+    const char **why)
+{
+	uint32_t want = IS_UCCS | follow, is;
+	uint64_t t0;
+
+	if (!(rd(hc + REG_HCS) & HCS_UCRDY)) {
+		*why = "UCRDY 0";
+		return false;
+	}
+	if (rd(hc + REG_IS) & IS_UCCS) {
+		wr(hc + REG_IS, IS_UCCS);
+	}
+	wr(hc + REG_UCMDARG1, a1);
+	wr(hc + REG_UCMDARG2, 0);
+	wr(hc + REG_UCMDARG3, a3);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(hc + REG_UICCMD, cmd);
+	for (t0 = now_us(); ((is = rd(hc + REG_IS)) & want) != want && now_us() - t0 < 500000;) {
+	}
+	wr(hc + REG_IS, is & want);
+	if ((is & want) != want) {
+		*why = "uic timeout";
+		return false;
+	}
+	if ((rd(hc + REG_UCMDARG2) & 0xff) != 0) {
+		*why = "uic error";
+		return false;
+	}
+	if (val != NULL) {
+		*val = rd(hc + REG_UCMDARG3);
+	}
+	return true;
+}
+
+static bool
+rst_start_queue(__unused void *ctx, const char **why)
+{
+	wr(hc + REG_UTRLBA, (uint32_t)nat->pa);
+	wr(hc + REG_UTRLBAU, (uint32_t)(nat->pa >> 32));
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(hc + REG_UTRLRSR, 1);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (!(rd(hc + REG_UTRLRSR) & 1)) {
+		*why = "queue not running";
+		return false;
+	}
+	return true;
+}
+
+/* NOP OUT on tag 0: a zero UPIU, no CDB and no data, so nothing it does can touch storage */
+static bool
+rst_nop(__unused void *ctx, uint32_t timeout_us)
+{
+	struct cmd c;
+	uint32_t done, cleared;
+	bool aborted = false;
+
+	bzero(&c, sizeof(c));           /* zero UPIU = NOP OUT; the whitelist lets it only mid-reset */
+	if (nat_prepare(0, &c, buffer) != NULL) {
+		return false;
+	}
+	nat_ring_wait(1u, timeout_us, &done, &cleared, &aborted);
+	return (done & 1) != 0 && !aborted;
+}
+
+static bool
+rst_query(__unused void *ctx, uint8_t op, uint8_t idn, uint32_t *val)
+{
+	return query(op == 0x06 ? 0x81 : 0x01, op, idn, val) == NULL;    /* SET FLAG is a write request */
+}
+
+static int
+rst_scsi(__unused void *ctx, uint8_t lun, const uint8_t *cdb, uint32_t len, __unused uint32_t *status)
+{
+	uint8_t response[64];
+	struct cmd c;
+	const char *problem;
+
+	make(&c, cdb, len, 0);
+	if (lun == WLUN_UFS_DEVICE) {
+		c.upiu[2] = WLUN_UFS_DEVICE;        /* the wake path's SSU, through the same whitelist door */
+		waking = true;
+	}
+	problem = run(&c, response);
+	if (lun == WLUN_UFS_DEVICE) {
+		waking = false;
+	}
+	return problem == NULL ? 0 : 1;
+}
+
+static void
+rst_failed(__unused void *ctx, uint32_t attempt, const char *step, const char *why)
+{
+	printf("ufsrst: attempt %u failed at %s: %s\n", attempt, step, why);
+}
+
+
+
+/* the reset itself; iceufs_mtx held, rst_running set; true when the link is usable again */
+static bool
+nat_recover_run(void)
+{
+	struct ufsrst_port port = { NULL, rst_rd, rst_wr, rst_delay_us, rst_sleep_ms, rst_wait_reg,
+	    rst_uic, rst_start_queue, rst_nop, rst_query, rst_scsi, rst_failed };
+	uint32_t ie = rd(hc + REG_IE), att = 0;
+	bool ok;
+	const char *step = "", *why = "";
+
+	if (nat->irq_attached) {
+		gic_v3_spi_mask(GIC_UFS_INTID);
+		nat->irq_masked = true;
+	}
+	thread_wakeup((event_t)&nat_irq_event);
+	thread_wakeup((event_t)&nat_tag_event);
+	ok = ufsrst_restore(&port, &nat->snap, &step, &why, &att);
+	wr(hc + REG_IS, rd(hc + REG_IS) & IS_FATAL_RST);    /* clear any fatal bit the reset left */
+	if (ok) {
+		nat->n_rst++;
+		wr(hc + REG_AHIT, nat->ah8_on ? NAT_AHIT : nat->ahit_saved);
+		if (nat->ah8_cfg_on) {
+			wr(hc + REG_AH8_CFG, rd(hc + REG_AH8_CFG) | AH8_CLK_REQ);
+			(void)rd(hc + REG_AH8_CFG);
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		printf("ufsrst: HCE ok\n");
+		printf("ufsrst: link ok gear %u/%u\n", nat->snap.local[UFS_RST_TXGEAR_AT],
+		    nat->snap.local[UFS_RST_RXGEAR_AT]);
+		printf("ufsrst: ok attempt %u\n", att);
+	} else {
+		nat->n_rst_fail++;
+		dead = true;    /* a failed reset leaves the transport down, as before */
+		printf("ufsrst: FAILED at %s (%s)\n", step, why);
+	}
+	wr(hc + REG_IE, ok ? ie : 0);
+	lck_mtx_lock(&nat_mtx);
+	nat->rst_running = 0;
+	nat->rst_want = 0;
+	nat->fatal_is = 0;
+	if (ok) {
+		nat->rst_epoch++;
+	}
+	lck_mtx_unlock(&nat_mtx);
+	if (ok && nat->irq_attached) {
+		/* the line comes back even if a fatal bit had masked it: the reset cleared the bit */
+		nat->irq_masked = false;
+		nat->other_is = 0;
+		gic_v3_spi_unmask(GIC_UFS_INTID);
+	}
+	thread_wakeup((event_t)&nat_tag_event);
+	thread_wakeup((event_t)&nat_irq_event);
+	return ok;
+}
+
+/* iceufs_mtx held */
+static bool
+nat_recover_locked(void)
+{
+	if (!rst_can_recover()) {
+		return false;
+	}
+	lck_mtx_lock(&nat_mtx);
+	nat->rst_want = 1;
+	nat->rst_running = 1;
+	nat->fatal_is = 0;
+	lck_mtx_unlock(&nat_mtx);
+	thread_wakeup((event_t)&nat_irq_event);
+	thread_wakeup((event_t)&nat_tag_event);
+	return nat_recover_run();
+}
+
+/* no lock held (queued waiters, the test sysctl): ask, then run it or find it run */
+static bool
+nat_recover(void)
+{
+	uint32_t epoch = nat != NULL ? nat->rst_epoch : 0;
+	bool ok;
+
+	if (nat == NULL || !nat_on || nat->rst_on == 0 || !nat->snap.taken || closing || dead) {
+		return false;   /* (a recovery another thread runs blocks on iceufs_mtx below, then epoch) */
+	}
+	lck_mtx_lock(&nat_mtx);
+	nat->rst_want = 1;
+	lck_mtx_unlock(&nat_mtx);
+	thread_wakeup((event_t)&nat_irq_event);
+	thread_wakeup((event_t)&nat_tag_event);
+	lck_mtx_lock(&iceufs_mtx);
+	if (nat->rst_epoch != epoch) {
+		lck_mtx_unlock(&iceufs_mtx);
+		return !dead;
+	}
+	ok = nat_recover_locked();
+	lck_mtx_unlock(&iceufs_mtx);
+	return ok;
+}
+
+/*
+ * iceufs_rtest=1: machdep.iceufs_reset_test (absent without the word: ENOENT). Root writes 1: the queue is drained
+ * (1 s at most) and the same reset runs; refused EBUSY unless the transport is then idle, no write is in flight and
+ * no recovery runs. Inert without iceufs_native=1 and iceufs_reset=1.
+ */
+/* the one reset the test runs, for the sysctl and for the iceufs_rtest=2 self-trigger: the drain, the refusal, then nat_recover */
+static int
+rst_test_run(void)
+{
+	if (dead) {
+		return ENODEV;
+	}
+	for (unsigned ms = 0; ms < 1000 && (nat->in_flight != 0 || in_run != 0); ms++) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (nat->in_flight != 0 || in_run != 0 || nat->wr_flight != 0 || nat->rst_running != 0) {
+		return EBUSY;
+	}
+	printf("ufsrst: test requested\n");
+	return nat_recover() ? 0 : EIO;
+}
+
+static int
+rst_test_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t want = 0;
+	int v = 0, changed = 0, error;
+
+	if (!PE_parse_boot_argn("iceufs_rtest", &want, sizeof(want)) || want != 1) {
+		return ENOENT;
+	}
+	if (nat == NULL || !nat_on || nat->rst_on == 0 || !nat->snap.taken) {
+		return ENOENT;
+	}
+	error = sysctl_io_number(req, 0, sizeof(v), &v, &changed);
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (v != 1) {
+		return EINVAL;
+	}
+	return rst_test_run();
+}
+SYSCTL_PROC(_machdep, OID_AUTO, iceufs_reset_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    rst_test_sysctl, "I", "iceufs_rtest=1: write 1 to run the UFS host reset");
+
+/*
+ * iceufs_rtest=2 (NOT built in; sudo is not on the tablet and no sudoers file can go into the RAM image): the kernel runs the one
+ * S2 reset itself, at the uptime in iceufs_rtest_at (seconds, default 480): the same drain and idle / no-write-in-flight refusal as
+ * the sysctl. A refusal (EBUSY) is tried again every 10 s, 6 times at most; at most one reset ever runs. Lines "ufsrst: selftest ...".
+ */
+static void
+rst_selftest_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	uint32_t at = 480;
+	uint64_t ns;
+	int rc = ENOENT;
+
+	(void)PE_parse_boot_argn("iceufs_rtest_at", &at, sizeof(at));
+	for (;;) {
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		if (ns / NSEC_PER_SEC >= at) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_SEC);
+	}
+	for (unsigned try = 0; try < 6; try++) {
+		if (nat == NULL || !nat_on || nat->rst_on == 0 || !nat->snap.taken) {
+			printf("ufsrst: selftest at %u s: no native transport with iceufs_reset yet (try %u)\n", at, try);
+			rc = ENOENT;
+		} else {
+			rc = rst_test_run();
+			printf("ufsrst: selftest at %u s: reset %s (%d%s)\n", at, rc == 0 ? "done" : "not done", rc,
+			    rc == EBUSY ? ": busy, a write or command was in flight" : "");
+			if (rc != EBUSY) {
+				return;
+			}
+		}
+		delay_for_interval(10, NSEC_PER_SEC);
+	}
+	printf("ufsrst: selftest gave up (last %d)\n", rc);
+}
+
 /* run()'s command on tag 0 of our list, through `buffer` as before; iceufs_mtx held (run() checked closing / dead) */
 static const char *
 nat_run0(const struct cmd *c, uint8_t *response)
 {
-	uint32_t done, cleared;
+	uint32_t done = 0, cleared = 0, ring = 0;
 	const char *problem;
 	uint8_t ocs;
 
 	if (c->length > BUF_SIZE) {
 		return "too long";
 	}
-	problem = nat_prepare(0, c, buffer);
-	if (problem != NULL) {
-		return problem;
-	}
-	n_rung++;
-	/* stor-1, iceufs_tmo: tag 0's commands that change the medium get the write deadline */
-	nat_ring_wait(1u, c->write || c->upiu[16] == 0x35 ? nat->tmo_wr : 2000000, &done, &cleared);
-	if (!(done & 1)) {
-		if (!(cleared & 1)) {
-			dead = true;
-			return "no completion in time, and UTRLCLR did not clear it";
+	for (;;) {
+		bool aborted = false;
+
+		problem = nat_prepare(0, c, buffer);        /* S2: every re-ring re-judged here */
+		if (problem != NULL) {
+			return problem;
 		}
-		nat_slot_reset(0);
-		return "timed out: the slot was cleared (UTRLCLR)";
+		n_rung++;
+		if (c->write) {
+			__atomic_fetch_add(&nat->wr_flight, 1, __ATOMIC_RELAXED);
+		}
+		/* stor-1, iceufs_tmo: tag 0's commands that change the medium get the write deadline */
+		nat_ring_wait(1u, c->write || c->upiu[16] == 0x35 ? nat->tmo_wr : 2000000, &done, &cleared, &aborted);
+		if (c->write) {
+			__atomic_fetch_sub(&nat->wr_flight, 1, __ATOMIC_RELAXED);
+		}
+		if (!aborted && nat->fatal_is == 0 && (done & 1)) {
+			break;
+		}
+		/* taken back, fatal, or not done: reset and ring again (inner reset commands never recurse) */
+		if (rst_can_recover() && ++ring < UFS_RST_TRIES) {
+			nat_slot_reset(0);
+			if (nat_recover_locked()) {
+				printf("ufsrst: requeued 1\n");
+				continue;
+			}
+			return "the slot was left stuck earlier: not used any more";
+		}
+		if (!(done & 1)) {
+			if (!(cleared & 1)) {
+				if (!aborted) {
+					dead = true;
+				}
+				return "no completion in time, and UTRLCLR did not clear it";
+			}
+			nat_slot_reset(0);
+			return "timed out: the slot was cleared (UTRLCLR)";
+		}
+		break;          /* aborted with the completion in: collect it as before */
 	}
 	ocs = nat_collect(0, response);
 	if (ocs != 0) {
@@ -3572,14 +4106,16 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 	NAT_ADD(n_wave, wave);
 
 	while (blocks > 0 && error == 0) {
-		uint32_t tags[NAT_SLOTS], cnt[NAT_SLOTS], tries[NAT_SLOTS], n = 0, pending = 0, held = 0, direct = 0, ticket;
+		uint32_t tags[NAT_SLOTS], cnt[NAT_SLOTS], tries[NAT_SLOTS], rtries[NAT_SLOTS], n = 0, pending = 0, held = 0,
+		    direct = 0, ticket;
 		uint64_t at[NAT_SLOTS];
 		uint8_t *mem[NAT_SLOTS];
 
 		lck_mtx_lock(&nat_mtx);
 		ticket = nat->tk_next++;        /* kit1, iceufs_fifo: only the oldest taker takes free tags */
-		while (n == 0 && !dead && !closing && nat_on) {
-			if (nat->fifo == 0 || ticket == nat->tk_serve) {
+		while (n == 0 && !dead && !closing && nat_on && nat->rst_want == 0) {
+			/* GAIN8 item 8: while a flush barrier is up (iceufs_q31) no tags are taken */
+			if ((nat->fifo == 0 || ticket == nat->tk_serve) && nat->barrier == 0) {
 				n = nat_take(&nat->busy, LESSER_U32(nat->qd, cap),
 				    (uint32_t)LESSER_U64(nat_chunks(blocks, per), most), tags);
 			}
@@ -3592,6 +4128,7 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 			nat->tk_serve++;        /* the next taker's turn (a taker that left on dead / closing never comes back) */
 			thread_wakeup((event_t)&nat_tag_event);
 		}
+		nat_qos_hold(nat->in_flight, nat->in_flight + n);       /* PERF1 item 8: iceufs_qos */
 		nat->in_flight += n;
 		nat->most = nat->in_flight > nat->most ? nat->in_flight : nat->most;
 		lck_mtx_unlock(&nat_mtx);
@@ -3603,6 +4140,7 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 			at[i] = lba;
 			mem[i] = p;
 			tries[i] = 0;
+			rtries[i] = 0;
 			lba += cnt[i];
 			blocks -= cnt[i];
 			p += (size_t)cnt[i] * BLOCK;
@@ -3617,6 +4155,7 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 		}
 		while (pending != 0 && error == 0) {
 			uint32_t mask = 0, done, cleared;
+			bool aborted = false, round_rst = false;
 
 			for (uint32_t i = 0; i < n; i++) {
 				struct cmd c;
@@ -3658,8 +4197,16 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 				break;
 			}
 			NAT_ADD(n_cmds, (uint64_t)__builtin_popcount(mask));     /* (queued commands only: tag 0 counts in n_rung) */
-			nat_ring_wait(mask, write ? nat->tmo_wr : nat->tmo_rd, &done, &cleared);
-			for (uint32_t i = 0; i < n; i++) {
+			if (write) {
+				__atomic_fetch_add(&nat->wr_flight, __builtin_popcount(mask), __ATOMIC_RELAXED);
+			}
+			nat_ring_wait(mask, write ? nat->tmo_wr : nat->tmo_rd, &done, &cleared, &aborted);
+			if (write) {
+				__atomic_fetch_sub(&nat->wr_flight, __builtin_popcount(mask), __ATOMIC_RELAXED);
+			}
+			if (aborted) {
+				round_rst = true;       /* taken back: nothing judged across the reset */
+			} else for (uint32_t i = 0; i < n; i++) {
 				uint32_t bit = 1u << tags[i];
 				uint8_t response[64], ocs = 0;
 				enum nat_end end;
@@ -3674,6 +4221,10 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 				end = nat_judge((done & bit) != 0, (cleared & bit) != 0, ocs, response[6], response[7],
 				    response[32 + 2 + 2], write, tries[i]);
 				if (end == NAT_DEAD) {
+					if (nat->rst_on != 0 && nat->snap.taken) {
+						round_rst = true;     /* S2: reset below, then this command is re-judged and re-rung */
+						continue;
+					}
 					dead = true;            /* the slot is the controller's: the tag is never given back */
 					held &= ~bit;
 					pending &= ~(1u << i);
@@ -3694,11 +4245,14 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 						__atomic_fetch_add(&n_read_bytes, (uint64_t)cnt[i] * BLOCK, __ATOMIC_RELAXED);
 					} else {
 						NAT_ADD(n_wr, cnt[i]);
+						NAT_ADD(wsince, cnt[i]);        /* GAIN8 item 8: for the close's flush */
 						__atomic_fetch_add(&n_written, (uint64_t)cnt[i], __ATOMIC_RELAXED);
 					}
 					pending &= ~(1u << i);
 				} else if (end == NAT_RETRY) {
 					NAT_ADD(n_retries, 1);
+				} else if (write && !(done & bit) && nat->rst_on != 0 && nat->snap.taken) {
+					round_rst = true;     /* S2: a write's missed deadline now resets and re-rings (idempotent, above) */
 				} else {
 					if (said_fail++ < 8) {
 						say("native: %s %llu+%u: %s, OCS %#x, status %#x, sense key %#x\n", write ? "write" : "read",
@@ -3709,9 +4263,29 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 				}
 				nat_slot_reset(tags[i]);
 			}
+			if (round_rst && error == 0) {
+				uint32_t rq = 0;
+
+				if (!nat_recover()) {
+					error = EIO;    /* the reset failed: dead, as before */
+				} else {
+					for (uint32_t i = 0; i < n; i++) {
+						if ((pending & 1u << i) && (mask & 1u << tags[i])) {
+							rq++;
+							if (++rtries[i] >= UFS_RST_TRIES) {
+								error = EIO;
+							}
+						}
+					}
+					if (error == 0) {
+						printf("ufsrst: requeued %u\n", rq);
+					}
+				}
+			}
 		}
 		lck_mtx_lock(&nat_mtx);
 		nat_give(&nat->busy, held);
+		nat_qos_hold(nat->in_flight, nat->in_flight - n);       /* PERF1 item 8: iceufs_qos */
 		nat->in_flight -= n;
 		thread_wakeup((event_t)&nat_tag_event);
 		lck_mtx_unlock(&nat_mtx);
@@ -3901,9 +4475,10 @@ nat_back(void)
 static void
 nat_start(bool ownlist)
 {
-	const uint32_t qd = 8;
+	uint32_t qd = 8, q31 = 0;       /* GAIN8 item 8: iceufs_q31=1 (built in) makes it 31 */
 	uint32_t want = 0, irq = 1, ah8 = 1, bench = 0, spin_us = 200, wclist = 1, zc = 1, fifo = 1;
-	uint32_t stor = 1, wave, tmo, aspin, wkeep;
+	uint32_t stor = 1, wave, tmo, aspin, wkeep, qos = 0, rst = 0;
+	bool rst_word = false;
 	vm_offset_t mem = 0;
 	uint64_t ref;
 	const char *problem = NULL;
@@ -3928,6 +4503,9 @@ nat_start(bool ownlist)
 	(void)PE_parse_boot_argn("iceufs_wave", &wave, sizeof(wave));
 	(void)PE_parse_boot_argn("iceufs_tmo", &tmo, sizeof(tmo));
 	(void)PE_parse_boot_argn("iceufs_aspin", &aspin, sizeof(aspin));
+	(void)PE_parse_boot_argn("iceufs_qos", &qos, sizeof(qos));        /* PERF1 item 8 (built in =1) */
+	(void)PE_parse_boot_argn("iceufs_q31", &q31, sizeof(q31));        /* GAIN8 item 8 (built in =1) */
+	rst_word = PE_parse_boot_argn("iceufs_reset", &rst, sizeof(rst)) != false;    /* S2 (built in =1; =0 off) */
 	bench = want == 2;      /* (one word: the tablet test line has 8 bytes to spare) */
 	if (ownlist || dead || closing || lun_blocks < 2 * NAT_TEST_BLOCKS) {
 		say("native: not used (%s)\n", ownlist ? "iceufs_ownlist=1" : "the unit");
@@ -3946,6 +4524,7 @@ nat_start(bool ownlist)
 	n->wave = wave;
 	n->aspin = aspin;
 	n->wkeep = wkeep;
+	n->qos = qos == 1;
 	n->tmo_rd = tmo != 0 ? 10000000 : 2000000;
 	n->tmo_wr = tmo != 0 ? 30000000 : 2000000;
 	n->size = round_page(NAT_LIST_BYTES);
@@ -3974,14 +4553,21 @@ nat_start(bool ownlist)
 			n->utrd = n->wc;
 		}
 	}
-	for (uint32_t t = 1; t <= qd; t++) {
+	for (uint32_t t = 1; t <= (q31 == 1 ? NAT_QD_MOST : qd); t++) {
 		if (kmem_alloc(kernel_map, &n->bounce[t], (vm_size_t)NAT_RCHUNK * BLOCK, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			n->bounce[t] = 0;
+			if (t > qd) {
+				break;          /* GAIN8 item 8: the depth stays where the buffers stop (never below 8) */
+			}
 			problem = "no bounce memory";
 			goto out;
 		}
+		qd = t > qd ? t : qd;
 	}
+	n->qd = qd;
+	n->q31 = q31 == 1;
+	n->rst_on = (rst == 1);
 	/* the reference: LUN 0 blocks 0..1023 through U-Boot's slot, before the switch */
 	for (uint32_t i = 0; i < NAT_TEST_BLOCKS / BUF_BLOCKS && problem == NULL; i++) {
 		lck_mtx_lock(&iceufs_mtx);
@@ -4040,6 +4626,22 @@ nat_start(bool ownlist)
 			say("native: iceufs_ah8=2: AH8_CFG %#x -> %#x\n", n->ah8_cfg, rd(hc + REG_AH8_CFG));
 		}
 	}
+	if (problem == NULL && n->rst_on != 0) {
+		/* S2: snapshot the link as bring-up left it (after the self-test, AH8 as it now stands) */
+		struct ufsrst_port port = { NULL, rst_rd, rst_wr, rst_delay_us, rst_sleep_ms, rst_wait_reg,
+		    rst_uic, rst_start_queue, rst_nop, rst_query, rst_scsi, rst_failed };
+
+		lck_mtx_lock(&iceufs_mtx);
+		ufsrst_take(&port, &n->snap);
+		n->ahit_saved = n->ah8_on ? n->ah8_saved : rd(hc + REG_AHIT);
+		lck_mtx_unlock(&iceufs_mtx);
+		printf("ufsrst: ON (iceufs_reset=1)\n");
+		printf("ufsrst: snapshot vendor %u/%u local %u/%u peer %u/%u\n", UFS_RST_VENDORS, UFS_RST_VENDORS,
+		    __builtin_popcount(n->snap.local_ok), UFS_RST_LOCALS, __builtin_popcount(n->snap.peer_ok),
+		    UFS_RST_PEERS);
+	} else if (problem == NULL && rst_word) {
+		printf("ufsrst: OFF (iceufs_reset=0)\n");
+	}
 	say("native: %s: %s; list %#llx (U-Boot's %#x:%#x), tags 1..%u, interrupt %s (%llu), AHIT %#x\n",
 	    problem ? "self-test FAIL" : "ON, self-test PASS", line, n->pa, n->uboot_hi, n->uboot_lo, qd,
 	    n->irq_attached ? "SPI 265" : "polled", n->n_irq_done, rd(hc + REG_AHIT));
@@ -4048,6 +4650,10 @@ nat_start(bool ownlist)
 	    n->zc ? "on" : "off", n->n_zc, n->n_bounced, n->fifo ? "on" : "off");
 	say("native: stor: wave %u (%llu), deadlines %u/%u s, aspin %u, wkeep %u\n", n->wave, n->n_wave, n->tmo_rd / 1000000,
 	    n->tmo_wr / 1000000, n->aspin, n->wkeep);
+	say("native: qos: iceufs_qos=%u: %s (%llu hold spells so far)\n", n->qos, n->qos ? "no core retention while commands are "
+	    "in flight (idle hold bit 0x2)" : "off, the idle path as before", n->n_qos);
+	say("native: q31: iceufs_q31=%u: tags 1..%u, flush barrier %s, close flush %s\n", q31, qd, n->q31 ? "on" : "off",
+	    n->q31 ? "on" : "off");
 	if (problem == NULL && bench != 0) {
 		nat_bench((uint8_t *)mem);
 	}
@@ -4059,7 +4665,7 @@ out:
 			say("native: not used (%s)\n", problem);
 		}
 		if (!nat_on && !dead) {
-			for (uint32_t t = 1; t <= qd; t++) {
+			for (uint32_t t = 1; t <= NAT_QD_MOST; t++) {
 				if (n->bounce[t] != 0) {
 					kmem_free(kernel_map, n->bounce[t], (vm_size_t)NAT_RCHUNK * BLOCK);
 				}
@@ -4648,6 +5254,11 @@ iceufs_start(void)
 	} else {
 		root_state = -1;
 	}
+	uint32_t rtest = 0;
+	if (PE_parse_boot_argn("iceufs_rtest", &rtest, sizeof(rtest)) && rtest == 2 &&
+	    kernel_thread_start(rst_selftest_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);      /* iceufs_rtest=2: the self-triggered reset */
+	}
 }
 
 void
@@ -4700,6 +5311,9 @@ close_now(bool locked)
 			(void)lg_round(true);
 		}
 		lg.open = false;
+	}
+	if (locked && nat_q31() && win_armed && !dead && nat->wsince != 0) {
+		nat_close_flush();      /* GAIN8 item 8, iceufs_q31: the queue's writes flushed before closing is set */
 	}
 	if (nat_on && locked && nat->ah8_on) {
 		nat_ah8_off();          /* (the lock is held: a read, U-Boot's AHIT back, TEST UNIT READY) */

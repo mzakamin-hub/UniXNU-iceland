@@ -100,6 +100,8 @@ inline void barrier()
 // entry, Apple's mapping of the controller's first byte (learned from a write's physical address), CAPLENGTH, DBOFF, MaxPorts;
 // the counts for the leave line (calls of each slot, PORTSC writes, U3 requests not passed, lines not said)
 constexpr uint32_t kWlook = 0x800000, kNoU3 = 0x1000000;
+uint32_t gLpmDrops;                             // U1-usb: Apple's PORTPMSC HLE writes dropped this entry
+bool gLpmOff;                                   // U1-usb: iceusbh_lpm (built in: USB 2 hardware LPM off; =1 on a line: Apple's default)
 uint32_t gUhBits, gCapLen, gDbOff, gPorts, gTries, gSaid, gUnsaid, gPsWrites, gHeld, gCalls[3];
 uint64_t gVa0;
 // UH11 (iceusbh 0x10000000 DEVON, 0x2000000 PMLOOK's power look; bsd/dev/hakios_iceland_usbh.h): the devices DEVON set this
@@ -185,7 +187,7 @@ iceland_xhci_w32(void *self, uint64_t base, uint32_t offset, uint32_t value, uin
 			arm_busy();
 		}
 	}
-	if (gUhBits && !gVa0 && gTries < 64) {
+	if ((gUhBits || gLpmOff) && !gVa0 && gTries < 64) {
 		gTries = gTries + 1;
 		const uint64_t core = gBaseSet ? gBaseSet : kCore, pa = kvtophys((vm_offset_t)a);
 		if (pa >= core && pa < core + (gSizeSet ? gSizeSet : 0x8000)) {
@@ -199,6 +201,12 @@ iceland_xhci_w32(void *self, uint64_t base, uint32_t offset, uint32_t value, uin
 	if (gVa0) {
 		const uint64_t r = a - gVa0, ps = gCapLen + 0x400;
 		const bool can = gSaid < 128 && !ml_at_interrupt_context();
+		// U1-usb (iceusbh_lpm; yz PR45, BSD-2-Clause-Patent; our DT usb2-lpm-disable + has-lpm-erratum): PORTPMSC (port set +4)
+		// HLE (bit 16, USB 2 Hardware LPM Enable) is never written set, so Apple's USB 2 ports stay out of L1. write / or only.
+		if (gLpmOff && which != 2 && r >= ps && r < ps + 0x10ull * gPorts && ((r - ps) & 0xf) == 4 && (value & (1u << 16))) {
+			value &= ~(1u << 16);
+			gLpmDrops = gLpmDrops + 1;
+		}
 		if (r >= ps && r < ps + 0x10ull * gPorts && !((r - ps) & 0xf)) {
 			const uint32_t was = ld32(reinterpret_cast<volatile uint32_t *>(a)), w = value;
 			gPsWrites = gPsWrites + 1;
@@ -619,6 +627,14 @@ iceland_xhci_enter(void)
 	gVa0 = 0;
 	gTries = gSaid = gUnsaid = gPsWrites = gHeld = gCalls[0] = gCalls[1] = gCalls[2] = 0;
 	gDevN = gEp0Slot = gGraceSaid = gDevLast = 0;
+	{
+		// U1-usb: built in on (USB 2 hardware LPM off, as the owner's Linux leaves it); iceusbh_lpm=1 on a line = Apple's default
+		uint32_t lpm = 0;
+		gLpmOff = !(PE_parse_boot_argn("iceusbh_lpm", &lpm, sizeof(lpm)) && lpm == 1);
+		gLpmDrops = 0;
+		IOLog("iceusbh: lpm: %s (USB 2 hardware LPM %s; PORTPMSC HLE writes dropped, UsbHostControllerUSB2LPMPolicy 0)\n",
+		    gLpmOff ? "HLC masked" : "left at Apple's default (iceusbh_lpm=1)", gLpmOff ? "off" : "on");
+	}
 	gEnterAt = mach_absolute_time();
 	// USB1 (iceusb_irq=1): the line given back at the leave; the poll's idle period and its activity hints (reads only)
 	uint32_t ui = 0;
@@ -667,6 +683,8 @@ iceland_xhci_enter(void)
 			__asm__ volatile ("dmb ish" ::: "memory");
 			IcelandXhciHost *host = OSTypeAlloc(IcelandXhciHost);
 			if (!host || !host->init()) {
+				step = -5;
+			} else if (gLpmOff && !host->setProperty("UsbHostControllerUSB2LPMPolicy", 0ull, 32)) {      // U1-usb: yz PR45's property
 				step = -5;
 			} else if (!host->attach(nub)) {
 				step = -6;
@@ -731,6 +749,9 @@ iceland_xhci_leave(void)
 		gic_v3_spi_detach(intid());
 		gLineAttached = false;
 		IOLog("iceusbh: apple: INTID %u given back to the device role (iceusb_irq=1)\n", intid());
+	}
+	if (gLpmOff) {
+		IOLog("iceusbh: lpm: HLC masked: %u PORTPMSC HLE writes dropped this entry\n", gLpmDrops);
 	}
 	if (gUhBits) {
 		IOLog("iceusbh: uh10: Apple wrote PORTSC %u times, %u U3 requests not passed, %u lines not said; write / or / and calls "

@@ -63,6 +63,7 @@
 #include "hakios_iceland_pbkdf2.h"
 
 #define say(...) printf("icewifi_menu: " __VA_ARGS__)
+extern uint32_t hakios_icequiet(uint32_t family);       /* osfmk/arm64/loader_return.c */
 
 /* iokit/Native/NullEthernet/NativeNullEthernet.cpp */
 extern int native_null_ethernet_is_iface(const void *softc);
@@ -72,7 +73,7 @@ extern int native_null_ethernet_name(char *name, size_t size);
 struct nw_bss_info {
 	uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32];
 	uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
-	uint16_t ie_len; uint8_t ie[384];
+	uint16_t ie_len; uint8_t ie[1536];
 };
 struct nw_wifi_status {
 	uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm;
@@ -84,6 +85,7 @@ union wm_status {
 	uint8_t raw[128];
 };
 extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
+extern int nw_wifi_scan_chan(const uint8_t *ssid, size_t len, const uint32_t *freqs, size_t n) __attribute__((weak));
 extern int nw_wifi_bss_count(void) __attribute__((weak));
 extern int nw_wifi_bss_get(int i, struct nw_bss_info *out) __attribute__((weak));
 extern int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak));
@@ -92,9 +94,11 @@ extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
 /*
  * WIFIRACE W1 icewifi_phy (built in =1; 0 = the fixed answers below, as sheng's WifiNet.cpp:682): the station's own
  * snapshot of its link (hakios wifirace tools/ath12k-phy.py, a new call: struct nw_wifi_status cannot grow). mode: 0 none,
- * 1 a, 2 b, 3 g, 4 n, 5 ac; rate_from: 1 the driver's transmit rate, 2 the last unicast data frame received.
+ * 1 a, 2 b, 3 g, 4 n, 5 ac, 6 ax (icewifi_he), 7 be (icewifi_eht); rate_from: 1 the driver's transmit rate, 2 the last unicast data frame received.
  * Apple80211's PHY mode bits (apple80211_var.h as itlwm and piano carry it): 0x1 auto, 0x2 11a, 0x4 11b, 0x8 11g,
- * 0x10 11n, 0x80 11ac. Supported = what this station negotiates (no 11ax: it sends no HE element).
+ * 0x10 11n, 0x80 11ac, 0x100 11ax (itlwm's apple80211_var.h). Supported = what this station negotiates: 11ax
+ * with icewifi_he (the driver object sends its HE element to an HE access point). 802.11be has no bit of its own
+ * in that header: an EHT link (icewifi_eht) is answered 0x100 and named 802.11be in the log.
  */
 struct nw_wifi_phy {
 	uint32_t size; uint8_t mode, nss, mcs, gi; uint16_t width_mhz; uint8_t rate_from, pad;
@@ -102,6 +106,8 @@ struct nw_wifi_phy {
 };
 extern void nw_wifi_phy_get(struct nw_wifi_phy *p) __attribute__((weak));
 extern int hakios_iceland_wifi_phy(void);
+extern int hakios_iceland_wifi_he(void);
+extern int hakios_iceland_wifi_fj(void);
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4 };
 
@@ -219,6 +225,7 @@ struct wm_state {
 	uint8_t owner;                 /* the association's maker: 0 none, 1 W2 (private records), 2 airportd */
 	int result;
 	uint32_t cursor, scanning, tc_mode, shown, logged[8], refused_leaves;
+	uint32_t scan_mhz[8], scan_nmhz, fj_phase;   /* icewifi_fj bit 1: 0 none, 1 channel-first running, 2 full fallback */
 	uint64_t done_ms, up_ms, menu_ms, issued_ms, drain_ms;
 	/* the driver thread's mailbox */
 	uint32_t job;
@@ -382,6 +389,8 @@ wm_tc(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			say("an on-air scan runs %u s: the networks held so far go out\n", WM_SCAN_WAIT_MS / 1000);
 		}
 		w->cursor = 0;
+		w->fj_phase = 0;
+		w->scan_nmhz = 0;
 		wm_post(kEvScanDone, NULL, 0);
 	}
 	w->tc_mode = 0;
@@ -473,7 +482,7 @@ wm_phy(struct nw_wifi_phy *p)
 	}
 	p->size = sizeof(*p);
 	nw_wifi_phy_get(p);
-	return p->mode >= 1 && p->mode <= 5;
+	return p->mode >= 1 && p->mode <= 7;   /* 6: 802.11ax (icewifi_he), 7: 802.11be (icewifi_eht) */
 }
 
 static uint32_t
@@ -671,6 +680,8 @@ static void
 wm_leave(struct wm_state *w, const char *why)
 {
 	w->job = (w->job & ~(uint32_t)(JOB_JOIN | JOB_SCAN)) | JOB_LEAVE;
+	w->fj_phase = 0;
+	w->scan_nmhz = 0;
 	bzero(w->key, sizeof(w->key));
 	w->suppress = true;
 	if (w->owner == 2) {
@@ -763,6 +774,34 @@ wm_scan(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		bzero(w->scan_ssid, sizeof(w->scan_ssid));
 		if (slen) {
 			memcpy(w->scan_ssid, ssid, slen);
+		}
+		w->scan_nmhz = 0;
+		w->fj_phase = 0;
+		if ((hakios_iceland_wifi_fj() & 1) && slen > 0) {
+			for (int i = 0; i < held && w->scan_nmhz < 8; i++) {
+				uint32_t f;
+				bool dup = false;
+
+				if (nw_wifi_bss_get(i, &k->b) != 0 || k->b.ssid_len != slen ||
+				    memcmp(k->b.ssid, ssid, slen) != 0) {
+					continue;
+				}
+				f = k->b.freq_mhz;
+				if (!((f >= 2412 && f <= 2484) || (f >= 5150 && f <= 5895))) {
+					continue;
+				}
+				for (uint32_t j = 0; j < w->scan_nmhz; j++) {
+					if (w->scan_mhz[j] == f) {
+						dup = true;
+					}
+				}
+				if (!dup) {
+					w->scan_mhz[w->scan_nmhz++] = f;
+				}
+			}
+			if (w->scan_nmhz > 0) {
+				w->fj_phase = 1;
+			}
 		}
 		w->job |= JOB_SCAN;
 		wm_tc_arm(w, 2, WM_SCAN_WAIT_MS);
@@ -955,15 +994,16 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		return wm_bytes(rq, k->o.raw, (w->gaps & GAP_CAPS) ? 23 : 12);
 	}
 	case kPhyMode: {
-		static const uint8_t bit[6] = { 0, 0x2, 0x4, 0x8, 0x10, 0x80 };
-		static const char *const name[6] = { "none", "802.11a", "802.11b", "802.11g", "802.11n", "802.11ac" };
+		static const uint16_t bit[8] = { 0, 0x2, 0x4, 0x8, 0x10, 0x80, 0x100, 0x100 };
+		static const char *const name[8] = { "none", "802.11a", "802.11b", "802.11g", "802.11n", "802.11ac", "802.11ax",
+		    "802.11be" };
 		static uint32_t told = 0xffffffffu;
 		struct nw_wifi_phy ph;
 
 		v[0] = 1; v[1] = 0x7f; v[2] = st->state == NW_STA_UP ? 0x8 : 0;
 		if (hakios_iceland_wifi_phy()) {
-			v[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80;
-			if (st->state == NW_STA_UP && wm_phy(&ph)) {
+			v[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | (hakios_iceland_wifi_he() ? 0x100 : 0);   /* icewifi_he: 11ax */
+			if (st->state == NW_STA_UP && wm_phy(&ph) && ph.mode < sizeof(bit) / sizeof(bit[0])) {
 				v[2] = bit[ph.mode];
 				if (told != (v[2] | (uint32_t)ph.width_mhz << 16 | (uint32_t)ph.nss << 12)) {
 					told = v[2] | (uint32_t)ph.width_mhz << 16 | (uint32_t)ph.nss << 12;
@@ -1126,7 +1166,9 @@ wm_request(bool set, struct wm_req *rq, const char *via)
 	if (type >= 0 && type < 256) {
 		w->logged[type / 32] |= 1u << (type % 32);
 	}
-	if (w->shown < 64 || first || type == kAssociate || type == kDisassociate || type == kPower) {
+	/* S12-014 icequiet family 0x100 (repeating traces): the same lines every few ms in every RAM boot; with icequiet=0 they print as before, icequiet=0x100 (or the default 1) leaves them out (the repeats; the first request of each type and association / power requests still print) */
+	if ((w->shown < 64 && !(hakios_icequiet(0x100u) && !first && type != kAssociate && type != kDisassociate && type != kPower)) || first ||
+	    type == kAssociate || type == kDisassociate || type == kPower) {
 		w->shown++;
 		say("req %u %s %s type %d len %u -> %d (len %u val %d)\n", w->shown, via, set ? "set" : "get", type, len, e, rq->len,
 		    rq->val);
@@ -1242,9 +1284,25 @@ hakios_iceland_wifimenu_poll(void)
 			}
 		}
 	} else if ((w->job & JOB_SCAN) && !(u.s.state >= NW_STA_AUTH && u.s.state < NW_STA_UP)) {
+		int r;
+
 		w->job &= ~(uint32_t)JOB_SCAN;
-		if (nw_wifi_scan(w->scan_ssid_len ? w->scan_ssid : NULL, w->scan_ssid_len) != 0) {
+		if (w->fj_phase == 1 && nw_wifi_scan_chan != NULL) {
+			say("icewifi_fj: join-channel scan on %u channel(s)\n", w->scan_nmhz);
+			r = nw_wifi_scan_chan(w->scan_ssid_len ? w->scan_ssid : NULL, w->scan_ssid_len, w->scan_mhz,
+			    w->scan_nmhz);
+			if (r != 0) {
+				w->fj_phase = 0;        /* a plain scan follows: no fallback is judged on it */
+				r = nw_wifi_scan(w->scan_ssid_len ? w->scan_ssid : NULL, w->scan_ssid_len);
+			}
+		} else {
+			w->fj_phase = w->fj_phase == 1 ? 0 : w->fj_phase;   /* no channel call in this object */
+			r = nw_wifi_scan(w->scan_ssid_len ? w->scan_ssid : NULL, w->scan_ssid_len);
+		}
+		if (r != 0) {
 			w->scanning = 0;
+			w->fj_phase = 0;
+			w->scan_nmhz = 0;
 		}
 	}
 	lck_mtx_unlock(&wm_lock);
@@ -1261,6 +1319,28 @@ hakios_iceland_wifimenu_holds(void)
 	       (w->menu_ms != 0 && wm_ms() - w->menu_ms < WM_GRACE_MS));
 }
 
+/* icewifi_fj bit 1 (gain W1): was the join network heard in the channel-first scan (under 3 s old)? The check works
+ * in a heap place (kalloc_data, as wm_request's wm_work), not on the stack: the record carries the information
+ * elements; no place for it: not heard, and the full scan follows */
+static bool
+wm_fj_heard(struct wm_state *w)
+{
+	struct nw_bss_info *b = kalloc_data(sizeof(*b), Z_WAITOK);
+	bool heard = false;
+
+	if (b == NULL) {
+		return false;
+	}
+	for (int i = 0, c = wm_bss_count(); i < c && !heard; i++) {
+		if (nw_wifi_bss_get(i, b) == 0 && b->ssid_len == w->scan_ssid_len &&
+		    memcmp(b->ssid, w->scan_ssid, w->scan_ssid_len) == 0 && b->age_ms < 3000) {
+			heard = true;
+		}
+	}
+	kfree_data(b, sizeof(*b));
+	return heard;
+}
+
 /* the station's events (W2's callbacks, the driver's thread): 0 a scan ended, 1 a join ended (value: NW_RES_*), 2 the
  * link was lost (value: the reason) */
 void
@@ -1274,10 +1354,33 @@ hakios_iceland_wifimenu_event(int kind, int value)
 	}
 	lck_mtx_lock(&wm_lock);
 	if (kind == 0) {
-		w->scanning = 0;
-		w->done_ms = wm_ms();
-		w->cursor = 0;
-		wm_post(kEvScanDone, NULL, 0);
+		bool fj_fallback = false;
+
+		if (w->fj_phase == 1) {
+			if (wm_fj_heard(w)) {
+				w->fj_phase = 0;
+				w->scan_nmhz = 0;
+			} else {
+				fj_fallback = true;
+			}
+		}
+		if (fj_fallback) {
+			w->fj_phase = 2;
+			w->scan_nmhz = 0;
+			w->job |= JOB_SCAN;
+			w->scanning = 1;
+			wm_tc_arm(w, 2, WM_SCAN_WAIT_MS);
+			say("icewifi_fj: not heard on the held channels: full scan\n");
+		} else {
+			if (w->fj_phase == 2) {
+				w->fj_phase = 0;
+				w->scan_nmhz = 0;
+			}
+			w->scanning = 0;
+			w->done_ms = wm_ms();
+			w->cursor = 0;
+			wm_post(kEvScanDone, NULL, 0);
+		}
 	} else if (kind == 1) {
 		bool menu = w->inflight;
 

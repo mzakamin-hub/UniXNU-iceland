@@ -139,6 +139,7 @@ enum {
 	FM_PIPE = 6,            /* icefps_pipe at a latch with a swap queued behind: a = the outcome (FP_*) */
 	FM_PIPEON = 7,          /* once, from start: a = icefps_pipe */
 	FM_WATCH = 8,           /* icefps_pipe: the queued swap's fence was seen back while the one before waited for its latch */
+	FM_TICK = 9,            /* S10G-K1 stut: a vsync notification went to the clients: a = the refresh start it reports (0: none), b = the vblank interrupt's mach time (0: none) */
 };
 #define FP_N            8       /* pipe outcomes: 1 flipped ahead, 2 not validated / queue, 3 layers / drops, 4 not ready, 5 fence,
 	                         * 6 path (copy, scaled, half, stride), 7 no slot */
@@ -152,10 +153,10 @@ enum {
 #define FT_FB           4               /* WS1: MHz buckets (ft_cbucket / ft_gbucket) */
 
 enum { H_VV, H_WSCPU, H_THCPU, H_RV, H_IN, H_GLAT, H_GEXEC, H_GV, H_SV, H_KQ, H_KF, H_FL, H_LR, H_VL, H_CPY,
-       H_SE, H_FW, H_FO, H_PH, H_FI, H_IL, H_N };
+       H_SE, H_FW, H_FO, H_PH, H_FI, H_IL, H_TS, H_TL, H_TI, H_N };
 static const char *const ft_hname[H_N] = {
 	"vv", "wscpu", "thcpu", "rv", "in", "glat", "gexec", "gv", "sv", "kq", "kf", "fl", "lr", "vl", "cpy",
-	"se", "fw", "fo", "ph", "fi", "il"
+	"se", "fw", "fo", "ph", "fi", "il", "ts", "tl", "ti"
 };
 static const uint32_t ft_edge[FT_NB - 1] = { 250, 500, 1000, 2000, 4000, 8333, 16667, 33333, 66667 };
 static const char *const ft_kname[FT_KINDS] = { "none", "key", "drag1", "drag2", "drag3" };
@@ -191,6 +192,7 @@ struct ft_stats {
 	uint32_t frames, direct, copy, blank, idle_starts, gpu_waited, gpu_unknown, ahead, gpu_first, fence_after;
 	uint32_t late[5];                       /* a, b, c-latch, c-flip, c-fence */
 	uint32_t lost;                          /* refreshes that showed an old frame again, summed over the late frames */
+	uint32_t ticks, tps[5];                 /* S10G-K1 stut ("t:"): vsync notifications sent; ticks between two swap arrivals 1/2/3/4-7/8+ (the idle spell's first swap not counted) */
 	uint32_t ll[6], vr[6];                  /* gaps in refreshes: latch to latch, swap to swap */
 	uint64_t wscpu_us;
 	uint64_t kind_us[FT_KINDS];
@@ -199,6 +201,11 @@ struct ft_stats {
 	 * counter from flip to latch 0 / 1 / 2 / 3 / 4+ and not read; latches at the interrupt / by the poll; pipe outcomes */
 	uint32_t rdy[3][2], lay1, drops, fcd[5], fc_none, lirq, lpoll, pipe[FP_N], watch;
 	struct ft_hist h[H_N];
+	/* S16-K1 LF-04 / C2-M01 ("slow:"): this window's slowest swap-to-swap gap (vv) and slowest validate-to-latch frame, stamped with their
+	 * mach time, the swapping CPU, WindowServer's CPU since the swap before, the vsync notifications since then, and the frame's
+	 * validate-to-take-up (kq), take-up-to-flip (kf) and flip-to-latch (fl) in us */
+	uint64_t slow_vv, slow_vv_at, slow_vl, slow_vl_at;
+	uint32_t slow_vv_cpu, slow_vv_wscpu, slow_vv_ticks, slow_vl_kq, slow_vl_kf, slow_vl_fl, slow_vl_cpu;
 	/* WS1 ("w:" and "f:"): the drawing frames (a latch gap of 0..30 refreshes) by the CPU WindowServer swapped from, by the
 	 * governor's d0 / d1 MHz and the GPU's DCVS MHz at the swap (FT_FB buckets each), and the late ones among them */
 	uint32_t wcpu[FT_CPUS][2], wd0[FT_FB][2], wd1[FT_FB][2], wg[FT_FB][2];
@@ -211,6 +218,8 @@ struct ft {
 	struct ft_stats s;
 	struct ft_frame f[FT_FLIGHT];
 	uint64_t last_v, last_r, last_l, last_cpu, last_th, last_tid;
+	uint64_t last_tick;                     /* S10G-K1 stut: when the last vsync notification went (mach time), and how many since the last swap arrival */
+	uint32_t ticks_since;
 	uint32_t last_fence;
 	int last_pid;
 	uint64_t in_at;
@@ -225,6 +234,7 @@ struct ft {
 /* the only __DATA of this file: the block (published once) and "looked at the word" */
 static struct ft *ft;
 static uint32_t ft_looked;
+static uint32_t ft_win_s;               /* S16-K1 C2-M01: iceft_win=N (test word, seconds 2..60; 0 = the default 10) is the report window (zero: no __DATA init) */
 
 static uint64_t
 ft_us(uint64_t abs)
@@ -373,6 +383,14 @@ ft_finish(struct ft *t, struct ft_frame *f, uint64_t now)
 	ft_add(s, H_FL, f->l > f->fl ? ft_us(f->l - f->fl) : 0);
 	ft_add(s, H_LR, now > f->l ? ft_us(now - f->l) : 0);
 	ft_add(s, H_VL, f->l > f->v ? ft_us(f->l - f->v) : 0);
+	if (f->l > f->v && ft_us(f->l - f->v) > s->slow_vl) {   /* S16-K1 LF-04: the window's slowest validate-to-latch frame */
+		s->slow_vl = ft_us(f->l - f->v);
+		s->slow_vl_at = f->l;
+		s->slow_vl_cpu = f->cpu;
+		s->slow_vl_kq = f->k > f->v ? (uint32_t)ft_us(f->k - f->v) : 0;
+		s->slow_vl_kf = f->k && f->fl > f->k ? (uint32_t)ft_us(f->fl - f->k) : 0;
+		s->slow_vl_fl = f->l > f->fl ? (uint32_t)ft_us(f->l - f->fl) : 0;
+	}
 	/* (b) from the frame's own fence: the last one submitted when WindowServer sent the swap */
 	uint64_t gsub = 0, gstart = 0, gend = 0, ksub = 0, kstart = 0, kend = 0;
 	const bool gk = ft_gget(t, f->fv, &gsub, &gstart, &gend);
@@ -485,7 +503,7 @@ ft_report(void *arg __unused, wait_result_t wr __unused)
 	printf("iceft: frame-time probe ON (iceft=1): a report every 10 s, \"iceft: #<n> t=<s> <tag>:\" lines (sum, gaps, a, b, c, in); "
 	    "histograms n/sum/max:b0..b9 in us over 250 500 1000 2000 4000 8333 16667 33333 66667\n");
 	for (;;) {
-		assert_wait_timeout((event_t)&t->seq, THREAD_UNINT, 10000, NSEC_PER_MSEC);
+		assert_wait_timeout((event_t)&t->seq, THREAD_UNINT, ft_win_s ? ft_win_s * 1000 : 10000, NSEC_PER_MSEC);
 		(void)thread_block(THREAD_CONTINUE_NULL);
 
 		const uint64_t now = mach_absolute_time();
@@ -498,6 +516,7 @@ ft_report(void *arg __unused, wait_result_t wr __unused)
 		t->snap = t->s;
 		bzero(&t->s, sizeof(t->s));
 		win = ft_us(now - t->t0) / 1000;
+		const uint64_t w0 = t->t0;      /* S16-K1: the window's start, for the slow frames' offsets */
 		t->t0 = now;
 		const uint32_t n = ++t->seq;
 		const int pid = t->last_pid;
@@ -523,6 +542,20 @@ ft_report(void *arg __unused, wait_result_t wr __unused)
 		printf("%s gaps: latch 1/2/3/4-7/8-30/idle %u %u %u %u %u %u; swap %u %u %u %u %u %u; ahead %u, gpu first %u, fence "
 		    "after %u\n", head, s->ll[0], s->ll[1], s->ll[2], s->ll[3], s->ll[4], s->ll[5], s->vr[0], s->vr[1], s->vr[2], s->vr[3],
 		    s->vr[4], s->vr[5], s->ahead, s->gpu_first, s->fence_after);
+		if (s->slow_vv != 0 || s->slow_vl != 0) {
+			/* S16-K1 LF-04 / C2-M01: the window's slowest frames, with their offset from the window's start (the same offset every window
+			 * = a cadence of ours; moving with iceft_win = the probe or the collector) and what ran: CPU, WindowServer CPU since the
+			 * swap before, vsync notifications since then; for the frame: validate-to-take-up / take-up-to-flip / flip-to-latch */
+			uint64_t vv_up = 0, vl_up = 0;
+			absolutetime_to_nanoseconds(s->slow_vv_at, &vv_up);
+			absolutetime_to_nanoseconds(s->slow_vl_at, &vl_up);
+			printf("%s slow: vv %llu us at +%llu ms (t=%llu.%03llu, cpu %u, ws cpu %u us, ticks %u); validate-to-latch %llu us at +%llu ms "
+			    "(t=%llu.%03llu, cpu %u: kq %u kf %u fl %u us); window %llu ms\n", head, s->slow_vv,
+			    ft_us(s->slow_vv_at > w0 ? s->slow_vv_at - w0 : 0) / 1000, vv_up / NSEC_PER_SEC, (vv_up / NSEC_PER_MSEC) % 1000,
+			    s->slow_vv_cpu, s->slow_vv_wscpu, s->slow_vv_ticks, s->slow_vl,
+			    ft_us(s->slow_vl_at > w0 ? s->slow_vl_at - w0 : 0) / 1000, vl_up / NSEC_PER_SEC, (vl_up / NSEC_PER_MSEC) % 1000,
+			    s->slow_vl_cpu, s->slow_vl_kq, s->slow_vl_kf, s->slow_vl_fl, win);
+		}
 		char h2[80];
 		snprintf(h2, sizeof(h2), "%s a:", head);
 		ft_line_hists(t, h2, H_VV, H_GLAT);
@@ -539,7 +572,10 @@ ft_report(void *arg __unused, wait_result_t wr __unused)
 		    t->pipe_on ? "on" : "off", queued, s->pipe[1], s->pipe[2], s->pipe[3], s->pipe[4], s->pipe[5], s->pipe[6], s->pipe[7],
 		    s->watch);
 		snprintf(h2, sizeof(h2), "%s d:", head);
-		ft_line_hists(t, h2, H_SE, H_N);
+		ft_line_hists(t, h2, H_SE, H_TS);
+		snprintf(h2, sizeof(h2), "%s t: ticks %u; per swap 1/2/3/4-7/8+ %u %u %u %u %u;", head, s->ticks, s->tps[0], s->tps[1], s->tps[2],
+		    s->tps[3], s->tps[4]);
+		ft_line_hists(t, h2, H_TS, H_N);
 		/* WS1: the drawing frames (and the late ones) by WindowServer's CPU at the swap and the clocks then */
 		printf("%s w: cpu %u,%u,%u,%u,%u,%u,%u,%u late %u,%u,%u,%u,%u,%u,%u,%u; gpu MHz <=222/<=726/<=1050/>=1100 %u,%u,%u,%u "
 		    "late %u,%u,%u,%u\n", head, s->wcpu[0][0], s->wcpu[1][0], s->wcpu[2][0], s->wcpu[3][0], s->wcpu[4][0],
@@ -570,6 +606,10 @@ hakios_ft_start(void)
 	}
 	if (!PE_parse_boot_argn("iceft", &on, sizeof(on)) || on == 0) {
 		return;
+	}
+	uint32_t win = 0;
+	if (PE_parse_boot_argn("iceft_win", &win, sizeof(win)) && win >= 2 && win <= 60) {
+		ft_win_s = win;         /* S16-K1 C2-M01 (test): the 10-s stall test moves the window; the display's own 10-s lines stay at 10 s */
 	}
 	struct ft *t = kalloc_data(sizeof(*t), Z_WAITOK | Z_ZERO);
 	if (t == NULL) {
@@ -620,10 +660,21 @@ hakios_ft_disp(unsigned event, const void *request, unsigned arg)
 			t->last_v = t->last_r = 0;
 		}
 		const bool near = t->last_v != 0 && ft_us(now - t->last_v) < FT_IDLE_US;
+		if (t->last_tick != 0 && now >= t->last_tick) {
+			ft_add(s, H_TS, ft_us(now - t->last_tick));      /* stut: the last vsync notification to this swap */
+		}
 		if (near) {
 			const uint64_t vv = ft_us(now - t->last_v), per = ft_period_us();
 
 			ft_add(s, H_VV, vv);
+			if (vv > s->slow_vv) {  /* S16-K1 LF-04: the window's slowest gap, with what was going on */
+				s->slow_vv = vv;
+				s->slow_vv_at = now;
+				s->slow_vv_cpu = wcpu;
+				s->slow_vv_wscpu = cpu >= t->last_cpu ? (uint32_t)ft_us(cpu - t->last_cpu) : 0;
+				s->slow_vv_ticks = t->ticks_since;
+			}
+			s->tps[t->ticks_since <= 1 ? 0 : t->ticks_since == 2 ? 1 : t->ticks_since == 3 ? 2 : t->ticks_since <= 7 ? 3 : 4]++;
 			s->vr[ft_rbucket((vv + per / 2) / per)]++;
 			if (cpu >= t->last_cpu) {
 				ft_add(s, H_WSCPU, ft_us(cpu - t->last_cpu));
@@ -670,6 +721,7 @@ hakios_ft_disp(unsigned event, const void *request, unsigned arg)
 		f->d1 = (uint16_t)(wd1 < 0xffff ? wd1 : 0xffff);
 		f->gmhz = (uint16_t)(wg < 0xffff ? wg : 0xffff);
 		t->last_v = now;
+		t->ticks_since = 0;
 		t->last_cpu = cpu;
 		t->last_th = thc;
 		t->last_tid = tid;
@@ -860,6 +912,17 @@ hakios_ft_mark(unsigned what, const void *request, uint64_t a, uint64_t b)
 			s->lirq++;
 		} else {
 			s->lpoll++;
+		}
+		break;
+	case FM_TICK:
+		t->last_tick = now;
+		t->ticks_since++;
+		s->ticks++;
+		if (a != 0 && now >= a) {
+			ft_add(s, H_TL, ft_us(now - a));        /* the refresh start the notification reports, to its sending */
+		}
+		if (b != 0 && now >= b) {
+			ft_add(s, H_TI, ft_us(now - b));        /* the vblank interrupt to the notification */
 		}
 		break;
 	case FM_PIPE:

@@ -203,6 +203,7 @@ static struct {
 	uint8_t line_coding[7];
 	uint16_t line_state;
 	uint32_t trace_left, setups_noted, snaps;
+	bool rearmed;                           /* S16-K5 C2-M04: the one soft disconnect of this boot was done */
 	uint64_t ep0_since, run_at, last_snap;
 	/* counters */
 	uint32_t events, resets, connects, disconnects, setups, stalls, cmd_errors, stale;
@@ -1256,6 +1257,7 @@ poll_events(void)
 	return count / 4;
 }
 
+static void set_bits(vm_offset_t r, uint32_t clear, uint32_t set);   /* below (S16-K5 C2-M04 uses it in tick) */
 /* the EP0 watchdog and, while no host has reset the bus, a state line every 20 s (at most 6) */
 static void
 tick(void)
@@ -1276,6 +1278,38 @@ tick(void)
 		note("iceusb: not configured after %llu s: resets %u connects %u setups %u dsts %08x dctl %08x evcount %08x\n",
 		    (now - u.run_at) / 1000000, u.resets, u.connects, u.setups, rd(DWC(DSTS)), rd(DWC(DCTL)),
 		    rd(DWC(GEVNTCOUNT)));
+		/*
+		 * S16-K5 C2-M04 (= OB-X14), boot-arg icecons_rearm (code default 1, =0 off: the census alone as before). The 0-byte USB console
+		 * (NIGHT-RESULTS: the PC's capture is empty on some boots, only the bootloader log is left): the census above says what the
+		 * core saw; at the third line (60 s, the PC has not configured us) ONE soft disconnect is done: RUN_STOP off, the core halts,
+		 * 50 ms, RUN_STOP on again, so a host that gave up on the first enumeration (or never saw the attach) sees a fresh connect.
+		 * Only in the device role (RUN_STOP set: the host role clears it), once per boot, never when a host is configured. The ring
+		 * keeps every line meanwhile. Method: Linux dwc3 gadget pullup (dwc3_gadget_run_stop, linux a2e1ea44 gadget.c: DCTL.RUN_STOP
+		 * off, wait for DEVCTRLHLT, on); the delay is ours. icequiet=1 turns off family 0x40 (this console carries no log then).
+		 */
+		if (u.snaps == 3 && !u.rearmed && (rd(DWC(DCTL)) & RUN_STOP)) {
+			static int rearm_on = -1;
+
+			if (rearm_on < 0) {
+				uint32_t v = 1;
+
+				(void)PE_parse_boot_argn("icecons_rearm", &v, sizeof(v));
+				rearm_on = v != 0;
+			}
+			if (rearm_on == 1) {
+				uint64_t until;
+
+				u.rearmed = true;
+				set_bits(DWC(DCTL), RUN_STOP, 0);
+				wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
+				for (until = now_us() + 50000; now_us() < until;) {
+				}
+				set_bits(DWC(DCTL), 0, RUN_STOP);
+				(void)wait_bits(DWC(DSTS), DEVCTRLHLT, 0, 100000, 100);
+				note("iceusb: icecons_rearm=1: not configured after 60 s (resets %u connects %u): one soft disconnect / connect done, dsts %08x\n",
+				    u.resets, u.connects, rd(DWC(DSTS)));
+			}
+		}
 	}
 }
 
@@ -1609,7 +1643,8 @@ static struct {
 	uint32_t ev_res, psc;
 	/* USBH-B (iceusbh 0x80): Apple's stack in the host role */
 	int source;                             /* UCSI's power direction: 1 we source, 0 we sink, -1 unknown */
-	bool apple, apple_in, sinkhost;
+	bool apple, apple_in, sinkhost, ucsi_rule;       /* ucsi_rule: iceusb_ucsi (built in on) */
+	uint64_t stale_at;                      /* U1-usb: since when the UCSI status is not fresh (us; 0 fresh) */
 	uint32_t smmu_on, apple_fails, said_gate;
 	uint32_t st[12], said_st[12], st_n;
 	uint64_t st_at;
@@ -1621,6 +1656,10 @@ static struct {
 	vm_offset_t qmp, gcc5, tlmm60;
 	bool ss;
 	uint32_t ss_gdsc_found;
+	/* DPX item 3 (iceusbh_ss_dp): USB3 beside 2-lane DP; ss_shared: this entry's USB3 PCS rides icedp's USB3DP com_init */
+	bool ss_dp, ss_shared;
+	/* DPX item 4 (iceusbh_ddr): the host role's USB DDR vote (MC0 only; hakios_iceland_cpu.c folds it in) */
+	bool ddr;
 	/* UH8: the PORTSC look (0x10000), GHWPARAMS1 said once */
 	uint64_t ps_at;
 	uint32_t ps_n;
@@ -2455,6 +2494,40 @@ qmp_bits(vm_offset_t r, uint32_t clear, uint32_t set)
 	(void)rd(r);                            /* qphy_setbits / clrbits: the write is through */
 }
 
+/*
+ * DPX item 3: the QMP PHY shared with icedp in USB3DP mode (pin D / F, PAN mux 3). icedp's s2_phy does Linux's com_init
+ * for QMPPHY_MODE_USB3DP (mode USB3 | DP, both PCS resets released) and publishes hakios_iceland_dp_usb3 = 1; ss_up then
+ * runs qmp_combo_usb_power_on alone (the USB3 PCS: tables, out of reset, started, PHYSTATUS). Who goes first downs only its
+ * own half: USB3 down while DP holds = its PCS only; DP down while USB3 holds = DP back in reset, the common part handed
+ * over (2: DP powered it up, so the USB side's ss_down takes it down as com_exit; 3: found powered, left so). Both sides
+ * take hakios_iceland_qmp_take / _give (hakios_iceland_dp.c) around their PHY steps.
+ */
+extern volatile uint32_t hakios_iceland_dp_usb3;
+bool hakios_iceland_qmp_take(void);
+void hakios_iceland_qmp_give(void);
+
+/*
+ * DPX item 4 (iceusbh_ddr=1, built in): the USB controller's DDR vote while the host role lasts, Linux dwc3-qcom's (facts
+ * only, 673a9c28): usb-ddr USB_MEMORY_AVG_SS_BW 1000 MBps / USB_MEMORY_PEAK_SS_BW 2500 MBps (our DT's dwc3 has no
+ * maximum-speed: Linux votes the SuperSpeed pair at any speed), held across runtime / idle suspend on kaanapali (af09c5e2,
+ * a display tearing fix; 2c804d6f's smaller idle vote is opt-in, default the full vote): set at enter_host, cleared at
+ * leave_host, so U3 / idle never drops it. hakios_iceland_cpu.c folds it into MC0's one APPS vote (IB max, AB this);
+ * MC0 (DDR) ONLY, no SH0, no LLCC. Sheng has no USB DDR vote.
+ */
+#define USB_DDR_AB_KBPS 1000000u
+#define USB_DDR_IB_KBPS 2500000u
+extern volatile uint32_t hakios_iceland_usb_ddr_ib_kbps, hakios_iceland_usb_ddr_ab_kbps;
+volatile uint32_t hakios_iceland_usb_ddr_ib_kbps, hakios_iceland_usb_ddr_ab_kbps;
+
+/* qmp_combo_usb_power_off (:4519-4540): PCS reset, stopped, powered down; the pipe branch off (its clock is the PCS's) */
+static void
+ss_pcs_off(vm_offset_t q)
+{
+	qmp_bits(q + QM_PCS + 0x00, 0, 1);              /* PCS SW_RESET */
+	qmp_bits(q + QM_PCS + 0x44, 3, 0);              /* SERDES_START | PCS_START off */
+	qmp_bits(q + QM_PCS + 0x40, 1, 0);              /* power down (active low) */
+}
+
 /* the QMP USB3 PHY off as qmp_combo_usb_power_off() + qmp_combo_com_exit() (:4519-4540, :4284-4299); GDSC as it was found */
 static void
 ss_down(void)
@@ -2464,9 +2537,36 @@ ss_down(void)
 	if (q == 0) {
 		return;
 	}
-	qmp_bits(q + QM_PCS + 0x00, 0, 1);              /* PCS SW_RESET */
-	qmp_bits(q + QM_PCS + 0x44, 3, 0);              /* SERDES_START | PCS_START off */
-	qmp_bits(q + QM_PCS + 0x40, 1, 0);              /* power down (active low) */
+	if (h.ss_shared) {
+		const bool locked = hakios_iceland_qmp_take();
+		const uint32_t own = hakios_iceland_dp_usb3;
+
+		ss_pcs_off(q);
+		if (own != 2 && own != 4) {
+			/* DP still holds the PHY (1), or it was found powered (3): the USB3 PCS only, the common part left */
+			wr(GCC(G_PIPE), rd(GCC(G_PIPE)) & ~1u);
+			dsb();
+			if (own == 3) {
+				hakios_iceland_dp_usb3 = 0;
+			}
+			h.ss = h.ss_shared = false;
+			if (locked) {
+				hakios_iceland_qmp_give();
+			}
+			note("iceusbh: ss: USB3 PCS down beside DP (dp_usb3 %u): pcs %08x/%08x/%08x, the common part %s\n", own,
+			    rd(q + QM_PCS), rd(q + QM_PCS + 0x40), rd(q + QM_PCS + 0x44), own == 1 ? "icedp's" : "left as found");
+			return;
+		}
+		/* 2 / 4: DP left first and had powered the PHY up itself: com_exit here, the GDSC as DP found it (2 collapsed) */
+		h.ss_gdsc_found = own == 2 ? 1u : 0u;
+		hakios_iceland_dp_usb3 = 0;
+		h.ss_shared = false;
+		if (locked) {
+			hakios_iceland_qmp_give();
+		}
+	} else {
+		ss_pcs_off(q);
+	}
 	/* UH8: the PCS words for the log are read here, while the PHY is still clocked and out of reset; after the BCRs and
 	 * the clocks below a QMP read would be an access to a block in reset with no clock */
 	uint32_t pcs0 = rd(q + QM_PCS), pcs40 = rd(q + QM_PCS + 0x40), pcs44 = rd(q + QM_PCS + 0x44);
@@ -2518,12 +2618,122 @@ branch_on(vm_offset_t r, bool halt)
  * (hakios_iceland_dp_phy, 0 without icedp: then nothing changes here).
  */
 extern volatile uint32_t hakios_iceland_dp_phy;
+extern volatile uint32_t hakios_iceland_usbh_pan_dp;   /* hakios_iceland_battery.c usbh_pan: DP alt mode on the plug (its
+	                                                 * PAN mux, DPX item 3: 2 DP 4 lanes, 3 USB3 + DP; 0 none) */
 int hakios_iceland_usbh_ss_held(void);
 
 int
 hakios_iceland_usbh_ss_held(void)
 {
 	return h.ss ? 1 : 0;
+}
+
+/* qmp_combo_usb_power_on (:4432-4517): serdes, TX and RX of both lanes, PCS, PCS_USB; PCS out of reset, started, PHYSTATUS
+ * low within 10 ms; then the pipe branch reads on */
+static bool
+ss_power_on(vm_offset_t q, uint32_t *bad, uint32_t *waited)
+{
+	bool ok;
+
+	*bad += qmp_table(q + QM_SERDES, qmp_serdes, sizeof(qmp_serdes) / sizeof(qmp_serdes[0]));
+	for (uint32_t i = 0; i < sizeof(qmp_tx) / sizeof(qmp_tx[0]); i++) {
+		for (uint32_t l = 0; l < 2; l++) {
+			vm_offset_t r = q + (l == 0 ? QM_TXA : QM_TXB) + qmp_tx[i][0];
+
+			if (qmp_tx[i][2] & (1u << l)) {
+				wr(r, qmp_tx[i][1]);
+				*bad += (rd(r) & 0xff) != qmp_tx[i][1];
+			}
+		}
+	}
+	*bad += qmp_table(q + QM_RXA, qmp_rx, sizeof(qmp_rx) / sizeof(qmp_rx[0]));
+	*bad += qmp_table(q + QM_RXB, qmp_rx, sizeof(qmp_rx) / sizeof(qmp_rx[0]));
+	*bad += qmp_table(q + QM_PCS, qmp_pcs, sizeof(qmp_pcs) / sizeof(qmp_pcs[0]));
+	*bad += qmp_table(q + QM_PCS_USB, qmp_pcs_usb, sizeof(qmp_pcs_usb) / sizeof(qmp_pcs_usb[0]));
+	qmp_bits(q + QM_PCS + 0x00, 1, 0);              /* out of reset */
+	qmp_bits(q + QM_PCS + 0x44, 0, 3);              /* SERDES_START | PCS_START */
+	while ((rd(q + QM_PCS + 0x14) & (1u << 6)) && *waited < 10000) {
+		wait_us(200);
+		*waited += 200;
+	}
+	ok = !(rd(q + QM_PCS + 0x14) & (1u << 6));
+	/* the PIPE clock must run before the controller takes it (else its next reset times out): its branch reads on */
+	return ok && wait_bits(GCC(G_PIPE), 1u << 31, 0, 1000, 10);
+}
+
+/*
+ * DPX item 3 (iceusbh_ss_dp=1, built in): PAN mux 3 (pin D / F: DP on two lanes, USB3 on the other pair). Linux's order
+ * (facts only, 673a9c28 qmp-combo.c typec_mux_set :5255-5310 -> reconfigure_phy :4620-4645, commits f8180b17, c4a7027a,
+ * c52b0c08, 4d79e018, 4053889d): ONE com_init in QMPPHY_MODE_USB3DP (icedp's s2_phy: mode USB3 | DP, the DP and USB3 PCS
+ * resets released), then usb_power_on (here: the USB3 PCS) and the DP part (icedp's AUX / S3 on its two lanes); dwc3-qcom
+ * takes the PHY's pipe clock (UTMI only in DP-only modes C / E). Here: wait up to 3 s for icedp's USB3DP com_init
+ * (hakios_iceland_dp_usb3 = 1), then the USB3 PCS alone. Any failure: the PCS back off, USB 2 (UTMI as PIPE) beside DP,
+ * as DOCK1. Sheng has none (no DP, its QcomDwc3 qmpInit is USB3-only); piano's displayport.md (lenzhang, GPL: the
+ * method only): pin D / F = USB3 + DP on two lanes under one shared DP_COM owner.
+ */
+static bool
+ss_up_beside_dp(void)
+{
+	vm_offset_t q;
+	uint32_t ms = 0, mux, bad = 0, waited = 0;
+	bool ok, locked;
+
+	while (!(hakios_iceland_dp_phy && hakios_iceland_dp_usb3 == 1) && ms < 3000 && hakios_iceland_usbh_pan_dp == 3) {
+		delay(10000);
+		ms += 10;
+	}
+	if (!(hakios_iceland_dp_phy && hakios_iceland_dp_usb3 == 1)) {
+		note("iceusbh: ss: pin D (PAN mux %u): icedp's USB3DP com_init not there after %u ms (dp_phy %u dp_usb3 %u): USB 2 "
+		    "beside DP this entry\n", hakios_iceland_usbh_pan_dp, ms, hakios_iceland_dp_phy, hakios_iceland_dp_usb3);
+		return false;
+	}
+	if (h.qmp == 0) {
+		h.qmp = hmap(QMP_PA, 0x4000);
+		h.gcc5 = hmap(GCC50_PA, 0x1000);
+		h.tlmm60 = hmap(TLMM60_PA, 0x1000);
+	}
+	q = h.qmp;
+	if (q == 0 || h.gcc5 == 0) {
+		note("iceusbh: ss: cannot map the PHY\n");
+		return false;
+	}
+	locked = hakios_iceland_qmp_take();
+	if (!locked || !(hakios_iceland_dp_phy && hakios_iceland_dp_usb3 == 1)) {
+		if (locked) {
+			hakios_iceland_qmp_give();
+		}
+		note("iceusbh: ss: pin D: the QMP PHY %s: USB 2 beside DP\n", locked ? "left by icedp meanwhile" : "busy 50 ms");
+		return false;
+	}
+	mux = rd(GCC(G_PIPE_MUX)) & 3u;
+	note("iceusbh: ss: pin D (+%u ms): beside icedp's USB3DP com_init: dp_com mode %08x rst %08x typec %08x pwrdn %08x; pcs "
+	    "status %08x pwrdn %08x; pipe %08x (mux %u)\n", ms, rd(q + QC_MODE), rd(q + QC_RSTOVRD), rd(q + QC_TYPEC), rd(q + QC_PWRDN),
+	    rd(q + QM_PCS + 0x14), rd(q + QM_PCS + 0x40), rd(GCC(G_PIPE)), mux);
+	ok = (rd(q + QC_MODE) & 3u) == 3u && (rd(q + QC_RSTOVRD) & 0xcu) == 0;
+	if (ok && mux != 0) {
+		wr(GCC(G_PIPE_MUX), rd(GCC(G_PIPE_MUX)) & ~3u);  /* the pipe clock from the PHY (sheng QcomDwc3.cpp:316) */
+		dsb();
+		ok = (rd(GCC(G_PIPE_MUX)) & 3u) == 0;
+	}
+	if (ok) {
+		(void)branch_on(GCC(G_PIPE), false);
+		qmp_bits(q + QM_PCS + 0x40, 0, 1);       /* com_init's PCS SW_PWRDN (powered) */
+		ok = ss_power_on(q, &bad, &waited);
+	}
+	note("iceusbh: ss: USB3 PCS beside DP %s (%u readback differences, %u us): pcs status %08x start %08x; pipe %08x; dp_com "
+	    "mode %08x rst %08x\n", ok ? "up" : "NOT READY: back off, USB 2 beside DP", bad, waited, rd(q + QM_PCS + 0x14),
+	    rd(q + QM_PCS + 0x44), rd(GCC(G_PIPE)), rd(q + QC_MODE), rd(q + QC_RSTOVRD));
+	if (!ok) {
+		ss_pcs_off(q);
+		wr(GCC(G_PIPE), rd(GCC(G_PIPE)) & ~1u);
+		dsb();
+		hakios_iceland_qmp_give();
+		return false;
+	}
+	h.ss = h.ss_shared = true;
+	hakios_iceland_qmp_give();
+	pipe_utmi(false);                               /* the controller's PIPE clock from the PHY now */
+	return true;
 }
 
 static bool
@@ -2533,8 +2743,23 @@ ss_up(void)
 	uint32_t v, bad = 0, rev, mux, waited = 0;
 	bool ok;
 
+	if (h.ss_dp && hakios_iceland_usbh_pan_dp == 3) {
+		return ss_up_beside_dp();               /* DPX item 3 */
+	}
 	if (hakios_iceland_dp_phy) {
 		note("iceusbh: ss: icedp (DP4) holds the QMP PHY's DP half: no USB3 PHY this entry\n");
+		return false;
+	}
+	/*
+	 * DOCK1 (8 Dec 2026, with iceusbh_dock=1): DisplayPort on the plug (the last PAN: SVID ff01, mux 2 DP or 3 USB3 + DP) ->
+	 * this entry stays USB 2 (UTMI as PIPE, the QMP PHY untouched), whichever side comes first. Without it a dock's gate
+	 * could open before icedp's S2 takes the PHY (the 1 s debounce is the only order), and ss_up's BCR pulses / USB3-only
+	 * DP_COM would cost the picture. Method: Linux (facts only) pmic_glink_altmode.c mux 2 = DP 4 lanes, qmp-combo.c
+	 * usb_power_on skips USB3 in DP-only mode and dwc3-qcom.c takes UTMI as PIPE there; piano's USB2HOST lease beside DP
+	 * (lenzhang PianoUsbComboLease.h, GPL-2.0-or-later: the method only). A dock's hub, keyboard and mouse need USB 2 only.
+	 */
+	if (h.sinkhost && hakios_iceland_usbh_pan_dp) {
+		note("iceusbh: ss: DisplayPort on the plug (PAN): USB 2 only this entry (iceusbh_dock)\n");
 		return false;
 	}
 	if (h.qmp == 0) {
@@ -2611,31 +2836,7 @@ ss_up(void)
 	qmp_bits(q + QC_SWI, 3, 0);
 	qmp_bits(q + QC_SWRST, 1, 0);
 	qmp_bits(q + QM_PCS + 0x40, 0, 1);
-	/* qmp_combo_usb_power_on: serdes, TX and RX of both lanes, PCS, PCS_USB */
-	bad += qmp_table(q + QM_SERDES, qmp_serdes, sizeof(qmp_serdes) / sizeof(qmp_serdes[0]));
-	for (uint32_t i = 0; i < sizeof(qmp_tx) / sizeof(qmp_tx[0]); i++) {
-		for (uint32_t l = 0; l < 2; l++) {
-			vm_offset_t r = q + (l == 0 ? QM_TXA : QM_TXB) + qmp_tx[i][0];
-
-			if (qmp_tx[i][2] & (1u << l)) {
-				wr(r, qmp_tx[i][1]);
-				bad += (rd(r) & 0xff) != qmp_tx[i][1];
-			}
-		}
-	}
-	bad += qmp_table(q + QM_RXA, qmp_rx, sizeof(qmp_rx) / sizeof(qmp_rx[0]));
-	bad += qmp_table(q + QM_RXB, qmp_rx, sizeof(qmp_rx) / sizeof(qmp_rx[0]));
-	bad += qmp_table(q + QM_PCS, qmp_pcs, sizeof(qmp_pcs) / sizeof(qmp_pcs[0]));
-	bad += qmp_table(q + QM_PCS_USB, qmp_pcs_usb, sizeof(qmp_pcs_usb) / sizeof(qmp_pcs_usb[0]));
-	qmp_bits(q + QM_PCS + 0x00, 1, 0);              /* out of reset */
-	qmp_bits(q + QM_PCS + 0x44, 0, 3);              /* SERDES_START | PCS_START */
-	while ((rd(q + QM_PCS + 0x14) & (1u << 6)) && waited < 10000) {
-		wait_us(200);
-		waited += 200;
-	}
-	ok = !(rd(q + QM_PCS + 0x14) & (1u << 6));
-	/* the PIPE clock must run before the controller takes it (else its next reset times out): its branch reads on */
-	ok = ok && wait_bits(GCC(G_PIPE), 1u << 31, 0, 1000, 10);
+	ok = ss_power_on(q, &bad, &waited);
 	note("iceusbh: ss: USB3 PHY %s (%s, %u readback differences, %u us): pcs status %08x start %08x; pipe clock %08x; "
 	    "dp_com mode %08x typec %08x rst %08x\n", ok ? "up" : "NOT READY", rev ? "reverse" : "normal", bad, waited,
 	    rd(q + QM_PCS + 0x14), rd(q + QM_PCS + 0x44), rd(GCC(G_PIPE)), rd(q + QC_MODE), rd(q + QC_TYPEC),
@@ -3328,6 +3529,12 @@ enter_host(const char *why)
 		    h.forced ? "after iceusbh_back s" : "on unplug");
 	}
 	uh9_idle(1);                                    /* UH9 0x400000 */
+	if (h.ddr && !h.qemu) {
+		hakios_iceland_usb_ddr_ab_kbps = USB_DDR_AB_KBPS;       /* DPX item 4: before the IB (cpu.c reads IB first) */
+		hakios_iceland_usb_ddr_ib_kbps = USB_DDR_IB_KBPS;
+		note("iceusbh: ddr: host role: MC0 vote AB %u / IB %u kB/s (iceusbh_ddr, the governor sends it)\n", USB_DDR_AB_KBPS,
+		    USB_DDR_IB_KBPS);
+	}
 	gadget_stop();
 	if ((h.bits & ICEUSBH_SS) && !h.qemu) {
 		(void)ss_up();                          /* USBH-D: Fedora's USB3 PHY before the core's role reset; else USB 2 only */
@@ -3422,6 +3629,11 @@ leave_host(const char *why)
 		usb1_attach("the device role again");  /* USB1: IcelandXhciHost gave INTID 165 back at its leave */
 	}
 	uh9_idle(0);                                   /* UH9 0x400000: the cores' idle as before */
+	if (hakios_iceland_usb_ddr_ib_kbps != 0) {
+		hakios_iceland_usb_ddr_ib_kbps = 0;     /* DPX item 4: the host role's DDR vote off (the governor's next tick) */
+		hakios_iceland_usb_ddr_ab_kbps = 0;
+		note("iceusbh: ddr: host role over: USB's MC0 vote dropped\n");
+	}
 	if (h.apple) {
 		note("iceusbh: host out (%s) after %llu s: %u USB devices (last %04x:%04x), %u irqs; console back\n", why, was ? (h.left - was) / 1000000 : 0, h.st[2], h.st[3] >> 16, h.st[3] & 0xffff, h.st[0]);
 		return;
@@ -3436,8 +3648,41 @@ apple_role(int cable, uint64_t now)
 	int src = os_atomic_load(&h.source, acquire), fresh = cable >= 0, connected = fresh && src >= 0, open, go;
 	uint32_t said;
 
+	if (h.ucsi_rule) {
+		/* U1-usb (iceusb_ucsi): only a fresh status ends a session or gives the recovery budget back */
+		if (fresh) {
+			if (h.stale_at != 0) {
+				note("iceusbh: ucsi: fresh again after %llu ms\n", (now - h.stale_at) / 1000);
+				h.stale_at = 0;
+			}
+			if (!connected && (h.in_host || h.gate.failed_gen != 0)) {
+				note("iceusbh: ucsi: fresh detach: session ends, recovery budget back\n");
+			}
+		} else {
+			if (h.stale_at == 0) {
+				h.stale_at = now ? now : 1;
+				if (h.in_host) {
+					note("iceusbh: ucsi: status not fresh, the host session stands (at most %u ms)\n", ICEUSB_UCSI_STALE_MS);
+				}
+			}
+			if (h.in_host && h.since != 0 && iceusbh_ucsi_hold(1, 0, 1, (now - h.stale_at) / 1000)) {
+				apple_poll();
+				return;
+			}
+			if (!h.in_host) {
+				return;                 /* nothing to end; the gate and its budget are left as they were */
+			}
+		}
+	}
 	open = iceusbh_gate_open(fresh, connected, h.partner, src, h.sinkhost);
-	go = iceusbh_gate_step(&h.gate, open, connected, h.cable_gen, h.in_host, now / 1000, 1000);
+	{
+		uint32_t budget = h.gate.failed_gen;
+
+		go = iceusbh_gate_step(&h.gate, open, connected, h.cable_gen, h.in_host, now / 1000, 1000);
+		if (h.ucsi_rule && !fresh) {
+			h.gate.failed_gen = budget;     /* a stale snapshot never gives the recovery budget back */
+		}
+	}
 	said = (uint32_t)open | (uint32_t)connected << 1 | (uint32_t)(src & 3) << 2 | (uint32_t)(h.partner & 7) << 4 | 1u << 8;
 	if (said != h.said_gate) {
 		note("iceusbh: gate %s: UCSI %s, cable %s, partner %d, %s (gen %u)\n", open ? "OPEN" : "closed",
@@ -3977,7 +4222,53 @@ hakios_iceland_usbcon_init(void)
 			h.apple = true;
 			h.bits &= ~ICEUSBH_HID;
 			h.smmu_on = true;
-			h.sinkhost = false;
+			/*
+			 * DEVS U2 (7 Dec 2026, owner yes 7 Dec), iceusbh_dock=1 (built in, pexpert/arm/pe_builtin_args.c; iceusbh_dock=0
+			 * on a line: the host role only while we source VBUS, as before): a powered dock - UCSI partner UFP (2) or cable +
+			 * UFP (4) while it powers us (power direction "we sink") - is a USB peripheral too, so the gate opens for it
+			 * (iceusbh_gate_open's sinkhost). The Type-C class keeps the data and power roles apart. Nothing else changes: no
+			 * VBUS write (the 0x20 rule still needs USB online 0, so never while a dock powers us), no charger or PD write (PD
+			 * stays at 9 V), and the own-bus guard keys on UCSI's power direction (iceusbh_own_bus: source == 1 only), so the
+			 * battery thread still sees the dock's power as external. A DFP (a computer) never opens the gate.
+			 * sheng first (DOCK1 correction): UniXNU QcomDwc3 cableChanged (QcomDwc3.cpp:625-636, BSD-2-Clause-Patent) takes
+			 * the role from UCSI's partner type alone (UFP / cable + UFP -> host, DFP -> device), no power-direction test;
+			 * caihong 5052611 and elden EldenUsbTypecRole.c the same; Linux ucsi_partner_change (facts only) too. Method of
+			 * the gate change: yzddmr6/onepluspad-2pro-macos 0aacd48 "the role now follows the partner type whichever way
+			 * VBUS flows" (BSD-2-Clause-Patent, Copyright yzddmr6; their dock-power.patch, no line taken). The dock's own PD
+			 * stack makes the data-role swap; the gate's 1 s debounce lets it settle (piano PortRole.h; we send no SET_UOR).
+			 * With it, ss_up keeps a DisplayPort plug at USB 2 (see there).
+			 */
+			{
+				uint32_t dock = 0;
+
+				(void)PE_parse_boot_argn("iceusbh_dock", &dock, sizeof(dock));
+				h.sinkhost = dock != 0;
+			}
+			{
+				/* DPX item 3 (built in =1; =0 on a line: DOCK1's USB 2 beside DP, as before) */
+				uint32_t ssdp = 0;
+
+				(void)PE_parse_boot_argn("iceusbh_ss_dp", &ssdp, sizeof(ssdp));
+				h.ss_dp = ssdp == 1;
+				{
+					/* U1-usb: iceusb_ucsi (built in on; =0 on a line: the cable snapshot ends sessions as before) */
+					uint32_t uc = 1;
+
+					(void)PE_parse_boot_argn("iceusb_ucsi", &uc, sizeof(uc));
+					h.ucsi_rule = uc != 0;
+					note("iceusbh: ucsi: iceusb_ucsi %u (a host session ends only on a fresh UCSI connector status)\n", h.ucsi_rule);
+				}
+				note("iceusbh: dpx: iceusbh_ss_dp %u (USB3 beside 2-lane DP)\n", h.ss_dp);
+			}
+			{
+				/* DPX item 4 (built in =1; =0 on a line: no USB DDR vote, as before) */
+				uint32_t ddr = 0;
+
+				(void)PE_parse_boot_argn("iceusbh_ddr", &ddr, sizeof(ddr));
+				h.ddr = ddr == 1;
+				note("iceusbh: dpx: iceusbh_ddr %u (the host role votes MC0 %u / %u kB/s AB / IB, kept through idle)\n", h.ddr,
+				    USB_DDR_AB_KBPS, USB_DDR_IB_KBPS);
+			}
 			note("iceusbh: apple: macOS host stack (%s rule, smmu %u, sinkhost %u), no VBUS write\n",
 			    (h.bits & ICEUSBH_OTG) ? "gate" : "time", h.smmu_on, h.sinkhost);
 		}

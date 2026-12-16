@@ -50,7 +50,7 @@ extern const char *redwood_apple80211_driver_name;      /* redwood_apple80211.c 
 struct nw_bss_info {
 	uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32];
 	uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
-	uint16_t ie_len; uint8_t ie[384];
+	uint16_t ie_len; uint8_t ie[1536];
 };
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5,
@@ -401,26 +401,29 @@ static struct redwood_sta_bss heard_one;
 static void
 sta_heard(void (*each)(const struct redwood_sta_bss *bss, void *context), void *context)
 {
-	static struct nw_bss_info b;
-	int n = nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0, given = 0;
+	struct nw_bss_info *bp = kalloc_data(sizeof(*bp), Z_WAITOK | Z_ZERO);   /* gain W2: 1536 B of elements: heap, not __DATA */
+	int n = bp != NULL && nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0, given = 0;
 
 	for (int i = 0; i < n; i++) {
-		if (nw_wifi_bss_get(i, &b) != 0) {
+		if (nw_wifi_bss_get(i, bp) != 0) {
 			continue;
 		}
 		bzero(&heard_one, sizeof(heard_one));
-		memcpy(heard_one.bssid, b.bssid, 6);
-		heard_one.ssid_length = b.ssid_len > 32 ? 32 : b.ssid_len;
-		memcpy(heard_one.ssid, b.ssid, heard_one.ssid_length);
-		heard_one.frequency = (uint16_t)b.freq_mhz;
-		heard_one.rssi = b.signal_dbm;
-		heard_one.beacon_interval = b.beacon_int;
-		heard_one.capability = b.caps;
-		heard_one.age_ms = b.age_ms;
-		heard_one.elements_length = b.ie_len > sizeof(b.ie) ? sizeof(b.ie) : b.ie_len;
-		memcpy(heard_one.elements, b.ie, heard_one.elements_length);
+		memcpy(heard_one.bssid, bp->bssid, 6);
+		heard_one.ssid_length = bp->ssid_len > 32 ? 32 : bp->ssid_len;
+		memcpy(heard_one.ssid, bp->ssid, heard_one.ssid_length);
+		heard_one.frequency = (uint16_t)bp->freq_mhz;
+		heard_one.rssi = bp->signal_dbm;
+		heard_one.beacon_interval = bp->beacon_int;
+		heard_one.capability = bp->caps;
+		heard_one.age_ms = bp->age_ms;
+		heard_one.elements_length = bp->ie_len > sizeof(heard_one.elements) ? sizeof(heard_one.elements) : bp->ie_len;   /* gain W2 icewifi_ie: bp->ie grew to 1536, heard_one.elements holds 1024 */
+		memcpy(heard_one.elements, bp->ie, heard_one.elements_length);
 		each(&heard_one, context);
 		given++;
+	}
+	if (bp != NULL) {
+		kfree_data(bp, sizeof(*bp));
 	}
 	{
 		static unsigned said;

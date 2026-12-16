@@ -104,6 +104,23 @@
 // the audio server accepts this one on our stack is the first thing run dpa3s checks (system_profiler SPAudioDataType, the
 // clients / maps lines below). Lines start with "icesnddev: DP". icedpa_qtest=1 (QEMU's virt only): a self-test that
 // publishes, plays 2 s, unplugs and re-plugs the device with no DP hardware (see dpQemuTest).
+//
+// PERF11A rank6 (10 Dec), audio split reporting (UniXNU-sheng PR #182, BSD-2-Clause-Patent; the HAL half of
+// it, written here for our IOAudio2 engine -- periods are 5 ms by default, see A2-lat below): input and
+// output latency and safety offset are reported separately (publish()), and the engine drops late writes
+// past its out_consumed (run()'s ghost-echo guard) instead of replaying them a ring later.
+//
+// A2-lat (draft): iceaud_lat=240|96|48 (default 240 frames = 5 ms, anything else 240) picks the engine
+// period once at the probe (gPeriodFrames; the ring stays 7680 frames). The safety offsets keep sheng
+// #182's floors at 48 kHz (output 288 frames / 6 ms, input 240 frames / 5 ms) as minima, the latencies
+// stay one period each, and the *5 ms stop arithmetic uses the real period (periodUs()).
+//
+// KERNWA #7 (12 Dec): fixed IOAudio2 data sources (yzddmr6/onepluspad-2pro-macos PR202 c96b2b992,
+// BSD-2-Clause-Patent; method and schema citations in IcelandAudioDataSource.h, the pure publisher there):
+// the built-in Mic and Speaker publish a read-only slct/dsrc control (ID 3) on the main element, 'imic' /
+// 'ispk', so stock DictationServices sees an internal microphone (source 0 with no ssrc/ssc# scored it
+// unusable, PR202's #199 on their tablet). PR202 was host-verified only (stock ASDT factory round-trip,
+// score 101) and explicitly unbooted; the device proof here is owed (kernwa STATUS).
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -124,6 +141,7 @@
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "IcelandAudioVolume.h"
+#include "IcelandAudioDataSource.h"   // KERNWA #7: the fixed slct/dsrc publisher (host-tested there)
 
 extern "C" {
 void native_iceland_audio_probe(void);
@@ -162,10 +180,18 @@ volatile uint32_t iceland_audio_dev_dp_clients;
 
 namespace {
 enum : uint32_t {
-	// The ring a whole number of periods (32, 160 ms): the engine moves a period at a time and never splits one at the wrap.
-	kRate = 48000, kRingFrames = 32 * 240, kPeriodFrames = 240,     // 5 ms
+	// The ring a whole number of periods (160 ms at any period; 32 periods at the default): the engine moves a period at a
+	// time and never splits one at the wrap. The ring stays 7680 frames when the period changes (A2-lat).
+	kRate = 48000, kRingFrames = 32 * 240, kDefaultPeriodFrames = 240,     // 5 ms at the default
 	kChannels = 2, kInputChannels = 1, kStreamID = 1,
-	kSafetyOffset = 2 * kPeriodFrames, kLatency = kPeriodFrames,
+	// PERF11A rank6 (sheng #182, BSD-2-Clause-Patent; split reporting only): input and output latency and
+	// safety offset are no longer one pair of numbers. Output keeps the proven two-period write-ahead
+	// (the period being played plus one ahead); input reads one filled period behind the engine's fill.
+	// Each latency is its path's one period of transport/capture-block delay. A2-lat makes the period a
+	// runtime word (gPeriodFrames below, outSafetyOffset() and friends): the formulas are unchanged, with
+	// sheng #182's floors at 48 kHz as minima (output safety 288 frames / 6 ms, input safety 240 / 5 ms),
+	// so a 48-frame (1 ms) period reports 288 / 240, not 96 / 48. Tablet A/B still owes a listen check at
+	// the input safety (unverified here).
 	kTransportBuiltIn = 0x626c746e,                                 // 'bltn'
 	kFormatLinearPCM = 0x6c70636d,                                  // 'lpcm'
 	kFlagsS16 = 0x4 | 0x8,                                          // signed integer, packed (little endian)
@@ -185,11 +211,66 @@ enum : uint32_t {
 uint32_t gDpTransport = kTransportDisplayPort, gDpTerminal = kTransportDisplayPort;
 struct EngineStatus { volatile uint64_t sampleTime, hostTime, seed, reserved, writeEnd; };
 static_assert(sizeof(EngineStatus) >= 0x28, "the audio server refuses a smaller engine status");
-static_assert(kRingFrames % kPeriodFrames == 0, "the ring holds whole periods");
+static_assert(kRingFrames % kDefaultPeriodFrames == 0, "the ring holds whole periods at the default period");
 constexpr int64_t
 fixed64(uint32_t hz)
 {
 	return int64_t(hz) << 32;
+}
+// A2-lat: the engine period in frames, set once at the probe (initPeriodFrames, below); zero-init until
+// then, so periodFrames() reads the default for anything asked before the probe runs. The allowed values
+// (240, 96, 48) each divide the ring; initPeriodFrames re-checks that at run time before publishing it.
+uint32_t gPeriodFrames;
+uint32_t
+periodFrames()
+{
+	return gPeriodFrames ? gPeriodFrames : kDefaultPeriodFrames;
+}
+uint32_t
+outSafetyOffset()
+{
+	const uint32_t frames = 2 * periodFrames();
+
+	return frames < 288u ? 288u : frames;          // sheng #182's 6 ms floor at 48 kHz
+}
+uint32_t
+inSafetyOffset()
+{
+	const uint32_t frames = periodFrames();
+
+	return frames < 240u ? 240u : frames;          // sheng #182's 5 ms floor at 48 kHz
+}
+uint32_t
+outLatency()
+{
+	return periodFrames();
+}
+uint32_t
+inLatency()
+{
+	return periodFrames();
+}
+// The period in us, so a stop line multiplies periods by it and divides once (no integer-ms truncation
+// at the 1 ms period).
+uint64_t
+periodUs()
+{
+	return uint64_t(periodFrames()) * 1000000ULL / kRate;
+}
+void
+initPeriodFrames()
+{
+	uint32_t n = kDefaultPeriodFrames;
+
+	(void)PE_parse_boot_argn("iceaud_lat", &n, sizeof(n));
+	if (n != 240 && n != 96 && n != 48) {
+		n = kDefaultPeriodFrames;
+	}
+	if (kRingFrames % n != 0) {
+		n = kDefaultPeriodFrames;
+	}
+	gPeriodFrames = n;
+	IOLog("icesnddev: iceaud_lat %u frames (%llu ms)\n", gPeriodFrames, periodUs() / 1000);
 }
 // Wired kernel memory a client maps: the engine status and the ring.
 const IOOptionBits kShared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
@@ -225,6 +306,8 @@ public:
 	uint32_t dpPlug;                // the DP driver's plug number it was published for
 	char dpName[24];
 	uint64_t dpStartPeriods, dpStartSound, dpStartLate, dpStartTaken, dpStartLost; // the counters at its StartIO
+	uint64_t outConsumed;             // PERF11A rank6: timeline frames consumed and cleared (the engine's out_consumed)
+	uint64_t lateDropped;             // PERF11A rank6: frames the late-write guard dropped (object state, not __DATA)
 
 	uint32_t
 	channels() const
@@ -281,13 +364,17 @@ OSDefineMetaClassAndStructors(IcelandAudioDevice, IOService)
 OSDefineMetaClassAndStructors(IcelandAudioUserClient, IOUserClient)
 
 namespace {
-void
+bool
 setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32)
 {
-	if (OSNumber *n = OSNumber::withNumber(value, bits)) {
-		d->setObject(key, n);
-		n->release();
+	OSNumber *n = OSNumber::withNumber(value, bits);
+	if (!n) {
+		return false;
 	}
+	const bool ok = d->setObject(key, n);
+
+	n->release();
+	return ok;
 }
 void
 setNumber(IORegistryEntry *e, const char *key, uint64_t value, unsigned bits = 32)
@@ -454,10 +541,10 @@ IcelandAudioDevice::publish(IORegistryEntry *e)
 	// DPA3: the TV is not built in: DisplayPort's own transport and its own clock domain
 	setNumber(e, "transport type", isDp ? gDpTransport : uint32_t(kTransportBuiltIn));
 	setNumber(e, "clock domain", isDp ? 2 : 1);     // the server warns that a built-in device in clock domain 0 is unusual
-	setNumber(e, "output latency", isDp ? uint32_t(kDpLatency) : uint32_t(kLatency));
-	setNumber(e, "input latency", kLatency);
-	setNumber(e, "output safety offset", kSafetyOffset);
-	setNumber(e, "input safety offset", kSafetyOffset);
+	setNumber(e, "output latency", isDp ? uint32_t(kDpLatency) : outLatency());
+	setNumber(e, "input latency", inLatency());
+	setNumber(e, "output safety offset", outSafetyOffset());
+	setNumber(e, "input safety offset", inSafetyOffset());
 	setNumber(e, "io buffer frame size", kRingFrames);
 	setNumber(e, "sample rate", uint64_t(fixed64(kRate)), 64);
 	setNumber(e, "exclusive access owner", uint32_t(hogOwner));
@@ -484,15 +571,24 @@ IcelandAudioDevice::publish(IORegistryEntry *e)
 }
 
 // AUD2 A-1b: the speaker's volume and mute with icesnd_volctl=1; else none. DPA3: the TV's always.
+// KERNWA #7 (yzddmr6 PR202 c96b2b992, BSD-2-Clause-Patent; IcelandAudioDataSource.h): the built-in Mic and
+// Speaker also publish one fixed read-only data-source control (ID 3, slct/dsrc 'imic'/'ispk' on the main
+// element), published whether or not icesnd_volctl is on, so Siri/Dictation accepts the built-in mic as
+// internal (stock source 0 / no ssrc scored it unusable). The TV is not built in and gets none. SetControlValue
+// still refuses every ID but 1/2 (see setControl), so ID 3 has no write path.
 OSArray *
 IcelandAudioDevice::controls()
 {
-	OSArray *a = OSArray::withCapacity(2);
+	OSArray *a = OSArray::withCapacity(3);
 	for (uint32_t id = 1; a && (isDp || (gVolCtl && !isInput)) && id <= 2; id++) {
 		if (OSDictionary *d = makeControl(id == 2, id == 2 ? uint32_t(volMute) : volRaw)) {
 			a->setObject(d);
 			d->release();
 		}
+	}
+	if (a && !isDp) {
+		iceaud::addDataSource<OSDictionary, OSNumber, OSString>(a, 3, isInput, kOSBooleanTrue,
+		    [](OSDictionary *d, const char *key, uint32_t v) { return setNumber(d, key, v); });
 	}
 	return a;
 }
@@ -540,6 +636,10 @@ IcelandAudioDevice::start(IOService *provider)
 		return false;
 	}
 	publish(this);
+	if (!isDp) {
+		IOLog("icesnddev: %s: fixed IOAudio2 data source '%s' published (read-only, main element)\n", label(),
+		    isInput ? "Internal Microphone" : "Internal Speakers");
+	}
 	setProperty("IOUserClientClass", "IcelandAudioUserClient");
 	registerService();
 	return true;
@@ -678,7 +778,8 @@ IcelandAudioDevice::stopIO()
 			iceland_audio_dev_dp_running = 0;
 			const uint64_t p = iceland_audio_dev_dp_periods - dpStartPeriods;
 			IOLog("icesnddev: DP IO STOPPED%s (plug %u): %llu periods (%llu ms), %llu with sound, %llu late; %llu frames taken by "
-			    "the DP stream's ring, %llu lost (no sound service / ring full)\n", gone ? " (unplugged)" : "", dpPlug, p, p * 5,
+			    "the DP stream's ring, %llu lost (no sound service / ring full)\n", gone ? " (unplugged)" : "", dpPlug, p,
+			    p * periodUs() / 1000,
 			    iceland_audio_dev_dp_sound - dpStartSound, iceland_audio_dev_dp_late - dpStartLate,
 			    iceland_audio_dev_dp_taken - dpStartTaken, iceland_audio_dev_dp_lost - dpStartLost);
 		} else if (isInput) {
@@ -688,7 +789,8 @@ IcelandAudioDevice::stopIO()
 			// periods its engine was late for, and the backlog the source found at the recording's first read.
 			IOLog("icesnddev: MIC IO STOPPED: %llu periods (%llu ms), %llu frames delivered to the engine, %llu zero-padded, "
 			    "%llu skipped by the source, %llu late periods (backlog dropped at start %llu)\n",
-			    iceland_audio_dev_in_periods - micStartPeriods, (iceland_audio_dev_in_periods - micStartPeriods) * 5,
+			    iceland_audio_dev_in_periods - micStartPeriods,
+			    (iceland_audio_dev_in_periods - micStartPeriods) * periodUs() / 1000,
 			    iceland_audio_dev_captured - micStartCaptured, iceland_audio_dev_in_padded - micStartPadded,
 			    ice_icemic_skipped - micStartSkipped, iceland_audio_dev_late - micStartLate, ice_icemic_backlog);
 		} else {
@@ -714,6 +816,8 @@ IcelandAudioDevice::run()
 	retain();
 	int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
 	uint64_t done = 0;
+	uint64_t wePrev = 0, droppedRun = 0;	// PERF11A rank6: the late-write guard's writeEnd evidence and this run's drops
+	bool weSane = true;
 	for (;;) {
 		IOLockLock(lock);
 		const bool live = running;
@@ -721,8 +825,8 @@ IcelandAudioDevice::run()
 		if (!live) {
 			break;
 		}
-		const uint64_t deadline = startTime + absolute(done + kPeriodFrames);
-		if (mach_absolute_time() > deadline + absolute(kPeriodFrames)) {
+		const uint64_t deadline = startTime + absolute(done + gPeriodFrames);
+		if (mach_absolute_time() > deadline + absolute(gPeriodFrames)) {
 			if (isDp) {
 				iceland_audio_dev_dp_late = iceland_audio_dev_dp_late + 1;
 			} else {
@@ -732,57 +836,94 @@ IcelandAudioDevice::run()
 			clock_delay_until(deadline);
 		}
 		int16_t *at = buffer + uint32_t(done % kRingFrames) * channels();
+		if (!isInput) {
+			/*
+			 * PERF11A rank6 ghost-echo guard (sheng #182's late-WriteMix drop past out_consumed,
+			 * adapted: Apple's audio server writes this ring directly, there is no HAL WriteMix
+			 * here to skip samples in). The engine zeroes each period as it consumes it, so samples
+			 * found in this slot while the server's writeEnd has not reached this period's timeline
+			 * start cannot be this period's samples: they are a late write for the previous wrap of
+			 * the slot, which would otherwise replay one ring (160 ms) later as an echo. Drop them
+			 * to silence and count the frames. Fail-open: the guard scrubs only while writeEnd reads
+			 * as a sane monotonic timeline (non-decreasing, at most a ring plus a period ahead of
+			 * the play position); any other reading disables it for this run and playback is as before.
+			 */
+			const uint64_t we = status()->writeEnd;
+
+			if (weSane) {
+				if (we >= wePrev && we <= done + kRingFrames + gPeriodFrames) {
+					wePrev = we;
+					if (we <= done) {
+						bool leftover = false;
+
+						for (uint32_t i = 0; i < gPeriodFrames * channels() && !leftover; i++) {
+							leftover = at[i] != 0;
+						}
+						if (leftover) {
+							bzero(at, gPeriodFrames * 2 * channels());
+							lateDropped = lateDropped + gPeriodFrames;
+							droppedRun = droppedRun + gPeriodFrames;
+						}
+					}
+				} else {
+					weSane = false;
+				}
+			}
+		}
 		if (isDp) {
 			// DPA3: the TV: the period at its own volume / mute (always: its controls are always published), then to the DP
 			// stream's ring (the ADSP's DISPLAY_PORT_RX_0 path); erased behind, as the speaker's
 			bool sound = false;
-			iceaud::apply(at, kPeriodFrames, slew, volWant, done);
-			for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; i++) {
+			iceaud::apply(at, gPeriodFrames, slew, volWant, done);
+			for (uint32_t i = 0; i < gPeriodFrames * kChannels && !sound; i++) {
 				sound = at[i] > int16_t(kSilence) || at[i] < -int16_t(kSilence);
 			}
-			const uint32_t taken = hakios_iceland_dpa_sink(at, kPeriodFrames);
-			bzero(at, kPeriodFrames * 2 * kChannels);
+			const uint32_t taken = hakios_iceland_dpa_sink(at, gPeriodFrames);
+			bzero(at, gPeriodFrames * 2 * kChannels);
 			iceland_audio_dev_dp_taken = iceland_audio_dev_dp_taken + taken;
-			iceland_audio_dev_dp_lost = iceland_audio_dev_dp_lost + (kPeriodFrames - taken);
+			iceland_audio_dev_dp_lost = iceland_audio_dev_dp_lost + (gPeriodFrames - taken);
 			if (sound) {
 				iceland_audio_dev_dp_sound = iceland_audio_dev_dp_sound + 1;
 			}
 			iceland_audio_dev_dp_periods = iceland_audio_dev_dp_periods + 1;
 		} else if (isInput) {
 			// The microphone: the period the position just passed, from the capture source; what it cannot give is silence.
-			// Round 7: the source is asked again for what is still missing (a 240-frame period against its 5760-frame
-			// priming block), so a period that can be filled is; a call that gives nothing ends it.
+			// Round 7: the source is asked again for what is still missing (one period, gPeriodFrames frames,
+			// against its 5760-frame priming block), so a period that can be filled is; a call that gives nothing ends it.
 			uint32_t captured = 0;
 
-			while (captured < kPeriodFrames) {
-				const uint32_t given = redwood_audio_capture(at + captured, kPeriodFrames - captured);
+			while (captured < gPeriodFrames) {
+				const uint32_t given = redwood_audio_capture(at + captured, gPeriodFrames - captured);
 				if (!given) {
 					break;
 				}
 				captured += given;
 			}
-			if (captured < kPeriodFrames) {
-				bzero(at + captured, (kPeriodFrames - captured) * 2);
-				iceland_audio_dev_in_padded = iceland_audio_dev_in_padded + (kPeriodFrames - captured);
+			if (captured < gPeriodFrames) {
+				bzero(at + captured, (gPeriodFrames - captured) * 2);
+				iceland_audio_dev_in_padded = iceland_audio_dev_in_padded + (gPeriodFrames - captured);
 			}
 			iceland_audio_dev_captured = iceland_audio_dev_captured + captured;
 			iceland_audio_dev_in_periods = iceland_audio_dev_in_periods + 1;
 		} else {
 			bool sound = false;
 			if (gVolCtl) {
-				iceaud::apply(at, kPeriodFrames, slew, volWant, done);  // AUD2 A-1b: the control's gain (ramped, dithered)
+				iceaud::apply(at, gPeriodFrames, slew, volWant, done);  // AUD2 A-1b: the control's gain (ramped, dithered)
 			}
-			for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; i++) {
+			for (uint32_t i = 0; i < gPeriodFrames * kChannels && !sound; i++) {
 				sound = at[i] > int16_t(kSilence) || at[i] < -int16_t(kSilence);
 			}
-			redwood_audio_play(at, kPeriodFrames);
-			bzero(at, kPeriodFrames * 2 * kChannels);
+			redwood_audio_play(at, gPeriodFrames);
+			bzero(at, gPeriodFrames * 2 * kChannels);
 			if (sound) {
 				iceland_audio_dev_sound = iceland_audio_dev_sound + 1;
 			}
 			iceland_audio_dev_periods = iceland_audio_dev_periods + 1;
 		}
-		done += kPeriodFrames;
+		done += gPeriodFrames;
+		if (!isInput) {
+			outConsumed = done;	// PERF11A rank6: this period is consumed and cleared (both output branches zero behind them)
+		}
 		if (done % kRingFrames == 0) {
 			EngineStatus *s = status();
 			s->hostTime = startTime + absolute(done);
@@ -790,6 +931,10 @@ IcelandAudioDevice::run()
 			s->sampleTime = done;
 			__asm__ volatile ("dmb ish" ::: "memory");
 		}
+	}
+	if (!isInput && droppedRun != 0) {
+		IOLog("icesnddev: %s: late-write guard dropped %llu frames past out_consumed %llu this run (ghost echo; %llu total)\n",
+		    label(), droppedRun, outConsumed, lateDropped);
 	}
 	IOLockLock(lock);
 	stopping = false;
@@ -1057,7 +1202,7 @@ selfTest()
 		out = gDevices[0]->own(outOwned, true);
 		if (out == kIOReturnSuccess) {
 			int16_t *ring = static_cast<int16_t *>(gDevices[0]->ring->getBytesNoCopy());
-			for (uint32_t f = 2 * kPeriodFrames; f < kRingFrames; f++) {    // 96 frames a cycle: 500 Hz, whole cycles
+			for (uint32_t f = 2 * gPeriodFrames; f < kRingFrames; f++) {    // 96 frames a cycle: 500 Hz, whole cycles
 				ring[2 * f] = ring[2 * f + 1] = quarter[f / 12 % 8];
 			}
 		}
@@ -1112,7 +1257,8 @@ ownCheck(void *parameter, wait_result_t)
 		d->own(a, false);
 		IOSleep(100);
 		const uint32_t users = d->owners.users;
-		const bool ok = d->running && iceland_audio_dev_starts == s0 && iceland_audio_dev_periods > p0 + 40;
+		const bool ok = d->running && iceland_audio_dev_starts == s0 &&
+		    iceland_audio_dev_periods > p0 + 200000ULL / periodUs();       // 200 ms of periods (was 40 at 5 ms)
 		tries++;
 		IOLog("icesnddev: own check %u, during the audio server's IO: a probe owner opened and closed: engine %s, %llu "
 		    "periods, %llu restart(s), owners %u: %s\n", tries, d->running ? "running" : "stopped", iceland_audio_dev_periods - p0,
@@ -1312,7 +1458,7 @@ dpQemuTest(DpSeen &v)
 	IOReturn r = gDp ? gDp->own(mine, true) : kIOReturnNotAttached;
 	if (r == kIOReturnSuccess) {
 		int16_t *ring = static_cast<int16_t *>(gDp->ring->getBytesNoCopy());
-		for (uint32_t f = 2 * kPeriodFrames; f < kRingFrames; f++) {    // 1 kHz at a quarter of full scale (before the volume)
+		for (uint32_t f = 2 * gPeriodFrames; f < kRingFrames; f++) {    // 1 kHz at a quarter of full scale (before the volume)
 			ring[2 * f] = ring[2 * f + 1] = q[f / 6 % 8];
 		}
 	}
@@ -1321,7 +1467,9 @@ dpQemuTest(DpSeen &v)
 		gDp->own(mine, false);
 	}
 	const uint64_t periods = iceland_audio_dev_dp_periods - p0, sound = iceland_audio_dev_dp_sound - s0;
-	ok = ok && r == kIOReturnSuccess && periods >= 360 && periods <= 440 && sound > 0 && iceland_audio_dev_dp_running == 0;
+	const uint64_t wantPeriods = 96000ULL / periodFrames();        // 2 s of periods (was 400, 360..440, at 5 ms)
+	ok = ok && r == kIOReturnSuccess && periods >= wantPeriods * 9 / 10 && periods <= wantPeriods * 11 / 10 &&
+	    sound > 0 && iceland_audio_dev_dp_running == 0;
 	IOLog("icesnddev: DP qtest: 2 s of IO: start %#x, %llu periods (%llu with sound), engine %s\n", r, periods, sound,
 	    iceland_audio_dev_dp_running ? "STILL RUNNING" : "stopped");
 	dpWait(v, holdS * 1000);
@@ -1530,6 +1678,7 @@ native_iceland_audio_probe(void)
 	}
 	uint32_t volctl = 0;
 	gVolCtl = PE_parse_boot_argn("icesnd_volctl", &volctl, sizeof(volctl)) && volctl == 1;
+	initPeriodFrames();           // A2-lat: set once, before the worker publishes any device
 	if (kernel_thread_start(worker, reinterpret_cast<void *>(uintptr_t(enabled)), &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {

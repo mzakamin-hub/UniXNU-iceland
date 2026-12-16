@@ -104,6 +104,8 @@ kit_line(const char *prefix, const char *fmt, ...)
 	}
 }
 #define say(...) kit_line("icedsp: ", __VA_ARGS__)
+/* SLP0 (SLEEPPOWER Phase 0, 12 Dec): read-only survey lines, prefix "slp0: " (sleepdesign/PHASE0.md) */
+#define slp0say(...) kit_line("slp0: ", __VA_ARGS__)
 /* per-message lines (GLINK / GPR traffic), left out while the tone's buffers stream (level D: g_quiet) */
 static bool g_quiet;
 /* ... and, with iceadsp=1, from the service's READY on: a stream is thousands of packets */
@@ -179,6 +181,44 @@ now_us(void)
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000;
+}
+
+/*
+ * A3 iceaud_heal (draft, default ON; boot-arg iceaud_heal=0 turns it off): the playback (tone_FE) session state.
+ * READY (0, the zero-init state) -> LOST when an existing detection already logged/counted a failure (the DSP
+ * fatal / GLINK broken edges, a GPR answer timeout, a full GLINK fifo with no intent free, a failed amp write
+ * (amp_write_fails), a failed capture codec/SoundWire down); -> UNDO_PENDING only inside the next stream open,
+ * where tone_fe_close's existing STOP/CLOSE undo runs, the amps are re-probed with tone_amps_prepare(), and
+ * tone_fe_open's GRAPH_OPEN is the rebuild; READY again on success, LOST on failure. A failure while
+ * UNDO_PENDING leaves the state for that open's own verdict (iceaud_heal_mark_lost only fires from READY).
+ * No new detection, no new GPR message and no timeout is changed (the GPR waits stay 2 s; the only 5 s wait
+ * nearby is dsp_stop's SMP2P stop-ack, not GPR). Method: yz 89df2fcc + af28893f (BSD-2-Clause-Patent),
+ * written fresh here; values ours (TFA9865 amplifiers, this file's tone_fe graph and amp helpers).
+ * Zero-init statics only.
+ */
+enum { ICEAUD_HEAL_READY, ICEAUD_HEAL_LOST, ICEAUD_HEAL_UNDO };
+static uint32_t iceaud_heal_state, iceaud_heal_arg_seen, iceaud_heal_arg_on, iceaud_heal_try_head;
+static uint64_t iceaud_heal_tries[3];	/* last rebuild attempts (now_us): at most 3 in a minute */
+
+static bool
+iceaud_heal_on(void)
+{
+	if (!iceaud_heal_arg_seen) {
+		uint32_t w = 0;
+		bool present = PE_parse_boot_argn("iceaud_heal", &w, sizeof(w));
+
+		iceaud_heal_arg_on = !(present && w == 0);	/* built-in default ON; iceaud_heal=0 off */
+		iceaud_heal_arg_seen = 1;
+	}
+	return iceaud_heal_arg_on != 0;
+}
+
+static void
+iceaud_heal_mark_lost(void)
+{
+	if (iceaud_heal_state == ICEAUD_HEAL_READY) {
+		iceaud_heal_state = ICEAUD_HEAL_LOST;
+	}
 }
 
 /*
@@ -610,6 +650,7 @@ dsp_fwatch_look(const char *step)
 	}
 	if ((s & DSP_FATAL) && !told) {
 		told = true;
+		iceaud_heal_mark_lost();	/* A3: the DSP-lost (fatal) edge */
 		say("fwatch: THE DSP WENT FATAL by %llu ms (slave-kernel %#x)%s%s\n", now_us() / 1000, s, step ? ", after " : "",
 		    step ? step : "");
 		crash_reason();
@@ -1007,6 +1048,11 @@ rpmh_write_n_locked(const uint32_t *a, const uint32_t *v, unsigned n)
  * logged ("icedsp: RPMh vote: ..."). Returns 0, -1 (not in cmd-db: nothing sent), -2 (a command not done). Works
  * before or without icedsp: the RSC and cmd-db are mapped on first use.
  */
+/* SLP0 Phase 0 survey state (read only): run once, at the first successful rpmh_ensure (below, under rpmh_lock as
+ * every caller holds it); the per-resource aux log below is first-per-name. Defined with bcm_aux2 further down. */
+static bool slp0_survey_done;
+static void slp0_survey_locked(void);
+
 static bool
 rpmh_ensure(void)
 {
@@ -1023,6 +1069,10 @@ rpmh_ensure(void)
 	}
 	if (cmd_db == NULL) {
 		cmd_db = (const uint8_t *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+	}
+	if (cmd_db != NULL && !slp0_survey_done) {
+		slp0_survey_done = true;        /* once: the boot-chain image, before this DRV's first vote below */
+		slp0_survey_locked();
 	}
 	return cmd_db != NULL;
 }
@@ -1244,6 +1294,23 @@ hakios_iceland_rpmh_bcm(const char *name, bool up)
  */
 int hakios_iceland_rpmh_bcm_cmd(const char *name, uint32_t cmd);
 
+/*
+ * S15 Y4 (14 Dec 2026), boot-arg icesleep_cx (IcelandSleep.cpp; code default 0, see there): the BCM votes this kernel itself holds, withdrawn
+ * for the sleep and sent again at the wake. Method: yzddmr6 10050313 local patches "withdraw non-keepalive BCMs on sleep" and "withdraw boot chain
+ * and unused HLOS BCMs" (APSL-2.0; method only), which in turn follow Linux bcm-voter.c (a BCM with no vote left is sent as commit with valid
+ * clear). Adaptation: yz fills the APPS DRV2 sleep / wake TCSes from a sleep cache; ours has no sleep-set transport (rpmh_write_n is the active
+ * TCS only), so the withdrawal is done on the active set, from thread context (sleepWake WillSleep / HasPoweredOn), over the BCMs hakios_iceland_
+ * rpmh_bcm_cmd sent (SH0 / MC0 from icecpu_ddr and DPU bandwidth, at most four names), and their last commands are kept here. The boot chain's own
+ * votes stay (we never replaced them: nothing recorded), the AOP then sees no DDR / SHUB request from the AP while it sleeps.
+ */
+#define CX_REC_MAX      4
+static struct {
+	char name[8];
+	uint32_t cmd;
+} cx_rec[CX_REC_MAX];
+static unsigned cx_rec_n, cx_out_n;
+static bool cx_withdrawn;
+
 int
 hakios_iceland_rpmh_bcm_cmd(const char *name, uint32_t cmd)
 {
@@ -1254,12 +1321,273 @@ hakios_iceland_rpmh_bcm_cmd(const char *name, uint32_t cmd)
 	if (rpmh_ensure()) {
 		addr = cmd_db_lookup(name, NULL, NULL, 0);
 	}
+	if (addr != 0) {
+		unsigned i;
+
+		for (i = 0; i < cx_rec_n && strncmp(cx_rec[i].name, name, sizeof(cx_rec[i].name)) != 0; i++) {
+		}
+		if (i < CX_REC_MAX) {
+			if (i == cx_rec_n) {
+				strlcpy(cx_rec[i].name, name, sizeof(cx_rec[i].name));
+				cx_rec_n++;
+			}
+			cx_rec[i].cmd = cmd;
+		}
+	}
 	lck_mtx_unlock(&rpmh_lock);
 	if (addr == 0) {
 		return -1;
 	}
 	done = rpmh_write_n(&addr, &cmd, 1);
 	return done ? 0 : -2;
+}
+
+/* S15 Y4: withdraw (out = true) or send again the recorded BCM votes; returns the number of BCMs done, *failed those that were not */
+unsigned hakios_iceland_rpmh_cx_votes(bool out, unsigned *failed);
+
+unsigned
+hakios_iceland_rpmh_cx_votes(bool out, unsigned *failed)
+{
+	char name[CX_REC_MAX][8];
+	uint32_t cmd[CX_REC_MAX];
+	unsigned n, done = 0, bad = 0;
+
+	lck_mtx_lock(&rpmh_lock);
+	if (out == cx_withdrawn) {
+		lck_mtx_unlock(&rpmh_lock);
+		*failed = 0;
+		return 0;
+	}
+	cx_withdrawn = out;
+	n = cx_rec_n;
+	for (unsigned i = 0; i < n; i++) {
+		memcpy(name[i], cx_rec[i].name, sizeof(name[i]));
+		cmd[i] = out ? BCM_COMMIT : cx_rec[i].cmd;      /* commit, valid clear, no vote: Linux bcm-voter.c's "no vote" */
+	}
+	lck_mtx_unlock(&rpmh_lock);
+	for (unsigned i = 0; i < n; i++) {
+		uint32_t addr;
+
+		lck_mtx_lock(&rpmh_lock);
+		addr = rpmh_ensure() ? cmd_db_lookup(name[i], NULL, NULL, 0) : 0;
+		lck_mtx_unlock(&rpmh_lock);
+		if (addr != 0 && rpmh_write_n(&addr, &cmd[i], 1)) {
+			done++;
+		} else {
+			bad++;
+		}
+	}
+	cx_out_n = out ? done : 0;
+	*failed = bad;
+	return done;
+}
+
+/*
+ * DISP3 kit 6 (icedpo_bw, hakios_iceland_dpu.c): a BCM's cmd-db aux data (cmd_db_read_aux_data, struct bcm_db: le32 unit,
+ * le16 width, u8 vcd), read only, so its vote is made in its own units. 0 done, -1 not in cmd-db (or no aux data).
+ *
+ * SLP0 Phase 0 (12 Dec, sleepdesign): the walk is factored into bcm_aux_locked (rpmh_lock HELD, rpmh_ensure done;
+ * returns 0 found+full aux, 1 found+short aux, -1 absent), which also returns the entry address and aux byte 6 --
+ * the VCD id the old helper dropped (aux[6] was copied into its buffer and discarded). Public behaviour is
+ * unchanged (0 only with a full 8-byte aux; *unit/*width set only then); hakios_iceland_rpmh_bcm_aux2 is the same
+ * read with *vcd returned. The wrappers add one "slp0:" line for the first successful call per resource name
+ * (packed first-4-bytes key, 16 names tracked; every BCM name voted from here is <= 4 chars), logged after
+ * unlocking, so steady state costs nothing.
+ */
+static uint32_t slp0_aux_seen[16];
+static unsigned slp0_aux_seen_n;
+
+static bool
+slp0_aux_first(const char *name)
+{
+	uint32_t key = 0;
+
+	for (unsigned i = 0; i < 4 && name[i] != '\0'; i++) {
+		key |= (uint32_t)(uint8_t)name[i] << (8 * i);
+	}
+	for (unsigned i = 0; i < slp0_aux_seen_n; i++) {
+		if (slp0_aux_seen[i] == key) {
+			return false;
+		}
+	}
+	if (slp0_aux_seen_n < 16) {
+		slp0_aux_seen[slp0_aux_seen_n++] = key;
+	}
+	return true;
+}
+
+static int
+bcm_aux_locked(const char *name, uint32_t *addr, uint32_t *unit, uint32_t *width, uint32_t *vcd)
+{
+	char id[8] = { 0 };
+	int r = -1;
+
+	if (cmd_db == NULL || !(cmd_db[4] == 0xdb && cmd_db[5] == 0x30 && cmd_db[6] == 0x03 && cmd_db[7] == 0x0c)) {
+		return -1;
+	}
+	memcpy(id, name, LESSER(strlen(name), sizeof(id)));
+	{
+		const uint8_t *data = cmd_db + 8 + 8 * sizeof(struct cmd_db_slave) + 8;
+
+		for (unsigned s = 0; s < 8 && r < 0; s++) {
+			struct cmd_db_slave slave;
+
+			cmd_db_copy(&slave, cmd_db + 8 + s * sizeof(slave), sizeof(slave));
+			if (slave.id == 0 || slave.count > 512) {
+				continue;
+			}
+			for (unsigned i = 0; i < slave.count; i++) {
+				struct cmd_db_entry e;
+
+				cmd_db_copy(&e, data + slave.header_offset + i * sizeof(e), sizeof(e));
+				if (memcmp(e.id, id, sizeof(id)) != 0) {
+					continue;
+				}
+				if (addr != NULL) {
+					*addr = e.address;
+				}
+				r = 1;
+				if (e.length >= 8) {
+					uint8_t aux[8];
+
+					cmd_db_copy(aux, data + slave.data_offset + e.offset, sizeof(aux));
+					if (unit != NULL) {
+						*unit = aux[0] | aux[1] << 8 | aux[2] << 16 | (uint32_t)aux[3] << 24;
+					}
+					if (width != NULL) {
+						*width = aux[4] | aux[5] << 8;
+					}
+					if (vcd != NULL) {
+						*vcd = aux[6];
+					}
+					r = 0;
+				}
+				break;
+			}
+		}
+	}
+	return r;
+}
+
+static int
+bcm_aux_common(const char *name, uint32_t *unit, uint32_t *width, uint32_t *vcd, const char *via)
+{
+	uint32_t addr = 0, u = 0, w = 0, v = 0;
+	int lr, r = -1;
+
+	lck_mtx_lock(&rpmh_lock);
+	lr = rpmh_ensure() ? bcm_aux_locked(name, &addr, &u, &w, &v) : -1;
+	lck_mtx_unlock(&rpmh_lock);
+	if (lr == 0) {
+		if (unit != NULL) {
+			*unit = u;
+		}
+		if (width != NULL) {
+			*width = w;
+		}
+		if (vcd != NULL) {
+			*vcd = v;
+		}
+		r = 0;
+		if (slp0_aux_first(name)) {
+			slp0say("aux %s addr %#x unit %u width %u vcd %u (%s)\n", name, addr, u, w, v, via);
+		}
+	}
+	return r;
+}
+
+int hakios_iceland_rpmh_bcm_aux(const char *name, uint32_t *unit, uint32_t *width);
+
+int
+hakios_iceland_rpmh_bcm_aux(const char *name, uint32_t *unit, uint32_t *width)
+{
+	return bcm_aux_common(name, unit, width, NULL, "bcm_aux");
+}
+
+/* SLP0: as bcm_aux, plus the VCD id (cmd-db aux byte 6) in *vcd (NULL allowed for either output) */
+int hakios_iceland_rpmh_bcm_aux2(const char *name, uint32_t *unit, uint32_t *width, uint32_t *vcd);
+
+int
+hakios_iceland_rpmh_bcm_aux2(const char *name, uint32_t *unit, uint32_t *width, uint32_t *vcd)
+{
+	return bcm_aux_common(name, unit, width, vcd, "bcm_aux2");
+}
+
+/*
+ * SLP0 Phase 0 survey (read only, once, from rpmh_ensure with rpmh_lock held): the cmd-db VCD map for the BCMs the
+ * #10 aggregator design names, the ACV contradiction stated with provenance, and the drv-2 TCS slot contents
+ * (TCS3-4 sleep, TCS5-6 wake, plus TCS0-2 as found). Safety reasoning: every access is a plain 32-bit read (rd())
+ * of config / status / command words -- nothing is written, no WAIT/ENABLE is programmed, no trigger is set and
+ * IRQ_CLEAR is never touched, so a staged sleep/wake command cannot fire from being read and no completion is
+ * consumed; this DRV has only ever written TCS0, so TCS3-6 here are the boot chain's image, read at the first
+ * APPS vote of the boot (built-in governor votes, seconds in). On QEMU's virt nothing is read (psci_smp_hvc).
+ * Register facts are owner's Linux rpmh-rsc.c field layout only (GPL, nothing copied): DRV_PRNT_CHLD_CONFIG at
+ * +0x0c (ncpt bits 31:27, max_tcs for drv-2 bits 17:12), TCS stride 672 from the DT tcs-offset 0xd00. The per-TCS
+ * offsets are this file's own tcs.* (v2/v3 chosen in rpmh_ensure); cmd STATUS/RESP sit at +0x0c/+0x10 from
+ * tcs.cmd in both layouts. Nonzero slots only are listed; an all-zero set is said in its TCS line.
+ */
+static void
+slp0_survey_locked(void)
+{
+	static const char *const names[] = { "MM0", "MM1", "SH0", "SH1", "MC0", "ACV", "CN0", "CE0", "LP0", "SN4" };
+	uint32_t id, cfg, ncpt, max_tcs, slots;
+
+	if (psci_smp_hvc != 0) {
+		slp0say("survey: QEMU (psci hvc): no RSC/cmd-db read, skipped\n");
+		return;
+	}
+	id = rd(rsc);
+	cfg = rd(rsc + 0x0c);
+	ncpt = cfg >> 27 & 0x1f;
+	max_tcs = cfg >> 12 & 0x3f;
+	slp0say("tcs-cfg drv-2 id %#x (v%u.%u) prnt-chld %#x ncpt %u max_tcs %u; tcs-offset 0xd00 stride 672; dt sets: active TCS0-2, sleep TCS3-4, wake TCS5-6\n",
+	    id, id >> 16 & 0xff, id >> 8 & 0xff, cfg, ncpt, max_tcs);
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		uint32_t addr = 0, unit = 0, width = 0, vcd = 0;
+		int lr = bcm_aux_locked(names[i], &addr, &unit, &width, &vcd);
+
+		if (lr == 0) {
+			slp0say("vcd %s addr %#x unit %u width %u vcd %u (survey)\n", names[i], addr, unit, width, vcd);
+		} else if (lr == 1) {
+			slp0say("vcd %s addr %#x aux SHORT: unit/width/vcd unread (survey)\n", names[i], addr);
+		} else {
+			slp0say("vcd %s NOT in cmd-db (survey)\n", names[i]);
+		}
+	}
+	slp0say("acv-claim: owner-Linux icc kaanapali.c ACV enable_mask BIT(3) (vote_y 8), not in this tree; in-tree APPS ACV voter: none (this file leaves ACV alone); the GMU table's ACV word is the acv-gmu line (hakios_iceland_gpu.c) -- BIT(3) vs bit 2 is to be resolved from those device lines, no aggregator here\n");
+	slots = ncpt;
+	if (slots == 0 || slots > 16) {
+		slots = 16;                     /* the reserved command space is 16 slots per TCS */
+	}
+	for (unsigned t = 0; t < 7; t++) {
+		struct {
+			uint32_t msgid, addr, data, cstat, resp;
+		} sg[16];
+		const vm_offset_t base = rsc + TCS_BASE + t * 672;
+		const char *kind = t < 3 ? "active" : t < 5 ? "sleep" : "wake";
+		unsigned nz = 0;
+
+		for (unsigned i = 0; i < slots; i++) {
+			const vm_offset_t c = base + tcs.cmd + i * tcs.stride;
+
+			sg[i].msgid = rd(c);
+			sg[i].addr = rd(c + 4);
+			sg[i].data = rd(c + 8);
+			sg[i].cstat = rd(c + 0x0c);
+			sg[i].resp = rd(c + 0x10);
+			if (sg[i].msgid != 0 || sg[i].addr != 0 || sg[i].data != 0) {
+				nz++;
+			}
+		}
+		slp0say("tcs%u %s status %#x control %#x enable %#x wait %#x slots %u nonzero %u\n", t, kind,
+		    rd(base + tcs.status), rd(base + tcs.control), rd(base + tcs.enable), rd(base + tcs.wait), slots, nz);
+		for (unsigned i = 0; i < slots; i++) {
+			if (sg[i].msgid != 0 || sg[i].addr != 0 || sg[i].data != 0) {
+				slp0say("tcs%u slot%u msgid %#x addr %#x data %#x cmdstat %#x resp %#x\n", t, i, sg[i].msgid,
+				    sg[i].addr, sg[i].data, sg[i].cstat, sg[i].resp);
+			}
+		}
+	}
 }
 
 /*
@@ -1317,6 +1645,59 @@ hakios_iceland_rpmh_arc(const char *name, uint32_t vlvl)
 	say("RPMh ARC: %s (%#x) levels%s: level index %d (value %u, asked %u) sent: %s\n", name, addr, levels, idx, val[idx],
 	    vlvl, done ? "done" : "NOT DONE");
 	return done ? idx : -2;
+}
+
+/*
+ * S16 K2 GN-10: the withdrawal of hakios_iceland_rpmh_arc's vote: level index 0 (off) for the application processor's own request
+ * (RPMh takes the highest over all voters, the GMU's among them). 0 done, -1 not in cmd-db, -2 not done.
+ */
+int hakios_iceland_rpmh_arc_off(const char *name);
+
+int
+hakios_iceland_rpmh_arc_off(const char *name)
+{
+	char levels[256];
+	int highest = -1;
+	uint32_t addr = 0, v = 0;
+	bool done;
+
+	lck_mtx_lock(&rpmh_lock);
+	if (rpmh_ensure()) {
+		addr = cmd_db_lookup(name, &highest, levels, sizeof(levels));
+	}
+	if (addr == 0 || highest < 0) {
+		lck_mtx_unlock(&rpmh_lock);
+		return -1;
+	}
+	done = rpmh_write_n_locked(&addr, &v, 1);
+	lck_mtx_unlock(&rpmh_lock);
+	return done ? 0 : -2;
+}
+
+/*
+ * S16 K2 C2-M06 (icewake_votelog, built in 1, off-word 0; log only): the RPMh side of the wake vote census. The BCM votes the
+ * kernel recorded (icesleep_cx's table: name, the command last sent, whether withdrawn now), one line each, with the tag the
+ * sleep driver gives ("pre-sleep", "withdrawn", "wake") and the milliseconds since the sleep began. Nothing is written.
+ */
+void hakios_iceland_rpmh_votelog(const char *tag, uint64_t ms);
+
+void
+hakios_iceland_rpmh_votelog(const char *tag, uint64_t ms)
+{
+	uint32_t on = 1;
+
+	PE_parse_boot_argn("icewake_votelog", &on, sizeof(on));
+	if (on == 0) {
+		return;
+	}
+	lck_mtx_lock(&rpmh_lock);
+	say("votes: %s +%llu ms: %u BCM votes recorded, %s%s\n", tag, ms, cx_rec_n, cx_withdrawn ? "withdrawn for the sleep" : "held",
+	    cx_rec_n == 0 ? " (none recorded: nothing of ours to send again)" : "");
+	for (unsigned i = 0; i < cx_rec_n; i++) {
+		say("votes: %s +%llu ms: BCM %.8s cmd %#x %s\n", tag, ms, cx_rec[i].name, cx_rec[i].cmd,
+		    cx_withdrawn ? "(withdrawn)" : "(in force)");
+	}
+	lck_mtx_unlock(&rpmh_lock);
 }
 
 static bool
@@ -2137,6 +2518,7 @@ g_write(const void *a, uint32_t al, const void *b, uint32_t bl)
 	room = tail <= head ? g_tx_size - head + tail : tail - head;
 	if (room < padded + GLINK_RESERVE) {
 		say("GLINK: no room in our fifo (%u bytes free) for %u bytes\n", room, padded);
+		iceaud_heal_mark_lost();	/* A3: the fifo (RX queue) is full */
 		return false;
 	}
 	for (uint32_t i = 0; i < padded; i++) {
@@ -2157,7 +2539,8 @@ g_send(unsigned cmd, uint32_t p1, uint32_t p2, const void *more, uint32_t more_l
 	struct gmsg m = { (uint16_t)cmd, (uint16_t)p1, p2 };
 	bool sent = g_write(&m, sizeof(m), more, more_len);
 
-	if (!sent || (!g_quiet && !g_svc_quiet)) {
+	/* S12-014 icequiet family 0x100 (repeating traces): the same lines every few ms in every RAM boot; with icequiet=0 they print as before, icequiet=0x100 (or the default 1) leaves them out (rx-done-reuse, ~500 each way) */
+	if (!sent || (!g_quiet && !g_svc_quiet && !(hakios_icequiet(0x100u) && strcmp(g_name(cmd), "rx-done-reuse") == 0))) {
 		say("GLINK > %s %u %#x%s\n", g_name(cmd), p1, p2, sent ? "" : ": NOT SENT");
 	}
 	return sent;
@@ -2277,6 +2660,7 @@ g_pump(void)
 			say("GLINK < %s %u %#x of %u bytes: not believed; nothing more is read\n", g_name(m.cmd), m.param1, m.param2,
 			    len);
 			g_broken = true;
+			iceaud_heal_mark_lost();	/* A3: GLINK broken (the DSP-lost edge) */
 			return;
 		}
 		if (avail < len) {
@@ -2284,7 +2668,9 @@ g_pump(void)
 		}
 		g_heard++;
 		if (m.cmd != GC_TX_DATA && m.cmd != GC_TX_DATA_CONT && m.cmd != GC_INTENT) {
-			chat("GLINK < %s %u %#x\n", g_name(m.cmd), m.param1, m.param2);
+			if (!(hakios_icequiet(0x100u) && strcmp(g_name(m.cmd), "rx-done-reuse") == 0)) {
+				chat("GLINK < %s %u %#x\n", g_name(m.cmd), m.param1, m.param2);
+			}
 		}
 		switch (m.cmd) {
 		case GC_VERSION:
@@ -2486,6 +2872,7 @@ g_pump(void)
 		default:
 			say("GLINK: a command this does not know (%u): nothing more is read\n", m.cmd);
 			g_broken = true;
+			iceaud_heal_mark_lost();	/* A3: GLINK broken (the DSP-lost edge) */
 			return;
 		}
 	}
@@ -2538,6 +2925,7 @@ g_tx_data(struct gchan *ch, const void *data, uint32_t len)
 	}
 	if (n < 0) {
 		say("GLINK: no intent of the DSP's for %u bytes on \"%s\": not sent\n", len, ch->name);
+		iceaud_heal_mark_lost();	/* A3: no RX intent free (the queue is full) */
 		return false;
 	}
 	h.m.cmd = GC_TX_DATA;
@@ -3571,6 +3959,7 @@ gpr_call2(struct gchan *ch, uint32_t src, uint32_t port, uint32_t opcode, const 
 		sleep_ms(1);
 	}
 	say("audio: %s: NO ANSWER in 2 s\n", what);
+	iceaud_heal_mark_lost();	/* A3: a GPR answer timeout (the wait stays 2 s) */
 	return -1;
 }
 
@@ -3672,6 +4061,7 @@ au_mgmt(uint8_t *b, uint32_t sg)
 /* level D (built after C1; defined after the amplifiers' code): the stream graph, the amplifiers, the tone */
 static bool tone_fe_open(struct gchan *apps, bool fe_conn);
 static void tone_fe_close(struct gchan *apps);
+static bool tone_amps_prepare(void);	/* A3: the amps' level-B ready path (defined with them below) */
 static bool tone_play(struct gchan *apps, vm_offset_t tlmm, uint32_t mode);
 static bool audio_tone(struct gchan *apps, uint32_t mode, uint32_t audio, uint32_t smmu);
 
@@ -4811,8 +5201,13 @@ frpc_invoke(struct gchan *ch, uint32_t client_id, uint32_t handle, uint32_t meth
 	w[8] = (off + 0xfffu) & ~0xfffu;      /* roundup(msg_sz, PAGE_SIZE) */
 	w[9] = 0;
 	seq = frpc_rsp_seq;
-	say("frpc: > %s: handle %u sc %#x (method %u, %u in, %u out), ctx %#llx, buffer %#llx, %u bytes used\n", what,
-	    handle, sc, method, nin, nout, ctx, dsp, off);
+	/* S12-014: the adsp_listener pairs (every few ms, ~330 pairs per boot) are family 0x100's; every other call prints */
+	const bool listener = hakios_icequiet(0x100u) && strncmp(what, "adsp_listener", 13) == 0;
+
+	if (!listener) {
+		say("frpc: > %s: handle %u sc %#x (method %u, %u in, %u out), ctx %#llx, buffer %#llx, %u bytes used\n", what,
+		    handle, sc, method, nin, nout, ctx, dsp, off);
+	}
 	if (!g_tx_data(ch, w, sizeof(w))) {
 		say("frpc: %s: NOT SENT\n", what);
 		return INT32_MIN;
@@ -4840,7 +5235,9 @@ frpc_invoke(struct gchan *ch, uint32_t client_id, uint32_t handle, uint32_t meth
 					off += x->len;
 				}
 			}
-			say("frpc: < %s: retval %d after %llu ms\n", what, frpc_rsp_ret, (now_us() - t0) / 1000);
+			if (!listener) {
+				say("frpc: < %s: retval %d after %llu ms\n", what, frpc_rsp_ret, (now_us() - t0) / 1000);
+			}
 			return frpc_rsp_ret;
 		}
 		sleep_ms(1);
@@ -5575,6 +5972,7 @@ mic_prm(struct gchan *apps, bool request, uint32_t param_id, uint32_t id, uint32
 		sleep_ms(1);
 	}
 	mic("PRM %s: NO ANSWER in 2 s\n", what);
+	iceaud_heal_mark_lost();	/* A3: a GPR answer timeout (the wait stays 2 s) */
 	return -1;
 }
 
@@ -7353,6 +7751,9 @@ mic_r1c(const struct mic_blk *swr, const struct mic_blk *txm, const struct mic_b
 		(void)mic_upd(txm, TXM_TX0_PATH_CTL, "TX0_PATH_CTL PGA_MUTE 1 (tx_macro_digital_mute 1)", 0x10, 0x10);
 	}
 	down = swr_tried ? mic_swr_down(swr, dev) : true;
+	if (!down) {
+		iceaud_heal_mark_lost();	/* A3: a failed capture codec/SoundWire stop */
+	}
 	if (dec_tried) {
 		(void)mic_cdc_field(swr, dev, 0x3405, "SWR_TX_CLK_RATE other bank (tx_swr_ctrl POST_PMD)", mr.curr ? 0x0f :
 		    0xf0, 0);
@@ -7659,6 +8060,9 @@ mic_level_e(struct gchan *apps)
 			}
 			mic_tag = "r1b";
 			mic_cdc_down(&swr, tx_dev);
+			if (mic_cdc_bad != 0) {
+				iceaud_heal_mark_lost();	/* A3: a failed capture codec stop (down list) */
+			}
 			mic("r1b down list done (MICBIAS1 off, ADC1 off); %u codec / SoundWire writes in all, %u not as wanted; the "
 			    "codec goes back into reset next\n", mic_cdc_writes, mic_cdc_bad);
 		} else if (reads && cmd == 2) {
@@ -7733,7 +8137,9 @@ release:
 		tlmm161 = 0;
 	}
 	/* no LPASS register is read from here on */
-	const bool held = (v_mclk || v_dcodec || v_macro) && dsp_holdclk();
+	/* A3: a failed capture codec stop (mic_cdc_bad, or a put-back write) must not keep the LPASS votes held
+	 * under icedsp_holdclk: the releases below then run anyway. Success (both 0, as before) is unchanged. */
+	const bool held = (v_mclk || v_dcodec || v_macro) && dsp_holdclk() && mic_cdc_bad == 0 && mic_bad == 0;
 	if (held) {
 		/* KIT3 G1: the capture's PRM votes held (yzddmr6 CapturePipeline.cpp:73 closeClocks: CapturePRMHeldForIsland) */
 		mic("icedsp_holdclk=1: TX_CORE_MCLK / DCODEC / MACRO votes held (LLCC ISLAND1 not set up): not released\n");
@@ -8985,6 +9391,9 @@ amp_w(unsigned addr, uint8_t reg, uint16_t val)
 
 	amp_writes++;
 	amp_write_fails += !ok;
+	if (!ok) {
+		iceaud_heal_mark_lost();	/* A3: an amp write was not acknowledged */
+	}
 	if (amp_log_writes || !ok) {
 		say("amp: %#x w %#04x = %#06x%s\n", addr, reg, val, ok ? "" : ": NOT ACKNOWLEDGED");
 	}
@@ -9490,6 +9899,60 @@ tone_sample(uint32_t n)
 	return v;
 }
 
+/*
+ * A3 iceaud_heal at the next stream open (here, that is every tone_fe_open: tone_play's and audio_c1's tone==2
+ * first open): (a) the existing undo first (tone_fe_close: GRAPH_STOP if started, then GRAPH_CLOSE; a no-op if
+ * the graph is not open), (b) the amps re-probed with the existing tone_amps_prepare (amp_init + amp_check on
+ * all six), (c) the rebuild is tone_fe_open's own GRAPH_OPEN below (the caller then runs tone_fe_start as
+ * today). At most 3 attempts in a minute (iceaud_heal_tries, now_us): past the cap, do nothing (as today).
+ */
+static bool
+iceaud_heal_before_open(struct gchan *apps)
+{
+	uint64_t now;
+	unsigned tries = 0;
+
+	if (!iceaud_heal_on() || iceaud_heal_state != ICEAUD_HEAL_LOST) {
+		return true;	/* READY, or iceaud_heal=0: as today */
+	}
+	now = now_us();
+	for (unsigned i = 0; i < 3; i++) {
+		if (iceaud_heal_tries[i] != 0 && now >= iceaud_heal_tries[i] &&
+		    now - iceaud_heal_tries[i] < 60000000ull) {
+			tries++;
+		}
+	}
+	if (tries >= 3) {
+		say("iceaud_heal: cap reached\n");
+		return true;
+	}
+	iceaud_heal_tries[iceaud_heal_try_head] = now;
+	iceaud_heal_try_head = (iceaud_heal_try_head + 1) % 3;
+	tone_fe_close(apps);	/* (a) undo with the existing close path; no new GPR message */
+	if (!tone_amps_prepare()) {	/* (b) re-probe all six TFA9865 */
+		iceaud_heal_state = ICEAUD_HEAL_LOST;
+		say("iceaud_heal: rebuild failed (amps)\n");
+		return false;
+	}
+	iceaud_heal_state = ICEAUD_HEAL_UNDO;	/* (c) the GRAPH_OPEN below is the rebuild */
+	return true;
+}
+
+static void
+iceaud_heal_after_open(bool opened)
+{
+	if (iceaud_heal_state != ICEAUD_HEAL_UNDO) {
+		return;
+	}
+	if (opened) {
+		iceaud_heal_state = ICEAUD_HEAL_READY;
+		say("iceaud_heal: rebuilt\n");
+	} else {
+		iceaud_heal_state = ICEAUD_HEAL_LOST;
+		say("iceaud_heal: rebuild failed (graph-open)\n");
+	}
+}
+
 /* the stream graph's GRAPH_OPEN (64 + 80 + 80 + 168 + 104 / 120 = 496 / 512 bytes) */
 static bool
 tone_fe_open(struct gchan *apps, bool fe_conn)
@@ -9501,6 +9964,9 @@ tone_fe_open(struct gchan *apps, bool fe_conn)
 	uint8_t b[560], *o = b;
 	uint32_t nconn = fe_conn ? 6 : 5, mc = (20 + nconn * 16 + 7) & ~7u;
 
+	if (!iceaud_heal_before_open(apps)) {	/* A3: undo + amp re-probe failed (see its line) */
+		return false;
+	}
 	bzero(b, sizeof(b));
 	au_param(&o, APM_IID, 0x08001001, 64 - 16);                    /* sub-graph */
 	au_put(&o, 1);
@@ -9540,6 +10006,7 @@ tone_fe_open(struct gchan *apps, bool fe_conn)
 	tone_fe_opened = gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, b, (uint32_t)(o - b), 0xffffffffu, fe_conn ?
 	    "APM: stream GRAPH_OPEN sub-graph 0x4001 (6 modules) + the FE-BE connection LOG 24582:1 -> MFC 0x6062:2" :
 	    "APM: stream GRAPH_OPEN sub-graph 0x4001 (6 modules)") == 0;
+	iceaud_heal_after_open(tone_fe_opened);	/* A3: READY + "rebuilt", or LOST + "rebuild failed" */
 	return tone_fe_opened;
 }
 

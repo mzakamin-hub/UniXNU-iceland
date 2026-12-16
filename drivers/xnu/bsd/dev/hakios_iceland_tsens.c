@@ -24,8 +24,11 @@
  * what the firmware itself left in the threshold registers is what icetsens=N's second line shows):
  *   every SoC zone: hot at 120 C, critical at 125 C (Linux powers the tablet off there);
  *   gpuss-0..10: passive at 105 C (hysteresis 5) with the GPU as cooling device -- what icegpu_thermal=1 follows;
- *   the board's CPU, cache and QMX zones: passive at 95 C (a backstop), the CPU and cache zones also 105 C, 112 C
- *     (cooling state 14) and 114 C (the lowest clock) -- what icecpu_trips=1 follows, under this kernel's own 90 C.
+ *   the board's CPU zones: passive at 105 C (hysteresis 5), 112 C (cooling state 14, hysteresis 4) and
+ *     114 C (the lowest clock, hysteresis 6) -- what icecpu_trips=1 follows (the cache zones have the
+ *     112/114 pair only, the QMX zones none). There is no 95 C CPU trip in the DT: 95000 mC occurs only
+ *     in the PMIC zones (flat.dts:10022-10208). This kernel's own governor cap starts at 90 C, a policy
+ *     margin under the DT's first passive trip, not a DT trip (CAPSTART_DECI, hakios_iceland_cpu.c).
  *
  * Boot-args, all off unless given (without any of them nothing is mapped and no register is read):
  *   icetsens=N  map the seven pages 2 s into the run and say what they hold: once, each controller's INT_EN and its two
@@ -347,6 +350,8 @@ tsens_thread(void *arg, wait_result_t w __unused)
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern unsigned int ml_get_cpu_count(void);
 
+volatile uint32_t hakios_shed_mask;     /* cores out of the recommended set (icecpu_shed), bit n = cpu n; 0 when nothing is shed */
+
 static int32_t
 shed_core_deci(uint32_t c)
 {
@@ -430,6 +435,7 @@ shed_thread(void *arg, wait_result_t w __unused)
 				at += snprintf(temps + at, sizeof(temps) - (size_t)at, " %d", t[c] / 10);
 			}
 			shed = next;
+			hakios_shed_mask = shed;        /* S10G-K1 HM-02: the IRQ spread (osfmk/arm64/gic_v3_irq.c) reads it */
 			sched_perfcontrol_update_recommended_cores((all & ~shed) | 1u);
 			say("shed: mask %#x, recommended %#x (cores' C:%s)\n", shed, (all & ~shed) | 1u, mode == 1 ? temps : " test");
 		}

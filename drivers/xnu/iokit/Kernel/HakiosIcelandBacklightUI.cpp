@@ -619,6 +619,29 @@ blm_run(void *parameter, wait_result_t result)
 	    "millinits of %u..%u\n", bl->getMetaClass()->getClassName(),
 	    blm_apple_class->getKmodName() != NULL ? blm_apple_class->getKmodName()->getCStringNoCopy() : "?", waited * 500, now,
 	    blm_level_to_millinits(now), BLM_MIN_NITS * 1000, BLM_MAX_NITS * 1000);
+	/*
+	 * S16-K1 C1-10 (SURV14 C1, IMPROVES S11-041), boot-arg icebl_edr (code default 1, =0 off): the libEDR census. CoreBrightness starts
+	 * EDRServer (the com.apple.libEDR service) only when the backlight service conforms to AppleARMBacklight; if not, the clients of
+	 * libEDR block in mach_msg for the 5000 ms send timeout (UniXNU-pudding 6571dfc docs/BRINGUP_STATUS.md, same SoC: backboardd blocked
+	 * in libEDR, 0.2 -> 8.5-10 fps once the bridge conformed; facts, BSD-2-Clause-Patent). Ours conforms by getMetaClass (above); this
+	 * says, once, what IOServiceMatching("AppleARMBacklight") and a class cast see, so a run names whether the conformance holds when
+	 * the service is up (the other half, "launchctl print system/com.apple.libEDR" active, is the cedr case's). No registry change.
+	 */
+	{
+		int edr = 1;
+		(void)PE_parse_boot_argn("icebl_edr", &edr, sizeof(edr));
+		if (edr != 0) {
+			OSDictionary *match = IOService::serviceMatching("AppleARMBacklight");
+			IOService *seen = match != NULL ? IOService::copyMatchingService(match) : NULL;
+			const bool cast = bl->metaCast("AppleARMBacklight") != NULL;
+
+			IOLog("icebl: edr: conformance: class cast to AppleARMBacklight %s; IOServiceMatching(AppleARMBacklight) finds %s "
+			    "(icebl_edr=1; libEDR is claimed by EDRServer only if this holds)\n", cast ? "YES" : "NO",
+			    seen == NULL ? "nothing yet" : (seen == (IOService *)bl ? "our service" : "another service"));
+			OSSafeReleaseNULL(seen);
+			OSSafeReleaseNULL(match);
+		}
+	}
 	if (blm_native_on()) {
 		IOLog("icebl: native: on (icebl_native=1): force-brightness-control <01>, corebrightnessd told hv_vmm_present 0 (%u reads "
 		    "so far), the sandbox grant for WindowServer / corebrightnessd on this service\n",

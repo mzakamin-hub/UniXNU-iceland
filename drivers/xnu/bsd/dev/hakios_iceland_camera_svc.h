@@ -209,7 +209,8 @@ svc_hw_run(void)
 	const uint32_t n = svc.nbufs;
 	uint64_t t_last = cam.t_on, t_done = cam.t_on, t_poll = cam.t_on, poll_max = 0, gap;   /* t_done: not moved by a re-arm */
 	uint32_t expect = 0, exp_moves = 0, exp_min = CAM_VTS, bins[4] = { 0, 0, 0, 0 }, gap_max = 0, sof0 = 0, eof0 = 0;
-	uint32_t traced = 0;
+	uint32_t traced = 0, band_ref_sof = 0, band_fps = 0;
+	uint64_t band_ref_ms = 0;
 	bool stride_known = false, said = false;
 
 	while (svc.state == SVC_STREAMING) {
@@ -312,7 +313,24 @@ svc_hw_run(void)
 			/* kit2-cam: exposure and gain (cam_ae2); the exposure first, each value kept only when its writes were acked */
 			uint32_t g = cam.gain, e = cam.exp;
 
-			if (cam_ae2(&g, &e, svc_green(cam_buffer(done), cam.stride))) {
+			/* S18-CAM: the half period in lines from the measured frame rate: SOF count and time of two readings
+			 * 30+ frames apart, the first taken once the stream has settled (6 frames) */
+			if (cam.band) {
+				uint64_t now = cam_ms(cam.t_on);
+				uint32_t fps;
+
+				if (!band_ref_sof && svc.seq >= 6) {
+					band_ref_sof = cam.sof;
+					band_ref_ms = now;
+				} else if (band_ref_sof && (fps = cam_fps_x100(band_ref_sof, band_ref_ms, cam.sof, now)) != 0 &&
+				    fps >= 2500 && fps <= 3500 && (!band_fps || (fps > band_fps ? fps - band_fps : band_fps - fps) > 20)) {
+					band_fps = fps;
+					cam.band_lines = cam_band_lines(cam.band, fps);
+					say("svc: anti-banding %u Hz: %u.%02u fps measured, half period %u lines, exposure %u\n", cam.band,
+					    fps / 100, fps % 100, cam.band_lines, cam.exp);
+				}
+			}
+			if (cam_ae2(&g, &e, svc_green(cam_buffer(done), cam.stride), cam.band_lines)) {
 				if (e != cam.exp && cam_exp_write(&front, e)) {
 					cam.exp = e;
 					exp_moves++;
@@ -329,6 +347,9 @@ svc_hw_run(void)
 	    cam_ms(cam.t_on), cam.sof, cam.eof, cam.rx_bits, cam.rdi_bits, cam.gain);
 	say("svc: auto exposure %u: exposure %u lines at the end, %u changes, shortest %u\n", cam.ae, cam.exp, exp_moves,
 	    exp_moves ? exp_min : cam.exp);
+	say("svc: anti-banding %u Hz: half period %u lines, measured %u.%02u fps, exposure %s a whole number of them; pll "
+	    "reset %u\n", cam.band, cam.band_lines, band_fps / 100, band_fps % 100,
+	    cam.band_lines && cam.exp >= cam.band_lines && cam.exp % cam.band_lines == 0 ? "is" : "is NOT", cam.pllreset);
 	absolutetime_to_nanoseconds(poll_max, &gap);
 	say("svc: frame gaps: %u under 50 ms, %u 50-99, %u 100-149, %u 150+, longest %u ms; polls up to %llu us apart; %u "
 	    "buffers, re-arm %u ms, %u caught up\n", bins[0], bins[1], bins[2], bins[3], gap_max, gap / 1000, n, svc.rearm,
@@ -532,7 +553,8 @@ hakios_iceland_camera_note(int pid, uint64_t kind, uint64_t a, uint64_t b)
 	static const char *const what[] = { "cmio start, pattern", "cmio client pid", "cmio stream start, pattern",
 		                            "cmio frames served, kernel seq", "cmio stream stop: served, torn",
 		                            "cmio failure", "host activation: step, code", "probe: devices, ours listed",
-		                            "probe frames, status", "probe session: frames, torn", "probe session end: why, attempts" };
+		                            "probe frames, status", "probe session: frames, torn", "probe session end: why, attempts",
+		                            "probe fps x100, pictures" };
 	static uint64_t second;
 	static uint32_t count;
 	uint64_t now;

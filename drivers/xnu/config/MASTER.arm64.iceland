@@ -19,12 +19,16 @@
 #
 ######################################################################
 #
+#  S15 Y1 (14 Dec 2026): the DEVELOPMENT lists below are the trimmed ones (method: yzddmr6 642ba9e8, APSL-2.0, config lists only): no proc_ref_debug,
+#  iokitstats, lock_stats, config_iotrace, config_memory_microstackshot, importance_trace, ubsan_minimal; config_skip_precise_user_kernel_time on.
+#  mach_assert, config_xnupost, config_dtrace, zleaks, kdp, kernel debugging stay. The old lists = the s14-k kernel (A/B baseline).
+#
 #  Standard Apple OS Configurations:
 #  -------- ----- -- ---------------
 #
 #  KERNEL_BASE =    [ arm64 config_pmap_ppl medium msgb_large config_requires_u32_munging config_darkboot nos_arm_pmap nos_arm_asm ARM_EXTRAS_BASE ]
 #  KERNEL_RELEASE = [ KERNEL_BASE release ]
-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost config_proc_resource_limits config_ext_paniclog ]
 #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
 #  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm psynch config_proc_uuid_policy config_personas config_imageboot config_imageboot_img4 ]
 #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str ]
@@ -49,11 +53,12 @@
 #  MULTIPATH =      [ multipath mptcp ]
 #  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep ]
 #  IOKIT_RELEASE =  [ IOKIT_BASE ]
-#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
+# S10G-K1 HM-01: iotracking is off in IOKIT_DEV and LIBKERN_DEV (DEVELOPMENT); DEBUG keeps it (after UniXNU macos-perf-strip-dev-overhead.patch, facts only)
+#  IOKIT_DEV =      [ IOKIT_BASE ]
 #  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
 #  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 config_img4 ]
 #  LIBKERN_RELEASE =[ LIBKERN_BASE ]
-#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
+#  LIBKERN_DEV =    [ LIBKERN_BASE ]
 #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
 #if SOC_IS_VIRTUALIZED
 #  CPU_COUNTERS_BASE = [ ]
@@ -62,11 +67,11 @@
 #endif /*SOC_IS_VIRTUALIZED*/
 #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf ]
 #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection config_iotrace config_memory_microstackshot ]
+#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection ]
 #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection config_iotrace config_memory_microstackshot ]
 #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter phys_write_acct config_io_compression_stats config_arm_pfz config_service_port_info ]
 #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
-#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
+#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
 #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
 #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
 #  SCHED_RELEASE =  [ SCHED_BASE ]
@@ -74,7 +79,7 @@
 #  SCHED_DEBUG =    [ SCHED_BASE config_sched_rt_allow ]
 #  VM_BASE =        [ vm_pressure_events jetsam memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges ]
 #  VM_RELEASE =     [ VM_BASE ]
-#  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal ]
+#  VM_DEV =         [ VM_BASE dynamic_codesigning ]
 #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal ]
 #  VM_KASAN =       [ VM_BASE dynamic_codesigning kernel_tagging kernel_tbi config_kasan config_ubsan config_kcov config_ksancov ]
 #  SECURITY_BASE =    [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures second_static_trust_cache ]

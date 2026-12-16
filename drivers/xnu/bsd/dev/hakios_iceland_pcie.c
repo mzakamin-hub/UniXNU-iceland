@@ -203,6 +203,7 @@ NW_NONE(nw_wifi_connect) NW_NONE(nw_wifi_disconnect) NW_NONE(nw_wifi_tx)
 NW_VOID(nw_wifi_stop) NW_VOID(nw_wifi_set_events) NW_VOID(nw_wifi_status_get) NW_VOID(nw_wifi_tx_reasons)
 NW_VOID(nw_wifi_phy_get)        /* WIFIRACE W1 icewifi_phy: nothing filled in = no link known */
 NW_NONE(nw_wifi_txq_taken)      /* WIFIRACE icewifi_spin: a constant = no frame taken from en0's queue */
+NW_NONE(nw_wifi_scan_chan)      /* SURV10G W1 icewifi_fj: -1 = no channel call here: the menu sends the plain scan */
 
 /* ---- the board layer's getters (hakios_iceland_ath12k.c) ---- */
 vm_offset_t iceland_ath12k_bar;      /* the endpoint's MHI BAR */

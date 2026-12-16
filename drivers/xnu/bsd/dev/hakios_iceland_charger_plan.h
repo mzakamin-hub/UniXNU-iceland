@@ -56,6 +56,8 @@ struct icechg_state {
 	uint32_t batt_mv;       /* the gauge */
 	bool hold;              /* this driver's guard holds (temperature, or charging stopped): no raise */
 	bool tried_9v;          /* 9 V is in force by this driver, or was asked in this attach and did not hold */
+	bool pd_contract;       /* S16 K6 DK-04: UCSI says a PD contract and we sink (icebatt_pd9any); false = the plan as before */
+	bool sdp900;            /* S17 icebatt_sdp900 (code default 1; =0 the plan as before): an SDP port may be raised to 900 mA */
 };
 
 struct icechg_plan {
@@ -109,10 +111,30 @@ icechg_plan(const struct icechg_state *s, struct icechg_plan *p)
 	uint32_t cap, step, top = 0;
 	bool high = s->vbus_mv > ICECHG_HIGH_MV;
 
+	/*
+	 * S16 K6 DK-04 (icebatt_pd9any): through a dock the firmware's own adapter word is SDP (1) or BrickID (9) while UCSI reports a PD
+	 * contract (dock1 13 Dec: "9 V not asked" before and after). A PD contract IS a capability the firmware itself names, through its
+	 * port manager, so such a source is planned as PD: the same 9 V ask (fixed 9 V, never a PPS request, never above 9 V) and the same
+	 * take-back. Only adapter 1 and 9; every other kind is as before. Method: yzddmr6 PR #2 / 631852a (BSD-2-Clause-Patent).
+	 */
+	if (kind == ICECHG_NONE && s->pd_contract && (s->adapter == 1 || s->adapter == 9)) {
+		kind = ICECHG_PD;
+	}
 	p->ask_9v = false;
 	p->icl_ma = 0;
 	if (!s->have) {
 		p->why = "a value of the firmware's was not answered";
+		return;
+	}
+	/*
+	 * S17 icebatt_sdp900 (code default 1; =0 off): a computer's port (adapter 1, SDP, and NOT a PD contract: that case was made PD above)
+	 * whose source maximum the firmware itself names as 900 mA or more may have its input limit raised from the firmware's 500 mA to
+	 * min(source maximum, 900) = 900 mA, one stock step (500 -> 900). Raise only (icl below 900 and not suspended), the guard still holds,
+	 * no 9 V, no charge-limit change. 900 mA is the USB 3.x unit load (USB 2.0 SDP: 500 mA); the source maximum is the firmware's own word.
+	 */
+	if (kind == ICECHG_NONE && s->adapter == 1 && s->sdp900 && !s->hold && s->icl_ma != 0 && s->icl_ma < 900 && s->source_ma >= 900) {
+		p->icl_ma = 900;
+		p->why = "SDP port, the source maximum is 900 mA or more and the input limit is below 900 mA: raised one step to 900 mA";
 		return;
 	}
 	if (kind == ICECHG_NONE) {

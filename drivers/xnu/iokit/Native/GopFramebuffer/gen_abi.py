@@ -60,6 +60,16 @@ OVERLAY_METHODS = {'doPowerStateChange': (419, 'IOReturn doPowerStateChange()',
                                           '_ZN25IOMobileFramebufferLegacy27do_power_state_change_gatedEv')}
 OVERLAY_BINDINGS = {'_native_legacy_powerstate_notify': (322, '_ZN19IOMobileFramebuffer17powerstate_notifyEbb')}
 
+# iceland PERF11A rank8 (10 Dec, boot-arg icetp=1): PR #14's relbufinfo release notification. The family's
+# IOMobileFramebufferLegacy::relbufinfo_notify_dispatch(unsigned int, unsigned long long, unsigned long long)
+# is not a vtable slot in the fixture, so it cannot go through OVERLAY_BINDINGS' slot check; its entry is
+# named here by address. Verified 10 Dec against the m3-g4-prev collection kernelcache (sha d1003b51...):
+# llvm-nm gives _ZN25IOMobileFramebufferLegacy26relbufinfo_notify_dispatchEjyy at
+# 0xfffffff00ac2e780 (= fixture VA 0xfffffe000ac2e780 + collection_slide), with the same bti/pac prologue
+# shape as the bound swap_info_notify_dispatch beside it (0xfffffff00ac2e8a0), and the mangled signature
+# Ejyy matches the C entry's (display, uint32 swapID, uint64 time1, uint64 time2).
+OVERLAY_C_BINDINGS = {'_native_legacy_relbufinfo_notify_dispatch': '0xfffffe000ac2e780'}
+
 
 def overlay(abi):
     slots = abi['slots']
@@ -72,6 +82,9 @@ def overlay(abi):
         assert discriminator(original) == int(slots[slot][1], 16), f'slot {slot} is not {original}'
         assert int(slots[slot][0], 16) in range(*(int(x, 16) for x in abi['family_text'])), f'slot {slot}: not the family\'s entry'
         abi['bindings'][name] = slots[slot][0]
+    for name, va_text in OVERLAY_C_BINDINGS.items():
+        assert int(va_text, 16) in range(*(int(x, 16) for x in abi['family_text'])), f'{name}: not the family\'s entry'
+        abi['bindings'][name] = va_text
     return abi
 
 

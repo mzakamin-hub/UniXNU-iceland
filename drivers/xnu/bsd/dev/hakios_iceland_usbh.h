@@ -253,7 +253,8 @@ void hakios_iceland_usbh_cable(int wants_host, int partner, uint32_t generation,
 /*
  * USBH-B: the host gate, pure (piano lenzhang/UniXNU-xiaomipad8pro 8fa81796 package/PianoUsbHost/PortRole.h hostGate and
  * RoleSwitch::step / done, BSD-2-Clause-Patent; rewritten for our UCSI words). open: fresh (UCSI status valid), a cable in,
- * the partner a UFP (2) or cable + UFP (4), and we source VBUS, or (sinkhost) the partner does. A DFP (a computer) never.
+ * the partner a UFP (2) or cable + UFP (4), and we source VBUS, or (sinkhost: DEVS U2 iceusbh_dock=1, built in) the partner
+ * does - a powered dock. A DFP (a computer) never.
  */
 static inline int
 iceusbh_gate_open(int fresh, int connected, int partner, int source, int sinkhost)
@@ -300,6 +301,19 @@ static inline void
 iceusbh_gate_failed(struct iceusbh_gate *g, uint32_t gen)
 {
 	g->failed_gen = gen + 1;
+}
+
+/*
+ * U1-usb (iceusb_ucsi, built in on; =0 off): a host session ends only on a FRESH UCSI connector status (Linux ucsi.c's rule; yz
+ * 6414644e / 3a7ddf24, BSD-2-Clause-Patent). A snapshot that is not fresh (the OPM restarted: status_valid 0, or UCSI failed)
+ * leaves a standing session standing, for at most limit_ms; and it never gives the gate's recovery budget back (yz 9a47cd20:
+ * the budget comes back at the unplug a fresh status reports).
+ */
+#define ICEUSB_UCSI_STALE_MS    30000u
+static inline int
+iceusbh_ucsi_hold(int rule, int fresh, int in_host, uint64_t stale_ms)
+{
+	return rule && !fresh && in_host && stale_ms < ICEUSB_UCSI_STALE_MS;
 }
 
 /* USBH-B, piano 8fa81796's own-bus guard: our own VBUS (UCSI: connected, we are the source) is no external power */

@@ -167,6 +167,14 @@ hakios_iceland_video_init(void)
 	if ((level = video_level()) == 0) {
 		return;
 	}
+	{
+		uint32_t enc = 0;
+
+		(void)PE_parse_boot_argn("iceiris_enc", &enc, sizeof(enc));   /* KERN-P2 item 3: default off */
+		printf("icevideo: iceiris_enc=%u: %s\n", enc != 0,
+		    enc != 0 ? "the encoder device is offered (H.264 / HEVC HW encode; VtHost reads the word too)" :
+		    "decode only, as before");
+	}
 	if (native_video_pack_size == 0) {
 		printf("icevideo: no video pack in this kernel (the qcomiris object's firmware): the VPU stays off\n");
 		return;

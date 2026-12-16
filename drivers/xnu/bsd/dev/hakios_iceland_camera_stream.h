@@ -316,15 +316,64 @@ cam_ae(uint32_t gain, uint32_t green)
  */
 #define CAM_EXP_MIN             4u
 
+/*
+ * S18-CAM anti-banding (icecam_band=50|60, default 50; 0 = off). Under mains light the picture's brightness beats at
+ * twice the mains frequency, so an exposure that is a whole number of those half periods (10 ms at 50 Hz, 8.33 ms at
+ * 60 Hz) integrates the same light in every line: no rolling bars. The half period in lines is
+ * CAM_VTS x fps / (2 x mains), with fps the MEASURED frame rate (the sensor's own clock is the line clock; opp's PR 265
+ * measures it for the same reason: a stream restarted on a PLL that was reconfigured out of reset ran +4.9 % fast).
+ * Method only from opp (BSD-2-Clause-Patent, yzddmr6/onepluspad-2pro-macos PR 265, aeBandLines / aeSplit); the code is ours.
+ * fps_x100 is the frame rate x 100 (3000 = nominal). Below one half period the bars cannot be avoided by the exposure
+ * (a bright scene): the exposure stays as the loop asks.
+ */
+static uint32_t
+cam_band_lines(uint32_t mains, uint32_t fps_x100)
+{
+	if (mains != 50 && mains != 60) {
+		return 0;
+	}
+	if (fps_x100 < 2500 || fps_x100 > 3500) {
+		fps_x100 = 3000;
+	}
+	return (uint32_t)(((uint64_t)CAM_VTS * fps_x100 + 100ull * mains) / (200ull * mains));
+}
+
+/* the frame rate x 100 from two (SOF count, ms) readings; 0 when they are too close to say */
+static uint32_t
+cam_fps_x100(uint32_t sof_a, uint64_t ms_a, uint32_t sof_b, uint64_t ms_b)
+{
+	if (sof_b <= sof_a + 20 || ms_b <= ms_a) {
+		return 0;
+	}
+	return (uint32_t)((uint64_t)(sof_b - sof_a) * 100000ull / (ms_b - ms_a));
+}
+
+/* the exposure rounded down to whole half periods, the light kept in the gain (x 128); false = nothing to snap */
 static bool
-cam_ae2(uint32_t *gain, uint32_t *exp, uint32_t green)
+cam_band_snap(uint32_t band, uint32_t *exp, uint32_t *gain)
+{
+	uint64_t light = (uint64_t)*exp * *gain;
+	uint32_t e;
+
+	if (band == 0 || *exp < band || *exp % band == 0) {
+		return false;
+	}
+	e = *exp / band * band;
+	*gain = (uint32_t)MIN(MAX(light / e, 128ull), 8192ull);
+	*exp = e;
+	return true;
+}
+
+static bool
+cam_ae2(uint32_t *gain, uint32_t *exp, uint32_t green, uint32_t band)
 {
 	const uint32_t emax = CAM_VTS - 5;
 	uint64_t cur = (uint64_t)*exp * *gain, want;
 	uint32_t g, e;
 
 	if (green >= 42 && green <= 70) {
-		return false;
+		/* a good picture: only the banding snap (when the half period was measured or the exposure came from elsewhere) */
+		return cam_band_snap(band, exp, gain);
 	}
 	want = green == 0 ? cur * 4 : cur * 56 / green;
 	want = MIN(want, cur * 4);
@@ -336,6 +385,11 @@ cam_ae2(uint32_t *gain, uint32_t *exp, uint32_t green)
 	} else {
 		e = (uint32_t)MAX(want / 128, (uint64_t)CAM_EXP_MIN);
 		g = 128;
+	}
+	if (band && e >= band && e % band) {
+		/* whole half periods only; the light that drops comes back as gain (want = the light asked for) */
+		e = e / band * band;
+		g = (uint32_t)MIN(MAX(want / e, 128ull), 8192ull);
 	}
 	if (g == *gain && e == *exp) {
 		return false;
@@ -518,6 +572,7 @@ static struct {
 	uint32_t did, stop, writes;
 	uint32_t f_axi, f_cbcr[4], f_titan, f_tfe, f_pll[2][7], f_rcg[CAM_RCGS][2], f_branch[CAM_BRANCHES];
 	uint32_t f_smr, f_s2cr, smr, bank, asid, ae, bcm, phyrst;      /* bcm, phyrst: CAM3's icecam_bcm / icecam_phyrst */
+	uint32_t pllreset, band, band_lines;    /* S18-CAM: icecam_pllreset (1), icecam_band (50 Hz; 0 off); the half period in lines */
 	bool smr_fixed, bank_fixed;             /* icecam_smr / icecam_cb on the line: that slot, no search */
 	uint32_t nbufs;                         /* CAM_BUFS, or the service's SVC_BUFS */
 	bool pll_ours[2], quiet;                /* quiet: the named stores are counted, not said (the service's later sessions) */
@@ -639,6 +694,17 @@ cam_pll_on(unsigned which, const char *name, uint32_t base, uint32_t l, uint32_t
 		return true;
 	}
 	cam.pll_ours[which] = true;
+	if (cam.pllreset && (rd(p + P_MODE) & P_RESET_N)) {
+		/*
+		 * S18-CAM (opp PR 265's fix, method only): cam_pll_off leaves the PLL in standby with RESET_N set, so a second
+		 * stream wrote L / alpha / config into a PLL that was not in reset (opp measured +4.9 % frame rate after a
+		 * restart on the same sequence). From reset is the path the first start takes (as found: RESET_N clear): outputs
+		 * off, then reset, then the configuration. icecam_pllreset=0 = the old order.
+		 */
+		say("%s was left out of reset (mode %#x): back into reset before the configuration\n", name, rd(p + P_MODE));
+		cwl(name, cam.cc, base + P_MODE, rd(p + P_MODE) & ~(P_OUTCTRL | P_RESET_N));
+		wait_us(10);
+	}
 	cwl(name, cam.cc, base + P_L, l | 0x48u << 16);
 	cwl(name, cam.cc, base + P_ALPHA, alpha);
 	cwl(name, cam.cc, base + P_CONFIG, 0x25c400e7);
@@ -1926,6 +1992,15 @@ cam_defaults(uint32_t nbufs)
 	cam.asid = cam.bank;           /* the ADSP's rule (cam_smmu_pick confirms it or takes a free one) */
 	cam.gain = MIN(MAX(cam.gain, 128u), 8192u);
 	cam.exp = MIN(MAX(cam.exp, 1u), CAM_VTS - 5);
+	/* S18-CAM: both on by default (the camera is only brought up by icecam=3..5; probe-only icecam=1/2 is untouched) */
+	cam.pllreset = 1;
+	cam.band = 50;                  /* the owner's mains (Cairo); icecam_band=60 for 60 Hz, 0 = off */
+	PE_parse_boot_argn("icecam_pllreset", &cam.pllreset, sizeof(cam.pllreset));
+	PE_parse_boot_argn("icecam_band", &cam.band, sizeof(cam.band));
+	cam.band_lines = cam_band_lines(cam.band, 3000);
+	if (cam.band_lines && cam.exp >= cam.band_lines && cam.exp % cam.band_lines) {
+		(void)cam_band_snap(cam.band_lines, &cam.exp, &cam.gain);   /* the start exposure too: 2495 -> 2250 lines at 50 Hz */
+	}
 }
 
 /* true = a whole frame was measured */

@@ -287,6 +287,14 @@ extern uint32_t hakios_iceland_net_leases(void);        /* WIFI3: DHCP ACKs en0 
  *   0x400 (w6-conn) on 5 GHz VHT at 20 MHz (the same): the VHT half of the A/B
  *   0x800 (w6-conn) diagnostics only: action frames counted by category, each way, and transmit completions by TQM
  *        reason, logged with the per-second statistics while they change
+ *
+ * WIFI9 W1 (8 Dec 2026), boot-arg icewifi_ba (built in =1; icewifi_ba=0 = dadawifi_grp alone decides, as before): 0x100
+ * is set on top of the mask, so the access point's ADDBA requests are answered and frames come in A-MPDUs with block
+ * acks (w5-wifi's answer: ath12k's ampdu_action RX_START, window <= 64, or 256 on HE with icewifi_ba256). Before: the
+ * proven 0x34 had it off and every run logged "w5 ADDBA request 1..3, not answered". Sheng answers no ADDBA (c8f92b2 /
+ * 9a69dc2); the method is piano's e108b9a (BSD-2-Clause-Patent at that commit, WifiBa.h: piano-wifi-rxba=1 "accepted" is
+ * its default; its boot 10r: 4.3 Mbit/s of TCP with the requests unanswered) and Linux mac80211's ADDBA handling (facts).
+ * Not lenzhang's REO aggregation f77ea0d (reverted there, known bad): nothing here changes the reorder unit's setup.
  */
 static uint32_t ice_grp = 0xffffffffu;
 int hakios_iceland_grp(int bit);
@@ -299,6 +307,17 @@ hakios_iceland_grp(int bit)
 
 		(void)PE_parse_boot_argn("dadawifi_grp", &m, sizeof(m));
 		ice_grp = m & 0x7fffu;  /* w7-wifi: the mask is open to 0x4000 (the object's new bits are logged below) */
+		{
+			uint32_t ba = 0;
+
+			(void)PE_parse_boot_argn("icewifi_ba", &ba, sizeof(ba));   /* WIFI9 W1: default 0 here; built in =1 */
+			if (ba != 0) {
+				ice_grp |= 0x100u;
+			}
+			printf("icepcie: ath12k: icewifi_ba=%u: %s\n", ba != 0, ba != 0 ?
+			    "the access point's ADDBA requests are answered (dadawifi_grp 0x100 set)" :
+			    "as before: dadawifi_grp alone decides 0x100");
+		}
 		printf("icepcie: ath12k: 46cn4g dadawifi_grp %#x: 0x01 no Michael swap %u, 0x02 M3 RSC %u, 0x04 native-wifi decap %u, "
 		    "0x08 WPA IE stripped %u, 0x10 DHCP unicast + gratuitous ARP %u, 0x20 native-wifi tx encap %u, 0x40 5 GHz legacy20 %u, "
 		    "0x80 5 GHz HT20 %u, 0x100 rx BA %u, 0x200 5 GHz HT40 %u, 0x400 5 GHz VHT20 %u, 0x800 action/TQM counts %u, "
@@ -473,6 +492,33 @@ hakios_iceland_wifi_cc(uint8_t cc[2])
 }
 
 /*
+ * INST17R5 B2 / W-1 (16 Dec 2026), boot-arg icewifi_regpwr (code default 1; icewifi_regpwr=0 = as before): with no icewifi_cc the
+ * domain the firmware itself confirmed gives the radio's channels their regulatory power (cwifi5: max_reg_power 0 on every
+ * channel, every management frame unacknowledged), and a power of 0 is never sent (no rule, or a rule without power: 20 dBm).
+ * The channel set and the scan flags stay the driver table's. With icewifi_cc the asked country's domain is applied as before,
+ * with the same 20 dBm floor. The driver object's tools/ath12k-cc.py (hakios inst17r5-wifi) asks here. Method:
+ * yzddmr6/onepluspad-2pro-macos 73b8136e44 / 7c5844e1c8 (BSD-2-Clause-Patent): the channel list always carries the power of the
+ * firmware's domain; the values are our firmware's rules.
+ */
+static uint32_t ice_regpwr = 0xffffffffu;
+int hakios_iceland_wifi_regpwr(void);
+
+int
+hakios_iceland_wifi_regpwr(void)
+{
+	if (ice_regpwr == 0xffffffffu) {
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("icewifi_regpwr", &v, sizeof(v));   /* code default 1 */
+		ice_regpwr = v != 0;
+		printf("icepcie: ath12k: icewifi_regpwr=%u: %s\n", ice_regpwr,
+		    ice_regpwr ? "the firmware's own confirmed domain gives the channels their power (never 0 dBm)" :
+		    "as before: without icewifi_cc the channels keep max_reg_power 0");
+	}
+	return (int)ice_regpwr;
+}
+
+/*
  * WIFIRACE loop fix (5 Dec 2026), boot-arg icewifi_spin (built in =1, pexpert/arm/pe_builtin_args.c; icewifi_spin=0 = as
  * before). Runs d5soak and saf2a: from the join / leave race on, the driver's loop below ran ~50 000 steps a second
  * (the "46cn4a 10s" lines: 480 000 - 620 000 steps per 10 s instead of 500 - 15 000) and held one CPU cluster at its top
@@ -512,6 +558,349 @@ hakios_iceland_wifi_spin(void)
 		    "as before: the loop does not wait while a frame is queued");
 	}
 	return (int)ice_wspin;
+}
+
+/*
+ * WIFI8 (8 Dec 2026), boot-arg icewifi_wmiwd (built in =1; icewifi_wmiwd=0 = as before): the WCN7860 firmware that
+ * stops answering (runs cam3t, elda, i76g: WMI credits 0, then its own assert line#4375 ~145 s later) is recovered by the
+ * driver object (hakios wifi8 tools/ath12k-wmiwd.py): the first WMI command timeout's "stuck" dump arms a watchdog; WMI
+ * credits still 0 five seconds later = the device is put in its RAM dump state (MHI SYS_ERR) and ath12k's own recovery
+ * (ath12k_core_reset) restarts the firmware, the station joins again; no reset 10 s later = ath12k's reset_work is
+ * queued directly; at most 3 per boot. ath10k's method (wmi.c: "wmi command timeout,
+ * restarting hardware"); sheng has no firmware recovery. 0 = the dump only, the firmware left as it is.
+ */
+static uint32_t ice_wmiwd = 0xffffffffu;
+int hakios_iceland_wifi_wmiwd(void);
+
+int
+hakios_iceland_wifi_wmiwd(void)
+{
+	if (ice_wmiwd == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_wmiwd", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_wmiwd = v != 0;
+		printf("icepcie: ath12k: icewifi_wmiwd=%u: %s\n", ice_wmiwd,
+		    ice_wmiwd ? "a firmware that stops answering WMI is put in its RAM dump state and restarted by ath12k's recovery" :
+		    "as before: a firmware that stops answering WMI is dumped once and left as it is");
+	}
+	return (int)ice_wmiwd;
+}
+
+/*
+ * WIFI8 (8 Dec 2026), boot-arg icewifi_he (built in =1; icewifi_he=0 = as before): with an access point that announces
+ * HE (802.11ax) the driver object's station (hakios wifi8 tools/ath12k-he.py) joins as HE on 2.4 / 5 GHz: its request
+ * carries the radio's HE capabilities, ath12k gets the met peer capability, the HE operation and the BSS colour.
+ * An access point without HE is joined as before. Sheng / piano / caihong: no HE (HT / VHT stations); ath12k (BSD)
+ * as the reader, the values the radio's and the access point's.
+ */
+static uint32_t ice_he = 0xffffffffu;
+int hakios_iceland_wifi_he(void);
+
+int
+hakios_iceland_wifi_he(void)
+{
+	if (ice_he == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_he", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_he = v != 0;
+		printf("icepcie: ath12k: icewifi_he=%u: %s\n", ice_he,
+		    ice_he ? "an access point that announces HE is joined as 802.11ax" : "as before: every access point joined as HT / VHT");
+	}
+	return (int)ice_he;
+}
+
+/*
+ * INST17R5 B1 (16 Dec 2026), boot-arg icewifi_smps (code default 1; icewifi_smps=0 = as before): the HT Capabilities element of the
+ * association request says SM power save DISABLED instead of the radio's own STATIC, so the access point does not shrink its
+ * downlink to one spatial stream for this station (the driver object's tools/ath12k-smps.py, hakios inst17r5-wifi). Method:
+ * yzddmr6/onepluspad-2pro-macos WifiHtVht.h:23-27 (BSD-2-Clause-Patent); the value is IEEE 802.11's, not a device's.
+ */
+static uint32_t ice_smps = 0xffffffffu;
+int hakios_iceland_wifi_smps(void);
+
+int
+hakios_iceland_wifi_smps(void)
+{
+	if (ice_smps == 0xffffffffu) {
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("icewifi_smps", &v, sizeof(v));   /* code default 1 */
+		ice_smps = v != 0;
+		printf("icepcie: ath12k: icewifi_smps=%u: %s\n", ice_smps,
+		    ice_smps ? "the association request advertises HT SM power save disabled" : "as before: the radio's own field (static)");
+	}
+	return (int)ice_smps;
+}
+
+/*
+ * INST17R5 B4 / F-109 (16 Dec 2026), boot-arg icewifi_vhtcap (code default 1; icewifi_vhtcap=0 = as before): the VHT Capabilities
+ * element of the association request carries only what the host implements: the radio's own element with the beamformer /
+ * beamformee, beamformee STS and sounding-dimension bits cleared (the driver object's tools/ath12k-vhtcap.py, hakios inst17r5-wifi).
+ * Method: yzddmr6/onepluspad-2pro-macos WifiHtVht.h (BSD-2-Clause-Patent).
+ */
+static uint32_t ice_vhtcap = 0xffffffffu;
+int hakios_iceland_wifi_vhtcap(void);
+
+int
+hakios_iceland_wifi_vhtcap(void)
+{
+	if (ice_vhtcap == 0xffffffffu) {
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("icewifi_vhtcap", &v, sizeof(v));   /* code default 1 */
+		ice_vhtcap = v != 0;
+		printf("icepcie: ath12k: icewifi_vhtcap=%u: %s\n", ice_vhtcap,
+		    ice_vhtcap ? "the VHT capability of the request has no beamforming bits" : "as before: the radio's own VHT element");
+	}
+	return (int)ice_vhtcap;
+}
+
+/*
+ * WIFI8 (8 Dec 2026), boot-arg icewifi_twt (built in =1; icewifi_twt=0 = as before): with an HE access point that is a
+ * TWT responder the station says it is a TWT requester and ath12k enables the firmware's Target Wake Time (hakios
+ * wifi8 tools/ath12k-twt.py; needs icewifi_he). The radio's TWT requester bit and the access point's responder bits
+ * decide; nothing typed.
+ */
+static uint32_t ice_twt = 0xffffffffu;
+int hakios_iceland_wifi_twt(void);
+
+int
+hakios_iceland_wifi_twt(void)
+{
+	if (ice_twt == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_twt", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_twt = v != 0;
+		printf("icepcie: ath12k: icewifi_twt=%u: %s\n", ice_twt,
+		    ice_twt ? "TWT requester with a TWT-responding HE access point" : "as before: no TWT");
+	}
+	return (int)ice_twt;
+}
+
+/*
+ * WIFI8 (8 Dec 2026), boot-arg icewifi_eht (built in =1; icewifi_eht=0 = as before): with an access point that announces
+ * EHT (802.11be) on a link of 40 MHz or more and punctures nothing, the station joins as EHT on that one link (hakios
+ * wifi8 tools/ath12k-eht.py; needs icewifi_he). No multi-link, no 6 GHz / 320 MHz. Built, not testable at home (no
+ * Wi-Fi 7 access point).
+ */
+static uint32_t ice_eht = 0xffffffffu;
+int hakios_iceland_wifi_eht(void);
+
+int
+hakios_iceland_wifi_eht(void)
+{
+	if (ice_eht == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_eht", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_eht = v != 0;
+		printf("icepcie: ath12k: icewifi_eht=%u: %s\n", ice_eht,
+		    ice_eht ? "an access point that announces EHT is joined as 802.11be on one link" : "as before: no EHT");
+	}
+	return (int)ice_eht;
+}
+
+/*
+ * WIFI9 W2 (8 Dec 2026), boot-arg icewifi_txlen (built in =1; icewifi_txlen=0 = 128, as before): the driver object's
+ * station queue (nw_wifi_tx, hakios wifi9 tools/ath12k-txlen.py) holds 512 frames instead of 128 before en0 hears
+ * ENOBUFS. Heap copies of at most 2000 B each (lx_alloc), not the DMA arena. Sheng keeps Ath12kWifi's queue; the method
+ * is Ath12kWifi a42666a (its TX queue grown) and yzddmr6 e4a9b69 (frames kept in front of a full driver queue).
+ */
+static uint32_t ice_txlen = 0xffffffffu;
+int hakios_iceland_wifi_txlen(void);
+
+int
+hakios_iceland_wifi_txlen(void)
+{
+	if (ice_txlen == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_txlen", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_txlen = v != 0;
+		printf("icepcie: ath12k: icewifi_txlen=%u: %s\n", ice_txlen,
+		    ice_txlen ? "the station's transmit queue holds 512 frames" : "as before: the station's transmit queue holds 128 frames");
+	}
+	return (int)ice_txlen;
+}
+
+/*
+ * WIFI9 W4 (8 Dec 2026), boot-arg icewifi_rxring (built in =1; icewifi_rxring=0 = 512, as before): the RX refill ring's
+ * buffers, asked by the driver object at the ring's setup (hakios wifi9 tools/ath12k-rxring.py; mk-ath12k.sh step 1
+ * made it 512 for the small arena): 0 -> 512, 1 -> 1024, 2048 -> 2048 (the ports' value, a line value for the A/B).
+ * Our arena (runs i76g / i76g2, 10 s DMA lines): 54525952 B, live 46608384, high-water 48627712; a buffer is one
+ * 4096 B block: 2048 = +6.3 MB (high-water past the arena), 1024 = +2.1 MB (3.8 MB left). Sheng has no ring size of
+ * its own; the method is Ath12kWifi a42666a / yzddmr6 8e98fdf (rings back towards Linux ath12k's).
+ */
+static uint32_t ice_rxring;
+int hakios_iceland_wifi_rxring(void);
+
+int
+hakios_iceland_wifi_rxring(void)
+{
+	if (ice_rxring == 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_rxring", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_rxring = v == 2048 ? 2048 : v != 0 ? 1024 : 512;
+		printf("icepcie: ath12k: icewifi_rxring=%u: the RX refill ring holds %u buffers (%u KB of the DMA arena)%s\n", v,
+		    ice_rxring, ice_rxring * 4, v == 0 ? ": as before" : "");
+	}
+	return (int)ice_rxring;
+}
+
+/*
+ * WIFI9 W5 (8 Dec 2026), boot-arg icewifi_ba256 (built in =1; icewifi_ba256=0 = 64 everywhere, as before): on an HE
+ * link the driver object's ADDBA answer (hakios wifi9 tools/ath12k-ba256.py) takes block-ack windows up to 256, as the
+ * access point asks; HT / VHT links keep 64. ath12k made each TID's reorder queue for 1024. Sheng answers no ADDBA; the
+ * method is yzddmr6 994c2e8 (BSD-2-Clause-Patent). Inert on the home access point (HT / VHT).
+ */
+static uint32_t ice_ba256 = 0xffffffffu;
+int hakios_iceland_wifi_ba256(void);
+
+int
+hakios_iceland_wifi_ba256(void)
+{
+	if (ice_ba256 == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_ba256", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_ba256 = v != 0;
+		printf("icepcie: ath12k: icewifi_ba256=%u: %s\n", ice_ba256,
+		    ice_ba256 ? "block-ack windows up to 256 on an HE link (64 on HT / VHT)" : "as before: block-ack windows up to 64");
+	}
+	return (int)ice_ba256;
+}
+
+/*
+ * GAIN8 item 2 (8 Dec 2026), boot-arg icewifi_rekey (built in =1; icewifi_rekey=0 = as before): the driver object's key
+ * handshake (hakios wifi-gain8 tools/ath12k-rekey.py, mk-ath12k.sh step 72) keeps the link through the router's group-key
+ * (GTK) and pairwise-key (PTK) rekeys: once the PTK is in, EAPOL goes out encrypted with it; a replaced key is disabled
+ * first; a stale message 1 is dropped while up; a PTK rekey is installed while up; 802.3 EAPOL reaches the handshake;
+ * one line per rekey and one for deauth reason 15 / 16. Sheng has none; facts from GIT-LINCC/nx789j-hakios-ios26
+ * 131f7de42e (no licence: re-implemented). Inert with a Wi-Fi object older than wifi-gain8 (it never asks).
+ */
+static uint32_t ice_rekey = 0xffffffffu;
+int hakios_iceland_wifi_rekey(void);
+
+int
+hakios_iceland_wifi_rekey(void)
+{
+	if (ice_rekey == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_rekey", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_rekey = v != 0;
+		printf("icepcie: ath12k: icewifi_rekey=%u: %s\n", ice_rekey,
+		    ice_rekey ? "GTK / PTK rekeys kept while up (EAPOL encrypted after the PTK)" : "as before: rekeys as the first handshake");
+	}
+	return (int)ice_rekey;
+}
+
+/*
+ * KERN-P2 item 1 / PERF rank 9 (10 Dec 2026), boot-arg icewifi_m1rt (default ON since EN11A; icewifi_m1rt=0 off): the driver
+ * object's handshake (hakios wifi-perf11b tools/ath12k-m1rt.py, mk-ath12k.sh step 73) keeps the SNonce/PTK when
+ * the access point repeats message 1 with the pending ANonce (its message 2 was lost; an in-flight message 3
+ * then still verifies), drops a replay rollback, and makes install_key() a no-op when (index, length, key) is
+ * already installed. Facts from GIT-LINCC/nx789j-hakios-ios26 b972e37 (MPL-2.0 since 10 Dec: facts only,
+ * re-derived). Sheng: nothing. Stateless on purpose (the object caches the answer): no new __DATA, no built-in.
+ * Inert with an older Wi-Fi object (it never asks).
+ */
+int hakios_iceland_wifi_m1rt(void);
+
+int
+hakios_iceland_wifi_m1rt(void)
+{
+	uint32_t v = 1;
+
+	(void)PE_parse_boot_argn("icewifi_m1rt", &v, sizeof(v));   /* EN11A: default 1: absent=on, =0 off */
+	printf("icepcie: ath12k: icewifi_m1rt=%u: %s\n", v != 0,
+	    v != 0 ? "M1 retransmit keeps SNonce/PTK, install_key idempotent" : "as before: M1 re-derives, install_key always SET_KEYs");
+	return v != 0;
+}
+
+/*
+ * gain W1 (13 Dec 2026), boot-arg icewifi_fj (built in =3, pexpert/arm/pe_builtin_args.c; icewifi_fj=0 on a line =
+ * as before): wake / boot auto-join was flaky because every on-air scan covered all channels. Bit 1 (the menu,
+ * bsd/dev/hakios_iceland_wifimenu.c): a join scans the join network's held channel(s) first, and a full scan only
+ * follows if it was not heard there (method: itlwm #44, GPL -- the method only, written fresh). Bit 2 (the driver
+ * object only): scans are held while the firmware recovers. Asked by the driver object and the menu; cached here,
+ * said once. Inert with a Wi-Fi object older than gain W1 for bit 2 (it never asks).
+ */
+static uint32_t ice_fj = 0xffffffffu;
+int hakios_iceland_wifi_fj(void);
+
+int
+hakios_iceland_wifi_fj(void)
+{
+	if (ice_fj == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_fj", &v, sizeof(v));   /* default 0 here; built in =3 */
+		ice_fj = v & 3u;
+		printf("icepcie: ath12k: icewifi_fj=%u: channel-first join scan %s, scans held while the firmware recovers %s\n",
+		    ice_fj, (ice_fj & 1u) ? "on" : "off", (ice_fj & 2u) ? "on" : "off");
+	}
+	return (int)ice_fj;
+}
+
+/*
+ * gain W2 (13 Dec 2026), boot-arg icewifi_ie (built in =1536, pexpert/arm/pe_builtin_args.c; icewifi_ie=384 on a line =
+ * as before): an access point's information elements were cut at 384 bytes in the record both sides share
+ * (struct nw_bss_info below, and in hakios_iceland_wifimenu.c / hakios_iceland_wlan.c), too small for a full
+ * beacon's elements. The record's ie grew to 1536 bytes; the driver object copies at most min(ie_len, what this
+ * answers) bytes into it. Asked by the driver object only; cached here, said once. Inert with a Wi-Fi object older
+ * than gain W2 (it never asks, and its 384-byte record is never written past what it holds).
+ */
+static uint32_t ice_ie = 0xffffffffu;
+int hakios_iceland_wifi_ie(void);
+
+int
+hakios_iceland_wifi_ie(void)
+{
+	if (ice_ie == 0xffffffffu) {
+		uint32_t v = 384;
+
+		(void)PE_parse_boot_argn("icewifi_ie", &v, sizeof(v));   /* default 384 here; built in =1536 */
+		if (v < 384) {
+			v = 384;
+		} else if (v > 1536) {
+			v = 1536;
+		}
+		ice_ie = v;
+		printf("icepcie: ath12k: icewifi_ie=%u: an access point's information elements are kept up to this many bytes\n",
+		    ice_ie);
+	}
+	return (int)ice_ie;
+}
+
+/*
+ * PEER1 item 4.1 (8 Dec 2026), boot-arg icewifi_msisl (built in =1; icewifi_msisl=0 = as before): the driver object's
+ * runtime sleeps (the platform sleep_ms behind lx_idle / lx_delay_ms and the wait_for_completion_timeout shape, inside
+ * nw_wifi_step) end on the chip's MSI instead of a blind IOSleep. Method: sheng c59b0a2 (UniXNU-sheng, in PR #178;
+ * BSD-2-Clause-Patent): WifiProbe.cpp's pSleep routes to msiWait(ms) when an MSI is attached and ms > 0, so a wait wakes
+ * the moment the completion lands. Ours: lx_sleep_ms waits on WIFI1's iceirq (wf1, needs icewifi_irq=1 live in set 2)
+ * and returns early on an MSI or an en0 kick; the caller rechecks its condition or deadline, exactly as after a blind
+ * sleep it rechecks and sleeps again. No object change: sleep_ms is this file's callback. Off, refused, storm-masked
+ * or given back (the run's end): IOSleep, as before. Counted in the icewifi_irq minute line (runtime sleeps).
+ */
+static uint32_t ice_msisl = 0xffffffffu;
+int hakios_iceland_wifi_msisl(void);
+
+int
+hakios_iceland_wifi_msisl(void)
+{
+	if (ice_msisl == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_msisl", &v, sizeof(v));   /* default 0 here; built in =1 */
+		ice_msisl = v != 0;
+		printf("icepcie: ath12k: icewifi_msisl=%u: %s\n", ice_msisl,
+		    ice_msisl ? "the runtime's sleeps end on the MSI (needs icewifi_irq=1 live)" : "as before: the runtime's sleeps are IOSleep");
+	}
+	return (int)ice_msisl;
 }
 
 /* ICE_SPIN_GUARD_BEGIN (the decision alone, no kernel call: runs/wifirace/scripts/t-spin-guard.c compiles these lines) */
@@ -642,7 +1031,7 @@ hakios_iceland_poll_ms(void)
 struct nw_bss_info {
 	uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32];
 	uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
-	uint16_t ie_len; uint8_t ie[384];
+	uint16_t ie_len; uint8_t ie[1536];
 };
 struct nw_wifi_status {
 	uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm;
@@ -856,6 +1245,67 @@ static struct {
 } lx_freelist[LX_DMA_FREE_MAX];
 static int lx_dma_free_n;
 
+/*
+ * WIFI9 W3 (8 Dec 2026), boot-arg icewifi_dmacache (built in =1; icewifi_dmacache=0 = as before): a last-in first-out
+ * cache of freed small blocks in front of the first-fit free list. The data path frees and asks for the same few sizes
+ * all the time (a receive buffer = one 4096 B block: 3445 of the 3572 live blocks of run i76g's 10 s DMA lines); a
+ * freed block of 1..4 alignment units goes on its size's stack (at most 256 each) and the next request of that size
+ * takes it back at once, instead of a walk of the free list and its merges. The cache is emptied into the free list
+ * before a request would fail ("DMA out"), and the request tried again once. The stacks are heap (8 KB at the driver's
+ * start; __DATA has no room). Sheng has none (d789c90 in its tree grows its arena's block table); the method is
+ * Ath12kWifi a42666a's per-size pool (nw_net.c; no SPDX there: the idea only, written here for our first-fit arena).
+ */
+#define OM_DC_CLASSES   4u
+#define OM_DC_DEPTH     256u
+static uint32_t *om_dc;                 /* [class][OM_DC_DEPTH] offsets; NULL = off */
+static uint32_t om_dc_n[OM_DC_CLASSES];
+static uint32_t om_dc_on = 0xffffffffu;
+static uint32_t om_dc_hits, om_dc_misses, om_dc_kept, om_dc_flushes;
+static bool om_dc_flushing;
+static void lx_dma_free0(size_t n, void *p, uint64_t bus);
+
+static int
+om_dc_word(void)
+{
+	if (om_dc_on == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_dmacache", &v, sizeof(v));   /* default 0 here; built in =1 */
+		om_dc_on = v != 0;
+		printf("icepcie: ath12k: icewifi_dmacache=%u: %s\n", om_dc_on, om_dc_on ?
+		    "freed DMA blocks of 1..4 alignment units are kept on a stack per size (256 each) and taken back first" :
+		    "as before: every DMA request walks the free list");
+	}
+	return (int)om_dc_on;
+}
+
+/* the cache into the free list (before a request fails); 1 = something was given back */
+static int
+om_dc_flush(void)
+{
+	uint32_t given = 0;
+
+	if (om_dc == NULL) {
+		return 0;
+	}
+	om_dc_flushing = true;
+	for (uint32_t c = 0; c < OM_DC_CLASSES; c++) {
+		while (om_dc_n[c] != 0) {
+			uint32_t off = om_dc[c * OM_DC_DEPTH + --om_dc_n[c]];
+
+			lx_dma_free0((size_t)(c + 1) * om_small_align(), (void *)(iceland_ath12k_dma_va + off), iceland_ath12k_dma_pa + off);
+			given++;
+		}
+	}
+	om_dc_flushing = false;
+	if (given != 0) {
+		om_dc_flushes++;
+		printf("icepcie: ath12k: icewifi_dmacache: %u cached blocks given back to the free list before a request would fail "
+		    "(%u times)\n", given, om_dc_flushes);
+	}
+	return given != 0;
+}
+
 static void *
 lx_dma_alloc0(size_t n, uint64_t *bus)
 {
@@ -886,6 +1336,20 @@ lx_dma_alloc0(size_t n, uint64_t *bus)
 	}
 	if (iceland_ath12k_dma_va == 0 || n == 0) {
 		return NULL;
+	}
+	if (om_dc != NULL && n < 0x10000) {
+		uint32_t c = len / a - 1;       /* icewifi_dmacache: the size's stack first */
+
+		if (c < OM_DC_CLASSES && om_dc_n[c] != 0) {
+			off = om_dc[c * OM_DC_DEPTH + --om_dc_n[c]];
+			om_dc_hits++;
+			bzero((void *)(iceland_ath12k_dma_va + off), n);
+			if (bus != NULL) {
+				*bus = iceland_ath12k_dma_pa + off;
+			}
+			return (void *)(iceland_ath12k_dma_va + off);
+		}
+		om_dc_misses++;
 	}
 	for (i = 0; i < lx_dma_free_n; i++) {
 		uint32_t foff = (lx_freelist[i].off + a - 1) & ~(a - 1);
@@ -919,6 +1383,9 @@ lx_dma_alloc0(size_t n, uint64_t *bus)
 		return (void *)(iceland_ath12k_dma_va + off);
 	}
 	off = (lx_dma_used + a - 1) & ~(a - 1);
+	if ((off > iceland_ath12k_dma_size || len > iceland_ath12k_dma_size - off) && om_dc_flush()) {
+		return lx_dma_alloc0(n, bus);   /* icewifi_dmacache: once more with the cache emptied (it stays empty here) */
+	}
 	if (off > iceland_ath12k_dma_size || len > iceland_ath12k_dma_size - off) {
 		uint32_t freeb = 0;
 		for (i = 0; i < lx_dma_free_n; i++) {
@@ -975,6 +1442,15 @@ lx_dma_free0(size_t n, void *p, uint64_t bus)
 	len = (uint32_t)n;      /* 46cn4e: the exact block length, from the live table (lx_dma_free) */
 	if (off >= iceland_ath12k_dma_size || off + len > iceland_ath12k_dma_size) {
 		return;
+	}
+	if (om_dc != NULL && !om_dc_flushing && len < 0x10000) {
+		uint32_t sa = om_small_align(), c = len / sa - 1;   /* icewifi_dmacache: kept for the next request of its size */
+
+		if (len % sa == 0 && c < OM_DC_CLASSES && om_dc_n[c] < OM_DC_DEPTH) {
+			om_dc[c * OM_DC_DEPTH + om_dc_n[c]++] = off;
+			om_dc_kept++;
+			return;
+		}
 	}
 	for (i = 0; i < lx_dma_free_n; i++) {
 		if (lx_freelist[i].off + lx_freelist[i].len == off) {  /* merge with the block before */
@@ -1237,6 +1713,11 @@ om_dma_stats(void)
 	    om_frees - lf, om_dma_lost, om_untracked, om_free_unknown);
 	la = om_allocs;
 	lf = om_frees;
+	if (om_dc != NULL) {
+		printf("icepcie: ath12k: icewifi_dmacache: hits %u, misses %u, kept %u, held now %u / %u / %u / %u (1..4 units), "
+		    "emptied %u times\n", om_dc_hits, om_dc_misses, om_dc_kept, om_dc_n[0], om_dc_n[1], om_dc_n[2], om_dc_n[3],
+		    om_dc_flushes);
+	}
 	o = snprintf(b, sizeof(b), "live blocks by caller (pc - &nw_wifi_step, live / allocs since):");
 	for (int t = 0; t < 16 && o < (int)sizeof(b) - 40; t++) {
 		if (om_tag_pc[t] || (t == 15 && om_tag_allocs[15])) {
@@ -1876,9 +2357,19 @@ lx_now_ms(void)
 	return ns / 1000000ull;
 }
 
+#if defined(XNU_TARGET_OS_OSX)
+/* PEER1 4.1 (icewifi_msisl, reader above; defined with WIFI1 below): true = slept on the iMSI, false = IOSleep */
+static bool wifi_msisl_wait(unsigned int ms);
+#endif
+
 static void
 lx_sleep_ms(unsigned int n)
 {
+#if defined(XNU_TARGET_OS_OSX)
+	if (wifi_msisl_wait(n)) {
+		return;
+	}
+#endif
 	IOSleep(n ? n : 1);
 }
 
@@ -2810,9 +3301,66 @@ w2_band_ok(uint32_t mhz)
 	return w2_band() == 2 ? mhz >= 2400 && mhz < 2500 : w2_band() == 5 ? mhz >= 4900 && mhz < 5900 : true;
 }
 
+/*
+ * INST17R4 (16 Dec 2026, cwifi5), only with icewifi_cc on the line: what each scanned network of the private list looks like, once
+ * a scan (freq, signal, HE / VHT / EHT, the last two bytes of the BSSID; no name, no full address), and at the join the channel
+ * the beacon itself names (the DS parameter set, else the HT operation's primary) against the frequency it was heard on.
+ * cwifi5 could not tell the router from an extender, nor whether a BSS heard on a channel is on it. Method: yzddmr6/
+ * onepluspad-2pro-macos WifiWmi.h:915-925 (the channel from the DS set, then the HT primary; BSD-2-Clause-Patent): the idea
+ * only, written here. Log only: nothing in the join changes.
+ */
+static const uint8_t *
+w2_bss_ie(const struct nw_bss_info *b, uint8_t id, uint8_t ext, uint8_t *len)
+{
+	uint32_t n = b->ie_len > sizeof(b->ie) ? (uint32_t)sizeof(b->ie) : b->ie_len;
+
+	for (uint32_t i = 0; i + 2 <= n;) {
+		uint32_t l = b->ie[i + 1];
+
+		if (i + 2 + l > n) {
+			break;
+		}
+		if (b->ie[i] == id && (id != 255 || (l >= 1 && b->ie[i + 2] == ext))) {
+			*len = (uint8_t)l;
+			return &b->ie[i + 2];
+		}
+		i += 2 + l;
+	}
+	return NULL;
+}
+
+/* the frequency the beacon names (0: none): DS parameter set (3), else the HT operation's primary channel (61) */
+static uint32_t
+w2_bss_named_mhz(const struct nw_bss_info *b, uint32_t *ch_out)
+{
+	uint8_t l = 0, ch = 0;
+	const uint8_t *p = w2_bss_ie(b, 3, 0, &l);
+
+	if (p != NULL && l >= 1) {
+		ch = p[0];
+	} else if ((p = w2_bss_ie(b, 61, 0, &l)) != NULL && l >= 1) {
+		ch = p[0];
+	}
+	*ch_out = ch;
+	return ch == 0 ? 0 : ch <= 13 ? 2407 + 5 * (uint32_t)ch : ch == 14 ? 2484 : 5000 + 5 * (uint32_t)ch;
+}
+
+static void
+w2_cc_bss_line(const struct nw_bss_info *b, int i, int rec, uint32_t scan)
+{
+	uint8_t l = 0;
+	uint32_t ch = 0, named = w2_bss_named_mhz(b, &ch);
+
+	printf("icepcie: ath12k: icewifi_cc: scan %u: private list network %d: bss %d: %u MHz, %d dBm, HT %s VHT %s HE %s EHT %s, "
+	    "bssid ..:%02x:%02x, beacon names channel %u (%u MHz)%s, age %u ms\n", scan, rec + 1, i, b->freq_mhz, b->signal_dbm,
+	    w2_bss_ie(b, 45, 0, &l) != NULL ? "yes" : "no", w2_bss_ie(b, 191, 0, &l) != NULL ? "yes" : "no",
+	    w2_bss_ie(b, 255, 35, &l) != NULL ? "yes" : "no", w2_bss_ie(b, 255, 108, &l) != NULL ? "yes" : "no",
+	    b->bssid[4], b->bssid[5], ch, named, named != 0 && named != b->freq_mhz ? " (NOT the heard frequency)" : "", b->age_ms);
+}
+
 /* the join: a scanned network whose SSID hashes to a record of fw/wifi-pmk.bin */
 static void
-w2_join(void)
+w2_join_b(struct nw_bss_info *bp)
 {
 	uint64_t size = 0;
 	int disk = -1, best = -1, n = nw_wifi_bss_count(), rec = -1;
@@ -2823,7 +3371,6 @@ w2_join(void)
 #else
 	const uint8_t *d = redwood_image_file("fw", "wifi-pmk.bin", &size, &disk);
 #endif
-	static struct nw_bss_info b;
 	char hex[65];
 
 	if (d == NULL || size < 36 || size % 36) {
@@ -2831,21 +3378,42 @@ w2_join(void)
 		w2.st = 7;
 		return;
 	}
+	{
+		uint8_t ccv[2];
+
+		if (hakios_iceland_wifi_cc(ccv) != 0) {   /* INST17R4: icewifi_cc only: every network of the private list, once a scan */
+			for (int i = 0; i < n; i++) {
+				if (nw_wifi_bss_get(i, bp) != 0 || bp->ssid_len == 0 || bp->ssid_len > 32) {
+					continue;
+				}
+				uint32_t h = w2_fnv(bp->ssid, bp->ssid_len);
+
+				for (uint64_t o = 0; o + 36 <= size; o += 36) {
+					uint32_t r = d[o] | (uint32_t)d[o + 1] << 8 | (uint32_t)d[o + 2] << 16 | (uint32_t)d[o + 3] << 24;
+
+					if (r == h) {
+						w2_cc_bss_line(bp, i, (int)(o / 36), nw_wifi_stats.scans);
+						break;
+					}
+				}
+			}
+		}
+	}
 	for (int pass = w2_band() ? 0 : 1; pass < 2 && best < 0; pass++) {
 		/* icewifi_band: pass 0 takes only the asked band; pass 1 (or no icewifi_band) any band */
 		for (int i = 0; i < n; i++) {
-			if (nw_wifi_bss_get(i, &b) != 0 || b.ssid_len == 0 || b.ssid_len > 32 ||
-			    (pass == 0 && !w2_band_ok(b.freq_mhz))) {
+			if (nw_wifi_bss_get(i, bp) != 0 || bp->ssid_len == 0 || bp->ssid_len > 32 ||
+			    (pass == 0 && !w2_band_ok(bp->freq_mhz))) {
 				continue;
 			}
-			uint32_t h = w2_fnv(b.ssid, b.ssid_len);
+			uint32_t h = w2_fnv(bp->ssid, bp->ssid_len);
 
 			for (uint64_t o = 0; o + 36 <= size; o += 36) {
 				uint32_t r = d[o] | (uint32_t)d[o + 1] << 8 | (uint32_t)d[o + 2] << 16 | (uint32_t)d[o + 3] << 24;
 
-				if (r == h && (best < 0 || b.signal_dbm > best_sig)) {
+				if (r == h && (best < 0 || bp->signal_dbm > best_sig)) {
 					best = i;
-					best_sig = b.signal_dbm;
+					best_sig = bp->signal_dbm;
 					rec = (int)(o / 36);
 				}
 			}
@@ -2872,7 +3440,7 @@ w2_join(void)
 		w2.t = lx_now_ms();
 		return;
 	}
-	(void)nw_wifi_bss_get(best, &b);
+	(void)nw_wifi_bss_get(best, bp);
 	for (int i = 0; i < 32; i++) {
 		static const char x[] = "0123456789abcdef";
 		uint8_t v = d[(uint64_t)rec * 36 + 4 + (uint64_t)i];
@@ -2883,15 +3451,38 @@ w2_join(void)
 	hex[64] = 0;
 	w2_stage(5);
 	printf("icepcie: ath12k: 46cn3a W2 joining network %d of the private list: %u MHz, signal %d dBm, %u networks seen (join %d)\n",
-	    rec + 1, b.freq_mhz, b.signal_dbm, n, w2.joins + 1);
+	    rec + 1, bp->freq_mhz, bp->signal_dbm, n, w2.joins + 1);
+	{
+		uint8_t ccv[2];
+
+		if (hakios_iceland_wifi_cc(ccv) != 0) {   /* INST17R4: icewifi_cc only: the channel the beacon itself names */
+			uint32_t ch = 0, named = w2_bss_named_mhz(bp, &ch);
+
+			printf("icepcie: ath12k: icewifi_cc: join %d: heard on %u MHz, the beacon names channel %u (%u MHz)%s\n", w2.joins + 1,
+			    bp->freq_mhz, ch, named, named == 0 ? " (no DS / HT element)" : named == bp->freq_mhz ? ": the same" : ": NOT the heard frequency");
+		}
+	}
 	w2.joins++;
 	w2.st = 1;
 	w2.t = lx_now_ms();
 	w2.left = 0;                            /* WIFIRACE: a new join: a leave before it is not this join's */
 	/* icewifi_band: the access point chosen here, not the driver's own pick of the strongest of that name (any band) */
-	(void)nw_wifi_connect(b.ssid, b.ssid_len, w2_band() ? b.bssid : NULL, hex, 64);
+	(void)nw_wifi_connect(bp->ssid, bp->ssid_len, w2_band() ? bp->bssid : NULL, hex, 64);
 	bzero(hex, sizeof(hex));
-	bzero(&b, sizeof(b));
+	bzero(bp, sizeof(*bp));
+}
+
+/* gain W2 (icewifi_ie): the record is 1536 B of information elements now: a heap place, not 1.1 KB more __DATA */
+static void
+w2_join(void)
+{
+	struct nw_bss_info *bp = kalloc_data(sizeof(*bp), Z_WAITOK | Z_ZERO);
+
+	if (bp == NULL) {
+		return;
+	}
+	w2_join_b(bp);
+	kfree_data(bp, sizeof(*bp));
 }
 
 static void
@@ -3190,6 +3781,7 @@ static struct {
 	bool gave_up;                   /* a minute without one MSI while frames came after backstops: the old loop for good */
 	uint64_t busy_ms, said_ms;
 	uint32_t sleeps, woken, timeouts, late_work, tails, txkicks;
+	uint32_t msisl_sleeps, msisl_woken, msisl_timeouts;   /* PEER1 4.1: runtime sleeps on the iMSI and how they ended */
 } wf1;
 
 static bool
@@ -3198,6 +3790,36 @@ wifi1_live(void)
 	iceirq_t *irq = wf1.irq;
 
 	return irq != NULL && !wf1.gave_up && !iceirq_polling(irq);
+}
+
+/*
+ * PEER1 4.1: lx_sleep_ms on the iMSI. Only the pump thread calls it (the object's work all runs on this thread, one
+ * waiter per iceirq), and only while WIFI1 is live; the receiver is unmasked first, as wifi1_wait does, so a latched
+ * MSI raises the line at once. The timeout is the caller's ms (0 kept as the old 1 ms), leeway 1/8 from 20 ms up, as
+ * the spin guard waits. Early return is the point: the caller (lx_idle's loops, a completion wait) rechecks and
+ * sleeps again if nothing landed; iceirq_wait's kick-since-last-wait rule makes a wake that raced the check show up
+ * here instead of being lost. The miss guard stays fed only by wifi1_wait's 50 ms backstop: a 1 ms runtime timeout
+ * with a bit pending is ordinary latency, not a lost interrupt. False: nothing slept here, the caller IOSleeps.
+ */
+static bool
+wifi_msisl_wait(unsigned int ms)
+{
+	iceirq_t *irq;
+	unsigned int wait_ms;
+
+	if (!hakios_iceland_wifi_msisl() || !wifi1_live()) {
+		return false;
+	}
+	irq = wf1.irq;
+	wait_ms = ms ? ms : 1;
+	hakios_iceland_pcie_imsi_unmask();
+	wf1.msisl_sleeps++;
+	if (iceirq_wait(irq, wait_ms, wait_ms >= 20 ? wait_ms / 8 : 0)) {
+		wf1.msisl_woken++;
+	} else {
+		wf1.msisl_timeouts++;
+	}
+	return true;
 }
 #endif
 
@@ -3289,9 +3911,11 @@ wifi1_said(uint64_t now, const char *last)
 	}
 	msis = __sync_fetch_and_and(&wf1.msis, 0u);
 	printf("icepcie: ath12k: icewifi_irq: %llu s%s%s: MSIs %u, sleeps %u (ended by an MSI or en0 %u, by the %u ms backstop %u; "
-	    "frames moved right after a backstop %u), 1 ms rounds after a wake %u, en0 kicks %u, iMSI bits seen %#x, mode %s\n",
+	    "frames moved right after a backstop %u), 1 ms rounds after a wake %u, en0 kicks %u, runtime sleeps %u "
+	    "(icewifi_msisl: ended by an MSI or en0 %u, by their timeout %u), iMSI bits seen %#x, mode %s\n",
 	    (now - wf1.said_ms) / 1000, last != NULL ? ", " : "", last != NULL ? last : "", msis, wf1.sleeps, wf1.woken,
-	    WIFI1_BACKSTOP, wf1.timeouts, wf1.late_work, wf1.tails, wf1.txkicks, __sync_fetch_and_and(&wf1.seen, 0u),
+	    WIFI1_BACKSTOP, wf1.timeouts, wf1.late_work, wf1.tails, wf1.txkicks, wf1.msisl_sleeps, wf1.msisl_woken,
+	    wf1.msisl_timeouts, __sync_fetch_and_and(&wf1.seen, 0u),
 	    last != NULL ? "off (given back)" : irq == NULL ? "off" : wf1.gave_up ? "poll (no MSI)" : iceirq_polling(irq) ? "poll" :
 	    "irq");
 	/*
@@ -3307,6 +3931,7 @@ wifi1_said(uint64_t now, const char *last)
 	}
 	wf1.said_ms = now;
 	wf1.sleeps = wf1.woken = wf1.timeouts = wf1.late_work = wf1.tails = wf1.txkicks = 0;
+	wf1.msisl_sleeps = wf1.msisl_woken = wf1.msisl_timeouts = 0;
 }
 
 /*
@@ -3536,6 +4161,9 @@ iceland_ath12k_driver(void)
 		om_h = kalloc_data(OM_H * sizeof(*om_h), Z_WAITOK | Z_ZERO);
 		om_sorted = kalloc_data(OM_H * sizeof(*om_sorted), Z_WAITOK | Z_ZERO);
 	}
+	if (om_dc == NULL && om_dc_word()) {
+		om_dc = kalloc_data(OM_DC_CLASSES * OM_DC_DEPTH * sizeof(*om_dc), Z_WAITOK | Z_ZERO);   /* NULL: no cache */
+	}
 	if (om_h == NULL) {
 		printf("icepcie: ath12k: no memory for the DMA block table: not started\n");
 		return;
@@ -3597,6 +4225,11 @@ iceland_ath12k_driver(void)
 #if defined(XNU_TARGET_OS_OSX)
 	wifi1_start(board.msi_cap);             /* WIFI1: icewifi_irq=1, the iMSI on INTID 173 (default off: nothing) */
 	(void)hakios_iceland_wifi_spin();       /* icewifi_spin: said once, before the first step */
+	(void)hakios_iceland_wifi_wmiwd();      /* icewifi_wmiwd: said once, before the first step */
+	(void)hakios_iceland_wifi_he();         /* icewifi_he: said once, before the first step */
+	(void)hakios_iceland_wifi_twt();        /* icewifi_twt: said once, before the first step */
+	(void)hakios_iceland_wifi_eht();        /* icewifi_eht: said once, before the first step */
+	(void)hakios_iceland_wifi_msisl();      /* PEER1 4.1: said once, before the first step */
 #endif
 	for (;;) {
 #if defined(XNU_TARGET_OS_OSX)

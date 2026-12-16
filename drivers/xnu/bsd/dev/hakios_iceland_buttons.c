@@ -1667,84 +1667,80 @@ icepon_thread(__unused void *parameter, __unused wait_result_t result)
 }
 
 /*
- * ---- the lid (APP3 R4, icelid=1 built in; icelid=0 on a line = off) --------------------------------------------------
- *
- * STEP 1, READ ONLY: the cover's hall switch level on TLMM gpio98, logged at boot and on each change. Nothing is written:
- * no CTL (pull / function / drive / OE), no IO, no INTR_CFG / INTR_STATUS, no RPMh / L1B vote, no sleep or wake action.
- * Our facts (the owner's Linux DT q92j f4a7ee29 / tree 514b9c4 "add the lid switch", GPL, facts only, read by object in
- * build/survey/surv7-2026-12-05 PLAN.md §0 / §1b row 4): gpio-keys switch-lid <&tlmm 98 GPIO_ACTIVE_LOW> SW_LID, debounce
- * 15 ms (dts:196-205); pinctrl lid_default gpio98 function gpio, 2 mA, bias-disable (dts:2321-2326); a BU52053NVX hall
- * (dts:191-205) on vreg_l1b_1p8 (dts:602-608); "the line reads high with the cover open, no pull" (514b9c4). 98 is outside
- * gpio-reserved-ranges <36 8>, <74 1>, <119 2>, <144 4> (dts:2268/2274). So: level 1 = open, 0 = closed (active low).
- * Register layout as this tree already reads it (pinctrl-kaanapali.c facts): pin n's page at 0x0f100000 + 0x1000 * n
- * (osfmk/arm64/iceirq_tlmm.c:11-12, 44-46; IcelandSleep.cpp:114-115), CTL +0 (pull 1:0, function 5:2, drive 8:6, OE 9:
- * hakios_iceland_camera.c:19, hakios_iceland_touch.c:15, :223 drive = mA / 2 - 1), IO +4 with the input level in bit 0
- * (hakios_iceland_touch.c:195, :239; hakios_iceland_dp.c:741-744 gpio60), INTR_CFG +8 (iceirq_tlmm.c:12).
- * The method (the pin as the lid, a change believed after looks that agree) is sheng's lid path (UniXNU-sheng 2061710
- * ShengSleep / LidClamshell.h, bc00259 the latch fix; BSD-2-Clause-Patent), reference only: none of its values (its
- * TLMM 171, SPI 208, SM8550 target bits) are used. Polled every 100 ms (one 32-bit read; the pin's interrupt is not
- * taken: that would be an INTR_CFG write, step 2), a change believed after two looks that agree (>= 100 ms, above the
- * DT's 15 ms debounce). Still to measure on the tablet: which level open / closed really reads, and whether L1B (the
- * hall's supply) is on under macOS at all -- a level that never changes with the cover says it is not.
- * Lines: "icelid: TLMM 98 ctl 0x%x (pull %u, function %u, drive %u mA, oe %u) intr_cfg 0x%x level %u (%s)" at start,
- * "icelid: TLMM 98 -> %u (%s) after %llu ms, change %u" on each believed change (the first 64, then every 64th), and
- * "icelid: PSCI over hvc: not the Pad, TLMM 98 not mapped or read" on QEMU.
+ * ---- S16-K7 / S15-27 step 1 (SURV15 FINDINGS): the PMIC's PS_HOLD reset type, READ ONLY -------------------------------
+ * Under Gunyah the PSCI SYSTEM_OFF (psci_halt, including the ice_shutdown=1 thermal power-off, hakios_iceland_cpu.c) just lets
+ * PS_HOLD drop, and the PMIC then does whatever PS_HOLD reset type the boot loader left in PON. With a warm- or hard-reset type
+ * left there, a 120 C "off" would come back as a reboot into a hot SoC. This only LOOKS: one line at start says which type is
+ * set. Step 2 (writing SHUTDOWN before SYSTEM_OFF) is a PMIC write and needs the owner's yes: not here.
+ * Adaptation note (sheng's way, adapted): luckyday998/UniXNU-sheng package/BootReset.c reads and writes PS_HOLD_RST_CTL on ITS
+ * PMK8550's PON (+0x52 / +0x53); those numbers are NOT used. Registers and type codes are our Linux reference a2e1ea44
+ * (drivers/input/misc/pm8941-pwrkey.c, GPL: facts only): PON_REV2 +0x01, PON_SUBTYPE +0x05, PON_PS_HOLD_RST_CTL +0x5a (type in
+ * [3:0]: 1 warm reset, 4 shutdown, 7 hard reset; downstream qpnp-power-on adds 5 DVDD shutdown, 8 DVDD hard reset), and
+ * PON_PS_HOLD_RST_CTL2 +0x5b bit 7 = the enable (a PMIC with revision 0 has the enable in bit 7 of +0x5a itself).
+ * Base: our PMK8850's PON is pon@1300 (hlos) in the tablet DT (kaanapali-oneplus-iceland.flat.dts:4205-4208), SID 0, the
+ * same peripheral `pon` above reads its key status from (PPID 0x013); the read path is spmi_read, as every read here.
+ *   (default)   icepshold=1: the one line "icepshold: ..." at start; icepshold=0: nothing (no read)
  */
-#define LID_GPIO                98u
-#define LID_PAGE_PHYS           (0x0f100000UL + 0x1000UL * LID_GPIO)
-#define LID_POLL_MS             100u
+#define PON_REV2                0x01
+#define PON_PS_HOLD_RST_CTL     0x5a
+#define PON_PS_HOLD_ENABLE      0x80
+#define PON_PS_HOLD_TYPE_MASK   0x0f
+
+static struct peripheral pshold = { .name = "PMK8850 PON (hlos) PS_HOLD", .ppid = 0x013 };      /* SID 0, 0x1300 */
 
 static const char *
-lid_name(uint32_t level)
+pshold_type_name(uint32_t type)
 {
-	return level ? "open" : "closed";       /* active low: the magnet (cover closed) pulls the line low */
+	switch (type) {
+	case 1: return "WARM_RESET";
+	case 4: return "SHUTDOWN";
+	case 5: return "DVDD_SHUTDOWN";
+	case 7: return "HARD_RESET";
+	case 8: return "DVDD_HARD_RESET";
+	default: return "not a known type";
+	}
 }
 
 static void
-icelid_thread(__unused void *parameter, __unused wait_result_t result)
+icepshold_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	vm_offset_t page;
-	uint32_t ctl, cfg, level, seen, changes = 0;
-	uint64_t since, now, ns;
+	uint8_t rev = 0, id[2] = { 0, 0 }, ctl[2] = { 0, 0 };
+	uint32_t status = 0, type, enable;
+	const char *problem;
 
 	if (psci_smp_hvc != 0) {
-		printf("icelid: PSCI over hvc: not the Pad, TLMM 98 not mapped or read\n");
+		printf("icepshold: PSCI over hvc: not the Pad, nothing mapped or read\n");
 		return;
 	}
-	page = ml_io_map(LID_PAGE_PHYS, PAGE_SIZE);
-	if (page == 0) {
-		printf("icelid: TLMM 98 (%#lx) does not map: no lid reading this boot\n", LID_PAGE_PHYS);
+	if (!arb_setup("no icepshold")) {
+		printf("icepshold: the arbiter is not set up: the PS_HOLD reset type is not read\n");
 		return;
 	}
-	ctl = rd(page + 0x0);
-	cfg = rd(page + 0x8);
-	level = rd(page + 0x4) & 1u;
-	printf("icelid: TLMM 98 ctl 0x%x (pull %u, function %u, drive %u mA, oe %u) intr_cfg 0x%x level %u (%s)\n", ctl,
-	    ctl & 3u, (ctl >> 2) & 0xfu, (((ctl >> 6) & 7u) + 1) * 2, (ctl >> 9) & 1u, cfg, level, lid_name(level));
-	since = mach_absolute_time();
-	seen = level;
-	for (;;) {
-		delay_for_interval(LID_POLL_MS, NSEC_PER_MSEC);
-		const uint32_t v = rd(page + 0x4) & 1u;
-
-		if (v == level) {
-			seen = v;
-			continue;
-		}
-		if (v != seen) {
-			seen = v;               /* the first look at a new level: believed only if the next one agrees */
-			continue;
-		}
-		level = v;
-		changes++;
-		now = mach_absolute_time();
-		absolutetime_to_nanoseconds(now - since, &ns);
-		since = now;
-		if (changes <= 64 || (changes % 64) == 0) {
-			printf("icelid: TLMM 98 -> %u (%s) after %llu ms, change %u\n", level, lid_name(level), ns / NSEC_PER_MSEC,
-			    changes);
-		}
+	find_apid(&pshold);
+	if (!pshold.found) {
+		printf("icepshold: no apid for the PON (ppid %#x): the PS_HOLD reset type is not read\n", pshold.ppid);
+		return;
 	}
+	problem = spmi_read(&pshold, PON_REV2, &rev, 1, &status);
+	if (problem == NULL) {
+		problem = spmi_read(&pshold, 0x04, id, 2, &status);
+	}
+	if (problem == NULL) {
+		problem = spmi_read(&pshold, PON_PS_HOLD_RST_CTL, ctl, 2, &status);
+	}
+	if (problem != NULL) {
+		printf("icepshold: reading %s: %s (status %#x): the PS_HOLD reset type is not known\n", pshold.name, problem, status);
+		return;
+	}
+	type = ctl[0] & PON_PS_HOLD_TYPE_MASK;
+	enable = (rev == 0 ? ctl[0] : ctl[1]) & PON_PS_HOLD_ENABLE ? 1 : 0;
+	printf("icepshold: %s (apid %u, ee %u): rev2 %#x, type %#x subtype %#x; PS_HOLD_RST_CTL (+0x5a) %#x = reset type %u (%s), "
+	    "PS_HOLD_RST_CTL2 (+0x5b) %#x, PS_HOLD reset %s; %s; READ ONLY, nothing written (icepshold=0 off)\n",
+	    pshold.name, pshold.apid, pshold.owner, rev, id[0], id[1], ctl[0], type, pshold_type_name(type), ctl[1],
+	    enable ? "enabled" : "NOT enabled",
+	    type == 4 ? "a PS_HOLD drop here powers OFF (SHUTDOWN)" :
+	    (type == 1 || type == 7 || type == 8) ? "a PS_HOLD drop here RESETS, so a thermal power-off would reboot (S15-27 step 2 needs the owner)" :
+	    "not a type this kernel knows: read the value by hand");
 }
 
 /* the threads start once, whichever of the two boot args is on (redwood_input_init calls this once) */
@@ -1779,10 +1775,10 @@ hakios_iceland_buttons_init(void)
 		}
 	}
 	{
-		uint32_t lid = 0;       /* APP3 R4: icelid=1 (built in) reads the lid level, read only; icelid=0 off */
+		uint32_t ph = 1;        /* S16-K7 / S15-27 step 1: built in on (READ ONLY), icepshold=0 off */
 
-		(void)PE_parse_boot_argn("icelid", &lid, sizeof(lid));
-		if (lid == 1 && kernel_thread_start(icelid_thread, NULL, &thread) == KERN_SUCCESS) {
+		(void)PE_parse_boot_argn("icepshold", &ph, sizeof(ph));
+		if (ph != 0 && kernel_thread_start(icepshold_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
 	}

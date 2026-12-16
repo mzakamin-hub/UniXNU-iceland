@@ -1438,7 +1438,7 @@ stage_c(void)
  *                   10 seconds of it: one SIGTERM, launchd starts it again
  *   icebt_vmm=0     (default) kern.hv_vmm_present reads 0 for bluetoothd and BlueTool: the loader's tree carries
  *                   vmm-present for other components, and the daemon, told 1, skips the controller altogether
- *   icebt_trace=N   0 none, 1 (default, w5-bt) opcodes and statuses, 2 + the parameter bytes of commands and answers that
+ *   icebt_trace=N   0 none (default since S12-CLN CL-05; icebt_trace=1 brings it back), 1 (the old default, w5-bt) opcodes and statuses, 2 + the parameter bytes of commands and answers that
  *                   hold no address, key or name; at most icebt_trace_max (300) lines, then counts only
  *   icebt_pair=1    (default 0, w7-bt) pairing diagnostics, see "pairing" below; icebt_pair_max=N its lines (400)
  *   icebt_lediag=1  (default 1, gains2; only with icebt_pair) the LE link's own steps in the pairing lines, see below
@@ -1469,12 +1469,16 @@ static struct {
 static struct {
 	uint32_t opens, closes, cmd, cmd_local, cmd_sent, acl_tx, acl_rx, other_tx, ev, cc, cs, cc_bad, rewritten, mask_or;
 	uint32_t adv, hwerr, stray, h_stray, big, dropped, uart_err, tx_fail, scan_on, reset_ok, kicked, sup_patched, legacy;
+	uint32_t pawr_clr;                      /* GAIN8 item 1: 0x2001 masks with bit 40 cleared */
 } sd;
+static uint32_t pawr;                    /* GAIN8 item 1 icebt_pawr (built in 1): clear LE event mask bit 40 unless PAwR */
+static uint8_t lefeat5;                  /* GAIN8 item 1: LE features byte 5 of the chip's last 0x2003 answer */
+static bool lefeat_seen;
 static struct sv_op {
 	uint16_t op, n;
 	uint8_t st, how;                        /* how: 1 sent, 2 answered here, 4 the chip's refusal turned into status 0 */
 } *ops;
-static uint32_t ops_n, tr_level = 1, tr_max = 300, tr_lines, vsc_local = 1, soft = 1, lemask = 0x31, legacy_only;
+static uint32_t ops_n, tr_level = 0, tr_max = 300, tr_lines, vsc_local = 1, soft = 1, lemask = 0x31, legacy_only;
 static const uint32_t fake[8] = { 0x0c5b, 0x0c5a };
 static uint32_t speed_now = 3200000;
 static uint32_t chipid;                  /* icebt_chipid: the chip id byte of the 0xfc79 answer (0: none) */
@@ -3601,6 +3605,26 @@ h2c_packet(uint8_t *p, uint32_t n)
 	 * into the daemon's 0x2001 on its way to the chip (no binary changes), under the same condition as G2 (the mask
 	 * enables LE Connection Complete). Proven on sheng 26C5035r with a BLE 5.1 mouse.
 	 */
+	/*
+	 * GAIN8 item 1 (8 Dec), icebt_pawr=1 (built in; icebt_pawr=0 = as before): yzddmr6/onepluspad-2pro-macos 05415ef
+	 * (ErhaiBtHciShim, BSD-2-Clause-Patent; method ported, our own code) on the same WCN7860 (their BTFW.GANGES.2.0.0-00343,
+	 * leFeatures[5] = 0x65): the 27.3 bluetoothd's LE_Set_Event_Mask (0x2001) sets bit 40 (subevent 0x29, LE Enhanced
+	 * Connection Complete v2, the BT 5.4 PAwR form), and with it set the chip stops handing up ANY LE ACL data over the
+	 * UART: the ATT MTU exchange then times out after 30 s (our own note at the pairing block: "Timeout waiting for ATT
+	 * response ... MTU Request"). Bit 40 is cleared here unless the chip's own 0x2003 answer said PAwR (LE features byte 5
+	 * bits 3-4, 0x18: PAwR advertiser / scanner); with no 0x2003 answer seen yet it is cleared too, as 05415ef does.
+	 * Sheng's way (QcaBluetooth #5 / #6, the 0x0086fa7f mask ORed below) sets no bit above 23, so it never meets bit 40:
+	 * this clears only what the daemon itself asked for, after nothing, and the OR below is untouched.
+	 * Mask byte 5 = p[9] (p[4] is byte 0), bit 40 = p[9] bit 0.
+	 */
+	if (pawr == 1 && op == 0x2001 && n >= 12 && (p[9] & 0x01) != 0 && !(lefeat_seen && (lefeat5 & 0x18) != 0)) {
+		p[9] &= (uint8_t)~0x01;
+		sd.pawr_clr++;
+		if (sd.pawr_clr <= 4) {
+			say("(d) LE event mask bit 40 (Enhanced Conn Complete v2) cleared: chip LE features[5] %s%#x (icebt_pawr 1)\n",
+			    lefeat_seen ? "" : "not seen yet, ", lefeat5);
+		}
+	}
 	const bool le_m6 = (lemask & 0x20) != 0 && op == 0x2001 && n >= 12 && (p[4] & 0x01) != 0;
 	const uint8_t le_or0 = le_m6 ? 0x7f : ((lemask & 0x10) != 0 && op == 0x2001 && n >= 12 && (p[4] & 0x01) != 0) ? 0x40 : 0;
 	const uint8_t le_or = (uint8_t)((lemask & 1 ? 0x10 : 0) | (lemask & 2 ? 0x08 : 0) | (le_or0 ? 0x08 : 0) | (le_m6 ? 0xfa : 0));
@@ -3724,8 +3748,13 @@ c2h_packet(uint8_t *p, uint32_t n)
 		if (o != NULL) {
 			o->st = (uint8_t)st;
 		}
+		if (op == 0x2003 && st == 0 && n >= 7 + 8) {
+			lefeat5 = p[7 + 5];                     /* GAIN8 item 1: the chip's own answer, before any edit below */
+			lefeat_seen = true;
+		}
 		if (op == 0x0c03 && st == 0) {
 			sd.reset_ok++;
+			lefeat_seen = false;                    /* GAIN8 item 1: a reset forgets the learned LE features (05415ef) */
 			if (LS_ON) {
 				memset(LS->l, 0, sizeof(LS->l));        /* bt2: a reset ends every link */
 			}
@@ -4324,6 +4353,7 @@ sv_prepare(void)
 	(void)PE_parse_boot_argn("icebt_vsc", &vsc_local, sizeof(vsc_local));
 	(void)PE_parse_boot_argn("icebt_soft", &soft, sizeof(soft));
 	(void)PE_parse_boot_argn("icebt_lemask", &lemask, sizeof(lemask));
+	(void)PE_parse_boot_argn("icebt_pawr", &pawr, sizeof(pawr));
 	(void)PE_parse_boot_argn("icebt_legacy", &legacy_only, sizeof(legacy_only));
 	(void)PE_parse_boot_argn("icebt_trace", &tr_level, sizeof(tr_level));
 	(void)PE_parse_boot_argn("icebt_trace_max", &tr_max, sizeof(tr_max));
@@ -4446,8 +4476,9 @@ sv_summary(const char *when)
 	    sd.cmd_local, sd.acl_tx, sd.acl_rx, sd.other_tx, sd.ev, sd.cc, sd.cc_bad, sd.cs, sd.rewritten, sd.mask_or, sd.reset_ok,
 	    sd.scan_on, sd.adv, hb_distinct);
 	say("(d) %s: link: stray bytes in %u out %u, oversize %u, dropped for the client %u, HW errors %u, UART errors %u, TX "
-	    "failed %u; Supported Commands patched %u, legacy edits %u, kicks %u\n", when, sd.stray, sd.h_stray, sd.big, sd.dropped,
-	    sd.hwerr, sd.uart_err, sd.tx_fail, sd.sup_patched, sd.legacy, sd.kicked);
+	    "failed %u; Supported Commands patched %u, legacy edits %u, kicks %u, LE bit 40 cleared %u (features[5] %s%#x)\n",
+	    when, sd.stray, sd.h_stray, sd.big, sd.dropped, sd.hwerr, sd.uart_err, sd.tx_fail, sd.sup_patched, sd.legacy,
+	    sd.kicked, sd.pawr_clr, lefeat_seen ? "" : "unseen ", lefeat5);
 	if (PR_ON) {
 		say("(d) %s: pair: lines %u (+%u over icebt_pair_max); SMP frames in %u out %u, SMP failures %u; Link_Key_Request %u, "
 		    "Link_Key_Notification %u, encryption changes %u\n", when, PR->lines, PR->hidden, PR->smp_in, PR->smp_out,

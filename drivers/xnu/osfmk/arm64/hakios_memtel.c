@@ -545,6 +545,27 @@ sched_test_phase(processor_set_t pset, uint64_t preferred, uint64_t avoided, con
 	}
 }
 
+extern uint32_t iceland_gpu_pin;                /* GAIN8 item 3: osfmk/kern/sched_prim.c */
+extern uint64_t iceland_gpu_lease_abs;
+/* S10G-K1 HM-03 (osfmk/kern/sched_prim.c) */
+extern uint32_t iceland_ws_rt;
+extern uint64_t iceland_ws_window_abs;
+extern void iceland_ws_report(void);
+extern void hakios_vm_pressure_report(void);       /* S13-014: osfmk/vm/vm_pageout.c */
+extern void hakios_abi_report(void);               /* S15 Y2: bsd/kern/subr_xxx.c */
+extern uint32_t iceland_wsm_on, iceland_wsm_bind_on;    /* S13-001 */
+
+static void
+iceland_ws_thread(__unused void *arg, __unused wait_result_t w)
+{
+	for (;;) {
+		delay_for_interval(10 * 1000, NSEC_PER_MSEC);
+		iceland_ws_report();
+		hakios_vm_pressure_report();
+		hakios_abi_report();
+	}
+}
+
 /* the configured masks (icesched=0|1|2), said */
 /*
  * icesched=3 (R2, render1): the QoS table in choose_processor (osfmk/kern/sched_prim.c iceland_qos_masks): bit 63 of
@@ -595,6 +616,66 @@ render_sched(void)
 		sched_test_phase(ps, 0xc0, 1ULL << 63, "C, icesched=3 (kernel threads: FIXPRI)");
 	}
 	sched_apply(p0->processor_set, mode);
+	{
+		/*
+		 * GAIN8 item 3 (8 Dec), icesched_gpu (built in 1; 0 = as before): the GPU render thread keeps cpu7 while its
+		 * lease is live (osfmk/kern/sched_prim.c iceland_gpu_masks: sheng #177 BSD-2-Clause-Patent + Adreno740 1b48524
+		 * MIT, re-implemented). Needs icesched's fast mask: only with icesched=1|2|3.
+		 */
+		uint32_t gpu = 0;
+
+		(void)PE_parse_boot_argn("icesched_gpu", &gpu, sizeof(gpu));
+		if (gpu == 1 && mode != 0) {
+			nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &iceland_gpu_lease_abs);
+			iceland_gpu_pin = 1;
+			printf("icesched_gpu=1: the GPU render thread (the last non-WindowServer submitter) prefers cpu7 for 100 ms "
+			    "after each submission; other threads avoid cpu7 meanwhile\n");
+		}
+	}
+	{
+		/*
+		 * S10G-K1 HM-03 (14 Dec 2026), icesched_ws (built in 1; 0 = as before): the window server's real-time wakes try an idle
+		 * prime core first (osfmk/kern/sched_prim.c iceland_ws_rt_pick) and hold the prime domain's ui floor; a line of where they
+		 * went every 10 s. Needs icesched's fast mask: only with icesched=1|2|3.
+		 */
+		uint32_t ws = 1;
+
+		(void)PE_parse_boot_argn("icesched_ws", &ws, sizeof(ws));
+		if (ws == 1 && mode != 0) {
+			thread_t th;
+
+			nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &iceland_ws_window_abs);
+			iceland_ws_rt = 1;
+			printf("icesched_ws=1: the window server's real-time threads wake an idle prime core first and hold the prime ui floor 100 ms "
+			    "(icesched_ws=0 off)\n");
+			if (kernel_thread_start(iceland_ws_thread, NULL, &th) == KERN_SUCCESS) {
+				thread_deallocate(th);
+			}
+		}
+	}
+	{
+		/*
+		 * S13-001 steps 1-2 (S13 lane, 14 Dec 2026), icesched_wsm (built in 1; 0 = as before) and icesched_wsbind (built in 1; 0 =
+		 * counted only): where the window server's main thread is sent to run, counted at every wake and said every 10 s by the
+		 * reporter above; bound to the lowest fast core when 25 % or more of a window's wakes went elsewhere (osfmk/kern/sched_prim.c
+		 * iceland_wsm_*). Needs icesched's fast mask: only with icesched=1|2|3. The reporter thread is shared with icesched_ws.
+		 */
+		uint32_t wsm = 1, wsb = 1;
+
+		(void)PE_parse_boot_argn("icesched_wsm", &wsm, sizeof(wsm));
+		(void)PE_parse_boot_argn("icesched_wsbind", &wsb, sizeof(wsb));
+		if (wsm == 1 && mode != 0) {
+			thread_t th;
+
+			iceland_wsm_on = 1;
+			iceland_wsm_bind_on = wsb == 1;
+			printf("icesched_wsm=1: the window server's main thread's placement is counted%s (icesched_wsm=0 off)\n",
+			    wsb == 1 ? " and it is bound to cpu6 when a window's wakes land 25% or more off the fast cores (icesched_wsbind=0 counts only)" : "");
+			if (iceland_ws_rt != 1 && kernel_thread_start(iceland_ws_thread, NULL, &th) == KERN_SUCCESS) {
+				thread_deallocate(th);
+			}
+		}
+	}
 }
 
 /* CHX (P2): what icesched_2pl= made of the topology (osfmk/arm64/machine_routines.c ml_parse_cpu_topology); a line only with the word */

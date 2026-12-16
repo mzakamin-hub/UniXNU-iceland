@@ -74,6 +74,7 @@
 extern "C" void proc_selfname(char * buf, int size);
 extern "C" int proc_selfpid(void);
 extern "C" uint32_t native_gop_swaps_accepted(void);    /* iokit/Native/GopFramebuffer/NativeGopDisplayProbe.cpp */
+extern "C" bool iceland_sched_gpu_note(void);           /* GAIN8 item 3: osfmk/kern/sched_prim.c (icesched_gpu) */
 extern "C" void agx_nm_left(int pid);                   /* bsd/kern/kern_exit.c calls it for every process that ends */
 extern "C" volatile int native_gpu_nm_kind;             /* bsd/kern/kern_exec.c: the NativeMetal plug-in of this boot's addon */
 /* (osfmk/vm/pmap.h:401-409; the SPTM pmap's: pmap.c:10320, :11165) */
@@ -235,6 +236,12 @@ enum : uint32_t {
 	kAGXParamsManifestSeed = 16,    /* Query flag: a manifest's cpu_tag skips a range already cleaned at that tag */
 	kAGXParamsStatusPage = 32,      /* Query flag: the 'STAT' page (IOConnectMapMemory64, read-only) */
 	kAGXParamsManifestFlex = 64,    /* Query flag: method 21 */
+	kAGXParamsImportRwCoherent = 128, /* Query flag (PEER1 1.4, Adreno740 #37 daaee62 Fix A): GPU-writable imports are
+	                                   * mapped write-back inner-shareable (the cc probe's write half passed) */
+	kAGXParamsKernelFullEpilogue = 512, /* Query flag (S10G-K1, NM patch 0119 N3-FE): every client submission ends with the kernel's full-form epilogue
+	                                     * (BR CCU invalidates, BV and BR CACHE_CLEAN fences), so NM may trim its own final close to the dirty CCU cleans and drains */
+	kAGXParamsImportUncachedProbe = 256, /* Query flag (PEER1 1.4, Adreno740 #37 a7bcaaa): BoMap reserved==1 probes
+	                                   * whether an import's pages are owner-uncached (see BoMap) */
 	kAGXStatType = 0x53544154,      /* 'STAT' */
 	kAGXManifestHas = 1, kAGXManifestComplete = 2, kAGXManifestCpuTags = 4, kAGXManifestKnown = 0xff07,
 	kAGXManifestBytes = 4080,       /* method 19's record, and method 21's largest */
@@ -244,8 +251,8 @@ enum : uint32_t {
 	mQuery = 1, mBoAlloc, mBoMap, mBoFree, mSubmit, mWaitFence, mGetTimestamp, mGetStatus, mSetMetadata, mGetMetadata,
 	mCreateQueue, mCloseQueue, mBoCpuMap, mBoCpuUnmap, mGetDeviceInfo, mBoImport, mSetPriority, mNote,
 	/* NMPREP (owner D4, 4 Dec): NativeMetal's numbers (b17c4b7 abi.rs:46-48; Adreno740 a8a41de NativeAdrenoABI.h:34-35).
-	 * KFP (6 Dec): served by AGXDeviceUserClient::manifest with agx-kfp (built in =1), outside the tables of 1..18;
-	 * with agx-kfp=0 as before: above kAGXMethods, Unsupported */
+	 * KFP (6 Dec): served by AGXDeviceUserClient::manifest, outside the tables of 1..18; GAIN10A item1 (9 Dec): only
+	 * with agx-manifest on (default ON since EN11A; =0 off); otherwise above kAGXMethods, Unsupported */
 	mSubmitManifest, mGetSurfaceGen, mSubmitManifestFlex
 };
 static_assert(mNote == 18 && mSubmitManifest == 19 && mSubmitManifestFlex == 21, "ABI v2 methods");
@@ -323,6 +330,20 @@ struct AGXAbiFlexHdr {          /* NativeAdrenoAbiSubmitManifestFlexHdr: then bu
 	uint64_t queue, wait_fence, wait_timeout_ns, manifest_seq;
 };
 static_assert(sizeof(AGXAbiAccess) == 24 && sizeof(AGXAbiFlexHdr) == 48, "ABI v2 records");
+/* GAIN10A item3 (9 Dec): the scoped-import Submit wire (NativeMetal abi.rs NativeAdrenoAbiSubmitScoped, 3872 B on the
+ * payload, 3880 B with the 8 B tunnel; Adreno740 OBS-3 scoped maintenance, PR #32): the legacy Submit header, the IBs
+ * in buffers[0..buffer_count), then import_count trailing {handle, iova 0, bytes 1|3} entries naming the touched
+ * host-imported BOs whole. reserved = 0x80000000 | import_count (mask 0xffff, abi.rs SUBMIT_SCOPED_IMPORT_MASK). */
+enum : uint32_t {
+	kAGXScopedImports = 0x80000000u, kAGXScopedCountMask = 0x0000ffffu, kAGXScopedMaxBuffers = 160,
+	kAGXScopedBytes = 32 + 24 * 160, kAGXScopedCountBits = 0x7fff0000u
+};
+struct AGXAbiSubmitScoped {
+	uint32_t buffer_count, reserved;
+	uint64_t queue, wait_fence, wait_timeout_ns;
+	AGXAbiSubmitBuffer buffers[kAGXScopedMaxBuffers];
+};
+static_assert(sizeof(AGXAbiSubmitScoped) == kAGXScopedBytes, "ABI v2 scoped submit");
 static_assert(sizeof(AGXAbiSubmit) + 16 + 40 * 24 == kAGXManifestBytes && 48 + 24 * kAGXFlexEntries == kAGXManifestBytes,
     "ABI v2 records");
 /* a submission as mSubmit reads it: method 5's record, or method 19's / 21's with its accesses (AGXDeviceUserClient::manifest) */
@@ -333,6 +354,7 @@ struct AGXSubmitView {
 	const uint8_t * acc;            /* acc_count entries of acc_stride bytes (24, or the legacy 16) */
 	uint32_t acc_count, acc_stride;
 	bool tags, scoped;              /* the entries carry cpu_tag; the manifest is there, complete, with no reason against */
+	bool scopedsub;                 /* GAIN10A item3: acc entries are scoped SubmitBuffers (handle, 0, 1|3), whole-BO */
 };
 /* in / out bytes of methods 1..18 (Query, BoAlloc, BoMap, BoFree, Submit, WaitFence, GetTimestamp, GetStatus, SetMetadata,
  * GetMetadata, CreateQueue, CloseQueue, BoCpuMap, BoCpuUnmap, GetDeviceInfo, BoImport, SetPriority, Note) */
@@ -368,6 +390,7 @@ int hakios_iceland_gpu_agx_map_cc(uint32_t id, uint64_t va, const uint64_t * pa,
 uint32_t hakios_iceland_gpu_agx_cc(void);
 int hakios_iceland_gpu_unmap(uint32_t space, uint64_t gpuva, uint64_t size);
 int hakios_iceland_gpu_agx_submit(uint32_t id, const uint64_t * ib, const uint32_t * dwords, uint32_t n, uint32_t * fence);
+bool hakios_iceland_gpu_agx_full_epilogue(void);        /* S10G-K1 N3-FE: iceagx_full=1 (submit_ex's full-form epilogue runs) */
 bool hakios_iceland_gpu_agx_done(uint32_t fence);
 int hakios_iceland_gpu_wait(uint32_t fence, uint32_t ms);
 uint64_t hakios_iceland_gpu_agx_ticks(void);
@@ -379,6 +402,7 @@ void hakios_iceland_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * 
 bool hakios_iceland_gpu_tlbkeep(void);          /* PUD-G2: icegpu_tlbkeep=1 */
 bool hakios_iceland_gpu_say_nth(uint32_t n);    /* PUD-G3: icegpu_subchk=1's line limit */
 void hakios_iceland_gpu_agx_stat(void * line);  /* KFP: the 64-byte status line the GPU half keeps current */
+void agx_surface_wrote(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, uint32_t fence);    /* P2 surface table (GPU half) */
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);     /* KFP, KFIX: the physical aperture (sptm pmap.h) */
 boolean_t pmap_valid_address(uint64_t addr);
 void _disable_preemption(void);
@@ -588,10 +612,34 @@ agx_push(const void * start, size_t size)
  * kernel's own alias of the pages (phystokv_range; a page outside managed RAM is left alone); the line size read from
  * CTR_EL0. sheng cleans the same ranges through publishForDevice (Adreno740 a8a41de NativeAdrenoVm.cpp:706-790).
  */
+/*
+ * S16 K3 C1-08 (iceagx_cbatch, KiB per batch, built in at 64; 0 = the 256 KiB of KFP, the code before this): the bytes of one
+ * batch, i.e. the longest stretch of one walk with preemption off. KFP's 256 KiB is 4096 lines a batch; a large import's
+ * clean (the drag case's commit tail: 14 commits over 8 ms, max 23.5 ms in cinst16) ran in few, long windows. A smaller batch
+ * re-enables preemption sooner and costs one more DSB pair a batch. Method: yuwenhua653/UniXNU 6624ba3a MyronGpuCache.h (MIT,
+ * "as in Adreno740 60668d76"): page spans gathered, preemption bounded per batch, CTR_EL0 line size; KFP above already has the
+ * gathering, the line size and the span validation (pmap_valid_address), so only the bound is new, with the value ours to
+ * measure (case cs-commit: KFIX stats 'longest'). Clamped to 16..1024 KiB. Zero-initialised state (no __DATA): 0 = unread.
+ */
+static uint32_t agx_cbatch_kib;
+static size_t
+agx_cbatch_bytes(void)
+{
+	if (agx_cbatch_kib == 0) {
+		uint32_t v = 64;
+
+		(void)PE_parse_boot_argn("iceagx_cbatch", &v, sizeof(v));
+		v = v == 0 ? 256 : (v < 16 ? 16 : (v > 1024 ? 1024 : v));
+		agx_cbatch_kib = v;
+	}
+	return (size_t)agx_cbatch_kib << 10;
+}
+
 static void
 agx_clean_range(IOMemoryDescriptor * md, uint64_t from, uint64_t len, bool invalidate)
 {
-	enum { kRuns = 16, kBatch = 256u << 10 };
+	enum { kRuns = 16 };
+	const size_t kBatch = agx_cbatch_bytes();
 	uint64_t ctr = 0, off = from;
 	const uint64_t end = from + len;
 	uintptr_t line;
@@ -727,10 +775,56 @@ agx_impinval(void)
 	return v != 0;
 }
 
+/*
+ * GAIN8 item 4 (8 Dec), iceagx_invul (code default 0, built in =1; 0 = as before): WaitFence's KINV walk -- the DC CIVAC of
+ * every listed writable import after a completion -- runs with the connection's lock_ dropped. Port method: Adreno740 #37
+ * (UniXNU/Adreno740 daaee62 "two-phase completion retirement executing dc civac after releasing g.lock", 7632809, 44bedf0
+ * "block all submit() during unlocked retire dc civac"; MIT, written fresh here), sheng's R5 round: its completion-side
+ * maintenance under the lock went from ~10-12 GiB to 0. Sheng's own kernel has no such step (the driver is sheng's).
+ * Here, in two phases plus a gate:
+ *   1. under lock_: the done fences retired (as invRetire), the listed imports compacted, and for each live one its
+ *      descriptor RETAINED and its range copied into a private array; invBusy_ counted up; lock_ dropped;
+ *   2. unlocked: DSB SY, agx_import_clean (CIVAC) over the copies, DSB SY; every descriptor released;
+ *   3. under lock_ again: invBusy_ counted down, the counter line (invNote), the gate's sleepers woken.
+ * The gate (invGate, lock_ held): every other method on the connection's buffers -- Submit (also after its own unlocked
+ * wait_fence), BoFree, BoMap / BoUnmap, the rest of live() -- and the connection's way down (stop / shut -> unmapAll and
+ * releaseBo) wait while invBusy_ != 0. So no descriptor is completed (unwired), unmapped or released while phase 2 walks
+ * its pages, and no submission reaches the GPU during the walk (A740 44bedf0). The retain keeps each descriptor object
+ * alive across the unlocked window even so (no use after free). Submit's own walk stays under the lock (it is folded into
+ * KFIX's clean before the ring there).
+ *
+ * PEER1 item 1.4 (8 Dec), iceagx_invul=2 (=1 built in, =2 on a line; =1 is exactly the above, =0 off -- the word is now a level:
+ * 0 off, 1 WaitFence's two-phase, 2 that plus the submit-side walk below and the two Query flags): Submit's own KINV
+ * walk, when KFIX is off and it would run under the lock, runs in the same two phases (collect+retain under lock_,
+ * invBusy_ gate, CIVAC unlocked, relock, closed_ recheck) before the ring doorbell, inline in Submit so ib_/dw_
+ * stay lock_-held throughout (Adreno740 #37 daaee62's two-phase retire and 44bedf0's block-submit-during-retire;
+ * MIT, written fresh here). KFIX's pre-submit publish clean is deliberately NOT unlocked at any level: #37 never
+ * unlocks its publish either -- it blocks submitters during the unlocked retire instead (our invGate) -- and
+ * unlocking the publish would widen the clean-to-doorbell window for a client writing its own import. The Query
+ * flags kAGXParamsImportRwCoherent (128, daaee62 Fix A: claimed only when the coherence probe's write half passed
+ * and this is not the render server) and kAGXParamsImportUncachedProbe (256, a7bcaaa: BoMap reserved==1 answers
+ * whether an import's pages are owner-uncached) ride on =2; BoMap then also refuses a write-back GPU-writable
+ * import it cannot map coherently, so no client can believe a non-cacheable PTE coherent.
+ */
+static uint32_t
+agx_invul(void)
+{
+	uint32_t v = 0;
+
+	(void)PE_parse_boot_argn("iceagx_invul", &v, sizeof(v));
+	return v == 0 ? 0 : v == 1 ? 1 : 2;
+}
+
 /* KINV: one listed import (a slot of the connection's table and the handle it held when listed) */
 struct AGXInv {
 	uint32_t slot;
 	uint64_t handle;
+};
+
+/* GAIN8 item 4 (iceagx_invul): one import of an unlocked walk: its descriptor (retained for the walk) and range */
+struct AGXInvOut {
+	IOMemoryDescriptor * md;
+	uint64_t from, bytes;
 };
 
 /*
@@ -968,6 +1062,7 @@ struct AGXBo {
 	/* KFP: the manifest tag its lines were last cleaned at (0: none) and the 4 KiB pages [klo, khi) that covered */
 	uint32_t klo, khi;
 	uint64_t ktag;
+	uint64_t sgen;                    /* GAIN10A item1: GPU-write generation, counted at manifest submits (Adreno740 SurfaceGenEntry.gen) */
 	/* render1, iceagx_wcscan=2: the pages are known write-combined (no view event since a quiet walk); clean walks since */
 	bool wc_clean;
 	uint8_t wc_quiet;
@@ -975,6 +1070,34 @@ struct AGXBo {
 	char meta[64];
 	uint64_t wc_event;              /* iceagx_wcscan=2: absolute time of the last view event (map, mapping, last unmap) */
 };
+
+/*
+ * PERF11A rank5 (10 Dec), boot-arg icevmtrace=1 (default off, NOT built in: a line word): a per-connection
+ * VM map/unmap trace ring -- IOVA map generations plus the physical evidence each map installed -- dumped
+ * to the log when GetStatus next sees the GPU half's fault/suspend counters move, so an SMMU fault can be
+ * read against the maps that were live (or already gone) at the time. Method shape: yzddmr6 PR #163
+ * (BSD-2-Clause-Patent; its FrameTrace ring and VM event/generation shape), minimal here: one ring entry
+ * per BoMap / BoFree / unmapAll map or unmap, a generation counter incremented per entry, and a dump in
+ * GetStatus (the AGX-side fault log) naming each entry's live-or-gone state at dump time. The ring is heap
+ * (IONewZero at initWithTask, only with the word on; IODelete at free): no new __DATA. Entries are written
+ * only under lock_ (BoMap/BoFree in live(), unmapAll documented lock_-held), so the ring needs no lock of
+ * its own; the dump runs in GetStatus under the same lock.
+ */
+struct AGXVMTraceEntry {
+	uint64_t t;			/* mach_absolute_time at the event */
+	uint64_t gen;			/* generation: 1-based, one per recorded event on this connection */
+	uint64_t handle;
+	uint64_t iova;			/* the GPU VA mapped or unmapped */
+	uint64_t bytes;
+	uint64_t pa0;			/* maps: the first physical page installed; unmaps: 0 */
+	uint32_t op;			/* kAGXVTOp* below */
+	uint32_t status;		/* the map/unmap result (0 ok); unmap-kept: the failing unmap's code */
+	uint32_t pages;
+	uint32_t flags;			/* bit 0 read-only, bit 1 cached (write-back PTEs) */
+	uint32_t space;			/* this connection's GPU space */
+	uint32_t pad;
+};
+enum { kAGXVMRing = 64, kAGXVTOpMapOk = 1, kAGXVTOpMapFail = 2, kAGXVTOpUnmapOk = 3, kAGXVTOpUnmapKept = 4 };
 
 /*
  * render1, iceagx_wcscan=2: a view event on a buffer -- its CPU view made or leased (BoCpuMap), a mapping of it handed out
@@ -1170,13 +1293,26 @@ class AGXDeviceUserClient : public IOUserClient
 	/*
 	 * KFP (6 Dec): what agx-kfp gave this connection at its birth (bit 0 the status page, bit 1 methods 19 / 20 / 21 and
 	 * the cleaning of a manifest's tagged ranges, bit 2 its untagged ranges cleaned too); manifest submissions, their
+	 * GAIN10A (9 Dec): agx-kfp bits 0/1 are superseded by the line words agx-manifest (methods 19/20, item 1;
+	 * 21, item 2) and agx-statuspage (item 4) - default ON since EN11A (=0 off; scopedsubmit item 3 likewise);
+	 * bit 2 (agx-kfp=5: untagged manifest ranges cleaned too) is retained.
 	 * entries, those refused (unknown handle, out of range), ranges skipped at an unchanged tag, untagged ones left to the
 	 * client, KiB cleaned; what the last icerender row saw of them. Heap, zero at birth.
 	 */
 	uint32_t kfp_, mSubs_, mEntries_, mBad_, mSkips_, mUntagged_, rMan_[5];
+	bool manifest_;                 /* GAIN10A item1: agx-manifest (default ON since EN11A; =0 off): Query 8/16/64 offered, methods 19/20/21 served */
+	bool scopedsub_;                /* GAIN10A item3: agx-scopedsubmit (default ON since EN11A; =0 off): the 3872 B scoped Submit is served (dormant under manifest by NM order) */
+	bool statuspage_;               /* GAIN10A item4: agx-statuspage (default ON since EN11A; =0 off): Query 32 offered, 'STAT' served */
+	AGXVMTraceEntry * vt_;          /* PERF11A rank5 icevmtrace: heap ring (NULL with the word off), freed at free() */
+	uint64_t vtGen_;                /* PERF11A rank5: generations recorded so far (next entry is vtGen_ + 1) */
+	uint32_t surfOv_;                 /* GAIN10A item1: surface-gen overflow epoch (Adreno740 surface_gen_overflow_, starts 1) */
 	uint64_t mCleanKb_, rCleanKb_;
 	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
 	void scopedClean(const AGXSubmitView * s);
+	void recordWrites(const AGXSubmitView * s, uint32_t fence);   /* GAIN10A item1: surface gens + P2 feed after a manifest submit */
+	void noteWrite(AGXBo * bo, uint32_t fence);                   /* GAIN10A item3: one BO's gen bump + P2 feed (lock_ held) */
+	IOReturn scopedSubmit(const void * in, uint32_t inSize, void * out, uint32_t * outSize);
+	void scopedSubmitClean(const AGXSubmitView * s);              /* GAIN10A item3: whole-BO cleans of the scoped list */
 	/* KFIX (iceagx_impclean): on for this connection; submissions that cleaned imports, their pages, time, longest */
 	bool impclean_;
 	uint32_t cleanSubs_;
@@ -1197,6 +1333,15 @@ class AGXDeviceUserClient : public IOUserClient
 	void invCompact(void);
 	void invRetire(bool fold);
 	void invNote(uint64_t pages, uint64_t took, uint32_t folded);
+	/*
+	 * GAIN8 item 4 (iceagx_invul): WaitFence's walk with lock_ dropped (invRetireOut); the walks running unlocked now; the
+	 * gate (invGate) every other user of the connection's buffers waits at while one runs. Heap, zero at birth.
+	 * PEER1 1.4: the level (0 off, 1 as GAIN8, 2 plus Submit's two-phase walk and the Query flags).
+	 */
+	uint32_t invul_;
+	uint32_t invBusy_, invOut_;
+	void invGate(void);
+	void invRetireOut(void);
 	int32_t fg_, bg_;
 	uint64_t ib_[kAGXMaxBuffers];
 	uint32_t dw_[kAGXMaxBuffers];
@@ -1206,6 +1351,9 @@ class AGXDeviceUserClient : public IOUserClient
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
 	void unmapAll(bool wait);
+	void vtNote(uint32_t op, uint32_t status, uint64_t handle, uint64_t iova, uint64_t bytes, uint64_t pa0,
+	    uint32_t pages, uint32_t flags);	/* PERF11A rank5: one ring entry (lock_ held; no-op with the word off) */
+	void vtDump(uint32_t faults, uint32_t suspends);	/* PERF11A rank5: the ring's last generations (lock_ held) */
 	bool shut(void);
 	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, uint64_t bytes, bool owned);
 	void dropViews(IOMemoryDescriptor * memory);
@@ -1272,6 +1420,39 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 		(void)PE_parse_boot_argn("agx-kfp", &v, sizeof(v));
 		kfp_ = v < 6 ? bits[v] : 0;
 	}
+	{
+		/* GAIN10A item1: line word only, default ON since EN11A (agx-manifest=0 off; not built in; the built-in agx-kfp=1 keeps only its bit 2 meaning) */
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("agx-manifest", &v, sizeof(v));
+		manifest_ = v != 0;
+		surfOv_ = 1;
+	}
+	{
+		/* GAIN10A item3: line word only, default ON since EN11A (agx-scopedsubmit=0 off; not built in) */
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("agx-scopedsubmit", &v, sizeof(v));
+		scopedsub_ = v != 0;
+	}
+	{
+		/* GAIN10A item4: line word only, default ON since EN11A (agx-statuspage=0 off; not built in) */
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("agx-statuspage", &v, sizeof(v));
+		statuspage_ = v != 0;
+	}
+	{
+		/* PERF11A rank5: line word only, default off (not built in); the ring exists only with the word on */
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icevmtrace", &v, sizeof(v));
+		vt_ = v != 0 ? IONewZero(AGXVMTraceEntry, kAGXVMRing) : NULL;
+		vtGen_ = 0;
+		if (v != 0 && vt_ == NULL) {
+			IOLog("agx: %s: icevmtrace=1: the VM trace ring could not be allocated: tracing off\n", name_);
+		}
+	}
 	impclean_ = agx_impclean();
 	if (!impclean_) {
 		IOLog("agx: %s: iceagx_impclean=0: imports are not cleaned (at map, before submissions)\n", name_);
@@ -1280,6 +1461,8 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 	if (!impinval_) {
 		IOLog("agx: %s: iceagx_impinval=0: writable imports are not invalidated after the GPU's completion\n", name_);
 	}
+	invul_ = impinval_ ? agx_invul() : 0;      /* GAIN8 item 4 (PEER1 1.4: the level) */
+	invBusy_ = invOut_ = 0;
 	if (agx_nolock()) {
 		/*
 		 * KIT3 G6, iceagx_nolock=1: no IOUserClient default locking, so IOConnectMapMemory64 / UnmapMemory64 (the family's
@@ -1702,6 +1885,100 @@ AGXDeviceUserClient::invRetire(bool fold)
 	invNote(pages, mach_absolute_time() - began, 0);
 }
 
+/* GAIN8 item 4 (iceagx_invul): lock_ held; returns with lock_ held and no unlocked walk running */
+void
+AGXDeviceUserClient::invGate(void)
+{
+	while (invBusy_ != 0) {
+		(void)IOLockSleep(lock_, &invBusy_, THREAD_UNINT);
+	}
+}
+
+/* GAIN8 item 4 (iceagx_invul): invRetire(false) in two phases, lock_ dropped for the walk; called and returns WITHOUT lock_ */
+void
+AGXDeviceUserClient::invRetireOut(void)
+{
+	AGXInvOut * out = NULL;
+	uint32_t n = 0, cap = 0, keep = 0;
+	uint64_t pages = 0;
+
+	IOLockLock(lock_);
+	invGate();
+	if (closed_ || stopped_ || gpu_ == NULL) {
+		IOLockUnlock(lock_);
+		return;
+	}
+	if (ipN_ == 0 || !gpu_->done(ipend_[ipHead_])) {
+		IOLockUnlock(lock_);
+		return;                 /* (no completion to retire: invRetire would do nothing either) */
+	}
+	cap = invN_;
+	out = cap != 0 ? IONew(AGXInvOut, cap) : NULL;
+	if (out == NULL) {
+		/* no list, or no room for the copies: invRetire as before, under the lock */
+		invRetire(false);
+		IOLockUnlock(lock_);
+		return;
+	}
+	/* phase 1: the done fences, then the live listed imports, each descriptor retained (invRetire's walk, copied) */
+	while (ipN_ != 0 && gpu_->done(ipend_[ipHead_])) {
+		ipHead_ = (ipHead_ + 1) % kInvPend;
+		ipN_--;
+	}
+	for (uint32_t i = 0; i < invN_; i++) {
+		const AGXInv e = inv_[i];
+		AGXBo * b = e.slot < cap_ ? &bos_[e.slot] : NULL;
+
+		if (b == NULL || b->handle != e.handle) {
+			continue;
+		}
+		if (!b->ilisted || b->iova == 0 || b->memory == NULL) {
+			b->ilisted = false;
+			continue;
+		}
+		b->memory->retain();
+		out[n].md = b->memory;
+		out[n].from = b->from;
+		out[n].bytes = b->bytes;
+		n++;
+		inv_[keep++] = e;
+	}
+	invN_ = keep;
+	invBusy_++;
+	IOLockUnlock(lock_);
+
+	/* phase 2: unlocked; the gate holds every other user of these buffers off */
+	const uint64_t began = mach_absolute_time();
+
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (uint32_t i = 0; i < n; i++) {
+		pages += agx_import_clean(out[i].md, out[i].from, out[i].bytes, true);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	const uint64_t took = mach_absolute_time() - began;
+
+	for (uint32_t i = 0; i < n; i++) {
+		out[i].md->release();
+	}
+	IODelete(out, AGXInvOut, cap);
+
+	/* phase 3 */
+	IOLockLock(lock_);
+	if (++invOut_ == 1 && !hakios_icequiet(0x02u)) {
+		uint64_t ns = 0;
+
+		absolutetime_to_nanoseconds(took, &ns);
+		IOLog("agx: %s: iceagx_invul=%u: the first completion walk ran with the lock dropped: %u imports, %llu pages in "
+		    "%llu us\n", name_, (unsigned)invul_, n, pages, ns / 1000);
+	}
+	invNote(pages, took, 0);
+	invBusy_--;
+	if (invBusy_ == 0) {
+		IOLockWakeup(lock_, &invBusy_, false);
+	}
+	IOLockUnlock(lock_);
+}
+
 /* KINV: the counter (lock_ held): at the connection's first walk or fold, then at most once per 10 s */
 void
 AGXDeviceUserClient::invNote(uint64_t pages, uint64_t took, uint32_t folded)
@@ -1816,15 +2093,23 @@ AGXDeviceUserClient::unmapAll(bool wait)
 	}
 	for (uint32_t i = 0; idle && i < cap_; i++) {
 		if (bos_[i].handle != 0 && bos_[i].iova != 0) {
-			if (gpu_->unmap(space_, bos_[i].iova, bos_[i].bytes) != 0 && hakios_iceland_gpu_tlbkeep()) {
+			const int vtRc = gpu_->unmap(space_, bos_[i].iova, bos_[i].bytes);
+
+			if (vtRc != 0 && hakios_iceland_gpu_tlbkeep()) {
 				/*
 				 * PUD-G2 (pudding fc83e188), icegpu_tlbkeep=1: the TLB did not say it had forgotten them: the
 				 * pages stay the GPU's (leaked on purpose, wired), not given back with the rest at shut()
 				 */
 				IOLog("agx: %s: BO %llu (%llu bytes at %#llx): the unmap's TLB sync did not finish: its pages are kept "
 				    "(icegpu_tlbkeep)\n", name_, bos_[i].handle, bos_[i].bytes, bos_[i].iova);
+				vtNote(kAGXVTOpUnmapKept, (uint32_t)vtRc, bos_[i].handle, bos_[i].iova, bos_[i].bytes, 0,
+				    (uint32_t)(bos_[i].bytes / 4096), bos_[i].read_only ? 1u : 0u);
 				bos_[i].memory = NULL;
 				bos_[i].view = NULL;
+			} else {
+				vtNote(vtRc == 0 ? kAGXVTOpUnmapOk : kAGXVTOpUnmapKept, (uint32_t)vtRc, bos_[i].handle,
+				    bos_[i].iova, bos_[i].bytes, 0, (uint32_t)(bos_[i].bytes / 4096),
+				    bos_[i].read_only ? 1u : 0u);
 			}
 			bos_[i].iova = 0;
 		}
@@ -1848,6 +2133,7 @@ void
 AGXDeviceUserClient::stop(void)
 {
 	IOLockLock(lock_);
+	invGate();                      /* GAIN8 item 4: no unlocked walk over buffers about to go */
 	if (live_ && !closed_) {
 		unmapAll(true);
 	}
@@ -1862,6 +2148,7 @@ AGXDeviceUserClient::shut(void)
 	uint32_t n = 0, cap = 0;
 
 	IOLockLock(lock_);
+	invGate();                      /* GAIN8 item 4: no unlocked walk over buffers about to be released */
 	if (closed_) {
 		IOLockUnlock(lock_);
 		return false;
@@ -1928,11 +2215,79 @@ AGXDeviceUserClient::free(void)
 		IODelete(inv_, AGXInv, invCap_);        /* KINV */
 		inv_ = NULL;
 	}
+	if (vt_ != NULL) {
+		IODelete(vt_, AGXVMTraceEntry, kAGXVMRing);	/* PERF11A rank5 */
+		vt_ = NULL;
+	}
 	if (lock_ != NULL) {
 		IOLockFree(lock_);
 		lock_ = NULL;
 	}
 	IOUserClient::free();
+}
+
+/* PERF11A rank5: one VM trace entry (lock_ held by every caller; a no-op with the word off) */
+void
+AGXDeviceUserClient::vtNote(uint32_t op, uint32_t status, uint64_t handle, uint64_t iova, uint64_t bytes,
+    uint64_t pa0, uint32_t pages, uint32_t flags)
+{
+	AGXVMTraceEntry * e;
+
+	if (vt_ == NULL) {
+		return;
+	}
+	e = &vt_[vtGen_ % kAGXVMRing];
+	vtGen_++;
+	bzero(e, sizeof(*e));
+	e->t = mach_absolute_time();
+	e->gen = vtGen_;
+	e->handle = handle;
+	e->iova = iova;
+	e->bytes = bytes;
+	e->pa0 = pa0;
+	e->op = op;
+	e->status = status;
+	e->pages = pages;
+	e->flags = flags;
+	e->space = space_;
+}
+
+/*
+ * PERF11A rank5: the ring's surviving generations, oldest first, each with its live-or-gone state now
+ * (a BO still in this connection's table at the traced IOVA). Called from GetStatus when the GPU half's
+ * fault/suspend counters move (lock_ held): the fault-time evidence a plain counter cannot give.
+ */
+void
+AGXDeviceUserClient::vtDump(uint32_t faults, uint32_t suspends)
+{
+	uint64_t first;
+
+	if (vt_ == NULL || vtGen_ == 0) {
+		return;
+	}
+	first = vtGen_ > kAGXVMRing ? vtGen_ - kAGXVMRing + 1 : 1;
+	IOLog("agx: %s: icevmtrace: dump at faults %u, suspends %u: generations %llu..%llu of this connection\n",
+	    name_, faults, suspends, first, vtGen_);
+	for (uint64_t gen = first; gen <= vtGen_; gen++) {
+		const AGXVMTraceEntry * e = &vt_[(gen - 1) % kAGXVMRing];
+		const char * op;
+		bool live = false;
+
+		if (e->gen != gen) {
+			continue;	/* overwritten since (cannot happen under lock_ today) */
+		}
+		for (uint32_t i = 0; i < cap_; i++) {
+			if (bos_[i].handle == e->handle && e->iova != 0 && bos_[i].iova == e->iova) {
+				live = true;
+				break;
+			}
+		}
+		op = e->op == kAGXVTOpMapOk ? "map" : e->op == kAGXVTOpMapFail ? "map-fail" :
+		    e->op == kAGXVTOpUnmapOk ? "unmap" : e->op == kAGXVTOpUnmapKept ? "unmap-kept" : "?";
+		IOLog("agx: %s: icevmtrace: gen %llu %s status %#x handle %llu iova %#llx bytes %llu pa0 %#llx "
+		    "pages %u flags %u space %u live %u\n", name_, e->gen, op, e->status, e->handle, e->iova,
+		    e->bytes, e->pa0, e->pages, e->flags, e->space, live ? 1u : 0u);
+	}
 }
 
 /* a CPU-map token's buffer for IOConnectMapMemory64 (and its unmap): only while a BoCpuMap lease is held */
@@ -1950,7 +2305,7 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 	}
 	if (type == kAGXStatType) {
 		/* KFP: the status page, read-only whatever the caller asks (Adreno740 a8a41de NativeAdrenoPublish.cpp:809-815) */
-		IOBufferMemoryDescriptor * page = (kfp_ & 1) != 0 && gpu_ == &agx_a840 && !closed_ ? agx_stat_page() : NULL;
+		IOBufferMemoryDescriptor * page = statuspage_ && gpu_ == &agx_a840 && !closed_ ? agx_stat_page() : NULL;   /* GAIN10A item4 */
 
 		if (page == NULL) {
 			return kIOReturnUnsupported;
@@ -1961,7 +2316,7 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 		if (!(refused_ & (1u << 31))) {
 			/* once a connection (refused_ is the skeleton's: its bit 31 marks this line, as bit 8 marks GetStatus's) */
 			refused_ |= 1u << 31;
-			IOLog("agx: %s: the status page handed out, read-only (agx-kfp)\n", name_);
+			IOLog("agx: %s: the status page handed out, read-only (agx-statuspage=1)\n", name_);
 		}
 		return kIOReturnSuccess;
 	}
@@ -1990,8 +2345,13 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 	if (live_) {
 		IOReturn r;
 
-		if (method >= mSubmitManifest && method <= mSubmitManifestFlex && (kfp_ & 2) != 0) {
+		if (manifest_ && (method == mSubmitManifest || method == mGetSurfaceGen || method == mSubmitManifestFlex)) {
 			return manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
+		}
+		/* GAIN10A item3: the scoped-import Submit (3872 B payload) is method 5's one longer record; with agx-scopedsubmit=0
+		 * it is BadArgument, which NativeMetal's scoped path expects (sticky fallback to the legacy 3104 B Submit) */
+		if (method == mSubmit && inSize == kAGXScopedBytes) {
+			return scopedsub_ ? scopedSubmit(in, inSize, out, outSize) : kIOReturnBadArgument;
 		}
 		/* exact records both ways; an unknown method is unsupported (NativeAdrenoUserClient.cpp:562-565) */
 		if (method < 1 || method > kAGXMethods) {
@@ -2044,12 +2404,60 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		AGXAbiParams p = { kAGXAbiVersion, 39, 36, kAGXParamsHostImport | (agx_owned_coherent() ? kAGXParamsOwnedCoherent : 0u),
 			           maxBytes() };
 
-		/* KFP: what agx-kfp lets this connection use (NativeMetal turns each path on by its flag: lib.rs query_params) */
-		if ((kfp_ & 2) != 0) {
+		/* GAIN10A item1/2: manifest offered only with agx-manifest on (default since EN11A; NativeMetal turns each path on by its flag) */
+		if (manifest_) {
 			p.flags |= kAGXParamsSubmitManifest | kAGXParamsManifestSeed | kAGXParamsManifestFlex;
 		}
-		if ((kfp_ & 1) != 0 && gpu_ == &agx_a840 && agx_stat_page() != NULL) {
+		if (statuspage_ && gpu_ == &agx_a840 && agx_stat_page() != NULL) {   /* GAIN10A item4 (was agx-kfp bit 0) */
 			p.flags |= kAGXParamsStatusPage;
+		}
+		/*
+		 * S10G-K1 N3-FE (built in =1, iceagx_fullepi=0 off): flag 512 only on the real A840 half with iceagx_full=1, the form whose
+		 * submit_ex epilogue is the one NM's trimmed close assumes (hakios_iceland_gpu.c: CCU invalidate depth / color on BR, the BV
+		 * CACHE_CLEAN fence, BR CP_WAIT_TIMESTAMP, the CACHE_CLEAN + IRQ fence). The epilogue still invalidates CCU without a clean of
+		 * its own: NM keeps its own CCU cleans for dirty domains (ring order puts them first), which the K-ready note requires; this
+		 * kernel does not move the invalidates or drop the fences. The skeleton (no GPU) answer keeps flags 0.
+		 */
+		{
+			uint32_t fe = 1;
+
+			(void)PE_parse_boot_argn("iceagx_fullepi", &fe, sizeof(fe));
+			if (fe != 0 && gpu_ == &agx_a840 && hakios_iceland_gpu_agx_full_epilogue()) {
+				p.flags |= kAGXParamsKernelFullEpilogue;
+			}
+			{
+				static SInt32 fesaid;
+
+				if (OSIncrementAtomic(&fesaid) < 2) {
+					IOLog("agx: %s: Query: N3-FE flag 512 %s (iceagx_fullepi=%u, full form %u)\n", name_,
+					    (p.flags & kAGXParamsKernelFullEpilogue) != 0 ? "claimed" : "not claimed", fe,
+					    gpu_ == &agx_a840 && hakios_iceland_gpu_agx_full_epilogue() ? 1u : 0u);
+				}
+			}
+		}
+		/*
+		 * PEER1 1.4 (iceagx_invul=2): the coherence answers of Adreno740 #37. 128 only when this connection's
+		 * GPU-writable imports are really mapped write-back inner-shareable (cc bit 2: the probe's write half
+		 * passed with iceagx_rwsnoop=1) and this is not the render server (daaee62 Fix A's exclusion); 256
+		 * whenever BoMap's reserved==1 probe below is implemented (this level).
+		 * GAIN9 item 3 (9 Dec): the flag now also requires the a840 GPU half -- the only half whose BoMap below
+		 * makes a write-back inner-shareable import PTE (the cached branch is a840-only), so on the software
+		 * stand-in the claim is never made. Query's other flags (2 owned-coherent, 32 status page, ...) and
+		 * the agx_in/agx_out sizes are untouched: 128/256 were free bits, nothing renumbered.
+		 */
+		if (invul_ >= 2) {
+			static SInt32 told;
+
+			if ((agx_cc_now() & 4) != 0 && gpu_ == &agx_a840 && !agx_is_render_server(name_, sizeof(name_))) {
+				p.flags |= kAGXParamsImportRwCoherent;
+			}
+			p.flags |= kAGXParamsImportUncachedProbe;
+			if (OSIncrementAtomic(&told) < 4) {
+				IOLog("agx: %s: Query: iceagx_invul=2: import RW-coherent flag %s (cc bit 2 %s), "
+				    "uncached-probe flag on\n", name_,
+				    (p.flags & kAGXParamsImportRwCoherent) != 0 ? "claimed" : "not claimed",
+				    (agx_cc_now() & 4) != 0 ? "passed" : "not passed");
+			}
 		}
 
 		memcpy(out, &p, sizeof(p));
@@ -2100,11 +2508,17 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		st.suspends = c[1];
 		memcpy(out, &st, sizeof(st));
 		if (!(refused_ & (1u << mGetStatus)) || said[0] != c[0] || said[1] != c[1]) {
+			const uint32_t prevFaults = said[0], prevSuspends = said[1];
+
 			refused_ |= 1u << mGetStatus;
 			said[0] = c[0];
 			said[1] = c[1];
 			IOLog("agx: %s: GetStatus (agx-getstatus=1): faults %u (restarts failed), suspends %u (restarts done); fences "
 			    "%u issued, %u retired\n", name_, c[0], c[1], c[2], c[3]);
+			/* PERF11A rank5: the fault counters moved -- dump this connection's VM trace ring beside the line */
+			if ((c[0] != prevFaults || c[1] != prevSuspends) && (c[0] != 0 || c[1] != 0)) {
+				vtDump(c[0], c[1]);
+			}
 		}
 		return kIOReturnSuccess;
 	}
@@ -2289,7 +2703,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				return gpu_->up() ? kIOReturnTimeout : kIOReturnNotReady;
 			}
 		}
-		if (impinval_) {
+		if (invul_) {
+			invRetireOut();         /* GAIN8 item 4: the same walk with lock_ dropped (iceagx_invul) */
+		} else if (impinval_) {
 			/* KINV: the fence is done: the writable imports' lines before the client reads them (A740 wait -> release) */
 			IOLockLock(lock_);
 			if (!closed_ && !stopped_) {
@@ -2317,8 +2733,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	IOMemoryDescriptor * freed = NULL, * freedView = NULL;
 	uint64_t freedBytes = 0;
 	bool freedOwned = false;
+	bool gpuNote = false;           /* GAIN8 item 3: a submission went in (icesched_gpu, after the unlock) */
 
 	IOLockLock(lock_);
+	invGate();                      /* GAIN8 item 4: Submit, BoFree, maps wait for an unlocked walk to end */
 	if (closed_ || (stopped_ && method != mBoFree && method != mBoCpuUnmap)) {
 		IOLockUnlock(lock_);
 		return kIOReturnNotReady;
@@ -2394,11 +2812,14 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		const AGXAbiBoMap * m = (const AGXAbiBoMap *)in;
 		uint32_t chip, pages;
 		uint64_t base, trap, start, size, end, * pa;
+		uint64_t tracePa0 = 0;	/* PERF11A rank5: the map's first PA, for the trace entry */
+		uint32_t traceFlags = 0;	/* PERF11A rank5: bit 0 read-only, bit 1 cached PTEs */
 		bool ro;
 		uint8_t kclean = 0;     /* KFIX */
 
 		if (!(m->permissions & 1) || (m->permissions & ~3u) || m->writeback > 1 || (m->shareability != 2 &&
-		    m->shareability != 3) || m->reserved != 0 || (m->iova & 4095)) {
+		    /* PEER1 1.4: reserved==1 is BoMap's uncached probe, only at iceagx_invul=2 (below) */
+		    m->shareability != 3) || (m->reserved != 0 && !(m->reserved == 1 && invul_ >= 2)) || (m->iova & 4095)) {
 			r = kIOReturnBadArgument;
 			break;
 		}
@@ -2460,6 +2881,76 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		/* Read-only: what the caller asked, or what an import could only pin for reading. Write-back and shareability are
 		 * checked, not used: every page is the kit's normal non-cacheable PTE (NativeAdrenoUserClient.cpp:329-338). */
 		ro = !(m->permissions & 2) || bo->read_only;
+		/*
+		 * PEER1 1.4 (iceagx_invul=2; Adreno740 #37 a7bcaaa + daaee62 Fix A, MIT): reserved==1 is the uncached
+		 * probe -- an imported, GPU-writable, writeback 0 / shareability 2 request whose every page is
+		 * owner-uncached (a non-default cache attribute) or kIOReturnUnsupported with nothing mapped, so the
+		 * caller learns the pages' truth and a passing probe IS this map (the plain non-cacheable PTE below;
+		 * KFIX still cleans kernel-side). Any other shape is BadArgument, as a7bcaaa. And a write-back
+		 * GPU-writable import this connection cannot map coherently (cc bit 2 off, shareability not 3, or a
+		 * page not ordinary write-back RAM) is refused BadArgument rather than mapped non-cacheable under a
+		 * coherent claim -- the caller retries writeback 0. Both only for imports; owned buffers (the sober
+		 * write-combined views) are untouched, at every level.
+		 * GAIN9 item 3 (9 Dec): the #37 remainder peer1 left -- the render server is refused here too, as
+		 * daaee62's mapBo refuses it (its scanout/compositor path is non-coherent: the Query flag above already
+		 * hides 128 from it, and a wb=1 ask from it must not be silently mapped coherent by the cached branch
+		 * below), and coherence requires the a840 half (the cached branch's own condition), so a wb=1 ask can
+		 * never land on a non-cacheable PTE under a coherent claim on the stand-in either. A coherent wb=1
+		 * import is then snooped (cached=true below): never enlisted by invEnlist, skipped by scopedClean and
+		 * by KFIX's clean, so its CIVAC walks are skipped as #37's coherentMapping does.
+		 */
+		if (r == kIOReturnSuccess && invul_ >= 2 && (bo->imported || m->reserved == 1)) {
+			static volatile UInt32 coh_counts[3];     /* probe unsupported, probe passed, wb1 refused */
+
+			if (m->reserved == 1) {
+				if (!bo->imported || ro || m->writeback != 0 || m->shareability != 2) {
+					r = kIOReturnBadArgument;
+				} else {
+					bool uncached = true;
+
+					for (uint32_t i = 0; i < pages && uncached; i++) {
+						uncached = (pmap_cache_attributes((ppnum_t)atop_64(pa[i])) & VM_WIMG_MASK) !=
+						    VM_WIMG_DEFAULT;
+					}
+					if (!uncached) {
+						UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&coh_counts[0]);
+
+						r = kIOReturnUnsupported;   /* (nothing mapped, nothing enlisted) */
+						if (n < 4 || (n & (n - 1)) == 0) {
+							IOLog("agx: %s: BoMap uncached probe %u: import %llu (%u pages) has "
+							    "cacheable pages: unsupported, nothing mapped (iceagx_invul=2)\n",
+							    name_, (unsigned)n, bo->handle, pages);
+						}
+					} else {
+						UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&coh_counts[1]);
+
+						if (n < 4 || (n & (n - 1)) == 0) {
+							IOLog("agx: %s: BoMap uncached probe %u: import %llu (%u pages) "
+							    "owner-uncached: this map is the probe's (iceagx_invul=2)\n",
+							    name_, (unsigned)n, bo->handle, pages);
+						}
+					}
+				}
+			} else if (!ro && m->writeback == 1) {
+				bool coherent = m->shareability == 3 && (agx_cc_now() & 4) != 0 && gpu_ == &agx_a840 &&
+				    !agx_is_render_server(name_, sizeof(name_));
+
+				for (uint32_t i = 0; coherent && i < pages; i++) {
+					coherent = (pmap_cache_attributes((ppnum_t)atop_64(pa[i])) & VM_WIMG_MASK) ==
+					    VM_WIMG_DEFAULT;
+				}
+				if (!coherent) {
+					UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&coh_counts[2]);
+
+					r = kIOReturnBadArgument;
+					if (n < 4 || (n & (n - 1)) == 0) {
+						IOLog("agx: %s: BoMap write-back writable import %llu refused (%u pages): not "
+						    "mapped coherently, retry writeback 0 (iceagx_invul=2)\n", name_,
+						    bo->handle, pages);
+					}
+				}
+			}
+		}
 		{
 			/*
 			 * CHX (G2): write-back inner-shareable PTEs for an IO-coherent owned BO, and (iceagx_rosnoop=1, the probe passed)
@@ -2519,7 +3010,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				r = gpu_->up() ? kIOReturnNoResources : kIOReturnNotReady;
 			}
 			bo->snooped = bo->imported && cached;   /* KFP: the GPU sees the CPU's lines itself: scopedClean passes it */
+			traceFlags = (ro ? 1u : 0u) | (cached ? 2u : 0u);	/* PERF11A rank5 */
 		}
+		tracePa0 = pa != NULL && pages != 0 ? pa[0] : 0;	/* PERF11A rank5: before the PA list goes */
 		IODeleteData(pa, uint64_t, pages);
 		if (r == kIOReturnSuccess) {
 			bo->iova = m->iova;
@@ -2530,6 +3023,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				invEnlist(bo);          /* KINV: the GPU may write it through a non-cacheable PTE */
 			}
 			((AGXAbiU64 *)out)->value = m->iova;
+			vtNote(kAGXVTOpMapOk, 0, bo->handle, m->iova, bo->bytes, tracePa0, pages, traceFlags);
+		} else if (bo != NULL) {
+			vtNote(kAGXVTOpMapFail, (uint32_t)r, bo->handle, m->iova, bo->bytes, tracePa0, pages, traceFlags);
 		}
 		break;
 	}
@@ -2557,12 +3053,18 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					 */
 					IOLog("agx: %s: BoFree %llu (%llu bytes at %#llx): the TLB sync did not finish: its pages are kept "
 					    "(icegpu_tlbkeep)\n", name_, bo->handle, bo->bytes, bo->iova);
+					vtNote(kAGXVTOpUnmapKept, (uint32_t)-1, bo->handle, bo->iova, bo->bytes, 0,
+					    (uint32_t)(bo->bytes / 4096), bo->read_only ? 1u : 0u);
 					bzero(bo, sizeof(*bo));
 					count_--;
 					break;
 				}
 				r = gpu_->up() ? kIOReturnIOError : kIOReturnNotReady;
 				break;
+			}
+			if (bo->iova != 0) {
+				vtNote(kAGXVTOpUnmapOk, 0, bo->handle, bo->iova, bo->bytes, 0,
+				    (uint32_t)(bo->bytes / 4096), bo->read_only ? 1u : 0u);
 			}
 			freed = bo->memory;
 			freedView = bo->view;
@@ -2656,6 +3158,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					noteWait(mach_absolute_time() - began);         /* render1 */
 				}
 				IOLockLock(lock_);
+				invGate();      /* GAIN8 item 4: a walk may have begun during the wait */
 				if (closed_ || stopped_) {
 					r = kIOReturnNotReady;
 					break;
@@ -2768,14 +3271,104 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			if (s->scoped && s->acc_count != 0) {
 				scopedClean(s);         /* KFP: the manifest's ranges, before the GPU reads or writes them */
 			}
+			if (s->scopedsub && s->acc_count != 0) {
+				scopedSubmitClean(s);   /* GAIN10A item3: the scoped list's BOs whole, before the GPU reads or writes them */
+			}
 		}
 		if (impinval_) {
 			/* KINV: the completions found since the last walk (A740 retireCompleted at every submission); with KFIX's clean
 			 * on, its walk below cleans and invalidates the same imports at once, so none of their own */
-			invRetire(impclean_);
+			if (impclean_) {
+				invRetire(true);        /* every level, as before: folded into KFIX's clean below */
+			} else if (invul_ >= 2 && invN_ != 0 && ipN_ != 0 && gpu_->done(ipend_[ipHead_])) {
+				/*
+				 * PEER1 1.4 (iceagx_invul=2): this walk -- invRetire(false)'s -- in two phases, inline so
+				 * ib_/dw_ stay lock_-held across it (invRetireOut's shape; the gate holds every other
+				 * user off while invBusy_ counts this walk, and no second doorbell can overtake).
+				 * Phase 1 under lock_: the done fences, the listed imports compacted, each live one's
+				 * descriptor retained and its range copied. Phase 2 unlocked: CIVAC. Phase 3:
+				 * relock, gate down, the counter, the closed_ recheck (the wait_fence pattern
+				 * above). No room for the copies: invRetire(false) under the lock, as at =1.
+				 */
+				const uint32_t cap = invN_;
+				AGXInvOut * out = IONew(AGXInvOut, cap);
+
+				if (out == NULL) {
+					invRetire(false);
+				} else {
+					uint32_t n = 0, keep = 0;
+					uint64_t pages = 0;
+
+					while (ipN_ != 0 && gpu_->done(ipend_[ipHead_])) {
+						ipHead_ = (ipHead_ + 1) % kInvPend;
+						ipN_--;
+					}
+					for (uint32_t i = 0; i < invN_; i++) {
+						const AGXInv e = inv_[i];
+						AGXBo * b = e.slot < cap_ ? &bos_[e.slot] : NULL;
+
+						if (b == NULL || b->handle != e.handle) {
+							continue;
+						}
+						if (!b->ilisted || b->iova == 0 || b->memory == NULL) {
+							b->ilisted = false;
+							continue;
+						}
+						b->memory->retain();
+						out[n].md = b->memory;
+						out[n].from = b->from;
+						out[n].bytes = b->bytes;
+						n++;
+						inv_[keep++] = e;
+					}
+					invN_ = keep;
+					invBusy_++;
+					IOLockUnlock(lock_);
+
+					const uint64_t began = mach_absolute_time();
+
+					__asm__ volatile ("dsb sy" ::: "memory");
+					for (uint32_t i = 0; i < n; i++) {
+						pages += agx_import_clean(out[i].md, out[i].from, out[i].bytes, true);
+					}
+					__asm__ volatile ("dsb sy" ::: "memory");
+					const uint64_t took = mach_absolute_time() - began;
+
+					for (uint32_t i = 0; i < n; i++) {
+						out[i].md->release();
+					}
+					IODelete(out, AGXInvOut, cap);
+
+					IOLockLock(lock_);
+					invBusy_--;
+					if (invBusy_ == 0) {
+						IOLockWakeup(lock_, &invBusy_, false);
+					}
+					invNote(pages, took, 0);
+					{
+						static SInt32 told;
+
+						if (OSIncrementAtomic(&told) < 4) {
+							uint64_t ns = 0;
+
+							absolutetime_to_nanoseconds(took, &ns);
+							IOLog("agx: %s: iceagx_invul=2: a submit-side invalidation walk ran with "
+							    "the lock dropped: %u imports, %llu pages in %llu us\n", name_, n,
+							    pages, ns / 1000);
+						}
+					}
+					if (closed_ || stopped_) {
+						r = kIOReturnNotReady;
+						break;
+					}
+				}
+			} else {
+				invRetire(false);
+			}
 		}
-		if (impclean_) {
+		if (impclean_ && !s->scopedsub) {
 			/* KFIX: every import of this connection the GPU sees non-cacheable, its lines to memory before the ring
+			 * (GAIN10A item3: a scoped submit lists every touched import, so this sweep is replaced for it above)
 			 * (piano NativeAdrenoVm.cpp:782-796 from NativeAdrenoSubmit.cpp:225-226; agx_import_clean above) */
 			const uint64_t began = mach_absolute_time();
 			uint64_t pages = 0, took, ns = 0;
@@ -2828,6 +3421,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			ipN_++;
 		}
 		submits_++;
+		gpuNote = true;
 		ibs_ += s->buffer_count;
 		qfence_[s->queue] = fence;
 		for (uint32_t i = 0; i < s->buffer_count; i++) {
@@ -2843,6 +3437,19 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		break;
 	}
 	IOLockUnlock(lock_);
+	if (gpuNote && r == kIOReturnSuccess && task_ != kernel_task && !agx_is_render_server(name_, sizeof(name_)) &&
+	    iceland_sched_gpu_note()) {
+		/*
+		 * GAIN8 item 3 (icesched_gpu): this thread is now the GPU render thread the scheduler keeps on cpu7 (sched_prim.c
+		 * iceland_gpu_masks). Called after the unlock, for a successful submission of a client that is neither the
+		 * render server nor the kernel, as Adreno740 1b48524 (MIT) calls sheng_sched_note_gpu_client_thread.
+		 */
+		static SInt32 told;
+
+		if (OSIncrementAtomic(&told) < 8) {
+			IOLog("agx: icesched_gpu: %s[%d] is the GPU render thread now (prefers cpu7)\n", name_, pid_);
+		}
+	}
 	if (drop != NULL) {
 		dropViews(drop);
 		drop->release();
@@ -2859,9 +3466,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
  * CPU-write tag); the checks and the wire are sheng's (Adreno740 a8a41de NativeAdrenoUserClient.cpp submitManifest; PR #33
  * 2e63cfe :491-535 submitManifestFlex, the same wire caihong 53670d2 serves and NativeMetal b17c4b7 sends: lib.rs
  * submit_ibs_with_manifest tries 21, then 19, then 5). The IBs then go the way of method 5 (live's mSubmit), with the
- * manifest's ranges cleaned first (scopedClean). Method 20 answers generation 0, "not tracked" (sheng's answer for a
- * surface it has no write record of; no caller in NativeMetal b17c4b7).
- * Method 21 was left out on 4 Dec (nmprep PREP-PLAN.md D5: wait for PR #33 to merge). It has not merged, but the wire is
+ * manifest's ranges cleaned first (scopedClean). GAIN10A item1 (9 Dec): method 19/20 only with agx-manifest on (default since EN11A; =0 off) (the
+ * Query flags 8/16 ride it); method 20 answers the per-BO surface generation ((overflow << 32) | gen, Adreno740
+ * getSurfaceGen), and a queued manifest's GPU-written imports bump it and feed the P2 surface table (recordWrites).
+ * GAIN10A item2: method 21 rides the same agx-manifest word (Query flag 64). Method 21 was left out on 4 Dec (nmprep PREP-PLAN.md D5: wait for PR #33 to merge). It has not merged, but the wire is
  * fixed in both shipped readers above, and a NativeMetal submission with more than method 19's 40 accesses otherwise
  * goes without a manifest; served.
  */
@@ -2876,13 +3484,23 @@ AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize,
 		return kIOReturnBadArgument;
 	}
 	if (method == mGetSurfaceGen) {
+		AGXBo * bo;
+		uint64_t gen = 0;
+
 		if (inSize != sizeof(AGXAbiHandle)) {
 			return kIOReturnBadArgument;
 		}
+		IOLockLock(lock_);
 		if (closed_ || stopped_) {
+			IOLockUnlock(lock_);
 			return kIOReturnNotReady;
 		}
-		((AGXAbiU64 *)out)->value = 0;
+		bo = find(((const AGXAbiHandle *)in)->handle);
+		if (bo != NULL && bo->imported && bo->iova != 0 && bo->memory != NULL) {
+			gen = ((uint64_t)surfOv_ << 32) | (uint32_t)bo->sgen;   /* Adreno740 getSurfaceGen/querySurfaceGen */
+		}
+		IOLockUnlock(lock_);
+		((AGXAbiU64 *)out)->value = gen;
 		return kIOReturnSuccess;
 	}
 	bzero(&v, sizeof(v));
@@ -2909,6 +3527,12 @@ AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize,
 		v.buffers = s->buffers;
 		v.acc = tail + 16;
 	} else {
+		/* GAIN10A item2 (9 Dec): Adreno740 PR #33 submitManifestFlex (MIT, 2e63cfe) checks, as dispatched there
+		 * (NativeAdrenoUserClient.cpp:491-533 in the PR): the record is 48..4080 B, buffer_count 1..32, access_count
+		 * <=160, buffer+access <=168, reserved 0, manifest_flags within the known mask, and the length exactly
+		 * 48 + 24*(buffers+accesses); entries then snapshot and validate exactly as method 19 (addManifestAccess),
+		 * and the IBs go through submitInner -- here live(mSubmit) with this view. A flex submit with no cpu tags
+		 * carries tag 0 entries (24 B wire, tag ignored), as the PR's has_cpu_tags branch does. */
 		const AGXAbiFlexHdr * h = (const AGXAbiFlexHdr *)in;
 
 		if (inSize < sizeof(*h) || inSize > kAGXManifestBytes) {
@@ -2934,6 +3558,7 @@ AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize,
 	    (flags >> 8 & 0xff) == 0;
 	r = live(mSubmit, in, out, &v);
 	if (r == kIOReturnSuccess) {
+		recordWrites(&v, (uint32_t)((AGXAbiU64 *)out)->value);   /* GAIN10A item1: gens + the P2 surface table */
 		*outSize = sizeof(AGXAbiU64);
 		if (!(refused_ & (1u << 30))) {
 			/* once a connection: which method its client chose (bit 30, as above) */
@@ -3012,6 +3637,219 @@ AGXDeviceUserClient::scopedClean(const AGXSubmitView * s)
 			bo->klo = a.offset_pages < bo->klo ? a.offset_pages : bo->klo;
 			bo->khi = a.offset_pages + pages > bo->khi ? a.offset_pages + pages : bo->khi;
 		}
+	}
+}
+
+
+/*
+ * GAIN10A item1 (9 Dec): Adreno740 NativeAdrenoSubmit::recordSurfaceWrites (MIT; NativeAdrenoSubmit.cpp:1719-1755,
+ * collectWriteTargets :1051): after a queued job, each GPU-written mapping of a COMPLETE manifest bumps its surface
+ * generation (a low-32 wrap bumps the overflow epoch); an incomplete manifest (or one naming an unmapped / out-of-range
+ * buffer) bumps the overflow epoch only, so a reader polling GetSurfaceGen sees the world moved. Adreno740 keys its
+ * 256-slot table by physical signature across clients; here the key is this connection's own BO (GetSurfaceGen answers
+ * per connection handle, Adreno740 getSurfaceGen likewise), so cross-client aliases of one IOSurface do not share a
+ * generation -- documented, and the present path below uses the physical signature, which does alias. The P2 feed
+ * (hakios_iceland_gpu.c agx_surface_wrote, the table NativeLegacyDisplay reads at each flip): the whole-BO signature
+ * Adreno740 extractWriteTarget builds (first / mid / last page PA), for an imported mapped BO only, on the A840 half
+ * (the stand-in fences are not the display fences). Duplicate write entries for one BO count once (collectWriteTargets
+ * dedups its targets). Heap state only (AGXBo::sgen, surfOv_): no new __DATA.
+ */
+void
+AGXDeviceUserClient::recordWrites(const AGXSubmitView * s, uint32_t fence)
+{
+	bool bad = !s->scoped;
+
+	IOLockLock(lock_);
+	for (uint32_t i = 0; !bad && i < s->acc_count; i++) {
+		AGXAbiAccess a;
+		AGXBo * bo;
+		uint32_t pages = 0, acc = 0;
+
+		bzero(&a, sizeof(a));
+		memcpy(&a, s->acc + (size_t)i * s->acc_stride, s->acc_stride);
+		pages = a.pages_and_flags & 0x3fffffffu;
+		acc = a.pages_and_flags >> 30;
+		bo = find(a.handle);
+		if (bo == NULL || bo->iova == 0 || bo->memory == NULL || pages == 0 || acc == 0 ||
+		    ((uint64_t)a.offset_pages << 12) > bo->bytes || ((uint64_t)pages << 12) > bo->bytes - ((uint64_t)a.offset_pages << 12)) {
+			bad = true;     /* (Adreno740 addManifestAccess: an invalid entry makes the snapshot incomplete) */
+		}
+	}
+	if (bad) {
+		if (++surfOv_ == 0) {
+			surfOv_ = 1;
+		}
+		IOLockUnlock(lock_);
+		return;
+	}
+	for (uint32_t i = 0; i < s->acc_count; i++) {
+		AGXAbiAccess a;
+		AGXBo * bo;
+		bool dup = false;
+
+		bzero(&a, sizeof(a));
+		memcpy(&a, s->acc + (size_t)i * s->acc_stride, s->acc_stride);
+		if ((a.pages_and_flags >> 30 & 2) == 0) {
+			continue;       /* GPU reads do not move a surface generation */
+		}
+		for (uint32_t j = 0; j < i; j++) {
+			AGXAbiAccess b;
+
+			bzero(&b, sizeof(b));
+			memcpy(&b, s->acc + (size_t)j * s->acc_stride, s->acc_stride);
+			if (b.handle == a.handle && (b.pages_and_flags >> 30 & 2) != 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup || (bo = find(a.handle)) == NULL) {
+			continue;
+		}
+		noteWrite(bo, fence);
+	}
+	IOLockUnlock(lock_);
+}
+
+
+/* GAIN10A item3: one GPU-written BO's generation bump (recordWrites' body, shared with the scoped submit below);
+ * lock_ held. The P2 feed is the A840 half's only, for an imported BO (see recordWrites). */
+void
+AGXDeviceUserClient::noteWrite(AGXBo * bo, uint32_t fence)
+{
+	if ((uint32_t)(bo->sgen + 1) == 0) {
+		bo->sgen = 1;
+		if (++surfOv_ == 0) {
+			surfOv_ = 1;
+		}
+	} else {
+		bo->sgen++;
+	}
+	if (gpu_ == &agx_a840 && bo->imported && bo->memory != NULL && fence != 0) {
+		IOByteCount got = 0;
+		uint64_t first = bo->memory->getPhysicalSegment(bo->from, &got, kIOMemoryMapperNone);
+		uint64_t mid = bo->memory->getPhysicalSegment(bo->from + ((bo->bytes / 2) & ~4095ull), &got,
+		    kIOMemoryMapperNone);
+		uint64_t last = bo->memory->getPhysicalSegment(bo->from + bo->bytes - 4096, &got, kIOMemoryMapperNone);
+
+		if (first != 0) {
+			agx_surface_wrote(first, mid, last, fence);
+		}
+	}
+}
+
+/*
+ * GAIN10A item3 (9 Dec): the scoped-import Submit (method 5, 3872 B). NativeMetal sends it only when the manifest
+ * path is off (backend lib.rs scoped_entries: imports_all_valid and IBs+imports <= 160), with reserved =
+ * 0x80000000|n over the touched host imports whole (bytes 1 read / 3 read+write); on kIOReturnBadArgument it falls
+ * back, sticky, to the legacy 3104 B Submit -- which is what the word being off answers above. So a malformed scoped
+ * record here is BadArgument whole (never a partial submit): the top bit set, no count bits outside the mask,
+ * buffer_count 1..128 with room for the list, every entry a mapped imported BO of this connection at iova 0 with
+ * bytes 1 or 3. The IBs then go the way of method 5 (live's mSubmit) with the scoped view: live cleans the listed
+ * BOs whole (scopedSubmitClean) and skips KFIX's sweep of every import for this submission; the owned-BO
+ * write-combine walk is untouched (the list names imports only, it cannot cover owned views). A queued scoped
+ * submit bumps the write entries' surface generations and feeds P2, as a manifest's writes do (noteWrite).
+ */
+IOReturn
+AGXDeviceUserClient::scopedSubmit(const void * in, uint32_t inSize, void * out, uint32_t * outSize)
+{
+	const AGXAbiSubmitScoped * srec = (const AGXAbiSubmitScoped *)in;
+	AGXSubmitView v;
+	uint32_t nimport;
+	IOReturn r;
+
+	if (in == NULL || out == NULL || *outSize != sizeof(AGXAbiU64) || inSize != kAGXScopedBytes) {
+		return kIOReturnBadArgument;
+	}
+	if ((srec->reserved & kAGXScopedImports) == 0 || (srec->reserved & kAGXScopedCountBits) != 0) {
+		return kIOReturnBadArgument;
+	}
+	nimport = srec->reserved & kAGXScopedCountMask;
+	if (srec->buffer_count == 0 || srec->buffer_count > kAGXMaxBuffers ||
+	    nimport > kAGXScopedMaxBuffers - srec->buffer_count) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(lock_);
+	for (uint32_t i = 0; i < nimport; i++) {
+		const AGXAbiSubmitBuffer * e = &srec->buffers[srec->buffer_count + i];
+		AGXBo * bo = find(e->handle);
+
+		if (bo == NULL || !bo->imported || bo->iova == 0 || bo->memory == NULL || e->iova != 0 ||
+		    (e->bytes != 1 && e->bytes != 3)) {
+			IOLockUnlock(lock_);
+			return kIOReturnBadArgument;
+		}
+	}
+	IOLockUnlock(lock_);
+	bzero(&v, sizeof(v));
+	v.buffer_count = srec->buffer_count;
+	v.reserved = 0;
+	v.queue = srec->queue;
+	v.wait_fence = srec->wait_fence;
+	v.wait_timeout_ns = srec->wait_timeout_ns;
+	v.buffers = srec->buffers;
+	v.acc = (const uint8_t *)&srec->buffers[srec->buffer_count];
+	v.acc_count = nimport;
+	v.acc_stride = sizeof(AGXAbiSubmitBuffer);
+	v.scopedsub = true;
+	r = live(mSubmit, in, out, &v);
+	if (r == kIOReturnSuccess) {
+		uint32_t fence = (uint32_t)((AGXAbiU64 *)out)->value;
+
+		IOLockLock(lock_);
+		for (uint32_t i = 0; i < nimport; i++) {
+			const AGXAbiSubmitBuffer * e = &srec->buffers[srec->buffer_count + i];
+			AGXBo * bo = find(e->handle);
+			bool dup = false;
+
+			if (e->bytes != 3) {
+				continue;
+			}
+			for (uint32_t j = 0; j < i; j++) {
+				if (srec->buffers[srec->buffer_count + j].handle == e->handle &&
+				    srec->buffers[srec->buffer_count + j].bytes == 3) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup && bo != NULL) {
+				noteWrite(bo, fence);
+			}
+		}
+		IOLockUnlock(lock_);
+		if (!(refused_ & (1u << 29))) {
+			refused_ |= 1u << 29;       /* once a connection (bit 29: the skeleton's bits stop at 18) */
+			IOLog("agx: %s: first scoped submit: %u IB(s), %u scoped import(s) (agx-scopedsubmit=1)\n", name_,
+			    v.buffer_count, nimport);
+		}
+		*outSize = sizeof(AGXAbiU64);
+	}
+	return r;
+}
+
+/* GAIN10A item3: the scoped list's imports made the GPU's to read or write, whole BO (the entries name no range):
+ * a read is cleaned (DC CVAC), a read+write cleaned and invalidated (DC CIVAC), an untouched tag state (ktag 0: the
+ * next manifest range over it cleans again, scopedClean's tag-0 rule). A snooped (write-back PTE) import needs
+ * nothing, as in scopedClean. Runs under lock_ from live's mSubmit, in place of KFIX's all-imports sweep (skipped
+ * for a scopedsub view there): the caller (NativeMetal) lists every import this submission touches. */
+void
+AGXDeviceUserClient::scopedSubmitClean(const AGXSubmitView * s)
+{
+	for (uint32_t i = 0; i < s->acc_count; i++) {
+		const AGXAbiSubmitBuffer * e = (const AGXAbiSubmitBuffer *)(s->acc + (size_t)i * s->acc_stride);
+		AGXBo * bo = find(e->handle);
+
+		mEntries_++;
+		if (bo == NULL || bo->iova == 0 || bo->memory == NULL) {
+			mBad_++;
+			continue;
+		}
+		if (!bo->imported || bo->snooped) {
+			continue;
+		}
+		agx_clean_range(bo->memory, bo->from, bo->bytes, e->bytes == 3);
+		mCleanKb_ += bo->bytes >> 10;
+		bo->ktag = 0;
+		bo->klo = bo->khi = 0;
 	}
 }
 
@@ -3226,17 +4064,19 @@ static struct agx_nmfb agx_nmfb_live;
 static uint32_t agx_nm_one(void);     /* NMP2, below */
 
 /*
- * KERN (7 Dec, owner: NativeMetal is THE route, no silent way back). With agx-nmone on (built in: the default) the
- * fallback is never armed: a render server that dies on NativeMetal before its first swap is logged loudly (each
- * strike, "agx: NM-ONLY: ... no fallback"), the routing stays NativeMetal and AdrenoMetal stays installed but unused.
- * agx-nmone=0 (the off word) restores the code before it, agx-nmfb=1 from the built-in list arming the fallback again.
+ * KERNB Task1 (9 Dec, GFPS S1: a pre-first-swap WindowServer abort under agx-nmone=1 left no desktop, the fallback
+ * never arming there). The strike fallback now arms under nmone too: with agx-nmfb=1 (built in) two ends of the
+ * render server before its first swap turn the routing off for this boot (agx_nm_route answers the registry's
+ * AdrenoMetal names under nmone, agx_nmv2 off otherwise), and the next launchd WindowServer reads those. agx-nmfb=0
+ * on a line is the off word (strikes counted and logged, nothing turned off), as before. KERN's nmone-only stance
+ * (7 Dec) is superseded by this: NM-only stays the default route, with the two-strike way back armed.
  */
 static bool
 agx_nmfb_armed(void)
 {
 	uint32_t v = 0;         /* (default 0 here; built in =1) */
 
-	return agx_nm_one() == 0 && PE_parse_boot_argn("agx-nmfb", &v, sizeof(v)) && v != 0;
+	return PE_parse_boot_argn("agx-nmfb", &v, sizeof(v)) && v != 0;
 }
 
 static void
@@ -3298,14 +4138,10 @@ agx_nm_told(void)
 	agx_nmfb_told(s, proc_selfpid(), native_gop_swaps_accepted());
 	if (s->said == 0) {
 		s->said = 1;
-		if (agx_nm_one() != 0) {
-			IOLog("agx: NM-ONLY (agx-nmone=1): %s is on NativeMetal with no fallback; ends before its first swap are "
-			    "logged, the route stays (agx-nmone=0 brings the AdrenoMetal fallback back)\n", kRenderServer);
-		} else {
-			IOLog("agx: nm fallback %s: 2 ends of %s before its first swap %s\n", agx_nmfb_armed() ? "armed (agx-nmfb=1)" :
-			    "not armed (agx-nmfb=0)", kRenderServer, agx_nmfb_armed() ? "turn agx-nmv2 off for this boot" :
-			    "are counted, agx-nmv2 stays");
-		}
+		IOLog("agx: nm fallback %s: 2 ends of %s before its first swap %s\n", agx_nmfb_armed() ? "armed (agx-nmfb=1)" :
+		    "not armed (agx-nmfb=0)", kRenderServer, agx_nmfb_armed() ? (agx_nm_one() != 0 ?
+		    "route subsequent opens to AdrenoMetal for this boot (nmone cleared)" : "turn agx-nmv2 off for this boot") :
+		    "are counted, the route stays");
 	}
 }
 
@@ -3324,12 +4160,6 @@ agx_nm_left(int pid)
 		IOLog("agx: nm: %s[%d] left after its swaps: no strike\n", kRenderServer, pid);
 		break;
 	case kAGXNmfbStrike:
-		if (agx_nm_one() != 0) {
-			/* KERN: loud, every time (no silence, no switch): NativeMetal failed the render server */
-			IOLog("agx: NM-ONLY FAILURE %u: %s[%d] left before its first swap on NativeMetal; no fallback (agx-nmone=1), "
-			    "the route stays NativeMetal\n", s->strikes, kRenderServer, pid);
-			break;
-		}
 		IOLog("agx: nm strike %u%s: %s[%d] left before its first swap\n", s->strikes, armed ? " of 2" : " (not armed)",
 		    kRenderServer, pid);
 		break;
@@ -4191,13 +5021,14 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	}
 
 	/*
-	 * KFP: the manifest methods as NativeMetal sends them (agx-kfp, built in): method 21 with one IB (the second
-	 * submission's, written again) and two accesses -- the import read at a tag, an owned buffer written -- twice (the
-	 * second passes the import at its tag), its refusals (a short record, reserved set, no IB), method 19 with the same IB
-	 * and the import read and written at another tag, its size check, and method 20's "not tracked". With agx-kfp=0 or 2
-	 * all three are unsupported.
+	 * KFP/GAIN10A items 1-2: the manifest methods as NativeMetal sends them (agx-manifest on, default since EN11A): method 21 with one IB (the
+	 * second submission's, written again) and two accesses -- the import read at a tag, an owned buffer written -- twice
+	 * (the second passes the import at its tag), its refusals (a short record, reserved set, no IB), method 19 with the
+	 * same IB and the import read and written at another tag, its size check, and method 20's generation: overflow 1
+	 * (no incomplete manifest ran) and the import's one GPU-written manifest, the method-19 write above. Without
+	 * agx-manifest all three are unsupported.
 	 */
-	if ((q.flags & kAGXParamsManifestFlex) != 0) {
+	if ((q.flags & kAGXParamsSubmitManifest) != 0) {
 		struct {
 			AGXAbiFlexHdr h;
 			AGXAbiSubmitBuffer ib;
@@ -4210,6 +5041,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		uint32_t head[2] = { kAGXManifestHas | kAGXManifestComplete | kAGXManifestCpuTags, 1 };
 
 		bzero(&fx, sizeof(fx));
+		if ((q.flags & kAGXParamsManifestFlex) != 0) {
 		fx.h.buffer_count = 1;
 		fx.h.access_count = 2;
 		fx.h.manifest_flags = head[0];
@@ -4232,6 +5064,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		fx.h.access_count = 3;
 		AGX_EXPECT("SubmitManifestFlex no IB", agx_call(uc, mSubmitManifestFlex, &fx, sizeof(fx), &f3, sizeof(f3)),
 		    kIOReturnBadArgument);
+		}
 		ms->buffer_count = 1;
 		ms->buffers[0] = { h[0].handle, at[0] + 0x100, 16 };
 		memcpy(m19 + sizeof(AGXAbiSubmit), head, sizeof(head));
@@ -4243,15 +5076,61 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		    kIOReturnBadArgument);
 		AGX_EXPECT("GetSurfaceGen", agx_call(uc, mGetSurfaceGen, &imp, sizeof(imp), &gen, sizeof(gen)), kIOReturnSuccess);
 		step = "the manifest submissions' write";
-		if (gen.value != 0 || w[1][4] != V[5] || host[0] != 0x5a5a0000u) {
+		if (gen.value != 0x100000001ull || w[1][4] != V[5] || host[0] != 0x5a5a0000u) {
 			r = kIOReturnIOError;
 			goto fail;
 		}
-		IOLog("agx: selftest kfp PASS: method 21 twice (1 IB, 2 accesses) and 3 refusals, method 19 (fence %llu), method "
-		    "20 (generation 0), Query flags %#x\n", f3.value, q.flags);
+		IOLog("agx: selftest kfp PASS: flex %s, method 19 (fence %llu), method 20 (generation %#llx), Query flags %#x\n",
+		    (q.flags & kAGXParamsManifestFlex) != 0 ? "21 twice (1 IB, 2 accesses) and 3 refusals" : "off (no flag 64)",
+		    f3.value, gen.value, q.flags);
 	} else {
 		AGX_EXPECT("SubmitManifest off", agx_call(uc, mSubmitManifest, m19, kAGXManifestBytes, &u, sizeof(u)),
 		    kIOReturnUnsupported);
+	}
+
+	/*
+	 * GAIN10A item3: the scoped-import Submit against the import, whole, written (bytes 3). With agx-scopedsubmit on
+	 * (default since EN11A) it queues through live's mSubmit (the fence waits back, the write lands, the import's surface generation moves
+	 * once: from the manifest section's one write above if it ran, else from zero); with =0 the 3872 B
+	 * record is BadArgument, the refusal NativeMetal's scoped path falls back on. A scoped record with the top bit
+	 * clear is BadArgument either way.
+	 */
+	{
+		AGXAbiSubmitScoped * ss = (AGXAbiSubmitScoped *)(void *)m19;
+		AGXAbiU64 f4 = {}, gen4 = {};
+		uint32_t vw = 1;   /* EN11A: scopedsubmit default on - this reparse must follow the connection default */
+		bool scoped_on;
+		uint64_t want_gen = (q.flags & kAGXParamsSubmitManifest) != 0 ? 0x100000002ull : 0x100000001ull;
+
+		(void)PE_parse_boot_argn("agx-scopedsubmit", &vw, sizeof(vw));
+		scoped_on = vw != 0;
+		bzero(ss, sizeof(*ss));
+		ss->buffer_count = 1;
+		ss->reserved = kAGXScopedImports | 1;
+		ss->buffers[0] = { h[0].handle, at[0] + 0x100, 16 };
+		ss->buffers[1] = { imp.handle, 0, 3 };
+		if (scoped_on) {
+			AGXAbiWaitFence wf4 = { 0, 200000000ull };
+
+			AGX_EXPECT("SubmitScoped", agx_call(uc, mSubmit, ss, kAGXScopedBytes, &f4, sizeof(f4)), kIOReturnSuccess);
+			wf4.fence = f4.value;
+			AGX_EXPECT("WaitFence (scoped)", agx_call(uc, mWaitFence, &wf4, sizeof(wf4), NULL, 0), kIOReturnSuccess);
+			AGX_EXPECT("GetSurfaceGen (scoped)", agx_call(uc, mGetSurfaceGen, &imp, sizeof(imp), &gen4, sizeof(gen4)),
+			    (q.flags & kAGXParamsSubmitManifest) != 0 ? kIOReturnSuccess : kIOReturnUnsupported);
+			if ((q.flags & kAGXParamsSubmitManifest) != 0 && gen4.value != want_gen) {
+				step = "the scoped submit's write";
+				r = kIOReturnIOError;
+				goto fail;
+			}
+			ss->reserved = 1;
+			AGX_EXPECT("SubmitScoped no top bit", agx_call(uc, mSubmit, ss, kAGXScopedBytes, &f4, sizeof(f4)),
+			    kIOReturnBadArgument);
+			IOLog("agx: selftest scoped PASS: 3872 B scoped submit queued, generation %#llx (agx-scopedsubmit=1)\n",
+			    gen4.value);
+		} else {
+			AGX_EXPECT("SubmitScoped off", agx_call(uc, mSubmit, ss, kAGXScopedBytes, &f4, sizeof(f4)),
+			    kIOReturnBadArgument);
+		}
 	}
 
 	/* the way back: views unmapped (IOConnectUnmapMemory64), leases given back, every BO freed, then once more */
@@ -4317,8 +5196,13 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	step = "nm fallback";
 	AGX_EXPECT("nm fallback", agx_nmfb_selftest() ? kIOReturnSuccess : kIOReturnInternalError, kIOReturnSuccess);
 	IOLog("agx: selftest nm fallback PASS: 1 end keeps NativeMetal, a swap clears, 2 ends turn it off, not armed never\n");
-	/* KERN: NM-only (agx-nmone on, the default) never arms the fallback; agx-nmone=0 leaves agx-nmfb in charge */
-	AGX_EXPECT("nm only", agx_nm_one() != 0 && agx_nmfb_armed() ? kIOReturnInternalError : kIOReturnSuccess, kIOReturnSuccess);
+	/* KERNB Task1: the fallback arms under nmone too; armed follows the agx-nmfb word alone (agx-nmfb=0 disarms) */
+	{
+		uint32_t nmfbv = 0;
+		bool fbword = PE_parse_boot_argn("agx-nmfb", &nmfbv, sizeof(nmfbv)) && nmfbv != 0;
+
+		AGX_EXPECT("nm only", agx_nmfb_armed() == fbword ? kIOReturnSuccess : kIOReturnInternalError, kIOReturnSuccess);
+	}
 	IOLog("agx: selftest nm only PASS: agx-nmone=%u, fallback %s\n", agx_nm_one(), agx_nmfb_armed() ? "armed" : "not armed");
 	IOLog("agx: selftest PASS %u (%s%s): open %#x, probe, Query (ABI %u, %u/%u bits, HostImport, max %llu MiB), DeviceInfo "
 	    "(chip %#x, GMEM %u MiB at %#llx, va %#llx+%#llx), 3 BOs + 1 import (%s) mapped, BO pages write-combined (default "

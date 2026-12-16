@@ -11,6 +11,7 @@
 #pragma once
 #include <stdint.h>
 #include <pexpert/pexpert.h>
+#include "IcelandMtp.h"	// icelandmtp::kSurfaceW/H and kRawX/Y, shared with the packer (defined there, once)
 
 namespace icelandhid {
 
@@ -239,5 +240,119 @@ constexpr uint8_t kSensorDescriptor[] = {
 	0x81, 0x02,         //   Input (Data, Variable, Absolute): the three tilts
 	0xc0,               // End Collection
 };
+
+// S18-PEN (icepen=1, built in; needs icetouch_dig=1): the stylus, a device of its own beside the touch digitizer (product 5).
+// Written from the HID Usage Tables (page 0x0D: Pen 0x02 as the application collection's usage, Stylus 0x20, Tip Switch 0x42,
+// Barrel Switch 0x44, In Range 0x32, Secondary Barrel Switch 0x5A, Tip Pressure 0x30, X Tilt 0x3D, Y Tilt 0x3E; page 1: X 0x30,
+// Y 0x31), in the shape of the touch digitizer's descriptor above; the field set is what the NT36536's pen block carries (our
+// Linux nt36xxx.c: x, y, pressure 0..16384, tilt +-60 degrees, two buttons, hover). No report ID; 9 bytes, little endian:
+//   byte 0   bit 0 Tip Switch, bit 1 Barrel Switch, bit 2 In Range, bit 3 Secondary Barrel Switch, bits 4..7 padding
+//   bytes 1-2 X, 3-4 Y   (0..32767 over the whole display, the digitizer's frame)
+//   bytes 5-6 Tip Pressure (0..16384)
+//   byte 7 X Tilt, byte 8 Y Tilt   (signed degrees, -60..60)
+// There is no Eraser / Invert: the second button of the pen block is a button on our hardware's Linux driver (BTN_STYLUS2), and
+// the OnePlus stylus's eraser end, if it has one, is not known to the chip's block.
+constexpr uint32_t kPenProductId = 0x0005;
+constexpr unsigned kPenReportBytes = 9;
+constexpr uint32_t kPenMax = 0x7fff, kPenPressureMax = 16384;
+constexpr int kPenTiltMax = 60;
+constexpr uint8_t kPenTip = 1, kPenBarrel = 2, kPenInRange = 4, kPenBarrel2 = 8;
+
+constexpr uint8_t kPenDescriptor[] = {
+	0x05, 0x0d,         // Usage Page (Digitizer)
+	0x09, 0x02,         // Usage (Pen)
+	0xa1, 0x01,         // Collection (Application)
+	0x09, 0x20,         //   Usage (Stylus)
+	0xa1, 0x00,         //   Collection (Physical)
+	0x09, 0x42,         //     Usage (Tip Switch)
+	0x09, 0x44,         //     Usage (Barrel Switch)
+	0x09, 0x32,         //     Usage (In Range)
+	0x09, 0x5a,         //     Usage (Secondary Barrel Switch)
+	0x15, 0x00,         //     Logical Minimum (0)
+	0x25, 0x01,         //     Logical Maximum (1)
+	0x75, 0x01,         //     Report Size (1)
+	0x95, 0x04,         //     Report Count (4)
+	0x81, 0x02,         //     Input (Data, Variable, Absolute): the four switches
+	0x95, 0x04,         //     Report Count (4)
+	0x81, 0x03,         //     Input (Constant): padding
+	0x05, 0x01,         //     Usage Page (Generic Desktop)
+	0x09, 0x30,         //     Usage (X)
+	0x09, 0x31,         //     Usage (Y)
+	0x15, 0x00,         //     Logical Minimum (0)
+	0x26, 0xff, 0x7f,   //     Logical Maximum (32767)
+	0x75, 0x10,         //     Report Size (16)
+	0x95, 0x02,         //     Report Count (2)
+	0x81, 0x02,         //     Input (Data, Variable, Absolute)
+	0x05, 0x0d,         //     Usage Page (Digitizer)
+	0x09, 0x30,         //     Usage (Tip Pressure)
+	0x26, 0x00, 0x40,   //     Logical Maximum (16384)
+	0x95, 0x01,         //     Report Count (1)
+	0x81, 0x02,         //     Input (Data, Variable, Absolute)
+	0x09, 0x3d,         //     Usage (X Tilt)
+	0x09, 0x3e,         //     Usage (Y Tilt)
+	0x15, 0xc4,         //     Logical Minimum (-60)
+	0x25, 0x3c,         //     Logical Maximum (60)
+	0x35, 0xc4,         //     Physical Minimum (-60)
+	0x45, 0x3c,         //     Physical Maximum (60)
+	0x65, 0x14,         //     Unit (degrees)
+	0x75, 0x08,         //     Report Size (8)
+	0x95, 0x02,         //     Report Count (2)
+	0x81, 0x02,         //     Input (Data, Variable, Absolute)
+	0xc0,               //   End Collection
+	0xc0,               // End Collection
+};
+
+// HM-15: a fifth device, beside the digitizer, that looks like an Apple built-in multitouch trackpad: the Mouse
+// collection AppleTopCaseDriverV2's "Mac MTP MT - TopCase - MTP" personality matches (usage page 1, usage 2), a
+// Touch Pad contact-count collection, and the Apple Vendor Multitouch collection carrying MTCompactV7 input
+// report 0x31 (up to 144 bytes) and the six static Feature Reports AppleMultitouchDevice reads. The descriptor
+// and five of the feature reports are UniXNU-sheng f8e027fa (zus12873), BSD-2-Clause-Patent (package/
+// KeyboardCover.cpp ShengTrackpadCover's kTrackpadDescriptor and kFeature* arrays), byte for byte; 0xd9 is
+// recomputed for our surface (IcelandMtp.h: half the panel, unverified until the owner tests gestures by hand).
+constexpr uint32_t kMtpLocation = 0x49480004;
+
+constexpr uint8_t kMtpDescriptor[] = {
+	0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,	// Usage Page (Generic Desktop), Usage (Mouse), Collection (Application)
+	0x85, 0x02, 0x09, 0x01, 0xa1, 0x00,	//   Report ID (2), Usage (Pointer), Collection (Physical)
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+	0x95, 0x07, 0x81, 0x03,
+	0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+	0xc0, 0xc0,
+	0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01,	// Usage Page (Digitizer), Usage (Touch Pad), Collection (Application)
+	0x85, 0x3f, 0x09, 0x54, 0x15, 0x00, 0x25, 0x0f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+	0xc0,
+	0x06, 0x00, 0xff, 0x09, 0x0c, 0xa1, 0x01,	// Usage Page (Vendor 0xff00), Usage (0x0c), Collection (Application)
+	0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+	0x85, 0x31, 0x09, 0x01, 0x95, 0x8f, 0x81, 0x02,	//   Report ID (0x31): MTCompactV7 input
+	0x85, 0xd1, 0x09, 0x01, 0x95, 0x01, 0xb1, 0x02,	//   the six Feature Reports below
+	0x85, 0xd3, 0x09, 0x01, 0x95, 0x0e, 0xb1, 0x02,
+	0x85, 0xd9, 0x09, 0x01, 0x95, 0x10, 0xb1, 0x02,
+	0x85, 0xd0, 0x09, 0x01, 0x95, 0x0f, 0xb1, 0x02,
+	0x85, 0xa1, 0x09, 0x01, 0x95, 0x06, 0xb1, 0x02,
+	0x85, 0x7f, 0x09, 0x01, 0x95, 0x02, 0xb1, 0x02,
+	0xc0,
+};
+
+// The six Feature Reports (report ID byte first), served by NativeIcelandHid::getReport. Sheng's bytes, except
+// 0xd9: width = kSurfaceW and height = kSurfaceH (u32 LE, 0.01 mm), minX = -(kRawX - 1), maxX = kRawX - 1, minY = 0,
+// maxY = kSurfaceH (s16 LE), in sheng's pattern (width 9350, height 5550, x +-4674, y 0..5550).
+constexpr uint8_t kMtpFeatureD1[] = {0xd1, 0x6e};
+constexpr uint8_t kMtpFeatureD3[] = {
+	0xd3, 0x01, 18, 26, 0x07, 0x95, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+};
+constexpr uint8_t kMtpFeatureD9[] = {
+	0xd9,
+	uint8_t(icelandmtp::kSurfaceW), uint8_t(icelandmtp::kSurfaceW >> 8), uint8_t(icelandmtp::kSurfaceW >> 16), uint8_t(icelandmtp::kSurfaceW >> 24),
+	uint8_t(icelandmtp::kSurfaceH), uint8_t(icelandmtp::kSurfaceH >> 8), uint8_t(icelandmtp::kSurfaceH >> 16), uint8_t(icelandmtp::kSurfaceH >> 24),
+	uint8_t(0u - (icelandmtp::kRawX - 1)), uint8_t((0u - (icelandmtp::kRawX - 1)) >> 8),	// minX = -6837 (sheng: width / 2 - 1)
+	0x00, 0x00,								// minY = 0
+	uint8_t(icelandmtp::kRawX - 1), uint8_t((icelandmtp::kRawX - 1) >> 8),	// maxX = 6837
+	uint8_t(icelandmtp::kSurfaceH), uint8_t(icelandmtp::kSurfaceH >> 8),	// maxY = 9676
+};
+constexpr uint8_t kMtpFeatureD0[] = {
+	0xd0, 0x02, 0x01, 0x00, 0x10, 0x01, 0x00, 0x1a, 0x00, 0x02, 0x10, 0x02, 0x01, 0x0c, 0x02, 0x00,
+};
+constexpr uint8_t kMtpFeatureA1[] = {0xa1, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02};
+constexpr uint8_t kMtpFeature7F[] = {0x7f, 0x00, 0x00};
 
 }  // namespace icelandhid

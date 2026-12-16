@@ -218,8 +218,10 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
     " icenoaerial=1"
     /*
      * install64 (23 Nov): the installed line's room. install-6.4 = install-6.3's line (960 B) + r8g's aks_ext=1 and
-     * metal-flow=2 + the Settings fix and the power key would be 1005 of the 969 bytes; the dead icess_ufswait=0 (no
-     * reader left) leaves the line, and these three words, each read only by the kernel (PE_parse_boot_argn() or a
+     * metal-flow=2 + the Settings fix and the power key would be 1005 of the 969 bytes; icess_ufswait=0 leaves the
+     * line (it is built in below instead: kern-clean11 corrected the old "dead, no reader left" here -- its reader is
+     * the SourceStorage archive object, and dropping it brought the 4 s UFS wait back, see lane C below), and these
+     * three words, each read only by the kernel (PE_parse_boot_argn() or a
      * TUNABLE), come in here. name=0 (or another value) on a line still wins, as for every word here.
      * icewi_any=1 (bsd/kern/sys_work_interval.c, TUNABLE work_interval_any): an app the AMFI stand-in leaves without
      * PRIV_WORK_INTERVAL may still create its work interval (STATE 0z137/0z138: System Settings' touch-scroll SIGABRT
@@ -293,12 +295,10 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " text-fixup0=dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"
     /*
-     * STAB (C-S9, owner yes D, STATE 0z361): icepon=1 (bsd/dev/hakios_iceland_buttons.c icepon_thread, GAINS-28 D): the PMIC's
-     * power-on log read once at start -- the reset cause after a hang. READ ONLY: SPMI observer-channel reads (the only
-     * stores are the read commands, as every spmi_read), one ldr / str each; not on QEMU (PSCI over hvc: one line). icepon=0
-     * on a line turns it off.
+     * S16 K4 CL-09 (15 Dec 2026): icepon=1 is no longer built in (STAB C-S9's PMIC power-on log is finished: it was read at
+     * every boot, it gave its answer, nothing reads it any more). The reader (hakios_iceland_buttons.c icepon_thread) stays:
+     * icepon=1 on a line still logs it. Saves 8 B of the built-in line.
      */
-    " icepon=1"
     /*
      * FINAL1 (30 Nov, orchestrator: a run froze with no watchdog and needed the owner's key press): the Gunyah watchdog
      * for every UNATTENDED run. icewdt=2 (osfmk/arm64/psci_halt.c icewdt_init) arms it only when reset-after= is armed
@@ -319,8 +319,11 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      *                   word, read once like icecpu_ddr; jstockdale e60f57e facts)
      *   icesched_uitg   osfmk/kern/thread_group.c   #6 WindowServer's thread groups ui critical in the clutch
      *                   scheduler + pending-ageout fixes (UniXNU 06e5e42; coexists with icesched)
+     *   icepm_lpm       iokit/Kernel/HakiosIcelandThermalLevel.cpp   G3 (surv10 rank 3): macOS Low Power Mode from
+     *                   IOPMrootDomain ceilings the CPU domains (2227.2 / 2246.4 MHz) and the GPU DCVS (the ui floor's
+     *                   level); Sheng PR #183 ShengPowerPolicy method, BSD-2-Clause-Patent, written there
      */
-    " icevm_pobal=1 icemem_iwarn=1 icevm_idlec=1 icegic_tmrpri=1 icepgsz_ro=1 iceddr_disp=1 icesched_uitg=1"
+    " icevm_pobal=1 icemem_iwarn=1 icevm_idlec=2 iceid_mock=1 icegic_tmrpri=1 icepgsz_ro=1 iceddr_disp=1 icesched_uitg=1 icepm_lpm=1"
     /*
      * MSO (6 Dec, memory + storage lane): a TUNABLE (bool) read only by the kernel, on by default here (0 B on the line);
      * icemem_cwarn=0 on a line turns it off. Reader:
@@ -329,23 +332,25 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " icemem_cwarn=1"
     /*
-     * GSR (6 Dec, shared-region lane): a TUNABLE (bool) read only by the kernel, on by default here (0 B on the line);
-     * icesr_count=0 on a line turns it off. Reader:
-     *   icesr_count     osfmk/vm/vm_map.c   counts the nested shared-region range each map pmap-unnests (vm.icesr_unnest)
+     * S16 K4 CL-09 (15 Dec 2026): icesr_count=1 is no longer built in (GSR's counter of the nested shared-region range each map
+     * pmap-unnests answered its question in 6 Dec's runs; it costs an atomic add on every unnest). The reader (osfmk/vm/vm_map.c,
+     * TUNABLE icesr_count, default false) stays: icesr_count=1 on a line counts again (vm.icesr_unnest).
      */
-    " icesr_count=1"
     /*
      * kit2 APP3 (5 Dec, K3 = SURV7 plan §1, the owner's D9): one word per gain as APP2's, on by default here (0 B on the
      * line); name=0 on a line turns that one gain off. Readers:
      *   icewi_tgrel     osfmk/kern/work_interval.c   R3 a freed work interval releases its thread group (yzddmr6 983e447)
-     *   icelid          bsd/dev/hakios_iceland_buttons.c   R4 lid hall on TLMM 98: level read and logged only (step 1)
+     *   (icelid, R4: the 10 Hz lid poll thread, its word and its table entry were removed 14 Dec 2026, CL-04; the folio lid will be an IRQ, not a poll)
      *   icegpu_dwb      bsd/dev/hakios_iceland_gpu.c   R5 DCVS holds 826 MHz 200 ms after a direct swap waited >= 8 ms
-     *   icecpu_fpoll    bsd/dev/hakios_iceland_cpu.c   R6 8 ms raise-only polls between the 20 ms ticks while drawing
+     *   icecpu_fpoll    bsd/dev/hakios_iceland_cpu.c   R6 8 ms raise-only polls between the 20 ms ticks while drawing;
+     *                   PEER1 2.1 (8 Dec): =257 here (bit 256 of the same word, +2 B): QUANTUM_EXPIRY stamps also enter
+     *                   the subdivision (yzddmr6 PR #146, BSD-2-Clause-Patent); =1..19 on a line = R6 exactly (no
+     *                   stamps), =0 off, =256 alone masks to 0 = off
      *   icebat_hlth     bsd/dev/hakios_iceland_battery.c, iokit/Kernel/RedwoodBattery.cpp   R9 gauge health / cycles, checked
      *   icetsens_rr     bsd/dev/hakios_iceland_tsens.c   R10 a TSENS sample without its valid bit read again (up to 3)
      *   icebat_avg      bsd/dev/hakios_iceland_battery.c, iokit/Kernel/RedwoodBattery.cpp   R11 time left from a 60 s mean
      */
-    " icewi_tgrel=1 icelid=1 icegpu_dwb=1 icecpu_fpoll=1 icebat_hlth=1 icetsens_rr=1 icebat_avg=1"
+    " icewi_tgrel=1 icegpu_dwb=1 icecpu_fpoll=257 icebat_hlth=1 icetsens_rr=1 icebat_avg=1"
     /*
      * kit2 SAF2 (5 Dec): UniXNU core's union fixes (fdf81ea, BSD-2-Clause-Patent; the base under sheng's port), one word
      * each as APP2's, on by default here (0 B on the line); name=0 on a line turns that one off. bsd/vfs/vfs_lookup.c
@@ -385,6 +390,23 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " icewifi_spin=1"
     /*
+     * gain W1 (13 Dec, the flaky wake / boot auto-join: every on-air scan covered all channels): on by default here;
+     * icewifi_fj=0 on a line turns it off. Readers:
+     *   icewifi_fj      bsd/dev/hakios_iceland_ath12k.c hakios_iceland_wifi_fj()   bit 1: a named join scans the
+     *                   network's held 2.4 / 5 GHz channel(s) first, a full scan only if it was not heard there
+     *                   (itlwm #44 method, GPL: written fresh; bsd/dev/hakios_iceland_wifimenu.c wm_scan);
+     *                   bit 2: scans are held while the firmware recovers (the driver object only)
+     */
+    " icewifi_fj=3"
+    /*
+     * gain W2 (13 Dec, an access point's information elements were cut at 384 bytes): on by default here;
+     * icewifi_ie=384 on a line turns it off (as before). Reader:
+     *   icewifi_ie      bsd/dev/hakios_iceland_ath12k.c hakios_iceland_wifi_ie()   bytes of an AP's information
+     *                   elements the station keeps (384..1536; the shared record grew in
+     *                   hakios_iceland_wifimenu.c / hakios_iceland_ath12k.c / hakios_iceland_wlan.c)
+     */
+    " icewifi_ie=1536"
+    /*
      * kit2 WIFI3 (5 Dec, the Wi-Fi receive stall of install 7.5 at 20:23 and of runs cam3t, elda, g3dsp): on by default
      * here; name=0 on a line turns it off. Reader:
      *   icewifi_rxwd    bsd/dev/hakios_iceland_ath12k.c   joined with no frame received for 8 s is a lost link (the
@@ -393,15 +415,79 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " icewifi_rxwd=1"
     /*
+     * WIFI8 (8 Dec, the WCN7860 firmware hang of runs cam3t, elda and i76g): on by default here; name=0 on a line turns
+     * it off. Reader:
+     *   icewifi_wmiwd   bsd/dev/hakios_iceland_ath12k.c   WMI credits 0 for 5 s after a WMI command timed out: the device
+     *                   is put in its RAM dump state and ath12k's recovery restarts the firmware (ath10k's method; the
+     *                   driver object's tools/ath12k-wmiwd.py)
+     */
+    " icewifi_wmiwd=1"
+    /*
+     * WIFI8 (8 Dec): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_he      bsd/dev/hakios_iceland_ath12k.c   an access point that announces HE (802.11ax) is joined as HE
+     *                   (the driver object's tools/ath12k-he.py); others as before
+     */
+    " icewifi_he=1"
+    /*
+     * WIFI8 (8 Dec): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_twt     bsd/dev/hakios_iceland_ath12k.c   with a TWT-responding HE access point the station is a TWT
+     *                   requester and the firmware negotiates the wake times (tools/ath12k-twt.py; needs icewifi_he)
+     */
+    " icewifi_twt=1"
+    /*
+     * WIFI8 (8 Dec): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_eht     bsd/dev/hakios_iceland_ath12k.c   an access point that announces EHT (802.11be) is joined as EHT
+     *                   on one link, no MLO / 6 GHz (tools/ath12k-eht.py; needs icewifi_he; untested: no Wi-Fi 7 AP)
+     */
+    " icewifi_eht=1"
+    /*
+     * WIFI9 W1 (8 Dec, the unanswered ADDBA requests of every run): on by default here; name=0 on a line turns it off.
+     * Reader:
+     *   icewifi_ba      bsd/dev/hakios_iceland_ath12k.c   dadawifi_grp 0x100 set: the access point's ADDBA requests are
+     *                   answered, receive block-ack agreements (piano e108b9a's default; sheng answers none)
+     */
+    " icewifi_ba=1"
+    /*
+     * WIFI9 W2 (8 Dec): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_txlen   bsd/dev/hakios_iceland_ath12k.c   the station's transmit queue holds 512 frames, not 128
+     *                   (tools/ath12k-txlen.py; Ath12kWifi a42666a / yzddmr6 e4a9b69 method; sheng keeps the queue)
+     */
+    " icewifi_txlen=1"
+    /*
+     * WIFI9 W3 (8 Dec): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_dmacache bsd/dev/hakios_iceland_ath12k.c  freed small DMA blocks (1..4 alignment units) kept on a stack
+     *                   per size and taken back first, emptied before a request would fail (Ath12kWifi a42666a method)
+     */
+    " icewifi_dmacache=1"
+    /*
+     * WIFI9 W4 (8 Dec): on by default here; name=0 on a line turns it off (icewifi_rxring=2048 on a line: 2048). Reader:
+     *   icewifi_rxring  bsd/dev/hakios_iceland_ath12k.c   the RX refill ring holds 1024 buffers, not 512 (tools/ath12k-rxring.py;
+     *                   2048 does not fit the arena's high-water with margin; Ath12kWifi a42666a / yzddmr6 8e98fdf method)
+     */
+    " icewifi_rxring=1"
+    /*
+     * WIFI9 W5 (8 Dec): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_ba256   bsd/dev/hakios_iceland_ath12k.c   block-ack windows up to 256 on an HE link, 64 on HT / VHT
+     *                   (tools/ath12k-ba256.py; yzddmr6 994c2e8 method; inert without an HE access point)
+     */
+    " icewifi_ba256=1"
+    /*
+     * WIFI9 W6 (8 Dec): on by default here; name=0 on a line turns it off. Reader:
+     *   icewifi_csum    bsd/dev/hakios_iceland_net.c      TCP / UDP checksums by the radio both ways on en0, only with
+     *                   icewifi_net=1 (sheng's way, huanmeng d789c90 wifi-hw-csum; the driver object's tools/ath12k-csum.py)
+     */
+    " icewifi_csum=1"
+    /*
      * kit2 WRJ C (6 Dec): icewifi_cc=XX (the regulatory country: asked of the firmware before the channel list, its
      * domain put on the radio's channels; bsd/dev/hakios_iceland_ath12k.c) is NOT in this list on purpose: a country
      * built in here would be a guess. It is a line word (13 B); without it nothing is sent, as before.
      */
     /*
      * kit2 NMR (5 Dec, the way back from NativeMetal): on by default here; agx-nmfb=0 on a line turns it off (strikes are
-     * still counted and logged). Inert unless the line routes the render server with agx-nmv2=. Reader:
-     *   agx-nmfb        iokit/Kernel/AGXAccelerator.cpp   two ends of WindowServer before its first swap turn agx-nmv2 off
-     *                   for this boot (run wsnm1's abort loop; sheng's LegacyDisplayProbe.cpp fallback count, the method)
+     * still counted and logged). KERNB Task1 (9 Dec): armed under agx-nmone too (not only agx-nmv2). Readers:
+     *   agx-nmfb        iokit/Kernel/AGXAccelerator.cpp   two ends of WindowServer before its first swap turn the routing
+     *                   off for this boot (nmone cleared to AdrenoMetal, or agx-nmv2 off; run wsnm1's abort loop;
+     *                   sheng's LegacyDisplayProbe.cpp fallback count, the method)
      */
     " agx-nmfb=1"
     /*
@@ -450,6 +536,354 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      *                     that has not ended keeps PCIe0 up for the quiesce after the other processors are off
      */
     " icepcie_stopsafe=1"
+    /*
+     * DEVS U2 (7 Dec, owner yes: the host role may follow a powered dock while it powers us): on by default here;
+     * iceusbh_dock=0 on a line keeps the host role to "we source VBUS". Inert without the host stack's gate (iceusbh 0x80 +
+     * 0x10 + 0x01). Reader:
+     *   iceusbh_dock    bsd/dev/hakios_iceland_usbcon.c   the gate opens for a UFP partner while we sink (no VBUS, charger or PD
+     *                   write; sheng QcomDwc3 cableChanged: the role from the partner type alone; yzddmr6 0aacd48: the
+     *                   method); DOCK1: with DisplayPort on the plug (PAN, hakios_iceland_battery.c) the host stays USB 2,
+     *                   the QMP PHY left to icedp
+     */
+    " iceusbh_dock=1"
+    /*
+     * PERF1 (8 Dec, the owner: "work from 1, 2, 3 for a new build"; runs/lxgain/REPORT.md): on by default here; name=0 on a
+     * line turns that one off. Readers:
+     *   icegpu_depfull  bsd/dev/hakios_iceland_gpu.c tables_build   item 1: the GX dependency votes set all of bits 31:14
+     *                   (0x3ffff << 14, KGSL / Linux 3957fe87; sheng has none); =0 = 0x3fff << 14 as before
+     *   iceddr_cpu      bsd/dev/hakios_iceland_cpu.c governor   item 2: MC0 (DDR) ONLY follows the CPUs' clocks (sheng
+     *                   6b3365a's governor vote, kaanapali memlat map, bwmon 3-window step down); no SH0 / LLCC; =0 = as
+     *                   before (iceddr_disp's floor alone). icecpu_ddr (SH0 + MC0) stays opt-in, off
+     *   icegpu_fboost   bsd/dev/hakios_iceland_gpu.c dcvs_tick, NativeLegacyDisplay.cpp gpuWrote   item 3: a take-up still
+     *                   waiting on its GPU fence 3 ms in holds DCVS's top level until the fence is back (<= 50 ms), and a
+     *                   plain icegpu_dwb=1 holds the top level, not 826 MHz (sheng 875bfbd; Linux msm fence deadline;
+     *                   yzddmr6 f442736); =0 = as before
+     */
+    " icegpu_depfull=1 iceddr_cpu=1 icegpu_fboost=1"
+    /*
+     * PERF1 item 4 (8 Dec, the owner: "Include all"; runs/portq/REPORT.md F3): the two ELD1 GPU words that were only behind
+     * iceeld bits 0x400 / 0x1000, on by default here (the line's iceeld=511 never had them); a word on the line still
+     * wins, so icegpu_dcvs8=0 / icegpu_wake=0 turn each off as before. Readers (bsd/dev/hakios_iceland_gpu.c dcvs_start):
+     *   icegpu_dcvs8    the DCVS window 8 ms instead of 16 (one refresh of our 120 Hz panel; elden A830Dcvs.cpp windowMs 8,
+     *                   iceland018 5489362 the 8 ms tick on SM8850, facts only); sheng's window stays 16 ms (its way, noted)
+     *   icegpu_wake     the first work window after > 50 ms idle holds max(2 x clock, 578 MHz) for 50 ms (sheng
+     *                   GpuPowerProbe.cpp:1996-1999 wake boost, BSD-2-Clause-Patent; iceland018 5489362)
+     */
+    " icegpu_dcvs8=1 icegpu_wake=1"
+    /*
+     * PERF1 item 5 (8 Dec, PORTQ O1): the boot boost instead of the boot cap; icecpu_boost=0 on a line = the boot as before.
+     *   icecpu_boost    bsd/dev/hakios_iceland_cpu.c governor (hw1)   every domain at its thermal cap until 45 s of uptime
+     *                   (lenzhang 085c4b4 piano-cpufreq-boost, BSD at that commit; iceland018 4b85b1e's 45 s, facts; sheng
+     *                   has none); while it is on, iceeld's bit 0x80 no longer turns icecpu_storm (the 2227 / 2246 MHz boot
+     *                   cap) on -- only icecpu_storm=1 named on a line. Thermal caps, icecpu_rise, TSENS checks still rule
+     */
+    " icecpu_boost=45"
+    /*
+     * PERF1 item 6 (8 Dec, PORTQ O2): launchd's override merge in mode 3 by default (bsd/kern/kern_exec.c
+     * native_owner_macos_launchd_disable, render1's mode 3: sheng 2061710 BootWatchdogPolicy.c's measured label list, each
+     * label merged on its own -- 25 labels, mode 2 merges ~1 because of its pointer bug). A DATA-VOLUME WRITE as modes 1-2
+     * (disabled.plist merged, never replaced; kept across boots, the way back is one boot with launchd-disable=4).
+     * launchd-disable=2 on a line still wins and gives the old mode: THE INSTALL LINES CARRY launchd-disable=2 (and the
+     * install payload refuses a line without it), so on an install line this default acts only once the line drops it.
+     */
+    " launchd-disable=3"
+    /*
+     * PERF1 item 7 (8 Dec, PORTQ O3): on by default here; icecpu_bootddr=0 on a line = as before. Reader:
+     *   icecpu_bootddr  bsd/dev/hakios_iceland_cpu.c governor   while the boot boost (icecpu_boost) runs, MC0 (DDR) ONLY at
+     *                   our 16500000 kB/s step from the APPS RSC; no SH0 / ACV / LLCC; the DDR paths take over at its end
+     *                   (sheng 6b3365a governor BCM vote; iceland018 4b85b1e, piano boot-time: methods)
+     */
+    " icecpu_bootddr=1"
+    /*
+     * PERF1 item 8 (8 Dec, PORTQ O4): on by default here; iceufs_qos=0 on a line = as before. Inert without iceufs_native.
+     * Reader:
+     *   iceufs_qos      bsd/dev/hakios_iceland_ufs.c nat_qos_hold   no core retention (every idle WFI, idle hold bit 0x2,
+     *                   osfmk/arm64/hakios_cpu_idle.c) while the native UFS queue has commands in flight (lenzhang 9646151
+     *                   CpuQos.h, BSD at that commit: the method; sheng has none)
+     */
+    " iceufs_qos=1"
+    /*
+     * DPX item 1 (8 Dec, the owner: "Go for all four"; runs/lxgain/REPORT.md row 4): on by default here; icedp_hbr3=0 on a
+     * line = S3 tops at HBR2 as before. Reader:
+     *   icedp_hbr3      bsd/dev/hakios_iceland_dp.c s3_up / s3_link   HBR3 (8100 Mbit/s a lane) for a sink that offers it:
+     *                   the QMP v8 serdes / VCO_DIV / swing values, MSA x3, audio ACR 3, MMCX nominal voted once (Linux
+     *                   673a9c28 facts; sheng and piano have no HBR3); a failed HBR3 training falls back to HBR2
+     */
+    " icedp_hbr3=1"
+    /*
+     * DPX item 2 (8 Dec, owner yes to the LM pair + MERGE_3D write kind): on by default here; icedpo_4k=0 on a line = DP-out
+     * at most 2560 wide on one mixer as before (anything but 1 is off). Inert without icedp_out. Readers:
+     *   icedpo_4k       bsd/dev/hakios_iceland_dpu.c hakios_iceland_dpout_max_width / dpo_start   a mode wider than 2560 runs
+     *                   on LM_4 + LM_5 (DMA pipe pair, each half the frame) into MERGE_3D_2, CTL_1 MERGE_3D_ACTIVE / FLUSH;
+     *                   bsd/dev/hakios_iceland_dp.c s3_stream / mwhy: such a mode on the wide bus (pclk / 2), the
+     *                   NativeLegacyDisplay DP-out list follows the width (Linux ca263e6f / f739c596 / 20206399 facts;
+     *                   sheng has no DP-out)
+     */
+    " icedpo_4k=1"
+    /*
+     * DPX item 3 (8 Dec, the owner: "Go for all four"): on by default here; iceusbh_ss_dp=0 on a line = DOCK1 as before
+     * (USB 2 beside any DP). Inert without the host stack's USB3 bit (iceusbh 0x800) and icedp. Readers:
+     *   iceusbh_ss_dp   bsd/dev/hakios_iceland_dp.c s2_phy / s2_phy_undo   PAN mux 3 (pin D / F): Linux's USB3DP com_init
+     *                   (DP_COM mode 3, the DP and USB3 resets released), the PHY's common part handed over at the undo
+     *                   bsd/dev/hakios_iceland_usbcon.c ss_up / ss_down   the USB3 PCS beside DP's two lanes (Linux
+     *                   usb_power_on); a failure = the PCS off, USB 2; 4-lane DP (mux 2) stays USB 2 (Linux f8180b17 /
+     *                   c4a7027a / c52b0c08 / 4d79e018 / 4053889d facts; sheng has none)
+     */
+    " iceusbh_ss_dp=1"
+    /*
+     * DPX item 4 (8 Dec): on by default here; iceusbh_ddr=0 on a line = no USB DDR vote, as before. Inert without the
+     * macOS host stack (iceusbh 0x80). Readers:
+     *   iceusbh_ddr     bsd/dev/hakios_iceland_usbcon.c enter_host / leave_host   the host role's usb-ddr vote, AB 1000000 /
+     *                   IB 2500000 kB/s (Linux dwc3-qcom USB_MEMORY_*_SS_BW), held through idle / U3 (Linux af09c5e2,
+     *                   2c804d6f default); bsd/dev/hakios_iceland_cpu.c ddr_cpu_tick / ddr_disp_tick fold it into
+     *                   MC0's one APPS vote. MC0 (DDR) ONLY: no SH0, no LLCC (sheng has no USB DDR vote)
+     */
+    " iceusbh_ddr=1"
+    /*
+     * APPS1 item 1 (8 Dec, the owner approved the Data write): on by default here; iceaplib=0 on a line = nothing done, Data's
+     * Library/Apple stays the seed's link to the read-only template. Reader:
+     *   iceaplib        bsd/kern/kern_exec.c native_owner_macos_aplib   once, before launchd: the template's Library/Apple copied
+     *                   into a real directory of the owner Data volume (owners and modes kept), the link replaced by it, every
+     *                   entry SF_RESTRICTED as in the template; later boots only look (Droid-VM/macOS-DroidVM 59ba19d
+     *                   k27/TODO.md:449-450, facts: PackageKit's EROFS / Code=100 for Apple packages; sheng has none)
+     */
+    " iceaplib=1"
+    /*
+     * APPS1 item 2 (8 Dec, the owner: Spotlight / Dock Apps grid fix): on by default here; icevolgrp=0 on a line = none of it,
+     * every reader as before. Readers:
+     *   icevolgrp       bsd/kern/kern_exec.c native_owner_macos_volgroup   Data MNTK_SYSTEM|SYSTEMDATA, the root union and the
+     *                   OS volume below MNTK_SYSTEM, the pair's volfs ids registered; bsd/vfs/vfs_attrlist.c getvolattrlist
+     *                   MNT_ROOTFS + VOL_CAP_FMT_VOL_GROUPS for the pair; bsd/vfs/vfs_lookup.c / vfs_syscalls.c volfs and
+     *                   openbyid: the union fallback, Data's ID 2 = "/", a peer-namespace ID to the peer once;
+     *                   iokit/bsddev/IOKitBSDInit.cpp AppleAPFSVolume RoleValue / Role / VolGroupUUID where missing
+     *                   (yzddmr6 PR #135 + f1a4b8e, APSL-2.0; sheng has none)
+     */
+    " icevolgrp=1"
+    /*
+     * SURV11 HM-06 (14 Dec, owner "all huanmeng gains"): on by default here; icepwbreach=0 on a line = PasswordBreachAgent is
+     * started as before. Reader:
+     *   icepwbreach     bsd/kern/kern_exec.c exec_denied   PasswordBreachAgent refused like an exec_deny name (EPERM); on sheng
+     *                   it burns ~42 s of one core on every boot (aks_ref_key unsupported); huanmeng 0a1655c HANDOFF.md:49-58
+     */
+    " icepwbreach=1"
+    /*
+     * GAIN8 item 1 (8 Dec, SURV8 rank 2): on by default here; icebt_pawr=0 on a line = as before (anything but 1 is off).
+     * Inert without icebt. Reader:
+     *   icebt_pawr      bsd/dev/hakios_iceland_bt.c h2c command path   LE_Set_Event_Mask bit 40 (Enhanced Connection
+     *                   Complete v2 / PAwR) cleared unless the chip's 0x2003 answer says PAwR: on the WCN7860 it stops all
+     *                   LE ACL RX (yzddmr6 05415ef, BSD-2-Clause-Patent; sheng's QcaBluetooth #6 mask never sets it)
+     */
+    " icebt_pawr=1"
+    /*
+     * GAIN8 item 2 (8 Dec, SURV8 rank 3): on by default here; icewifi_rekey=0 on a line = as before. Inert with a Wi-Fi
+     * object older than hakios wifi-gain8 (it never asks). Reader:
+     *   icewifi_rekey   bsd/dev/hakios_iceland_ath12k.c   GTK / PTK rekeys kept while up: EAPOL encrypted after the PTK,
+     *                   DISABLE_KEY before a replaced key, message 1 replay guard, PTK rekey installed while up (tools/
+     *                   ath12k-rekey.py; GIT-LINCC 131f7de42e facts, no licence; sheng none)
+     */
+    " icewifi_rekey=1"
+    /*
+     * GAIN8 item 3 (8 Dec, SURV8 rank 4): on by default here; icesched_gpu=0 on a line = as before. Inert without icesched
+     * (built in =1 above). Readers:
+     *   icesched_gpu    osfmk/arm64/hakios_memtel.c (the word), osfmk/kern/sched_prim.c iceland_gpu_masks (choose_processor),
+     *                   iokit/Kernel/AGXAccelerator.cpp (the note after a submission): the last non-WindowServer GPU
+     *                   submitter prefers cpu7 for 100 ms, other threads avoid cpu7 meanwhile (sheng #177 BSD-2-Clause-
+     *                   Patent, Adreno740 1b48524 MIT; idle-core choice, nothing bound)
+     */
+    " icesched_gpu=1"
+    /*
+     * GAIN8 item 4 (8 Dec, SURV8 rank 6): on by default here; iceagx_invul=0 on a line = as before. Inert with
+     * iceagx_impinval=0. Reader:
+     *   iceagx_invul    iokit/Kernel/AGXAccelerator.cpp invRetireOut / invGate   WaitFence's DC CIVAC walk of the listed
+     *                   writable imports runs with the connection's lock dropped (descriptors retained, every other user
+     *                   of the buffers and Submit gated meanwhile; Adreno740 #37 daaee62 / 7632809 / 44bedf0, MIT)
+     * PEER1 item 1.4 (8 Dec): built in stays =1 (GAIN8's behaviour above); iceagx_invul=2 on a line (A/B first) adds Submit's own KINV walk in two phases (only when iceagx_impclean=0; KFIX's publish clean stays
+     * locked, as #37 never unlocks its publish), the Query flags 128 (RW imports coherent: only when the cc
+     * probe's write half passed with iceagx_rwsnoop=1, a line word) and 256 (BoMap's reserved==1 uncached probe),
+     * and BoMap's refusal of a write-back writable import it cannot map coherently (Adreno740 #37 daaee62 Fix A /
+     * a7bcaaa, MIT).
+     */
+    " iceagx_invul=1"
+    /*
+     * GAIN8 item 5 (8 Dec, SURV8 rank 9): on by default here; icerb_swap=0 on a line = as before. Reader:
+     *   icerb_swap      bsd/kern/kern_shutdown.c reboot_kernel   the swapfile wait bounded to 10 x 1 s (watchdog pinged,
+     *                   counters printed at the bound), a line on a second restart's EBUSY (xifan k27 0089 e5ba74fa40
+     *                   facts, re-implemented; sheng none)
+     */
+    " icerb_swap=1"
+    /*
+     * GAIN8 item 6a (8 Dec, SURV8 rank 1): on by default here; iceabi27=0 on a line = as before. Reader:
+     *   iceabi27        bsd/kern/kern_descrip.c sys_fcntl_nocancel   close-on-fork in fcntl: F_GETFD answers FD_CLOFORK,
+     *                   F_SETFD sets / clears it (kept on guarded fds, kqueue, necp, Skywalk), F_DUPFD_CLOFORK (115)
+     *                   (yzddmr6 d46d254 facts, APSL / BSD-2-Clause-Patent, re-implemented; probe 81a2e7b staged)
+     */
+    " iceabi27=1"
+    /*
+     * GAIN8 item 6b (8 Dec, SURV8 rank 1): on by default here; iceabi_chflg=0 on a line = as before. Reader:
+     *   iceabi_chflg    bsd/vfs/vfs_syscalls.c fchflagsat   AT_UNIQUE refused with EINVAL (yzddmr6 d46d254 facts: the 27.3
+     *                   kernel binary's mask; re-implemented)
+     */
+    " iceabi_chflg=1"
+    /*
+     * GAIN8 item 6c (8 Dec, SURV8 rank 1): on by default here; iceabi_fsctl=0 on a line = as before. Reader:
+     *   iceabi_fsctl    bsd/vfs/vfs_syscalls.c fsctlat_internal   FSOPT_RESOLVE_BENEATH honoured (the lookup stays under
+     *                   the fd) (yzddmr6 d46d254 facts, re-implemented)
+     */
+    " iceabi_fsctl=1"
+    /*
+     * GAIN8 item 7 (8 Dec, SURV8 rank 13): icegpu_slumber=<DDR MHz> is NOT built in: its code default 0 keeps today's
+     * behaviour until the GAIN8 measurement step (runs/gain8/stage) has found OUR underrun-free host DDR floor; then
+     * " icegpu_slumber=<that MHz>" goes here. Readers: bsd/dev/hakios_iceland_gpu.c slumber_arm (MINBW's zero GPU bus vote
+     * at idle) and bsd/dev/hakios_iceland_cpu.c ddr_gpu_floor (the MC0 floor while lit; yzddmr6 eb1b431, BSD-2-Clause-Patent).
+     * Likewise iceabi_pipe2 (GAIN8 item 6d, bsd/kern/sys_pipe.c) stays off: unproven.
+     */
+    /*
+     * GAIN8 item 8 (8 Dec, SURV8 rank 20, owner-approved): on by default here; iceufs_q31=0 on a line = as before. A STORAGE
+     * PATH change (the windows' writes ride this queue). Inert without iceufs_native=1. Reader:
+     *   iceufs_q31      bsd/dev/hakios_iceland_ufs.c nat_start / win_sync / close_now   tags 1..31, the sync a flush
+     *                   barrier, the queue's writes flushed at the close (yzddmr6 fa7326e + ecd21f9, BSD-2-Clause-Patent,
+     *                   re-implemented); win_armed / win_inside / the whitelist untouched
+     */
+    " iceufs_q31=1"
+    /*
+     * S2 (13 Dec, survey surv10 storage-apps rank 3): on by default here; iceufs_reset=0 on a line turns it off and
+     * restores the dead-on-stuck-slot behaviour. Inert without iceufs_native=1. Readers:
+     *   iceufs_reset    bsd/dev/hakios_iceland_ufs.c nat_start (parse), nat_recover (host reset + requeue on a fatal
+     *                   IS bit, a stuck slot, a write's missed deadline, a failed Hibern8 exit; yzddmr6 94a0e4a5
+     *                   UfsReset.h over lenzhang db63836a RootRecover.h, BSD-2-Clause-Patent; see
+     *                   bsd/dev/hakios_iceland_ufs_reset.h)
+     *   iceufs_rtest    bsd/dev/hakios_iceland_ufs.c rst_test_sysctl: NOT built in; =1 on a line registers
+     *                   machdep.iceufs_reset_test (write 1: drain, then the same reset; EBUSY unless idle)
+     */
+    " iceufs_reset=1"
+    /*
+     * DISP3 kit 1 (8 Dec, owner: Mirror Displays): on by default here; icedpo_mirror=0 on a line = DP-out takes full-size
+     * swaps only, as before. Inert without icedp_out. Readers:
+     *   icedpo_mirror   iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp validateSwap / kickOnce / publishDisplayAttributes
+     *                   the DP-out display (icedpfake=4) takes scaled / letterboxed swaps (a mirror set's slave frames), the
+     *                   copy scales them into the target, the bars black once per geometry; IOMFBScalingLimits 1/4 .. 4
+     *                   (Linux software mirror, facts; our w6-disp2 scaler; sheng has no second display)
+     */
+    " icedpo_mirror=1"
+    /*
+     * DISP3 kit 2 (8 Dec): on by default here; icedisp_mirror=0 on a line = the panel takes full-size swaps only (or
+     * icedisp_scaler's, with that word), as before. Readers:
+     *   icedisp_mirror  iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp validateSwap / kickOnce   the panel takes scaled
+     *                   and letterboxed swaps (Mirror with the external display as master), copied into the panel's memory;
+     *                   the direct pipes keep the unscaled frames (same method as icedpo_mirror)
+     */
+    " icedisp_mirror=1"
+    /*
+     * DISP3 kit 3 (8 Dec, owner yes: ~33 MB more wired RAM at 4K): on by default here; icedpo_dbuf=0 on a line = one DP-out
+     * buffer, rewritten while scanned, as before; icedpo_dbuf=2 = the back buffer released one frame after the latch. Readers:
+     *   icedpo_dbuf     bsd/dev/hakios_iceland_dpu.c hakios_iceland_dpout_target / _present / dpo_back_on   the back buffer in
+     *                   window half 0, flips (SRC0 + CTL_1 flush) latched at INTF_0's vblank, the buffer on the screen never
+     *                   written; NativeLegacyDisplay.cpp dpoPrep / dpoBegin / dpoClean (copies and blank frames to the
+     *                   buffer not on the screen) (piano PianoDpu 3b3262a / 7eb5378 method, GPL; jstockdale b4be056 fact)
+     */
+    " icedpo_dbuf=1"
+    /*
+     * DISP3 kit 4 (8 Dec): on by default here; icedpo_wc=0 on a line = DP-out's buffers cached, each frame cleaned after its
+     * copy, as before. Readers:
+     *   icedpo_wc       iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp dpoSurface / dpoPrep / dpoClean   DP-out's
+     *                   buffers write-combined (Normal non-cacheable, VM_WIMG_WCOMB), no clean after the copy (caihong
+     *                   opd2404-scanout-memory.patch / tb710fu 0002 method, APSL; sheng copies cached + flush)
+     */
+    " icedpo_wc=1"
+    /*
+     * DISP3 kit 5 (8 Dec): on by default here; icedpo_vsync=0 on a line = DP-out's present tick a free 60 Hz timer, as before.
+     * Readers:
+     *   icedpo_vsync    iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp dpoTick / getRefreshAttributes; bsd/dev/
+     *                   hakios_iceland_dpu.c hakios_iceland_dpout_refresh   the tick placed by INTF_0's frame counter and
+     *                   line (read only), the link mode's rate reported (sheng GopFramebuffer d0848aa method, GPL-derived)
+     */
+    " icedpo_vsync=1"
+    /*
+     * DISP3 kit 6 (8 Dec, owner's yes 8 Dec: the DP bandwidth vote): on by default here; icedpo_bw=0 on a line = no MM0
+     * vote, as before. Readers:
+     *   icedpo_bw       bsd/dev/hakios_iceland_dpu.c dpo_bw (dpo_start / dpo_off); hakios_iceland_adsp.c
+     *                   hakios_iceland_rpmh_bcm_aux   MM0 (mdp0-mem) voted from the APPS RSC for the panel + the DP
+     *                   head before INTF_0 starts, the panel's share at the link's end (Linux dpu_core_perf, fact)
+     */
+    " icedpo_bw=1"
+    /*
+     * CAIHONG1 (8 Dec): timed present, on by default here; icedisp_tp=0 on a line = every validated swap taken at the first
+     * kick, as before. Readers:
+     *   icedisp_tp      iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp tpHold / tpFired (kickOnce)   a swap stamped for a
+     *                   later refresh waits for it, by the panel's measured period and phase (vsync-lock); no register write
+     *                   (breezeczz/UniXNU-caihong ff3f7ef PadDpuTimedPresent.inc method, itself from ios-on-switch-lmao,
+     *                   GPL: re-implemented; sheng GopFramebuffer d0848aa timed present)
+     */
+    " icedisp_tp=1"
+    /*
+     * PEER1 (8 Dec, lane a items 3.1-3.4): on by default here; name=0 on a line = as before, each gain separately.
+     * Readers:
+     *   icepm_all      iokit/Kernel/IOServicePM.cpp iceland_pm_overrides   the D8 own-vtable override check for
+     *                  every class, not only the USB host stack (UniXNU #350 b920e3a, BSD-2-Clause-Patent)
+     *   icebat_acsync  iokit/Kernel/RedwoodBattery.cpp acSync / report    IOPMrootDomain AC state synced on the
+     *                  first reading and on debounced edges (2 x 500 ms for 1->0), ChargerData published
+     *                  (sheng #174 160a0ae, BSD-2-Clause-Patent; its SM8550 bypass not taken)
+     *   icebatpack     iokit/Kernel/RedwoodBattery.cpp publishPack   the AppleSmartBatteryPack (ID=0) child +
+     *                  BatteryData, design 13380 mAh from our DT (Allenwdk/UniXNU-uke PR #11 3e6e056,
+     *                  BSD-2-Clause-Patent)
+     *   icetouch_drain bsd/dev/hakios_iceland_touch.c icetouch_thread   stale edge reads: drain at 8, mask +
+     *                  re-doze + 16->32 ms back-off at 16+, IRQ mode kept (sheng 0b165bd via huanmeng 22e2e6d,
+     *                  BSD-2-Clause-Patent)
+     *   icetouch_noise bsd/dev/hakios_iceland_touch.c read_report   widespread new-contact frames (7+ fingers out
+     *                  of <= 3) isolated, one clean lift, 4 clean frames to resume (method of
+     *                  ShengNovatekTouch c5987b8, Apache-2.0); icetouch_noise=0 on a line turns it off
+     *   icetouch_mtp   iokit/Native/IcelandHid/IcelandHidProbe.cpp  2+ finger touch frames to a built-in Apple
+     *                  multitouch trackpad device (MTCompactV7 0x31, HM-15; UniXNU-sheng f8e027fa,
+     *                  BSD-2-Clause-Patent); icetouch_mtp=0 on a line turns it off
+     *   icetouch_short bsd/dev/hakios_iceland_touch.c read_report   S12-015: 19-byte head read, the 42-byte tail only
+     *                  when slot 2 has a finger or as a 1-in-16 check (yz abbf51fc method, BSD-2-Clause-Patent);
+     *                  icetouch_short=0 on a line = every read 61 bytes
+     *   icetouchrl     bsd/dev/hakios_iceland_touch.c icetouch_thread   S12-017: firmware info checked ~30 ms after a
+     *                  display wake, a broken one reset + downloaded again (sheng 18528b1930 method); =2 forces one
+     *                  recovery at the first wake (test); icetouchrl=0 on a line = off
+     */
+    " icepm_all=1 icebat_acsync=1 icebatpack=1 icetouch_drain=1 icetouch_noise=1 icetouch_mtp=1 icetouch_short=1 icetouchrl=1"
+    /*
+     * S18-PEN (16 Dec, owner's pen request): the stylus, built in OFF from INST17R5D (the owner has no pen; untested): the code stays,
+     * icepen=1 icepen_palm=1 on a line = on (needs icetouch_dig=1, which is built in below). Readers:
+     *   icepen         bsd/dev/hakios_iceland_touch.c read_report / pen_frame; iokit/Native/IcelandHid/IcelandHidProbe.cpp
+     *                  startPen   the NT36536's pen block (report bytes 66..79, our Linux nt36xxx.c's layout) decoded and
+     *                  published as a HID stylus (product 5): in range, tip, barrel buttons, x, y, pressure 0..16384, tilt
+     *                  (method: yzddmr6/onepluspad-2pro-macos 7cd482ef03, BSD-2-Clause-Patent; values from our Linux/DT)
+     *   icepen_palm    bsd/dev/hakios_iceland_touch.c touch_frame   no finger frame reaches macOS while the pen's tip is on the glass (+300 ms);
+     *                  icepen_palm=0 on a line = fingers always pass
+     * Not built in (default 0): icepen_scan=1..6 (pen scan host command, UNVERIFIED on this chip), icepen_flip=B (chip frame
+     * mirror 1 x, 2 y), icepen_csum=0 (block checksum unchecked), icehid_pen_test=N (stylus self-test strokes, RAM test).
+     */
+    " icepen=0 icepen_palm=0"
+    /*
+     * PEER1 item 4.1 (8 Dec, SURV8 rank 18): on by default here; icewifi_msisl=0 on a line = as before (IOSleep).
+     * Reader:
+     *   icewifi_msisl   bsd/dev/hakios_iceland_ath12k.c   lx_sleep_ms in wifi_msisl_wait   the driver object's runtime
+     *                   sleeps (lx_idle / completion waits inside a step) end on PCIe0's iMSI through WIFI1's iceirq
+     *                   instead of a blind IOSleep; needs icewifi_irq=1 live (set 2), else as before (sheng c59b0a2,
+     *                   PR #178, BSD-2-Clause-Patent: pSleep -> msiWait when an MSI is attached)
+     */
+    " icewifi_msisl=1"
+    /*
+     * PEER1 item 4.2 (8 Dec, SURV8 rank 24): on by default here; icenet_txst=0 on a line = as before. Reader:
+     *   icenet_txst     bsd/dev/hakios_iceland_net.c   net_txst_count   outbound packets on en0 counted while en0
+     *                   carries IFCAP_SKYWALK (macOS 27's compatibility nexus stops the legacy accounting; bytes stay
+     *                   the family's dequeue count), so netstat / Activity Monitor see en0's sends (yzddmr6 813422a,
+     *                   BSD-2-Clause-Patent; sheng counts RX only, as our icewifi_rx2 already measures)
+     */
+    " icenet_txst=1"
+    /*
+     * S16-K1 (15 Dec 2026, SURV14 C2-M12): the DPU's VSYNC interrupt on by default here; icedpu_vblirq=0 on a line = off (the poll as
+     * before); =1 counts it only. cinst16's late-frame lane read "latch irq 915/915" only because its RAM line carried the word; the
+     * install line did not. Reader:
+     *   icedpu_vblirq   bsd/dev/hakios_iceland_dpu.c (INTF_0's vsync is TOP bit 25 on the panel's SPI 115)   iokit/Native/GopFramebuffer/
+     *                   NativeLegacyDisplay.cpp startVbl: the display's tick and the latch are made at the vblank interrupt, the timer 50 ms
+     *                   back-up; icevrr needs it (a line with icevrr and icedpu_vblirq=0 is refused by the kit builder).
+     * The other K1 words (icefence_own, icefps_stage, icedisp_qorder, icedisp_retfix, icedisp_tpcal; iceagx_irqdone) are code default 1
+     * in NativeLegacyDisplay.cpp, so they need no word here; =0 on a line turns each off.
+     */
+    " icedpu_vblirq=2"
 #endif /* XNU_TARGET_OS_OSX */
     "";
 
@@ -480,11 +914,8 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
  *          device console, which all1o gives to the host role, and with KDP a panic waits for lldb); STAB's icegpu_restart=2
  *          icegpu_hangtest=60 (OUT: the tablet's stabhr run failed "restart 1 FAILED at step 5 (secure mode)").
  */
-const char PE_iceset1_user[] = "agx-usecount=cb agx-present-sync=1 agx-bindcache=1 agx-cbsched=1 log-gpu=1";
-const char PE_iceset1_kern[] = "icepcie_force=1 icegpu_eco25=1 icecam_cam3=63 icedpu_ssip=1 icewifi_scanprio=1"
-    " icebcopy_bounce=1 icecpu_keyboost=1 icepmap_batch=1"
-    " icecpufeat=1 icertc_pub=1 icecpu_shed=1 icegpu_tlbkeep=1 icegpu_subchk=1"
-    " icechk=0x7ff iceagx_ccprobe=1";
+const char PE_iceset1_user[] = "";   /* S12-CLN CL-08: set 1 emptied (no line has iceset bit 0); its words stay readable by name on a line */
+const char PE_iceset1_kern[] = "";
 /*
  * MERGE (kit2-all, 01 Dec 2026; the owner: "merge and test all possible on tablet"): set 2 (iceset bit 1, so the lines say
  * iceset=10 with the install set) is now THE GAINS SET of the merged kernel: every word the lanes proved on the tablet, which
@@ -507,9 +938,8 @@ const char PE_iceset1_kern[] = "icepcie_force=1 icegpu_eco25=1 icecam_cam3=63 ic
 const char PE_iceset2_user[] = "";
 const char PE_iceset2_kern[] = "icedsp_irq=1 icewifi_irq=1 iceusb_tiers=1 iceusb_irq=1 icebt_irq=1 icetherm_irq=1"
     " icevideo_park=1 icevideo_irq=1 icegpu_dcvs_park=1 iceramp=1";
-const char PE_iceset3_user[] = "agx-surface64=1";
-const char PE_iceset3_kern[] = "iceiris_seek=1 iceiris_buf=1 iceusbh_ma=2000 keep_words=iceusbh"
-    " gpu-bundle-system=1 agx-glbundle=1";
+const char PE_iceset3_user[] = "";   /* S12-CLN CL-08: set 3 emptied (no line has iceset bit 2) */
+const char PE_iceset3_kern[] = "";
 /*
  * SIZE1 C1 (30 Nov 2026, owner "A" = OD-SZ4): set 4, iceset=8 (bit 3), the INSTALL SET: install-6.9's line
  * (build/install-s0/install6-9/install-6.9-args-tablet.toml, 68 words, 947 B; every word tablet-PASS) less what stays on
@@ -528,7 +958,7 @@ const char PE_iceset4_kern[] =
     "debug=0x8 lowdma=0xf4800000 lowdma_mb=128 cpus=8 native-source-storage=1"
     " exec_deny=locationd,remotemanagementd icecpu=5 psci-panic-reset=20 iceufs=4 native-ufs-root=1"
     " iceufs_smmu=1 iceufs_write=1 data-persist=2 iceusb=1 icegpu=6 icegpu_persist=1 icegpu_metal=1"
-    " iceagx_client=1 gpu-addon-daemons=1 vm-swapin-io=1 icewl=20 icetouch_dig=1 dpu-direct=1 icedsp=10"
+    " iceagx_client=1 gpu-addon-daemons=1 vm-swapin-io=1 icetouch_dig=1 dpu-direct=1 icedsp=10"
     " iceaudio=1 icesmmu=1 icesnd=1 icesnddev=2 icesnd_loud=1 icepcie_lx=1 icewifi_net=1 disp-sleep=1"
     " icebl=2 icebt_tenc=3 aks_ext=1 iceld=12345 icebatt=6 iceufs_part=userdata iceufs_native=1"
     " iceusbh=469237687 iceusbh_ma=2000 icesdam=1 iceidle_panel=10 icewk_vt=1 icewk_map=1"
@@ -552,7 +982,8 @@ int PE_iceland_laned(char id);
  * CHK (29 Nov, wave CH1): each caihong gain of the CHK lane has its own word (name=1, default 0, NOT built in); the tablet
  * line has room for ~90 B more only, so icechk=<mask> on a test line turns on the words that are not on it, as iceld= does
  * for laneD. A word on the line wins either way (name=0 turns it off under the mask). Bits: 0x1 iceshut_log, 0x2
- * icedk_nodock, 0x4 icefb_wcview, 0x8 icegop_latch2, 0x10 icegop_fencewait, 0x20 icewifi_idle, 0x40 icewifi_lqm,
+ * icedk_nodock, 0x4 icefb_wcview, 0x8 icegop_latch2, 0x10 icegop_fencewait, 0x20 icewifi_idle, 0x40 icewifi_lqm
+ * (KERNWA #3: flipped default-on in hakios_iceland_net.c, icewifi_lqm=0 off; this bit no longer gates it),
  * 0x80 icebl_verify, 0x100 icecam_awb, 0x200 icetherm_stale, 0x400 icebatt_health.
  */
 int hakios_chk_word(const char *name, unsigned int bit);

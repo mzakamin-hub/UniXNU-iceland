@@ -37,6 +37,7 @@
 #include <arm64/platform_sleep.h>
 
 volatile struct platform_sleep_stats platform_sleep_stats;
+volatile struct platform_sleep_deep_stats platform_sleep_deep_stats;
 
 #if defined(GENERIC_GIC_V3_IRQ) && defined(GENERIC_PSCI_SMP)
 
@@ -81,6 +82,16 @@ static const struct platform_sleep_board *volatile ps_board;
 static vm_offset_t ps_gicd, ps_gicr;
 static uint32_t ps_gicr_size, ps_gicr_stride, ps_wake_after_s;
 static boolean_t ps_installed;
+/* icesleep_deep (platform_sleep_deep_config): the CPU_SUSPEND wait; 0 = every line below this one is not reached */
+static boolean_t ps_deep, ps_deep_osi, ps_deep_timed;
+static uint32_t ps_deep_backstop_s, ps_deep_max = PLATFORM_SLEEP_DEPTH_SYSTEM;
+
+#define PS_PSCI_CPU_SUSPEND     0xc4000001ull   /* PSCI 1.1, 64-bit */
+#define PS_PSCI_SET_SUSPEND_MODE 0x8400000full
+#define PS_PSCI_DENIED          (-3)
+#define PS_PSCI_INVALID         (-2)
+#define PS_DEEP_IMMEDIATE_US    20u             /* a CPU_SUSPEND that returns sooner than this with nothing pending... */
+#define PS_DEEP_IMMEDIATE_LIMIT 64u             /* ...64 times in a row ends the deeper states for this sleep (piano 0061's guard) */
 
 /* ArmCpu.cpp:167-201's accessors: one instruction each, the address in a register, no writeback */
 static inline uint32_t
@@ -212,6 +223,19 @@ ps_spi_config(uint32_t intid)
 	ps_wr32(ps_gicd + GICD_ICPENDR(w), bit);
 }
 
+static int32_t
+ps_psci(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = a1;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
+
+	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
+            "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+	return (int32_t)x0;
+}
+
 boolean_t
 platform_sleep_installed(void)
 {
@@ -222,6 +246,81 @@ uint32_t
 platform_sleep_wake_after(void)
 {
 	return ps_wake_after_s;
+}
+
+/* IcelandSleep.cpp, icesleep_deep=1 on the tablet (the SMC conduit; never on QEMU) */
+void
+platform_sleep_deep_config(uint32_t on, uint32_t osi, uint32_t backstop_s, uint32_t max_depth)
+{
+	if (!ps_installed || on == 0) {
+		return;
+	}
+	ps_deep_max = max_depth < PLATFORM_SLEEP_DEPTH_CORE ? PLATFORM_SLEEP_DEPTH_CORE :
+	    max_depth > PLATFORM_SLEEP_DEPTH_SYSTEM ? PLATFORM_SLEEP_DEPTH_SYSTEM : max_depth;
+	ps_deep_osi = osi != 0;
+	ps_deep_backstop_s = backstop_s;
+	ps_deep = TRUE;
+}
+
+void
+platform_sleep_deep_timed_wake(uint32_t armed)
+{
+	ps_deep_timed = armed != 0;
+}
+
+/*
+ * One wait step of a deep sleep, interrupts masked, the other processors off. *level is the deepest state still to try
+ * (it only goes down within one sleep): system -> cluster -> core retention -> a bare WFI. A request the firmware turns
+ * down (DENIED, INVALID_PARAMETERS, NOT_SUPPORTED) takes one step down; SUCCESS returns at once with the context kept
+ * (all three states are retention-type: bit 30 of the extended format is clear), and the caller looks at the interrupt
+ * controller as after a WFI. A call that comes back in under 20 us with nothing to show, 64 times in a row, ends the deeper
+ * states for this sleep (piano 0061's guard against a pending wake the firmware keeps handing back).
+ */
+static void
+ps_deep_idle(uint32_t *level, uint32_t *immediate, uint64_t hz)
+{
+	volatile struct platform_sleep_deep_stats *ds = &platform_sleep_deep_stats;
+	uint32_t param;
+	uint64_t t0, t1;
+	int32_t ret;
+
+	if (*level == PLATFORM_SLEEP_DEPTH_WFI) {
+		__asm__ volatile ("dsb sy\n\twfi\n\tisb" ::: "memory");
+		return;
+	}
+	param = *level == PLATFORM_SLEEP_DEPTH_SYSTEM ? PLATFORM_SLEEP_STATE_SYSTEM :
+	    *level == PLATFORM_SLEEP_DEPTH_CLUSTER ? PLATFORM_SLEEP_STATE_CLUSTER : PLATFORM_SLEEP_STATE_CORE;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	t0 = ps_counter();
+	ret = ps_psci(PS_PSCI_CPU_SUSPEND, param, 0, 0);
+	t1 = ps_counter();
+	__asm__ volatile ("isb" ::: "memory");
+	ds->calls = ds->calls + 1;
+	ds->last_ret = ret;
+	if (ret == 0) {
+		ds->ok = ds->ok + 1;
+		ds->suspend_ticks = ds->suspend_ticks + (t1 - t0);
+		if (t1 - t0 < hz / 1000000u * PS_DEEP_IMMEDIATE_US + 1) {
+			ds->immediate = ds->immediate + 1;
+			if (++*immediate >= PS_DEEP_IMMEDIATE_LIMIT) {
+				*level = PLATFORM_SLEEP_DEPTH_WFI;
+			}
+		} else {
+			*immediate = 0;
+			if (*level > ds->depth) {
+				ds->depth = *level;
+			}
+		}
+		return;
+	}
+	if (ret == PS_PSCI_DENIED) {
+		ds->denied = ds->denied + 1;
+	} else if (ret == PS_PSCI_INVALID) {
+		ds->invalid = ds->invalid + 1;
+	} else {
+		ds->other = ds->other + 1;
+	}
+	*level = *level - 1;
 }
 
 /*
@@ -240,6 +339,11 @@ platform_sleep_install(void)
 		return TRUE;
 	}
 	if (!PE_parse_boot_argn("platform-sleep", &on, sizeof(on)) || on != 1) {
+		uint32_t deep = 0;
+
+		if (PE_parse_boot_argn("icesleep_deep", &deep, sizeof(deep)) && deep != 0) {
+			printf("platform sleep: icesleep_deep needs platform-sleep=1: off\n");
+		}
 		return FALSE;
 	}
 	PE_parse_boot_argn("platform-sleep-wake-after", &ps_wake_after_s, sizeof(ps_wake_after_s));
@@ -358,9 +462,20 @@ ps_boot_wait(void)
 	uint32_t saved[PS_WORDS_MAX] = { 0 }, keep[PS_WORDS_MAX] = { 0 }, pending[PS_WORDS_MAX];
 	uint32_t intid = PS_SPURIOUS, reason = PLATFORM_SLEEP_WAKE_NONE, storm_intid = PS_SPURIOUS, storm_count = 0;
 	uint64_t start, wake_at, tick_at, tick_ticks, storm_last = 0, hz;
+	uint32_t level = ps_deep_max, immediate = 0;
 	unsigned words;
 
 	__builtin_arm_wsr("DAIFSet", DAIFSC_ALL);
+	if (ps_deep) {
+		volatile struct platform_sleep_deep_stats *ds = &platform_sleep_deep_stats;
+
+		ds->osi_set = ds->osi_back = INT32_MIN;
+		ds->calls = ds->ok = ds->denied = ds->invalid = ds->other = ds->immediate = 0;
+		ds->last_ret = 0;
+		ds->depth = PLATFORM_SLEEP_DEPTH_WFI;
+		ds->suspend_ticks = ds->wake_at_ticks = 0;
+		ps_deep_timed = FALSE;
+	}
 	board = __atomic_load_n(&ps_board, __ATOMIC_ACQUIRE);
 	st->phase = 2;
 	words = ((ps_rd32(ps_gicd + GICD_TYPER) & 31) + 1);
@@ -403,6 +518,17 @@ ps_boot_wait(void)
 	if (board != NULL && board->prepare != NULL) {
 		board->prepare();
 	}
+	if (ps_deep) {
+		volatile struct platform_sleep_deep_stats *ds = &platform_sleep_deep_stats;
+
+		/* the board's own timed wake (the PMIC RTC alarm) carries wake-after; the EL1 timer is then only its backstop */
+		if (ps_deep_timed && ps_wake_after_s != 0) {
+			wake_at = start + ((uint64_t)ps_wake_after_s + ps_deep_backstop_s) * hz;
+			ds->wake_at_ticks = wake_at;
+		}
+		/* OS-initiated mode needs every other processor off, as they are here; refused: platform-coordinated mode stays */
+		ds->osi_set = ps_deep_osi ? ps_psci(PS_PSCI_SET_SUSPEND_MODE, 1, 0, 0) : INT32_MIN;
+	}
 	for (unsigned w = 1; w < words; w++) {
 		if (keep[w] != 0) {
 			ps_wr32(ps_gicd + GICD_ISENABLER(w), keep[w]);
@@ -414,7 +540,11 @@ ps_boot_wait(void)
 	st->phase = 3;
 
 	for (;;) {
-		__asm__ volatile ("dsb sy\n\twfi\n\tisb" ::: "memory");
+		if (ps_deep) {
+			ps_deep_idle(&level, &immediate, hz);
+		} else {
+			__asm__ volatile ("dsb sy\n\twfi\n\tisb" ::: "memory");
+		}
 		intid = (uint32_t)(__builtin_arm_rsr64("ICC_HPPIR1_EL1") & 0xffffff);
 		if (intid >= 1020) {
 			continue;
@@ -486,6 +616,15 @@ ps_boot_wait(void)
 	st->phase = 4;
 	ps_grp1(0);
 	ps_timer(PS_NEVER);
+	if (ps_deep) {
+		volatile struct platform_sleep_deep_stats *ds = &platform_sleep_deep_stats;
+
+		/* back to the mode the running system uses, while the others are still off */
+		if (ds->osi_set == 0) {
+			ds->osi_back = ps_psci(PS_PSCI_SET_SUSPEND_MODE, 0, 0, 0);
+		}
+		ds->sleeps = ds->sleeps + 1;
+	}
 	if (board != NULL && board->restore != NULL) {
 		board->restore();
 	}
@@ -552,6 +691,16 @@ int
 platform_sleep_register(__unused const struct platform_sleep_board *board)
 {
 	return 1;
+}
+
+void
+platform_sleep_deep_config(__unused uint32_t on, __unused uint32_t osi, __unused uint32_t backstop_s, __unused uint32_t max_depth)
+{
+}
+
+void
+platform_sleep_deep_timed_wake(__unused uint32_t armed)
+{
 }
 
 void

@@ -210,7 +210,38 @@
  *   the link's top rate below the sink's; icedp_rate_try=hbr2|hbr|rbr trains first at that rate when the sink and the cap
  *   allow, with s3_link's fallback kept (dp_rate_word, s3_up, s3_go).
  *
- * DPA1 (kit2-dpa1, 01 Dec 2026): DisplayPort audio, first step (runs/dpa1/PLAN.md). One word, icedpa=<bits>, absent by
+ * DPX item 1 (8 Dec 2026, the owner: "Go for all four"; runs/lxgain/REPORT.md row 4): HBR3, 8.1 Gbit/s a lane, word
+ *   icedp_hbr3=1 (built in, pexpert/arm/pe_builtin_args.c; icedp_hbr3=0 on a line = S3 tops at HBR2 exactly as before).
+ *   Sheng has none (no DisplayPort in any of UniXNU-sheng's 48 refs); piano (lenzhang, GPL-2.0-or-later: the method only)
+ *   keeps HBR3's table but caps its link at HBR2 by its DT. Facts (Linux 673a9c28d20f, GPL: values only): our board's DT
+ *   lists 8100000000 in mdss_dp0_out's link-frequencies (kaanapali-oneplus-iceland.dts); kaanapali_usb3dpphy_cfg
+ *   (qmp-combo.c:3349-3392) takes qmp_v6_dp_serdes_tbl_hbr3 (:1673-1683) after the common table, the hbr3_hbr2 swing /
+ *   pre-emphasis tables (:2434-2446, as HBR2), qmp_v3_configure_dp_clocks (:3711-3714) VCO_DIV 0 and the vco_div clock at
+ *   8100 / 6 MHz; config_msa (dp_ctrl.c:2578-2627) NVID x 3; dp_audio.c ACR select 3; the 810 MHz link clock's OPP
+ *   (kaanapali.dtsi dp_opp_table) requires the MMCX nominal corner, voted once through hakios_iceland_rpmh_arc as the
+ *   video and camera paths do (never released, RPMh keeps the highest vote) before the first HBR3 training; no vote, no
+ *   HBR3. The sink's DPCD 001 >= 0x1e offers it. Fallback (the owner's rule): an HBR3 training that fails at all goes to
+ *   HBR2 with the same lanes, and HBR3 is not tried again on that plug. Same PHY write kind as HBR2 (the serdes / tx words).
+ *
+ * DPX item 2 (8 Dec 2026, owner yes to the new write kind): DP-out wider than 2560, word icedpo_4k=1 (built in; =0 on a line
+ *   = one mixer, 2560 the widest as before), read by hakios_iceland_dpout_max_width (hakios_iceland_dpu.c: LM_4 + LM_5 +
+ *   MERGE_3D_2). Here: a mode wider than ICEDP_ONE_LM streams on the wide bus as Linux does for kaanapali DP (every
+ *   controller wide_bus_supported, dp_display.c): MMSS_DP_INTF_CONFIG bit 4, the pixel RCG at pclk / 2 (on_stream
+ *   :2684-2685), MSA and TU from the full clock; mwhy refuses such a mode with an odd width, pclk / 2 > 675 MHz
+ *   (DP_MAX_PIXEL_CLK_KHZ, mode_valid :1004-1009) or more than one 32 MiB DPO half. Sheng has no DP-out; piano's 4K60 note
+ *   (two LMs + MERGE_3D, INTF at pixel / 2: the method) agrees. Modes up to 2560 wide run exactly as before (no wide bus).
+ *
+ * DPX item 3 (8 Dec 2026): USB3 beside 2-lane DP, word iceusbh_ss_dp=1 (built in; =0 on a line = DOCK1: USB 2 beside any
+ *   DP, the PHY's USB3 half as found). On PAN mux 3 (pin D / F) s2_phy runs Linux's com_init for QMPPHY_MODE_USB3DP (mode
+ *   USB3 | DP, both PCS resets released; Linux 673a9c28 qmp-combo.c :4225-4231, the order of f8180b17 / c4a7027a /
+ *   c52b0c08 / 4d79e018 / 4053889d: one com_init, then usb_power_on and the DP part, DP on two lanes) and publishes
+ *   hakios_iceland_dp_usb3; hakios_iceland_usbcon.c's ss_up brings the USB3 PCS up alone. Mux 2 (C / E) keeps USB 2 with
+ *   the USB3 PCS untouched (4d79e018). Any USB3 PHY error: its PCS off, USB 2 beside DP as today. The two sides take
+ *   hakios_iceland_qmp_take / _give around their PHY steps; whoever leaves first downs only its half. Sheng has none (no
+ *   DP; QcomDwc3 qmpInit is USB3-only); piano's displayport.md (lenzhang, GPL: method only): pin D / F = USB3 + DP
+ *   on two lanes under one shared DP_COM owner.
+ *
+ * DPA1(kit2-dpa1, 01 Dec 2026): DisplayPort audio, first step (runs/dpa1/PLAN.md). One word, icedpa=<bits>, absent by
  *   default: absent, nothing below runs, maps, reads, writes or logs (one PE_parse_boot_argn in hakios_iceland_dp_init).
  *   Sheng has no DP / HDMI audio in any branch or PR (survey runs/dpa1/REPORT.md); piano's displayport.md says DP audio is
  *   not planned; the facts are Linux's (a2e1ea44d3c3, GPL-2.0: facts only): msm dp_audio.c, dp_reg.h:190, 227-270.
@@ -282,7 +313,8 @@ extern uint64_t kvtophys(vm_offset_t va);
 extern void IOSleep(unsigned int milliseconds);
 extern uint32_t psci_smp_hvc;
 int hakios_iceland_usbh_ss_held(void);                 /* hakios_iceland_usbcon.c: its USB3 PHY is up */
-extern void hakios_iceland_ipcc_dsp_kick(void);        /* DPA2: hakios_iceland_ipcc.c (the sound service's doorbell wait) */
+extern int hakios_iceland_rpmh_arc(const char *name, uint32_t vlvl);   /* DPX item 1: hakios_iceland_adsp.c, MMCX for HBR3 */
+extern void hakios_iceland_ipcc_dsp_kick(void);       /* DPA2: hakios_iceland_ipcc.c (the sound service's doorbell wait) */
 
 void hakios_iceland_dp_init(void);
 void hakios_iceland_dp_pan(const uint8_t *p, uint32_t n);
@@ -290,6 +322,34 @@ extern volatile uint32_t hakios_iceland_dp_pan_on;
 extern volatile uint32_t hakios_iceland_dp_phy;
 volatile uint32_t hakios_iceland_dp_pan_on;            /* icedp 0x01: read by hakios_iceland_battery.c */
 volatile uint32_t hakios_iceland_dp_phy;               /* 1 while S2 holds the QMP PHY: hakios_iceland_usbcon.c refuses */
+/* DPX item 3 (iceusbh_ss_dp): 1 = S2 holds the PHY after Linux's USB3DP com_init (usbcon.c may bring its USB3 PCS up beside
+ * DP); 2 / 3 = S2 left while that PCS was up, the common part handed over (2: S2 had powered it up, 3: found powered); 0 none */
+extern volatile uint32_t hakios_iceland_dp_usb3;
+volatile uint32_t hakios_iceland_dp_usb3;
+bool hakios_iceland_qmp_take(void);
+void hakios_iceland_qmp_give(void);
+static volatile uint32_t qmp_busy;
+
+/* DPX item 3: the QMP PHY's steps, S2's and usbcon.c's USB3 PCS, one at a time (a flag, not a lock: usbcon.c's quiesce path
+ * may not block); up to 50 ms, else false and the caller backs off */
+bool
+hakios_iceland_qmp_take(void)
+{
+	for (uint32_t i = 0; i < 500; i++) {
+		if (__sync_bool_compare_and_swap(&qmp_busy, 0u, 1u)) {
+			return true;
+		}
+		delay(100);
+	}
+	return false;
+}
+
+void
+hakios_iceland_qmp_give(void)
+{
+	__sync_synchronize();
+	qmp_busy = 0;
+}
 /* DPA2: the DP tone's two words (above); read / written by hakios_iceland_adsp.c's sound service */
 extern volatile uint32_t hakios_iceland_dpt_go, hakios_iceland_dpt_state;
 volatile uint32_t hakios_iceland_dpt_go, hakios_iceland_dpt_state;
@@ -460,7 +520,11 @@ static struct dp4 {
 	bool in_pan;                    /* DP11: dp_thread is inside pan_one (dp->tail is the message being handled) */
 	uint32_t pan_skip;              /* DP11: PAN messages before this index were a transient S3 rode through */
 	uint64_t lchg_ms;               /* DP11: S3's own last link change (a train, a re-time, a stream), for the debounce */
-	uint32_t rate_cap, rate_try;    /* MERGE (kit2-all): icedp_rate's rate index cap (2: none) / icedp_rate_try's (~0u: none) */
+	uint32_t rate_cap, rate_try;    /* MERGE (kit2-all): icedp_rate's rate index cap (rates - 1: none) / icedp_rate_try's (~0u: none) */
+	uint32_t rates;                 /* DPX item 1: 4 with icedp_hbr3 (HBR3 is index 3), else 3 */
+	bool mmcx_nom;                  /* DPX item 1: MMCX's nominal corner voted (once a boot) for the 810 MHz link clock */
+	bool s3_wide;                   /* DPX item 2: S3's stream on the wide bus (a mode wider than one DPU mixer, icedpo_4k) */
+	bool ss_dp, usb3dp;             /* DPX item 3: iceusbh_ss_dp; this plug's S2 took the PHY in USB3DP mode */
 	uint64_t s3_ms, s3_last;
 	const char *lg;
 	char lb[240];
@@ -472,6 +536,7 @@ static struct dp4 {
 	/* DP11: the link as DP10's DPU half sees it (hakios_iceland_dp_link.h), derived from ml at each change; lgen is its
 	 * seqcount (odd while written); modes[k] is ml.m[lmap[k]] */
 	uint32_t out;                   /* icedp_out= (DP10's word): S3 holds the link for the DPU while the sink is plugged */
+	uint32_t quiet;                 /* D-G8 icedpo_quiet (default 1, =0 the old picture): with icedp_out, no checkered TPG before the DPU's stream */
 	volatile uint32_t lgen, dpu_on;
 	uint8_t lmap[HAKIOS_DP_MODES];
 	lck_mtx_t *mtx;                 /* dp_thread's work against hakios_iceland_dp_stream (the DPU's thread) */
@@ -1490,19 +1555,13 @@ qmp_aux_init(vm_offset_t q)
 	return bad;
 }
 
+/* s2_phy's body, with the QMP step flag taken (DPX item 3) */
 static bool
-s2_phy(void)
+s2_phy_on(vm_offset_t q, bool usb3dp)
 {
-	vm_offset_t q = dp->qmp;
 	uint32_t g, a, c, bad = 0;
 	static const uint8_t com[6] = { QC_MODE, QC_SWRST, QC_PWRDN, QC_SWI, QC_TYPEC, QC_RSTOVRD };
 
-	hakios_iceland_dp_phy = 1;
-	if (hakios_iceland_usbh_ss_held()) {
-		hakios_iceland_dp_phy = 0;
-		say("s2 phy: the USB host path holds the QMP PHY (USB3 up): refused\n");
-		return false;
-	}
 	dp->f_g50_gdsc = rd(dp->g50 + 0x18);
 	if (!qmp_on(&g, &a, &c)) {
 		/* found powered down: Fedora's qmp_combo_com_init power-up (usbcon.c ss_up's GCC part) */
@@ -1544,26 +1603,96 @@ s2_phy(void)
 	wr(q + QC_PWRDN, rd(q + QC_PWRDN) | 1u);
 	wr(q + QC_RSTOVRD, rd(q + QC_RSTOVRD) | (dp->w_full ? 0x3fu : 0x3u));
 	wr(q + QC_TYPEC, 2u | dp->rev);
-	wr(q + QC_MODE, (dp->f_dpcom[0] & 1u) | 2u);                   /* DP, USB3 as found */
-	wr(q + QC_RSTOVRD, rd(q + QC_RSTOVRD) & ~3u);                   /* DP PHY out of reset */
+	if (usb3dp) {
+		wr(q + QC_MODE, 3u);                                    /* DPX item 3: USB3_MODE | DP_MODE (pin D / F) */
+		wr(q + QC_RSTOVRD, rd(q + QC_RSTOVRD) & ~0xfu);         /* the DP and USB3 PCS out of reset (:4229-4231) */
+		dp->usb3dp = true;
+	} else {
+		wr(q + QC_MODE, (dp->f_dpcom[0] & 1u) | 2u);           /* DP, USB3 as found */
+		wr(q + QC_RSTOVRD, rd(q + QC_RSTOVRD) & ~3u);           /* DP PHY out of reset */
+	}
 	wr(q + QC_SWI, rd(q + QC_SWI) & ~3u);
 	wr(q + QC_SWRST, rd(q + QC_SWRST) & ~1u);
 	for (uint32_t i = 0; i < 6; i++) {
 		dp->e_com[i] = rd(q + com[i]);                          /* DP7: DP_COM as this step leaves it */
 	}
 	bad = qmp_aux_init(q);
-	say("s2 phy: %s; dp_com mode %08x -> %08x typec %08x (%s, gpio60) rst_ovrd %08x pwrdn %08x; dp_phy pd_ctl %08x -> %08x "
+	say("s2 phy: %s; dp_com mode %08x -> %08x%s typec %08x (%s, gpio60) rst_ovrd %08x pwrdn %08x; dp_phy pd_ctl %08x -> %08x "
 	    "bias %08x aux_cfg written, %u readback differences; status %08x\n", dp->w_full ? "powered up (found down)" :
-	    "found powered (no reset)", dp->f_dpcom[0], rd(q + QC_MODE), rd(q + QC_TYPEC), dp->rev ? "reverse" : "normal",
-	    rd(q + QC_RSTOVRD), rd(q + QC_PWRDN), dp->f_pd, rd(q + QD_PD_CTL), rd(q + QD_BIAS), bad, rd(q + QD_STATUS));
+	    "found powered (no reset)", dp->f_dpcom[0], rd(q + QC_MODE), usb3dp ? " (USB3DP: pin D, iceusbh_ss_dp)" : "",
+	    rd(q + QC_TYPEC), dp->rev ? "reverse" : "normal", rd(q + QC_RSTOVRD), rd(q + QC_PWRDN), dp->f_pd, rd(q + QD_PD_CTL),
+	    rd(q + QD_BIAS), bad, rd(q + QD_STATUS));
 	return bad == 0;
+}
+
+static bool
+s2_phy(void)
+{
+	/* DPX item 3: pin D / F (PAN mux 3) with iceusbh_ss_dp: Linux's com_init for QMPPHY_MODE_USB3DP (qmp-combo.c
+	 * :4225-4231: mode USB3 | DP, the DP and USB3 PCS resets released) instead of DP with USB3 as found; usbcon.c's ss_up
+	 * then runs the USB3 PCS alone (usb_power_on) and publishes nothing here. Mux 2 (C / E: DP on all four lanes, USB3 PCS
+	 * left alone as Linux 4d79e018 / c52b0c08) and iceusbh_ss_dp=0: exactly as before */
+	const bool usb3dp = dp->ss_dp && dp->mux == 3;
+	const bool locked = hakios_iceland_qmp_take();
+	bool ok;
+
+	hakios_iceland_dp_phy = 1;
+	if (hakios_iceland_usbh_ss_held()) {
+		hakios_iceland_dp_phy = 0;
+		if (locked) {
+			hakios_iceland_qmp_give();
+		}
+		say("s2 phy: the USB host path holds the QMP PHY (USB3 up): refused\n");
+		return false;
+	}
+	dp->usb3dp = false;
+	ok = s2_phy_on(dp->qmp, usb3dp);
+	if (ok && dp->usb3dp) {
+		hakios_iceland_dp_usb3 = 1;     /* usbcon.c's ss_up may bring its USB3 PCS up beside DP now */
+	}
+	if (locked) {
+		hakios_iceland_qmp_give();
+	}
+	return ok;
 }
 
 static void
 s2_phy_undo(void)
 {
 	vm_offset_t q = dp->qmp;
+	const bool locked = hakios_iceland_qmp_take();
 
+	if (dp->usb3dp && hakios_iceland_usbh_ss_held()) {
+		/* DPX item 3: usbcon.c's USB3 PCS still runs beside us (pin D): DP's own words back and the DP PHY in reset only;
+		 * the common part (DP_COM's mode / USB3 resets, the BCRs, clocks, GDSC) handed over to usbcon.c's ss_down:
+		 * 2 = com_exit there and the GDSC collapsed (as S2 found it), 4 = com_exit with the GDSC left on, 3 = found
+		 * powered, left so */
+		if (dp->w_phy) {
+			wr(q + QD_PD_CTL, dp->f_pd);
+			wr(q + QD_AUX_INTMASK, dp->f_auxmask);
+			for (uint32_t i = 0; i < 10; i++) {
+				wr(q + QD_AUX_CFG0 + 4 * i, dp->f_auxcfg[i]);
+			}
+			wr(q + QD_BIAS, dp->f_bias);
+			wr(q + QC_RSTOVRD, rd(q + QC_RSTOVRD) | 3u);    /* DP in reset (USB3's resets stay released) */
+			dp->w_phy = false;
+		}
+		hakios_iceland_dp_usb3 = !dp->w_full ? 3u : !(dp->f_g50_gdsc >> 31) ? 2u : 4u;
+		dp->w_full = false;
+		dp->usb3dp = false;
+		hakios_iceland_dp_phy = 0;
+		if (locked) {
+			hakios_iceland_qmp_give();
+		}
+		say("s2 undo phy: USB3 still up beside DP (pin D): DP's words back (pd_ctl %08x), the DP PHY in reset, dp_com mode %08x "
+		    "rst_ovrd %08x left for the USB3 side (hand-over %u)\n", dp->f_pd, rd(q + QC_MODE), rd(q + QC_RSTOVRD),
+		    hakios_iceland_dp_usb3);
+		return;
+	}
+	if (hakios_iceland_dp_usb3 == 1) {
+		hakios_iceland_dp_usb3 = 0;             /* (a hand-over still pending on the USB side is left to it) */
+	}
+	dp->usb3dp = false;
 	if (dp->w_phy) {
 		wr(q + QD_PD_CTL, dp->f_pd);
 		wr(q + QD_AUX_INTMASK, dp->f_auxmask);
@@ -1595,6 +1724,9 @@ s2_phy_undo(void)
 	say("s2 undo phy: dp_phy pd_ctl / dp_com mode / typec / rst_ovrd back to %08x / %08x / %08x / %08x; usb3_phy_gdsc %08x "
 	    "(found %08x)\n", dp->f_pd, dp->f_dpcom[0], dp->f_dpcom[4], dp->f_dpcom[5], rd(dp->g50 + 0x18), dp->f_g50_gdsc);
 	hakios_iceland_dp_phy = 0;
+	if (locked) {
+		hakios_iceland_qmp_give();
+	}
 }
 
 /* the switch's DP part (wcd939x-usbss.c:494-531 order, as DP4), inside one I2C session */
@@ -2503,24 +2635,31 @@ s2_edid(void)
 #define P_TPGCFG        0x064u
 #define P_DTO           0x07cu
 
-static const uint32_t rate_khz[3] = { 162000, 270000, 540000 };
-static const uint8_t rate_bw[3] = { 0x06, 0x0a, 0x14 };
-static const uint8_t rate_vco[3] = { 1, 1, 2 };                 /* qmp_v3_configure_dp_clocks (:3691-3725) */
-static const uint32_t rate_px[3] = { 810000, 1350000, 1350000 }; /* the PHY's vco_div clock, kHz (:5029-5049) */
+/* DPX item 1: index 3 = HBR3 (8100), only with icedp_hbr3 */
+#define RATES           4u
+/* DPX item 2: one DPU layer mixer's line (DEFAULT_DPU_OUTPUT_LINE_WIDTH); wider = two merged mixers + the wide bus, whose
+ * halved pixel clock Linux holds to DP_MAX_PIXEL_CLK_KHZ (dp_display.c mode_valid :1004-1009) */
+#define ICEDP_ONE_LM    2560u
+#define ICEDP_MAX_PCLK  675000u
+static const uint32_t rate_khz[RATES] = { 162000, 270000, 540000, 810000 };
+static const uint8_t rate_bw[RATES] = { 0x06, 0x0a, 0x14, 0x1e };
+static const uint8_t rate_vco[RATES] = { 1, 1, 2, 0 };          /* qmp_v3_configure_dp_clocks (:3691-3725) */
+static const uint32_t rate_px[RATES] = { 810000, 1350000, 1350000, 1350000 }; /* the PHY's vco_div clock, kHz (:5029-5049) */
 
-/* qmp_v6_n4_dp_serdes_tbl (:1478-1501), then qmp_v6_dp_serdes_tbl_rbr / _hbr / _hbr2 (:1637-1671) */
+/* qmp_v6_n4_dp_serdes_tbl (:1478-1501), then qmp_v6_dp_serdes_tbl_rbr / _hbr / _hbr2 / _hbr3 (:1637-1683) */
 static const uint16_t sd_off[22] = { 0x17c, 0x110, 0x0e4, 0x0e0, 0x0e8, 0x164, 0x0f4, 0x078, 0x074, 0x070, 0x088, 0x090, 0x094,
 	                             0x174, 0x0a0, 0x0a4, 0x140, 0x0bc, 0x07c, 0x13c, 0x0dc, 0x170 };
 static const uint8_t sd_val[22] = { 0x15, 0x3b, 0x02, 0x0c, 0x06, 0x30, 0x07, 0x36, 0x16, 0x06, 0x34, 0x00, 0xc0, 0x12, 0x3f, 0x00,
 	                            0x00, 0x0a, 0x14, 0x00, 0x17, 0x0f };
 static const uint16_t sr_off[9] = { 0x03c, 0x088, 0x094, 0x098, 0x080, 0x084, 0x120, 0x058, 0x05c };
-static const uint8_t sr_val[3][9] = { { 0x05, 0x34, 0xc0, 0x0b, 0x37, 0x04, 0x04, 0x71, 0x0c },
-	                              { 0x03, 0x34, 0xc0, 0x0b, 0x07, 0x07, 0x08, 0x71, 0x0c },
-	                              { 0x01, 0x46, 0x00, 0x05, 0x0f, 0x0e, 0x08, 0x97, 0x10 } };
+static const uint8_t sr_val[RATES][9] = { { 0x05, 0x34, 0xc0, 0x0b, 0x37, 0x04, 0x04, 0x71, 0x0c },
+	                                  { 0x03, 0x34, 0xc0, 0x0b, 0x07, 0x07, 0x08, 0x71, 0x0c },
+	                                  { 0x01, 0x46, 0x00, 0x05, 0x0f, 0x0e, 0x08, 0x97, 0x10 },
+	                                  { 0x00, 0x34, 0xc0, 0x0b, 0x17, 0x15, 0x08, 0x71, 0x0c } };
 /* qmp_v6_dp_tx_tbl (:1535-1547), both lanes' tx blocks */
 static const uint8_t tx_off[11] = { 0xc8, 0x20, 0x2c, 0x08, 0x1c, 0xc0, 0x60, 0xc4, 0x3c, 0x40, 0x24 };
 static const uint8_t tx_val[11] = { 0x40, 0x30, 0x3b, 0x0f, 0x03, 0x0f, 0x00, 0x00, 0x0c, 0x0c, 0x04 };
-/* swing / pre-emphasis [v][p]: qmp_dp_v6_*_hbr_rbr (:2462-2474) and qmp_dp_v5_*_hbr3_hbr2 (:2434-2446) */
+/* swing / pre-emphasis [v][p]: qmp_dp_v6_*_hbr_rbr (:2462-2474) and qmp_dp_v5_*_hbr3_hbr2 (:2434-2446, HBR2 and HBR3) */
 static const uint8_t sw_tab[2][4][4] = { { { 0x27, 0x2f, 0x36, 0x3f }, { 0x31, 0x3e, 0x3f, 0xff }, { 0x36, 0x3f, 0xff, 0xff },
 	                                   { 0x3f, 0xff, 0xff, 0xff } },
 	                                 { { 0x22, 0x32, 0x36, 0x3a }, { 0x29, 0x39, 0x3f, 0xff }, { 0x30, 0x3f, 0xff, 0xff },
@@ -2789,7 +2928,7 @@ static void
 s3_swing(uint32_t ri, uint32_t v, uint32_t p)
 {
 	vm_offset_t t[2] = { dp->qmp + QD_TXA, dp->qmp + QD_TXB };
-	uint8_t a = sw_tab[ri == 2][v][p], b = pe_tab[ri == 2][v][p];
+	uint8_t a = sw_tab[ri >= 2][v][p], b = pe_tab[ri >= 2][v][p];   /* link_rate <= 2700: hbr_rbr, else hbr3_hbr2 */
 
 	if (a == 0xff && b == 0xff) {
 		return;                                 /* qmp_combo_configure_dp_swing's -EINVAL: nothing written */
@@ -3237,6 +3376,9 @@ mwhy(const struct icedp_mode *m, uint32_t ri, uint32_t ln)
 	}
 	if (m->w > hakios_iceland_dpout_max_width()) {
 		why |= 16;                              /* DP11: wider than one DPU layer mixer (DP10's LM_4 alone) */
+	} else if (m->w > ICEDP_ONE_LM && ((m->w & 1) || m->pclk_khz / 2 > ICEDP_MAX_PCLK ||
+	    (uint64_t)m->w * m->h * 4 > (32ull << 20))) {
+		why |= 16;                              /* DPX item 2: two mixers: an even width, pclk / 2 <= 675 MHz, one 32 MiB half */
 	}
 	return why;
 }
@@ -3265,20 +3407,20 @@ mpick(uint32_t ri, uint32_t ln, uint8_t flag)
 	ml_begin();
 	for (uint32_t i = 0; i < l->count; i++) {
 		struct icedp_mode *m = &l->m[i];
-		uint32_t why = mwhy(m, ri, ln), need = 3;
+		uint32_t why = mwhy(m, ri, ln), need = dp->rates;
 		uint64_t key;
 
 		m->flags = (uint8_t)(why ? m->flags & ~flag : m->flags | flag);
 		if (flag == ICEDP_M_FITS) {
 			m->why = (uint8_t)why;
-			for (need = 0; need < 3 && (mwhy(m, need, ln) & 1); need++) {
+			for (need = 0; need < dp->rates && (mwhy(m, need, ln) & 1); need++) {
 			}
 			say("s3 mode %2u: %4ux%-4u %2u.%03u Hz %3u.%03u MHz h %u/%u/%u v %u/%u/%u%s%s %-7s%s needs %s: %s%s%s%s%s%s\n", i,
 			    m->w, m->h, m->refresh_mhz / 1000, m->refresh_mhz % 1000, m->pclk_khz / 1000, m->pclk_khz % 1000, m->hfp,
 			    m->hsw, m->htot - m->w - m->hfp - m->hsw, m->vfp, m->vsw, m->vtot - m->h - m->vfp - m->vsw,
 			    m->flags & ICEDP_M_HNEG ? " -h" : " +h", m->flags & ICEDP_M_VNEG ? "-v" : "+v", msrc[m->src],
-			    m->flags & ICEDP_M_PREFERRED ? " pref" : "     ", need < 3 ? (need == 0 ? "RBR" : need == 1 ? "HBR" : "HBR2") :
-			    "more than HBR2", why ? "no:" : "fits", why & 1 ? " link" : "", why & 2 ? " tmds" : "", why & 4 ? " range" : "",
+			    m->flags & ICEDP_M_PREFERRED ? " pref" : "     ", need < dp->rates ? (need == 0 ? "RBR" : need == 1 ? "HBR" :
+			    need == 2 ? "HBR2" : "HBR3") : dp->rates > 3 ? "more than HBR3" : "more than HBR2", why ? "no:" : "fits", why & 1 ? " link" : "", why & 2 ? " tmds" : "", why & 4 ? " range" : "",
 			    why & 8 ? " timing" : "", why & 16 ? " dpu" : "");
 		}
 		if (why) {
@@ -3556,7 +3698,21 @@ s3_link(uint32_t ri, uint32_t maxri, uint32_t ln)
 			return false;
 		}
 		/* msm_dp_ctrl_on_link's fallback: the rate down, then (some lanes recovered) half the lanes at the top rate */
-		if (step == 1) {
+		if (ri == 3) {
+			/* DPX item 1 (the owner's rule): HBR3 failed -> HBR2 on the same lanes, and HBR3 is the top no more */
+			say("s3 train: HBR3 failed (%s): HBR2 on %u lanes next, HBR3 not tried again on this plug (icedp_hbr3)\n",
+			    step == 1 ? "clock recovery" : "channel equalisation", ln);
+			ri = maxri = dp->s3_maxri = 2;
+			ml_begin();
+			dp->ml.max_link_khz = rate_khz[2];
+			ml_end();
+			if (step == 2) {
+				lgroup("clear pattern");
+				dw(0x102, 0);
+				lflush();
+				IOSleep(dp->eq_us / 1000 + 1);
+			}
+		} else if (step == 1) {
 			if (ri > 0) {
 				ri--;
 			} else if (ln > 1 && cr_ok(s, ln / 2)) {
@@ -3610,19 +3766,28 @@ s3_stream(uint32_t idx)
 	vm_offset_t l = dp->dpl, p = dp->dpp0;
 	uint32_t ri = dp->s3_ri, hss = m->w + m->hfp, vss = m->h + m->vfp, tu, vb, vb2, mv, nv, vstart, vend;
 	bool fact, rdy, ok;
+	/* DPX item 2: wider than one DPU mixer (only with icedpo_4k: two mixers merged) = the wide bus, Linux's way for kaanapali DP
+	 * (dp_display.c wide_bus_supported, msm_dp_ctrl_on_stream :2684-2685): the pixel clock halved, MMSS_DP_INTF_CONFIG's
+	 * DATABUS_WIDEN (msm_dp_panel_timing_cfg), MSA and TU from the full mode clock (config_msa, calc_tu_parameters) */
+	const bool wide = m->w > ICEDP_ONE_LM;
 
-	if (!s3_pclk_on(ri, m->pclk_khz)) {
+	if (!s3_pclk_on(ri, wide ? m->pclk_khz / 2 : m->pclk_khz)) {
 		return false;
 	}
+	dp->s3_wide = wide;
 	fact = tu_calc(m, ri, dp->s3_ln, &tu, &vb, &vb2);
-	/* msm_dp_ctrl_config_msa (:2566-2632): M / N of the pixel RCG, x5, N at least 0x8000, x2 at HBR2 */
+	/* msm_dp_ctrl_config_msa (:2566-2632): M / N of the pixel RCG, x5, N at least 0x8000, x2 at HBR2, x3 at HBR3 */
 	mv = dp->pm * 5;
 	nv = dp->pn;
+	if (wide) {
+		frac16(m->pclk_khz, rate_px[ri], &mv, &nv);     /* the stream's full rate (config_msa's stream_rate_khz) */
+		mv *= 5;
+	}
 	if (nv < 0x8000) {
 		mv *= 0x8000 / nv;
 		nv *= 0x8000 / nv;
 	}
-	nv *= ri == 2 ? 2 : 1;
+	nv *= ri == 3 ? 3 : ri == 2 ? 2 : 1;            /* DPX item 1: x3 at HBR3 (config_msa :2626-2627) */
 	dp->s3_done |= S3_STREAM;
 	lgroup("stream: flush, misc, timing, msa, tu");
 	jw(l, rd(l) | (3u << 23));                      /* FLUSH_MODE_SDE_PERIPH_UPDATE (hw_version 0x20000000 >= 1.2) */
@@ -3632,7 +3797,7 @@ s3_stream(uint32_t idx)
 	jw(l + L_SYNC, (m->flags & ICEDP_M_VNEG ? 1u << 31 : 0) | (uint32_t)m->vsw << 16 | (m->flags & ICEDP_M_HNEG ? 1u << 15 : 0) |
 	    m->hsw);
 	jw(l + L_ACTIVE, (uint32_t)m->h << 16 | m->w);
-	jw(p + P_INTF, rd(p + P_INTF) & ~0x10u);        /* no wide bus: the TPG at the full pixel clock */
+	jw(p + P_INTF, wide ? rd(p + P_INTF) | 0x10u : rd(p + P_INTF) & ~0x10u);       /* DATABUS_WIDEN only for the wide modes */
 	jw(l + L_MVID, mv);
 	jw(l + L_NVID, nv);
 	jw(p + P_DTO, 0);
@@ -3658,7 +3823,15 @@ s3_stream(uint32_t idx)
 		}
 	}
 	jw(p + 0x58, 0);
-	jw(p + P_TPG, 0x100);                           /* DP_TPG_CHECKERED_RECT_PATTERN */
+	/*
+	 * D-G8 (the owner: "bypass the checkered screen ... it showed for a few seconds before showing the screen"): with icedp_out
+	 * and icedpo_quiet (default 1) no pattern is selected (TPG_MAIN_CONTROL 0): the timing engine and the stream state run as
+	 * before (so the link is held, ready_for_video and the DPU hand-over are as before), but the controller carries no checkered
+	 * rectangles; the DPU's stream on (hakios_iceland_dp_stream) then puts INTF_0's pixels on the link. Linux's msm DP never
+	 * enables its TPG for a normal plug (dp_panel.c tpg_enable is the debug path); it holds the link with the idle pattern
+	 * (msm_dp_ctrl_push_idle) until the encoder's timing is on. icedpo_quiet=0 or no icedp_out: the checkered pattern as before.
+	 */
+	jw(p + P_TPG, dp->out != 0 && dp->quiet != 0 ? 0 : 0x100);   /* DP_TPG_CHECKERED_RECT_PATTERN (0: none) */
 	jw(p + P_TPGCFG, 0x5);                          /* BPP_8BIT | RGB */
 	jw(p + P_BIST, 1);
 	jw(p + P_TE, 1);
@@ -3728,9 +3901,9 @@ static void dpd_up(void);              /* DPA3 (below dpt_stop) */
 static void
 dpa_up(void)
 {
-	static const uint32_t acr[3] = { 0x80004100u, 0x80004110u, 0x80004120u };      /* sel << 4 | 31 | 14 | 8: RBR HBR HBR2 */
+	static const uint32_t acr[RATES] = { 0x80004100u, 0x80004110u, 0x80004120u, 0x80004130u }; /* sel << 4 | 31 | 14 | 8 */
 	vm_offset_t l = dp->dpl;
-	uint32_t ri = dp->s3_ri > 2 ? 2 : dp->s3_ri, ln = dp->s3_ln, lvl = ln == 4 ? 5 : ln == 2 ? 8 : 14, isrc, n0 = dp->nj;
+	uint32_t ri = dp->s3_ri > RATES - 1 ? RATES - 1 : dp->s3_ri, ln = dp->s3_ln, lvl = ln == 4 ? 5 : ln == 2 ? 8 : 14, isrc, n0 = dp->nj;
 
 	dp->dpa_done = true;
 	if (!(dp->s3_done & S3_STREAM) || !dpa_link_on() || !BRANCH_ON(rd(dp->cc + CC_PIXEL0))) {
@@ -4035,6 +4208,7 @@ lk_publish(bool up, const char *why)
 		k->n_modes = n;
 		k->chosen = ch == ~0u ? 0 : ch;
 		k->up = ch != ~0u;
+		k->wide_bus = dp->s3_wide ? 1 : 0;      /* DPX item 2: INTF_0's timing follows (dpo_timing) */
 		k->lanes = dp->s3_ln;
 		k->rate_khz = rate_khz[dp->s3_ri];
 		lim = (uint32_t)((uint64_t)rate_khz[dp->s3_maxri] * 8 * dp->s3_maxln * 994 / 24000);
@@ -4049,8 +4223,8 @@ lk_publish(bool up, const char *why)
 		const struct hakios_dp_mode *c = &k->modes[k->chosen];
 
 		say("s3 dpu: link published UP (%s): seq %u, %u modes, chosen %u = %ux%u@%u.%03u (%u kHz), %u Mbit/s a lane x %u, max "
-		    "pixel clock %u kHz, wide bus 0\n", why, k->seq, k->n_modes, k->chosen, c->hdisplay, c->vdisplay, c->vrefresh_mhz / 1000,
-		    c->vrefresh_mhz % 1000, c->pclk_khz, k->rate_khz / 100, k->lanes, k->max_pclk_khz);
+		    "pixel clock %u kHz, wide bus %u\n", why, k->seq, k->n_modes, k->chosen, c->hdisplay, c->vdisplay, c->vrefresh_mhz / 1000,
+		    c->vrefresh_mhz % 1000, c->pclk_khz, k->rate_khz / 100, k->lanes, k->max_pclk_khz, k->wide_bus);
 	} else {
 		say("s3 dpu: link published DOWN (%s): seq %u%s\n", why, k->seq, up ? " (the chosen mode is not among the published: "
 		    "NOT up)" : "");
@@ -4378,7 +4552,8 @@ static void
 s3_up(void)
 {
 	const uint8_t *c = dp->dpcd;
-	uint32_t idx, ri, ri0 = c[1] >= 0x14 ? 2 : c[1] >= 0x0a ? 1 : 0, lpin = dp->mux == 2 ? 4 : 2, ls = c[2] & 0x1f;
+	uint32_t idx, ri, ri0 = c[1] >= 0x1e && dp->rates > 3 ? 3 : c[1] >= 0x14 ? 2 : c[1] >= 0x0a ? 1 : 0, lpin = dp->mux == 2 ? 4 : 2,
+	    ls = c[2] & 0x1f;
 	uint8_t v = 0;
 
 	if (ri0 > dp->rate_cap) {
@@ -4388,15 +4563,28 @@ s3_up(void)
 		    rate_khz[ri0] / 100, rate_khz[dp->rate_cap] / 100);
 		ri0 = dp->rate_cap;
 	}
+	if (ri0 == 3 && !dp->mmcx_nom) {
+		/* DPX item 1: the 810 MHz link clock's OPP needs MMCX at nominal (kaanapali.dtsi dp_opp_table: opp-810000000
+		 * required-opps rpmhpd_opp_nom = 256); voted once, never released (hakios_iceland_rpmh_arc, as video / camera) */
+		const int r = hakios_iceland_rpmh_arc("mmcx.lvl", 256);
+
+		dp->mmcx_nom = r >= 0;
+		say("s3 rate: HBR3 offered (DPCD 001 %#x): MMCX nominal (256) %s (%d)%s\n", c[1], r >= 0 ? "voted" : "NOT voted", r,
+		    r >= 0 ? "" : ": the link tops at HBR2");
+	}
+	if (ri0 == 3 && !dp->mmcx_nom) {
+		ri0 = 2;
+	}
 	dp->gone = false;
 	dp->nj = dp->jn = dp->jbad = 0;
 	dp->s3_maxri = ri0;
 	dp->s3_maxln = ls >= 4 && lpin == 4 ? 4 : ls >= 2 ? 2 : 1;
 	dp->cr_us = (c[0] >= 0x14 || (c[14] & 0x7f) == 0) ? 100 : ((c[14] & 0x7f) > 4 ? 4 : (c[14] & 0x7f)) * 4000;
 	dp->eq_us = (c[14] & 0x7f) == 0 ? 400 : ((c[14] & 0x7f) > 4 ? 4 : (c[14] & 0x7f)) * 4000;
-	say("s3: start (icedp_s3=%#x): sink max %u Mbit/s a lane x %u lanes, pins %u lanes: at most %u Mbit/s x %u (no HBR3 tables); "
-	    "CR wait %u us, EQ wait %u us (+%u ms after HPD)\n", dp->s3, rate_khz[ri0] / 100, ls, lpin, rate_khz[ri0] / 100,
-	    dp->s3_maxln, dp->cr_us, dp->eq_us, (uint32_t)(now_ms() - dp->up_ms));
+	say("s3: start (icedp_s3=%#x): sink max %u Mbit/s a lane (DPCD 001 %#x) x %u lanes, pins %u lanes: at most %u Mbit/s x %u "
+	    "(%s); CR wait %u us, EQ wait %u us (+%u ms after HPD)\n", dp->s3, c[1] >= 0x1e ? 8100u : c[1] >= 0x14 ? 5400u :
+	    c[1] >= 0x0a ? 2700u : 1620u, c[1], ls, lpin, rate_khz[ri0] / 100, dp->s3_maxln, dp->rates > 3 ? "icedp_hbr3: HBR3 "
+	    "tables on" : "icedp_hbr3=0: no HBR3", dp->cr_us, dp->eq_us, (uint32_t)(now_ms() - dp->up_ms));
 	s3_branch();
 	s3_settle();
 	if (pan_gone("after the settle")) {
@@ -4599,6 +4787,38 @@ pan_one(const uint8_t *m, uint32_t n)
 	if (port != 0 || !(dp->bits & 0x3eu)) {
 		return;
 	}
+	/*
+	 * S16 K6 C1-01 (icedp_hpdleave, code default 1; =0 off): a notification that moves the port OUT of DP mode (HPD low, mux none / USB3 or
+	 * another SVID) while the link is still published up although S2 is no longer up (s2_down already published down in every other
+	 * path) reports HPD low once, so the DP-out display does not stay "connected" to a gone sink (joonhoekim/tb323fu-linux dda44cb20d
+	 * 0228, GPL: the fact only; no register is written here, no AUX / DPCD read follows). Line "s3 dpu: link published DOWN (left DP mode)".
+	 *
+	 * S16 K6 DK-07 (icedp_hpdsame, code default 1; =0 off): an IRQ_HPD that changes nothing (HPD high, the same pin and mux as the plug
+	 * S2 holds, IRQ_HPD set) is acted on once as the DPCD status read below and is never a new plug or a USBSS / sbu write; and with
+	 * the link published down (no sink answer to expect) the DPCD read is skipped (a link-down guard: no AUX traffic to a gone sink).
+	 */
+	{
+		static int leave = -1, same = -1;
+
+		if (leave < 0) {
+			uint32_t w = 1, x = 1;
+
+			(void)PE_parse_boot_argn("icedp_hpdleave", &w, sizeof(w));
+			(void)PE_parse_boot_argn("icedp_hpdsame", &x, sizeof(x));
+			leave = w != 0;
+			same = x != 0;
+		}
+		if (leave == 1 && dp->lk.up && !dp->up && (!hpd || mux == 0 || mux == 1 || svid != 0xff01)) {
+			lk_publish(false, "left DP mode (icedp_hpdleave)");
+		}
+		if (same == 1 && dp->up && irq && hpd && svid == 0xff01 && (mux == 2 || mux == 3) && pin == dp->pin && mux == dp->mux) {
+			if (!(dp->done & DP_AUX) || !dp->lk.up) {
+				say("s3: IRQ_HPD with the same state (pin %c mux %u) while the link is %s: nothing to read, no sbu / usbss write "
+				    "(icedp_hpdsame)\n", pin ? 'A' + pin - 1 : '-', mux, dp->lk.up ? "up without AUX" : "down");
+				return;
+			}
+		}
+	}
 	if (!hpd || mux == 0 || svid != 0xff01) {
 		dp->wait_unplug = false;                /* DP9 */
 	}
@@ -4741,7 +4961,7 @@ dp_thread(__unused void *arg, __unused wait_result_t wr0)
  * bytes). An unknown value: the word ignored, said once.
  */
 static uint32_t
-dp_rate_word(const char *word, uint32_t none, char *said, size_t said_len)
+dp_rate_word(const char *word, uint32_t none, uint32_t top, char *said, size_t said_len)
 {
 	union {
 		char s[8];
@@ -4755,15 +4975,20 @@ dp_rate_word(const char *word, uint32_t none, char *said, size_t said_len)
 	}
 	v.s[7] = 0;
 	if ((v.s[0] | 0x20) == 'h' || (v.s[0] | 0x20) == 'r') {
-		ri = strcmp(v.s, "hbr2") == 0 || strcmp(v.s, "HBR2") == 0 ? 2 : strcmp(v.s, "hbr") == 0 || strcmp(v.s, "HBR") == 0 ? 1 :
+		ri = strcmp(v.s, "hbr3") == 0 || strcmp(v.s, "HBR3") == 0 ? 3 :
+		    strcmp(v.s, "hbr2") == 0 || strcmp(v.s, "HBR2") == 0 ? 2 : strcmp(v.s, "hbr") == 0 || strcmp(v.s, "HBR") == 0 ? 1 :
 		    strcmp(v.s, "rbr") == 0 || strcmp(v.s, "RBR") == 0 ? 0 : none;
 		(void)snprintf(said, said_len, "%s", v.s);
 	} else {
-		ri = v.n == 5400 || v.n == 2 ? 2 : v.n == 2700 || v.n == 1 ? 1 : v.n == 1620 || v.n == 0 ? 0 : none;
+		ri = v.n == 8100 || v.n == 3 ? 3 : v.n == 5400 || v.n == 2 ? 2 : v.n == 2700 || v.n == 1 ? 1 :
+		    v.n == 1620 || v.n == 0 ? 0 : none;
 		(void)snprintf(said, said_len, "%llu", (unsigned long long)v.n);
 	}
+	if (ri != none && ri >= top) {
+		ri = top - 1;                           /* DPX item 1: hbr3 / 8100 without icedp_hbr3 is HBR2 */
+	}
 	if (ri == none) {
-		printf("icedp: %s=%s: not 1620 / 2700 / 5400 (rbr / hbr / hbr2): ignored\n", word, said);
+		printf("icedp: %s=%s: not 1620 / 2700 / 5400 / 8100 (rbr / hbr / hbr2 / hbr3): ignored\n", word, said);
 	}
 	return ri;
 }
@@ -4771,7 +4996,7 @@ dp_rate_word(const char *word, uint32_t none, char *said, size_t said_len)
 void
 hakios_iceland_dp_init(void)
 {
-	uint32_t census = 0, bits = 0, i2ctest = 0, rate_cap, rate_try, dpa = 0;
+	uint32_t census = 0, bits = 0, i2ctest = 0, rate_cap, rate_try, dpa = 0, hbr3 = 0, rates, ss_dp = 0;
 	char cap_s[24] = "", try_s[24] = "";
 	PE_Video video;
 	thread_t thread;
@@ -4801,13 +5026,16 @@ hakios_iceland_dp_init(void)
 		}
 		return;
 	}
-	rate_cap = dp_rate_word("icedp_rate", 2, cap_s, sizeof(cap_s));         /* MERGE: the faster-link words (above) */
-	rate_try = dp_rate_word("icedp_rate_try", ~0u, try_s, sizeof(try_s));
+	(void)PE_parse_boot_argn("icedp_hbr3", &hbr3, sizeof(hbr3));   /* DPX item 1 (built in =1; 0 = HBR2 the top as before) */
+	(void)PE_parse_boot_argn("iceusbh_ss_dp", &ss_dp, sizeof(ss_dp));      /* DPX item 3 (built in =1; 0 = DOCK1 as before) */
+	rates = hbr3 ? RATES : RATES - 1;
+	rate_cap = dp_rate_word("icedp_rate", rates - 1, rates, cap_s, sizeof(cap_s));  /* MERGE: the faster-link words (above) */
+	rate_try = dp_rate_word("icedp_rate_try", ~0u, rates, try_s, sizeof(try_s));
 	if (rate_try != ~0u) {
 		printf("icedp: icedp_rate=%s icedp_rate_try=%s: S3's link at most %u Mbit/s a lane; trained first at %u Mbit/s when the "
 		    "sink allows (the fallback as Linux's)\n", cap_s[0] ? cap_s : "(sink's)", try_s, rate_khz[rate_cap] / 100,
 		    rate_khz[MIN(rate_try, rate_cap)] / 100);
-	} else if (rate_cap != 2) {
+	} else if (rate_cap != rates - 1) {
 		printf("icedp: icedp_rate=%s: S3's link at most %u Mbit/s a lane; trained at the lowest rate the mode fits\n", cap_s,
 		    rate_khz[rate_cap] / 100);
 	}
@@ -4825,7 +5053,9 @@ hakios_iceland_dp_init(void)
 	}
 	dp->census = census;
 	dp->bits = bits & (DP_PAN | DP_CLK | DP_PHY | DP_SBU | DP_AUX | DP_EDID | DP_I2CSET);
-	dp->rate_cap = rate_cap;                        /* MERGE: icedp_rate (2: the sink's top) */
+	dp->rate_cap = rate_cap;                        /* MERGE: icedp_rate (rates - 1: the sink's top) */
+	dp->rates = rates;                              /* DPX item 1: 4 with icedp_hbr3 */
+	dp->ss_dp = ss_dp == 1;                         /* DPX item 3: iceusbh_ss_dp (built in =1) */
 	dp->rate_try = rate_try;                        /* MERGE: icedp_rate_try (~0u: none) */
 	dp->dpa = dpa | ((dpa & 8u) ? 4u : 0);          /* DPA1: the engine needs the SDP set-up */
 	dp->dpa_at = (dpa & 0x40u) ? 8 : 20;           /* DPA3: the device 8 s after the link up / the DPU's stream on */
@@ -4844,6 +5074,8 @@ hakios_iceland_dp_init(void)
 	dp->ml.version = ICEDP_MODES_VERSION;
 	dp->mtx = lck_mtx_alloc_init(lck_grp_alloc_init("icedp", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
 	(void)PE_parse_boot_argn("icedp_out", &dp->out, sizeof(dp->out));      /* DP11: DP10's word, read here too */
+	dp->quiet = 1;
+	(void)PE_parse_boot_argn("icedpo_quiet", &dp->quiet, sizeof(dp->quiet));   /* D-G8: =0 restores the TPG's checkered rectangles and the 10 s pattern */
 	(void)PE_parse_boot_argn("icedp_s3", &dp->s3, sizeof(dp->s3));
 	(void)PE_parse_boot_argn("icedp_s3_hold", &dp->s3_hold, sizeof(dp->s3_hold));
 	dp->s3_hold = dp->s3_hold < 10 ? 10 : dp->s3_hold > 600 ? 600 : dp->s3_hold;

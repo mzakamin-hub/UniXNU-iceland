@@ -49,6 +49,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/socket.h>
 #include <sys/systm.h>
+#include "hakios_iceland_net_lqm.h"   /* KERNWA #3: the pure LQM target/decision (host-tested) */
 
 #define say(...) printf("icenet: " __VA_ARGS__)
 /* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
@@ -61,13 +62,19 @@ extern uint32_t hakios_icequiet(uint32_t family);
 extern volatile int native_null_ethernet_state;
 extern int native_null_ethernet_link(int up);
 extern int native_null_ethernet_input(const uint8_t *frame, uint32_t length);
+/* SURV11 HM-16 (icewifi_rxbatch): frames are chained and handed to en0 in one inputPacket(); flush = hand over what is held */
+extern void native_null_ethernet_rxbatch(uint32_t frames);
+extern void native_null_ethernet_flush(void);
+extern void native_null_ethernet_rxstats(uint64_t *frames, uint64_t *flushes, uint32_t *max_held);
+static uint32_t net_rxbatch;            /* icewifi_rxbatch: 0 = one inputPacket() per frame (as before) */
+extern int native_null_ethernet_input_csum(const uint8_t *frame, uint32_t length, uint32_t performed, uint32_t value);
 extern int native_null_ethernet_name(char *name, size_t size);
 extern int native_null_ethernet_address(const uint8_t *address);
 extern void native_null_ethernet_counts(uint64_t *enables, uint64_t *sent, uint64_t *dropped);
 /* the driver object's station (hakios_iceland_ath12k.c): weak, a kernel without ath12k.o still links */
 extern int nw_wifi_tx(const uint8_t *eth, size_t len) __attribute__((weak));
 extern void hakios_iceland_wifi_kick(void);     /* CHK W1 (hakios_iceland_ath12k.c) */
-extern int hakios_chk_word(const char *name, unsigned int bit);  /* CHK: pexpert/arm/pe_builtin_args.c */
+/* icewifi_lqm (below) reads its word itself since the KERNWA flip (absent = on); hakios_chk_word is gone from here */
 /* the driver's transmit completion counts as text, "... tqm A B C ...": C is TQM's CMD_REMOVE_TX (sent, never acknowledged) */
 extern void nw_wifi_tx_reasons(char *text, int size) __attribute__((weak));
 /* hakios_iceland_wifimenu.c */
@@ -107,12 +114,218 @@ static uint32_t net_ip, net_mask, net_gw;       /* the lease that passed (host o
  * Here the refused packet is duplicated and parked (a ring of NET_TXQ_MAX), and hakios_iceland_net_poll() drains it
  * once per pass of the driver's loop; ENOBUFS reaches the stack only when the park itself is full. All the queue's
  * storage is on the heap (the kernel's __DATA has none to spare). */
-#define NET_TXQ_MAX 256
-static bool net_txq_read;               /* icewifi_txq read once */
+static uint32_t net_txq_max = 256;      /* SURV11 HM-16 icewifi_txring: 256 (as before) up to 2048 slots (heap pointers only) */
+#define NET_TXQ_MAX net_txq_max
+static bool net_txq_read;              /* icewifi_txq read once */
 static int net_txq_on;                  /* the gate */
 static mbuf_t *net_txq;                 /* NET_TXQ_MAX slots, heap, under net_txq_lock */
 static unsigned net_txq_head, net_txq_n;
 static LCK_MTX_DECLARE(net_txq_lock, &net_grp);
+
+/*
+ * ---- icewifi_csum (WIFI9 W6, built in =1; icewifi_csum=0 = every checksum in software, as before) ----
+ * TCP / UDP checksums by the radio both ways, sheng's way: huanmeng's d789c90 in sheng's tree (BSD-2-Clause-Patent,
+ * ShengEthernet getChecksumSupport, WifiNet on_rx_packet_ex / if_output, off-word wifi-hw-csum=0; method only).
+ *   en0 (iokit/Native/NullEthernet) tells the stack: out TCP / UDP over IPv4 and IPv6 (the IPv4 header's own sum stays
+ *   the stack's), in IP + TCP / UDP. Only with icewifi_net=1 (the station's frames; the self-test is left as it is).
+ *   TX: while a frame is handed to the driver (nw_wifi_tx, under net_tx_lock) hakios_iceland_net_txcsum() says whether
+ *   the stack left its TCP / UDP sum to the hardware; the driver object (hakios wifi9 tools/ath12k-csum.py) sends it
+ *   CHECKSUM_PARTIAL and the TCL computes it.
+ *   RX: the driver tells hakios_iceland_net_rxcsum() the hardware's verdict (no IP / L4 error) right before it hands a
+ *   frame over; that verdict holds for that one frame, and the mbuf is marked only for an IPv4 frame (20 B header, not a
+ *   fragment) or an IPv6 one carrying TCP or UDP (a UDP sum of 0 = none: not marked as checked).
+ */
+static int net_csum = -1;
+static uint32_t net_csum_tx_now;        /* under net_tx_lock: the frame being handed over asks for it */
+static int net_csum_rx_next;            /* the driver's thread: the verdict for the next hakios_iceland_net_rx() frame */
+static uint64_t net_csum_out, net_csum_in, net_csum_in_ip;
+int hakios_iceland_net_csum(void);
+int hakios_iceland_net_txcsum(void);
+void hakios_iceland_net_rxcsum(int verified);
+
+int
+hakios_iceland_net_csum(void)
+{
+	if (net_csum < 0) {
+		uint32_t v = 0, mode = 0;
+
+		(void)PE_parse_boot_argn("icewifi_csum", &v, sizeof(v));   /* default 0 here; built in =1 */
+		(void)PE_parse_boot_argn("icewifi_net", &mode, sizeof(mode));
+		net_csum = v != 0 && mode == 1;
+		if (net_csum) {
+			printf("icenet: icewifi_csum=1: TCP / UDP checksums by the radio both ways (out: TCP / UDP over IPv4 and IPv6; "
+			    "in: IP + TCP / UDP the hardware found good)\n");
+		} else {
+			printf("icenet: icewifi_csum=%u: as before: every checksum in software%s\n", v != 0,
+			    v != 0 ? " (only with icewifi_net=1)" : "");
+		}
+	}
+	return net_csum;
+}
+
+int
+hakios_iceland_net_txcsum(void)
+{
+	return net_csum_tx_now != 0;
+}
+
+void
+hakios_iceland_net_rxcsum(int verified)
+{
+	net_csum_rx_next = net_csum == 1 && verified;
+}
+
+/* the stack's ask for this frame (TCP / UDP left to the hardware), with the word on */
+static uint32_t
+net_csum_asked(mbuf_t packet)
+{
+	mbuf_csum_request_flags_t req = 0;
+	uint32_t value = 0;
+
+	if (net_csum != 1) {
+		return 0;
+	}
+	(void)mbuf_get_csum_requested(packet, &req, &value);
+	return (req & (MBUF_CSUM_REQ_TCP | MBUF_CSUM_REQ_UDP | MBUF_CSUM_REQ_TCPIPV6 | MBUF_CSUM_REQ_UDPIPV6)) != 0;
+}
+
+/* the mbuf marks for a received frame the hardware found good (sheng's checks), 0 = none */
+static uint32_t
+net_csum_marks(const uint8_t *e, size_t len)
+{
+	const uint32_t l4 = MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR;
+
+	if (len >= 34 && e[12] == 0x08 && e[13] == 0x00) {
+		const uint8_t *ip = e + 14;
+		const uint32_t total = (uint32_t)ip[2] << 8 | ip[3], frag = ((uint32_t)ip[6] << 8 | ip[7]) & 0x3fffu;
+
+		if (ip[0] != 0x45 || frag != 0 || total < 20 || 14 + (size_t)total > len) {
+			return 0;
+		}
+		if (ip[9] == 6 && total >= 40) {
+			return MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD | l4;
+		}
+		if (ip[9] == 17 && total >= 28 && (e[40] | e[41]) != 0) {
+			return MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD | l4;
+		}
+		return MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD;
+	}
+	if (len >= 62 && e[12] == 0x86 && e[13] == 0xdd && (e[14] >> 4) == 6) {
+		const uint32_t plen = (uint32_t)e[18] << 8 | e[19];
+
+		if (14 + 40 + (size_t)plen > len) {
+			return 0;
+		}
+		if (e[20] == 6 && plen >= 20) {
+			return l4;
+		}
+		if (e[20] == 17 && plen >= 8 && (e[60] | e[61]) != 0) {
+			return l4;
+		}
+	}
+	return 0;
+}
+
+/*
+ * ---- PEER1 item 4.2 (8 Dec 2026), boot-arg icenet_txst (built in =1; icenet_txst=0 = as before) ----
+ * SKYWALK TX stats on en0, yzddmr6 813422a (BSD-2-Clause-Patent; method only, written fresh here): on macOS 27 the
+ * compatibility Skywalk netif nexus attaches to the family's IOEthernetInterface (IFCAP_SKYWALK in its capabilities)
+ * and the legacy accounting stops: in this kernel dlil_input_stats_sync() no longer runs for such an interface
+ * (bsd/net/dlil_input.c, IFCAP_SKYWALK), and outbound packets likewise stay 0 in ifi_opackets while bytes are counted
+ * on dequeue, so netstat -ib / Activity Monitor show en0 sending nothing. Ours: when en0 carries IFCAP_SKYWALK, add
+ * 1 packet (bytes 0, as theirs: already accounted) for each frame this file counts out (nc.out: a direct send in
+ * hakios_iceland_net_output, a parked frame only when net_txq_drain hands it to the driver, never at the park).
+ * The IFCAP_SKYWALK guard is what keeps a kernel where the family still counts from counting twice. RX needs none of
+ * this: icewifi_rx2 bit 0 (below) already measures en0's input count against ours and adds only the deficit. One
+ * line when the word is read, one when en0's capability is first seen, and the count in net_status.
+ * gain W2 (13 Dec 2026): a frame this file drops (every nc.out_drop++ below) is also one error on en0's counters
+ * (ifnet_stat_increment_out(ifp, 0, 0, 1); sheng #165, BSD-2-Clause-Patent, method only, written fresh in
+ * net_txerr_count): the same gate and the same IFCAP_SKYWALK guard (where the family still accounts, it counts
+ * the error itself), never a frame parked by net_txq_put and never the held-back lan case, which are not drops.
+ */
+static int net_txst_on = -1;            /* icenet_txst gate (-1: unread) */
+static ifnet_t net_tx_ifp;              /* en0's ifnet, cached (the reference kept: en0 lives as long as the system, like net_rx_ifp) */
+static uint64_t net_txst_counted;       /* outbound packets added here */
+static uint64_t net_txerr_counted;      /* TX drops added here as errors (gain W2) */
+static int net_txst_said;               /* en0's capability said once (1 counted, 2 nothing counted) */
+
+static int
+net_txst_gate(void)
+{
+	if (net_txst_on < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icenet_txst", &v, sizeof(v));   /* default 0 here; built in =1 */
+		net_txst_on = v != 0;
+		say("icenet_txst=%u: %s\n", net_txst_on, net_txst_on ?
+		    "outbound packets counted here when en0 carries IFCAP_SKYWALK (the family's dequeue bytes stand)" :
+		    "as before: en0's outbound packets are not counted here");
+	}
+	return net_txst_on;
+}
+
+/* one outbound packet on en0's counters, under IFCAP_SKYWALK only (see above) */
+static void
+net_txst_count(void)
+{
+	ifnet_t ifp = net_tx_ifp;
+
+	if (!net_txst_gate()) {
+		return;
+	}
+	if (ifp == NULL) {
+		if (ifnet_find_by_name(net_name, &ifp) != 0 || ifp == NULL) {
+			return;         /* en0 not named yet (before the link up there is nothing out anyway) */
+		}
+		net_tx_ifp = ifp;
+	}
+	if ((ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK) == 0) {
+		if (net_txst_said == 0) {
+			net_txst_said = 2;
+			say("%s: icenet_txst=1: no IFCAP_SKYWALK on %s: nothing counted (the legacy accounting stands)\n",
+			    net_name, net_name);
+		}
+		return;
+	}
+	if (net_txst_said == 0) {
+		net_txst_said = 1;
+		say("%s: icenet_txst=1: %s carries IFCAP_SKYWALK: outbound packets counted here from now on\n", net_name, net_name);
+	}
+	(void)ifnet_stat_increment_out(ifp, 1, 0, 0);
+	net_txst_counted++;
+}
+
+/* one TX drop as one error on en0's counters, gain W2 (see the block above): the sibling of net_txst_count --
+ * the same ifnet cache, gate and IFCAP_SKYWALK guard -- called only where nc.out_drop++ happens */
+static void
+net_txerr_count(void)
+{
+	ifnet_t ifp = net_tx_ifp;
+
+	if (!net_txst_gate()) {
+		return;
+	}
+	if (ifp == NULL) {
+		if (ifnet_find_by_name(net_name, &ifp) != 0 || ifp == NULL) {
+			return;         /* en0 not named yet (as in net_txst_count) */
+		}
+		net_tx_ifp = ifp;
+	}
+	if ((ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK) == 0) {
+		if (net_txst_said == 0) {
+			net_txst_said = 2;
+			say("%s: icenet_txst=1: no IFCAP_SKYWALK on %s: nothing counted (the legacy accounting stands)\n",
+			    net_name, net_name);
+		}
+		return;
+	}
+	if (net_txst_said == 0) {
+		net_txst_said = 1;
+		say("%s: icenet_txst=1: %s carries IFCAP_SKYWALK: outbound packets counted here from now on\n", net_name, net_name);
+	}
+	(void)ifnet_stat_increment_out(ifp, 0, 0, 1);
+	net_txerr_counted++;
+}
 
 static int
 net_txq_gate(void)
@@ -121,6 +334,18 @@ net_txq_gate(void)
 		net_txq_read = true;
 		(void)PE_parse_boot_argn("icewifi_txq", &net_txq_on, sizeof(net_txq_on));
 		if (net_txq_on) {
+			/*
+			 * SURV11 HM-16, boot-arg icewifi_txring=<256..2048> (default 0 = 256, as before): the park holds that many frames.
+			 * Method: Ath12kWifi 9f32a5e (its TX ring expanded for bulk traffic; no LICENSE, facts only) and sheng's
+			 * 2048-slot TX ring (UniXNU-sheng f1ef8960 package/WifiNet.cpp via huanmeng); values here are ours: each slot
+			 * is one heap mbuf copy of a frame (at most 1514 B + header), so 2048 slots = 16 KB of pointers and at most
+			 * about 3.3 MB of frames, and the parked frames are the stack's own TCP backlog.
+			 */
+			uint32_t ring = 0;
+
+			if (PE_parse_boot_argn("icewifi_txring", &ring, sizeof(ring)) && ring >= 256 && ring <= 2048) {
+				net_txq_max = ring;
+			}
 			printf("icenet: icewifi_txq=1: en0's output parks in a ring of %u frames and drains on the driver's pass\n",
 			    NET_TXQ_MAX);
 		}
@@ -188,13 +413,17 @@ net_txq_drain(void)
 			if (length >= 14 && length <= NET_FRAME_MAX) {
 				lck_mtx_lock(&net_tx_lock);
 				if (mbuf_copydata(packet, 0, length, net_tx_frame) == 0 && nw_wifi_tx != NULL) {
+					net_csum_tx_now = net_csum_asked(packet);       /* icewifi_csum */
 					r = nw_wifi_tx(net_tx_frame, length);
+					net_csum_out += r == 0 && net_csum_tx_now != 0;
+					net_csum_tx_now = 0;
 				}
 				lck_mtx_unlock(&net_tx_lock);
 			}
 			if (r == 0) {
 				nc.out++;
 				nc.out_bytes += length;
+				net_txst_count();       /* PEER1 4.2: a parked frame leaves here, not at the park */
 				mbuf_free(packet);
 			} else {
 				nc.out_txq_stalls++;
@@ -203,6 +432,7 @@ net_txq_drain(void)
 				}
 				mbuf_free(packet);
 				nc.out_drop++;
+				net_txerr_count();      /* gain W2: a drop here (the parked case returned above) is one error */
 				nc.out_last = -2;
 				nc.out_txq_lost++;
 			}
@@ -656,6 +886,7 @@ hakios_iceland_net_output(mbuf_t packet)
 
 	if (!net_up || net_tx_frame == NULL || length < 14 || length > NET_FRAME_MAX) {
 		nc.out_drop++;
+		net_txerr_count();
 		return !net_up || net_tx_frame == NULL ? ENETDOWN : EMSGSIZE;
 	}
 	lck_mtx_lock(&net_tx_lock);
@@ -663,6 +894,7 @@ hakios_iceland_net_output(mbuf_t packet)
 		/* WIFI1: the link went down while this send waited for the lock (the run's end: the station goes next) */
 		lck_mtx_unlock(&net_tx_lock);
 		nc.out_drop++;
+		net_txerr_count();
 		return ENETDOWN;
 	}
 	if (mbuf_copydata(packet, 0, length, net_tx_frame) == 0) {
@@ -676,7 +908,10 @@ hakios_iceland_net_output(mbuf_t packet)
 		} else if (net_mode == 2) {
 			r = st_tx(net_tx_frame, length);
 		} else if (nw_wifi_tx != NULL) {
+			net_csum_tx_now = net_csum_asked(packet);       /* icewifi_csum */
 			r = nw_wifi_tx(net_tx_frame, length);   /* copies the frame into the station's queue */
+			net_csum_out += r == 0 && net_csum_tx_now != 0;
+			net_csum_tx_now = 0;
 			if (r != 0 && net_txq_gate() && net_txq_put(packet) == 0) {
 				/* icewifi_txq: the driver's queue is full, the frame is parked; the stack is told it is on its way */
 				lck_mtx_unlock(&net_tx_lock);
@@ -690,8 +925,10 @@ hakios_iceland_net_output(mbuf_t packet)
 		hakios_iceland_wifi_kick();     /* CHK W1: icewifi_idle=1's waiting pump goes at once */
 		nc.out++;
 		nc.out_bytes += length;
+		net_txst_count();               /* PEER1 4.2 (the parked early return above counts in the drain) */
 	} else if (!held) {
 		nc.out_drop++;
+		net_txerr_count();
 		nc.out_last = r;
 		nc.out_full += r == -2;
 	}
@@ -839,6 +1076,11 @@ static void
 net_input(const uint8_t *eth, size_t len)
 {
 	uint8_t copy[1024];
+	const uint32_t marks = net_csum_rx_next ? net_csum_marks(eth, len) : 0;   /* icewifi_csum: before any scrub */
+
+	net_csum_rx_next = 0;
+	net_csum_in_ip += marks != 0;
+	net_csum_in += (marks & MBUF_CSUM_DID_DATA) != 0;
 
 	if ((net_rx2_bits() & 2) && len <= sizeof(copy) && len >= 70 && eth[12] == 0x86 && eth[13] == 0xdd && eth[20] == 58 &&
 	    eth[54] == 134) {
@@ -851,7 +1093,8 @@ net_input(const uint8_t *eth, size_t len)
 		}
 	}
 	net_note(eth, len, false);
-	if (native_null_ethernet_input(eth, (uint32_t)len) == 0) {
+	if ((marks != 0 ? native_null_ethernet_input_csum(eth, (uint32_t)len, marks, 0xffffu) :
+	    native_null_ethernet_input(eth, (uint32_t)len)) == 0) {
 		nc.in++;
 		nc.in_bytes += len;
 		if (net_rx_acc == 1) {
@@ -957,14 +1200,21 @@ net_status(const char *why)
 			say("%s: icewifi_txq: parked now %u (of %u), parked once %u, drains that hit a full driver %u, lost there %u\n",
 			    net_name, net_txq_n, NET_TXQ_MAX, nc.out_txq_parked, nc.out_txq_stalls, nc.out_txq_lost);
 		}
+		if (net_csum == 1) {
+			say("%s: icewifi_csum: frames out with the TCP / UDP sum left to the radio %llu; frames in marked checked: IP %llu, "
+			    "TCP / UDP %llu\n", net_name, net_csum_out, net_csum_in_ip, net_csum_in);
+		}
 	} else {
 		say("%s: bytes out %llu in %llu\n", net_name, nc.out_bytes, nc.in_bytes);
 	}
-	say("%s: %s flags %#x (UP %u, RUNNING %u), link %s, %s; enables %llu; frames out %llu (refused %llu, last %d) in %llu "
+	if (net_txst_on == 1) {
+		say("%s: icenet_txst: outbound packets counted under IFCAP_SKYWALK %llu\n", net_name, net_txst_counted);
+	}
+	say("%s: %s flags %#x (UP %u, RUNNING %u), link %s, %s; enables %llu; frames out %llu (refused %llu, errors counted %llu, last %d) in %llu "
 	    "(dropped %llu); DHCP out D%u R%u in O%u A%u N%u; ARP out %u in %u (gateway %u); DNS questions %u answers %u; "
 	    "TCP SYN out %u (outside %u) SYN-ACK in %u (outside %u); ICMP echo out %u replies %u (outside %u); NTP out %u in %u; "
 	    "IPv6 out %u in %u; other out %u in %u; EAPOL kept %u; ups %u downs %u at %llu ms\n", why, net_name, flags,
-	    (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, net_up ? "up" : "down", v4, enables, nc.out, nc.out_drop, nc.out_last,
+	    (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, net_up ? "up" : "down", v4, enables, nc.out, nc.out_drop, net_txerr_counted, nc.out_last,
 	    nc.in, nc.in_drop, nc.dhcp_disc, nc.dhcp_req, nc.dhcp_offer, nc.dhcp_ack, nc.dhcp_nak, nc.arp_out, nc.arp_in, nc.arp_gw,
 	    nc.dns_q, nc.dns_a, nc.syn_out, nc.syn_far, nc.synack_in, nc.synack_far, nc.echo_out, nc.echo_in, nc.echo_far,
 	    nc.ntp_out, nc.ntp_in, nc.v6_out, nc.v6_in, nc.other_out, nc.other_in, nc.eapol, nc.ups, nc.downs, net_ms());
@@ -988,21 +1238,54 @@ hakios_iceland_net_leases(void)
 }
 
 /*
- * CHK W2, boot-arg icewifi_lqm=1 (default 0: as before): en0's link quality metric with its link, 100 (IFNET_LQM_THRESH_GOOD)
- * at up and -2 (IFNET_LQM_THRESH_OFF) at down, as UniXNU-caihong 9977d5de patches/wifi/ShengEthernet.patch:369 does
- * (BSD-2-Clause-Patent): apsd and CloudKit wait for a link of known quality. One line each time.
+ * CHK W2 / KERNWA #3 (yzddmr6 PR190 7a02ceffd, BSD-2-Clause-Patent; method re-implemented in our terms):
+ * en0's BSD link quality metric with its authorized link, 100 (IFNET_LQM_THRESH_GOOD, bsd/net/if_private.h:484) at
+ * up and -2 (IFNET_LQM_THRESH_OFF, :479) at down, as UniXNU-caihong 9977d5de patches/wifi/ShengEthernet.patch:369
+ * does (BSD-2-Clause-Patent): apsd and CloudKit wait for a link of known quality. Against the CHK W2 form, two
+ * changes, both PR190's:
+ *  - default ON since KERNWA (the EN11A flip pattern: v inits to 1, icewifi_lqm=0 is off exactly as before; the
+ *    icechk 0x40 mask bit no longer gates it, an absent word is on);
+ *  - reconciled, not edge-only: the current value is read back and written only when it differs, and net_step()
+ *    re-asks on its periodic passes (PR190's associationTick, serialized there by fSyncLock; here every caller is
+ *    on the net_poll / self-test thread through net_step(), net_try_up(), net_down(), the station's joins and losses
+ *    arriving only as net_want, our snapshot path), so a write refused at the up edge (ENXIO before the ifnet is
+ *    fully attached: bsd/net/kpi_interface.c ifnet_set_link_quality) or a later overwrite converges instead of
+ *    sticking at -2/-1 until the next transition. IFF_RUNNING is never consulted: the family can set it on enable
+ *    while LQM is stale, and matching flags must not suppress the LQM write (PR190: IOEthernetInterface::inputEvent
+ *    skips the LQM update for IEEE 802.11 media, and our carrier presents as Wi-Fi with icewifi_menu=1). One say
+ *    line per attempted write; a value already at target is silent (bsd/net/dlil.c if_lqm_update is a no-op there).
  */
+static bool
+net_lqm_on(void)
+{
+	uint32_t v = 1;
+
+	(void)PE_parse_boot_argn("icewifi_lqm", &v, sizeof(v));   /* KERNWA flip: absent = on, =0 off */
+	return v != 0;
+}
+
 static void
-net_lqm(int quality)
+net_lqm(bool authorized)
 {
 	ifnet_t ifp = NULL;
+	const int quality = hakios_net_lqm_target(authorized);
 
-	if (!hakios_chk_word("icewifi_lqm", 0x40) || ifnet_find_by_name(net_name, &ifp) != 0 || ifp == NULL) {
+	if (!net_lqm_on() || ifnet_find_by_name(net_name, &ifp) != 0 || ifp == NULL) {
 		return;
 	}
-	const errno_t e = ifnet_set_link_quality(ifp, quality);
+	if (hakios_net_lqm_should_write(ifnet_link_quality(ifp), authorized)) {
+		const errno_t e = ifnet_set_link_quality(ifp, quality);
+
+		say("%s: icewifi_lqm: link quality %d (errno %d)\n", net_name, quality, e);
+	}
 	ifnet_release(ifp);
-	say("%s: icewifi_lqm=1: link quality %d (errno %d)\n", net_name, quality, e);
+}
+
+/* the authorized link as net_step() last consumed it (net_up): the reconcile target */
+static void
+net_lqm_sync(void)
+{
+	net_lqm(net_up != 0);
 }
 
 /* the link goes up once macOS has named NullEthernet's interface (configd, about when the station joins); false: not yet */
@@ -1044,7 +1327,7 @@ net_try_up(void)
 	if (native_null_ethernet_link(1) != 0) {
 		say("%s: the controller did not take the link's state\n", net_name);
 	}
-	net_lqm(100);                   /* CHK W2 */
+	net_lqm(true);                  /* KERNWA #3: authorized */
 	return true;
 }
 
@@ -1060,8 +1343,11 @@ net_down(const char *why)
 	if (net_txq_on) {
 		net_txq_flush(why);
 	}
+	if (net_rxbatch) {
+		native_null_ethernet_flush();   /* the frames held for the batch go up before the link does */
+	}
 	(void)native_null_ethernet_link(0);
-	net_lqm(-2);                    /* CHK W2 */
+	net_lqm(false);                 /* KERNWA #3: down */
 	say("%s: the link goes down (%s) at %llu ms\n", net_name, why, net_ms());
 	net_status("at the link's down");
 }
@@ -1121,6 +1407,11 @@ net_step(void)
 		if (!hakios_icequiet(ICEQUIET_STATS)) {
 			net_status("en0");
 		}
+		net_lqm_sync();             /* KERNWA #3: converge a refused/stale 100 on this cadence */
+	}
+	if (!net_up && !net_pending && now - net_said_ms >= 10000u) {
+		net_said_ms = now;
+		net_lqm_sync();             /* KERNWA #3: down converges to -2 (a stuck 100 or -1) */
 	}
 	if (net_up && net_rx_acc == 0) {
 		net_rx_acc_decide();            /* BUNDLE-687 icewifi_rx2 bit 0 */
@@ -1132,6 +1423,23 @@ void
 hakios_iceland_net_poll(void)
 {
 	if (hakios_iceland_net_mode() == 1) {
+		if (net_rxbatch) {
+			native_null_ethernet_rxbatch(net_rxbatch);      /* R5 B3: set again each pass (the carrier may start after this module's init) */
+			native_null_ethernet_flush();   /* HM-16: end of the pass: what nw_wifi_step() received goes up now */
+			{       /* INST17R5C: one counter line every 10 s while frames move */
+				static uint64_t last_ms, last_frames;
+				uint64_t fr = 0, fl = 0;
+				uint32_t mh = 0;
+
+				native_null_ethernet_rxstats(&fr, &fl, &mh);
+				if (fr != last_frames && net_ms() - last_ms >= 10000) {
+					last_ms = net_ms();
+					last_frames = fr;
+					say("icewifi_rxbatch: %llu frames queued, %llu flushes (%llu frames per flush), max held %u\n", fr, fl,
+					    fl ? fr / fl : 0, mh);
+				}
+			}
+		}
 		net_step();
 		if (net_txq_on && net_txq_n != 0) {
 			net_txq_drain();
@@ -1209,7 +1517,42 @@ hakios_iceland_net_init(void)
 		return;
 	}
 	hakios_iceland_wifimenu_init();         /* icewifi_menu (default 1): en0 as Wi-Fi for macOS's own menu */
+	(void)hakios_iceland_net_csum();        /* icewifi_csum: the word read and said once */
 	net_tx_frame = kalloc_data(NET_FRAME_MAX, Z_WAITOK | Z_ZERO);
+	if (mode == 1) {
+		/*
+		 * R5 B3 (16 Dec 2026): on by default (64). Why it was off: HM-16 (14 Dec, 4bfaa022) was written opt-in; con2 (rxbatch=64) then
+		 * ended "ssh No route to host" on a 5 GHz join (tx 945 frames out against 10004 in), and con3 = con2 WITHOUT rxbatch failed
+		 * the same way (runs/auto/LOG.md 14 Dec 20:30 / 20:46: the 5 GHz link at -73 dBm, the unacknowledged-transmit power
+		 * problem of cwifi5, not the batch); later lines dropped the word only to save line bytes and it never had a clean run on a
+		 * working link. So it is exonerated, not proven: the RAM test row watches "icewifi_rxbatch=64" and the receive counters.
+		 * SURV11 HM-16, boot-arg icewifi_rxbatch=<2..128> (R5: default 64, 0 = off, one inputPacket() per frame as before): the
+		 * frames the driver receives in one pass are chained and handed to en0 together, at the pass's end or at N frames.
+		 * Method: sheng WifiNet.cpp (UniXNU-sheng f1ef8960, BSD-2-Clause-Patent) flush_rx(): batch of up to 128 frames in
+		 * one ifnet_input(), flushed when the batch is full or the receive pass ends (huanmeng 0a1655c wifi-hw-csum
+		 * series). Ours: the pass boundary is hakios_iceland_net_poll() (same thread as nw_wifi_step()); per-frame
+		 * counts in net_input() stay. Only matters when a pass delivers more than a few frames: a fast 5 GHz link.
+		 */
+		/*
+		 * INST17R5C (16 Dec 2026): default 0 again (R5 B3 had made it 64): the chained path is REMOVED. cwifi7 (rxbatch=64, chains)
+		 * gave 1.7-2.2 Mbit/s down, 17 % ping loss, Oerrs 288 against cwifi8a (rxbatch=0) 19-21 down, 39-41 up, 0 % loss. The family says
+		 * a chain to inputPacket() is unsupported. Now icewifi_rxbatch=N (2..128) queues each frame on the interface's input queue
+		 * (kInputOptionQueuePacket) and flushes once per pass or at N held frames: opp Sm8750WifiEthernet.cpp netRx / netFlush
+		 * (BSD-2-Clause-Patent, method). Default stays 0 until a RAM test (cwifi9) proves it.
+		 */
+		uint32_t b = 64;        /* INST17R5E (16 Dec 2026): default 64 on the queue+flush path (cwifi9: 20.5-20.8 Mbit/s down, 0 % loss); icewifi_rxbatch=0 = one inputPacket() per frame */
+
+		(void)PE_parse_boot_argn("icewifi_rxbatch", &b, sizeof(b));
+		if (b == 1) {
+			b = 64;
+		}
+		if (b >= 2) {
+			net_rxbatch = b > 128 ? 128 : b;
+			native_null_ethernet_rxbatch(net_rxbatch);
+		}
+		say("icewifi_rxbatch=%u: %s\n", b, net_rxbatch ? "queue+flush per pass (each frame its own packet on the input queue, one flush at the pass's end), cap N" :
+		    "as before: one inputPacket() per frame");
+	}
 	if (mode == 1 && net_txq_gate()) {
 		net_txq = kalloc_data(NET_TXQ_MAX * sizeof(mbuf_t), Z_WAITOK | Z_ZERO);
 		if (net_txq == NULL) {
@@ -1233,6 +1576,7 @@ hakios_iceland_net_init(void)
 	if (net_lan) {
 		say("icewifi_net_lan=1: frames for hosts outside the lease's subnet are held back\n");
 	}
+	say("icewifi_net=%u: icewifi_lqm=%u (KERNWA #3: 100 authorized / -2 down, reconciled)\n", mode, net_lqm_on() ? 1u : 0u);
 	if (mode == 2 && kernel_thread_start(st_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

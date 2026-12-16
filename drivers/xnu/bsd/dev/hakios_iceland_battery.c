@@ -444,11 +444,15 @@ static uint32_t typec_rd_len;           /* gains1 (U2): the length of the last U
 static uint32_t usbh_bits;              /* lane E: iceusbh= (0: none of it; below icebatt_thread) */
 static bool usbh_apple, usbh_own_said;  /* USBH-B: iceusbh 0x80 + 0x04 (macOS's host stack); the guard's last answer */
 static bool usbh_own_bus(void);
+static bool usbh_pd_contract(void);     /* S16 K6 DK-04 */
 static bool usbh_queue(const uint8_t *p, uint32_t n, uint32_t owner, uint32_t type, uint32_t opcode);
 static void usbh_service(void);
 /* DP4 (30 Nov 2026, bsd/dev/hakios_iceland_dp.c): icedp 0x01 sets the flag (0 without icedp: nothing changes here) */
 extern volatile uint32_t hakios_iceland_dp_pan_on;
 extern void hakios_iceland_dp_pan(const uint8_t *p, uint32_t n);
+/* DOCK1 (8 Dec 2026): 1 while the last PAN said DisplayPort on the plug; read by hakios_iceland_usbcon.c ss_up */
+extern volatile uint32_t hakios_iceland_usbh_pan_dp;
+volatile uint32_t hakios_iceland_usbh_pan_dp;
 
 static bool
 typec_gate(void)
@@ -1424,6 +1428,18 @@ read_state(struct icechg_state *s, uint32_t *icl_ua, uint32_t *fcc_ma, uint32_t 
 	s->have = have;
 	s->hold = chg.low || chg.stopped;
 	s->tried_9v = chg.ours_9v || chg.failed_9v;
+	s->pd_contract = usbh_pd_contract();    /* S16 K6 DK-04: icebatt_pd9any (code default 1) */
+	{
+		static int sdp_word = -1;
+
+		if (sdp_word < 0) {
+			uint32_t w = 1;
+
+			(void)PE_parse_boot_argn("icebatt_sdp900", &w, sizeof(w));      /* S17: code default 1, =0 off */
+			sdp_word = w != 0;
+		}
+		s->sdp900 = sdp_word == 1;
+	}
 }
 
 /* the step just written holds: no VBUS collapse, and VBUS at or above the point */
@@ -1589,6 +1605,15 @@ charger_decide(void)
 	if (p.icl_ma != 0 && !p.ask_9v) {
 		say("charger: %s\n", p.why);
 		raise_input(&s, icl_ua, p.icl_ma);
+		if (s.sdp900 && s.adapter == 1 && icechg_kind_of(s.adapter) == ICECHG_NONE && p.icl_ma == 900) {
+			/* S17 icebatt_sdp900: the one line: before, the request, the firmware's answer read back (a refusal is left alone) */
+			uint32_t back_ua = 0;
+			bool have_back = get_property(OP_USB_PROPERTY_GET, USB_INPUT_CURR_LIMIT, &back_ua);
+
+			say("charger: sdp900: SDP port, source max %u mA: input limit before %u mA, asked %u mA, the firmware answers %u mA%s: %s\n",
+			    s.source_ma, s.icl_ma, p.icl_ma, back_ua / 1000, have_back ? "" : " (NOT ANSWERED)",
+			    have_back && back_ua / 1000 >= p.icl_ma ? "taken" : "REFUSED, left as the firmware has it");
+		}
 	}
 	if (chg.writes == writes) {
 		say("charger: NO WRITE: %s\n", p.why);
@@ -1940,7 +1965,38 @@ usbh_own_bus(void)
 	}
 	return own;
 }
+/*
+ * S16 K6 DK-04, icebatt_pd9any (code default 1; =0 off): UCSI says a PD contract (CONNECTOR_STATUS bits 18:16 power operation mode 3)
+ * with a partner we SINK from (power direction 0, bit 20): the charger_plan treats such a source as PD even when the firmware's adapter
+ * word says SDP / BrickID (hakios_iceland_charger_plan.h). 9 V fixed only: no PPS request and nothing above 9 V is added anywhere.
+ */
+static bool
+usbh_pd_contract(void)
+{
+	static int word = -1;
+	static bool said;
+	const struct iceland_ucsi *c;
+	bool pd;
+
+	if (word < 0) {
+		uint32_t w = 1;
+
+		(void)PE_parse_boot_argn("icebatt_pd9any", &w, sizeof(w));
+		word = w != 0;
+	}
+	if (word != 1 || usbh == NULL || !(usbh_bits & ICEUSBH_TC)) {
+		return false;
+	}
+	c = &usbh->ucsi;
+	pd = c->status_valid && c->state != UCSI_FAILED && c->connected && c->source == 0 && c->opmode == 3;
+	if (pd && !said) {
+		say("iceusbh: pd9any: UCSI reports a PD contract (we sink, RDO %#x): SDP / BrickID is planned as PD (9 V fixed, no PPS)\n", c->rdo);
+	}
+	said = pd;
+	return pd;
+}
 static uint32_t usbh_head, usbh_tail, usbh_lost, usbh_busy, usbh_ticks, usbh_restarts, usbh_said_gen = ~0u, usbh_said_status;
+static uint32_t usbh_ev_gen = ~0u, usbh_ev_status;     /* R5 A2: the last UCSI status handed on at once */
 static uint32_t usbh_notif;             /* VBUS: battery manager notifications seen (bits: 0 OTG enable, 1 disable, 2 cable) */
 static uint64_t usbh_last_rx;
 static struct {
@@ -2047,6 +2103,9 @@ usbh_pan(const uint8_t *p, uint32_t n)
 	/* struct usbc_notify: port, orientation, mux (0 none, 1 USB3, 2 DP 4 lanes, 3 USB3 + DP), res, vid, svid, dp byte */
 	say("iceusbh: pan port %u orient %u mux %u vid %04x svid %04x pin %u hpd %u irq %u\n", p[12], p[13], p[14],
 	    p[16] | p[17] << 8, p[18] | p[19] << 8, p[20] & 0x3f, (p[20] >> 6) & 1, p[20] >> 7);
+	/* DOCK1: DP alt mode on the plug (SVID ff01, mux 2 or 3) for usbcon.c ss_up (iceusbh_dock: USB 2 only); read only.
+	 * DPX item 3: the mux itself (2 DP on 4 lanes, 3 USB3 + DP on 2), for iceusbh_ss_dp's USB3 beside DP; 0 none */
+	hakios_iceland_usbh_pan_dp = ((p[18] | p[19] << 8) == 0xff01u && (p[14] == 2 || p[14] == 3)) ? p[14] : 0u;
 	const uint32_t ack[6] = { 32780u, 1, 0x15, 0x11, p[12], 0 };
 
 	if (!glink_send(ack, sizeof(ack))) {
@@ -2073,6 +2132,34 @@ usbh_service(void)
 			usbh_pan(m->slot[s].b, m->slot[s].len);
 		} else {
 			usbh_send(ucsi_receive(&m->ucsi, m->slot[s].b, m->slot[s].kept, m->slot[s].len, m->out));
+		}
+	}
+	/*
+	 * R5 A2 (16 Dec 2026), iceusb_ucsiev (code default 1; =0 off = the 5 s tick alone): a new UCSI connector status goes to the
+	 * USB thread and the VBUS rule at once, not at the next 5 s tick (the host session ended up to 5 s after the unplug, the boost
+	 * waited up to 3 s for a status that had already come). Method: UniXNU/sheng QcomUcsi.h:61-130 (BSD-2-Clause-Patent): the
+	 * role follows every status read, a not-connected one ends the session, and the connection generation de-duplicates (the gate
+	 * in usbcon.c keeps its own generation rule). Said once per status.
+	 */
+	if ((usbh_bits & ICEUSBH_TC) && m->ucsi.status_valid && m->ucsi.state != UCSI_FAILED &&
+	    (m->ucsi.generation != usbh_ev_gen || m->ucsi.status != usbh_ev_status)) {
+		static int ev_word = -1;
+
+		if (ev_word < 0) {
+			uint32_t w = 1;
+
+			(void)PE_parse_boot_argn("iceusb_ucsiev", &w, sizeof(w));
+			ev_word = w != 0;
+		}
+		usbh_ev_gen = m->ucsi.generation;
+		usbh_ev_status = m->ucsi.status;
+		if (ev_word == 1) {
+			hakios_iceland_usbh_cable(ucsi_wants_host(&m->ucsi), m->ucsi.partner, m->ucsi.generation,
+			    m->ucsi.connected ? m->ucsi.source : -1);
+			usbh_vbus_kick(0);
+			say("iceusbh: ucsi event: gen %u con %u partner %u src %d mode %u: to the USB thread and the VBUS rule at once\n",
+			    m->ucsi.generation, m->ucsi.connected, m->ucsi.partner, m->ucsi.connected ? m->ucsi.source : -1,
+			    m->ucsi.opmode);
 		}
 	}
 	if ((usbh_bits & ICEUSBH_TC) && m->ucsi.state != UCSI_IDLE && (++usbh_ticks & 1) == 0) {
@@ -2136,7 +2223,7 @@ usbh_vbus(void)
 
 	if (!vb.started) {
 		vb.started = true;
-		vb.ma = 500;
+		vb.ma = 2000;                   /* R5 A1: the owner's Linux asks 2000 mA before VBUS_ENABLE; iceusbh_ma=500 is the earlier default */
 		vb.limit_s = 1200;
 		PE_parse_boot_argn("iceusbh_ma", &vb.ma, sizeof(vb.ma));
 		PE_parse_boot_argn("iceusbh_vbus_s", &vb.limit_s, sizeof(vb.limit_s));
@@ -2159,6 +2246,117 @@ usbh_vbus(void)
 		};
 
 		ok = iceusbh_vbus_ok(&in);
+		/*
+		 * S16 K6 DK-03 (15 Dec 2026), icebatt_otgwait (code default 1; =0 off = the rule as before): VBUS out only after UCSI has said we are
+		 * the source of a partner that is not a DFP. dock1 (13 Dec) wrote "boost ma" / "vbus on" at 304.26, 160 ms BEFORE UCSI's first
+		 * connector status (304.42: partner 4, source 1): a dock with its charger connected sinks, and the tablet powered it instead.
+		 * Method: yzddmr6 0aacd48 (BSD-2-Clause-Patent: the OTG boost waits for the port manager's own sink-only answer); here the
+		 * answer is our UCSI state's CONNECTOR_STATUS power direction (c->source, 1 we source / 0 we sink / -1 unknown) with a
+		 * fresh, connected status. Waits at most 3 s from the first cable reading (a UCSI that never answers: the rule as before),
+		 * never with UCSI off (no TC bit). Lines "iceusbh: otgwait: ...".
+		 */
+		static uint64_t otgw_since;
+		static int otgw_word = -1;
+		static bool otgw_said;
+
+		if (otgw_word < 0) {
+			uint32_t w = 1;
+
+			(void)PE_parse_boot_argn("icebatt_otgwait", &w, sizeof(w));
+			otgw_word = w != 0;
+		}
+		if (!have || cid != 1) {
+			otgw_since = 0;
+			otgw_said = false;
+		} else if (otgw_since == 0) {
+			otgw_since = t != 0 ? t : 1;
+		}
+		if (otgw_word == 1 && ok && !vb.on && (usbh_bits & ICEUSBH_TC) && usbh != NULL) {
+			const struct iceland_ucsi *uc = &usbh->ucsi;
+			const bool fresh = uc->status_valid && uc->state != UCSI_FAILED && uc->connected;
+			/*
+			 * S16 K6 C1-05 (icebatt_ucsiinit, code default 1; =0 off): the first connector status comes out of the start-up order
+			 * our UCSI client already runs (reset, enable, ACK, status, ACK change: hakios_iceland_ucsi.h; the same order as Linux's
+			 * ucsi_init, tb710fu QcomUcsi.h 2f19e4f4da method). So no new commands are sent; what changes is the wait: while that start-up
+			 * is still running (not idle, not ready, not failed) the boost waits up to 10 s, not 3 s, so no VBUS write precedes the
+			 * first status (dock1: "WRITE boost" 160 ms before it). A ready or failed UCSI keeps the 3 s as DK-03 has it.
+			 */
+			static int uinit_word = -1;
+			bool starting;
+			uint64_t wait_ms = 3000;
+
+			if (uinit_word < 0) {
+				uint32_t w = 1;
+
+				(void)PE_parse_boot_argn("icebatt_ucsiinit", &w, sizeof(w));
+				uinit_word = w != 0;
+			}
+			starting = uc->state != UCSI_IDLE && uc->state != UCSI_READY && uc->state != UCSI_FAILED;
+			if (uinit_word == 1 && starting) {
+				wait_ms = 10000;
+			}
+			const bool waited = otgw_since != 0 && t - otgw_since >= wait_ms;
+
+			/*
+			 * R5 A1/A2 (16 Dec 2026), icebatt_otgfast (code default 1; =0 off = the wait and the veto exactly as before): an
+			 * unpowered dock never entered DP alt mode in cdock6 (PAN only ff00 mux 1, "mode 1 rdo 0") because VBUS came only
+			 * after the wait above. Method: the owner's Linux (qcom_battmgr.c, GPL-2.0, facts only) switches the boost on at
+			 * the firmware's own 0x50 with no UCSI gate and 0 ms delay; UniXNU/sheng (BSD-2-Clause-Patent) has no VBUS wait or
+			 * veto at all (the DSP owns the power role). So here: a fresh UCSI status with a connected sink partner (UFP, or
+			 * cable + UFP), no power contract (power operation mode 0 default / 1 USB, no PD, no Type-C current) and the power
+			 * direction "we sink" is an unpowered dock: nothing feeds us, so no wait. And "we sink" alone is no veto any more
+			 * (a snapshot taken at the attach, before the firmware's source decision, said so and blocked VBUS for good): only
+			 * "we sink" WITH a contract (mode >= 2, a charger in the dock) keeps the veto and the wait of DK-03.
+			 */
+			static int fast_word = -1;
+
+			if (fast_word < 0) {
+				uint32_t w = 1;
+
+				(void)PE_parse_boot_argn("icebatt_otgfast", &w, sizeof(w));
+				fast_word = w != 0;
+			}
+			if (fast_word == 1) {
+				/* the one case that holds VBUS: a FRESH status with a real contract in which we sink (the dock's charger is in).
+				 * Everything else -- no fresh status (cdock6: "UCSI has no fresh status, source -1"), source 1, source 0 with no
+				 * contract (opmode <= 1) -- is acted on at once: no wait, no veto, no UCSI answer needed. */
+				if (fresh && uc->source == 0 && uc->opmode >= 2) {
+					ok = 0;
+					if (!otgw_said) {
+						otgw_said = true;
+						say("iceusbh: otgfast: UCSI fresh, source 0, opmode %d, rdo %#x: a contract we sink from: no VBUS\n",
+						    uc->opmode, uc->rdo);
+					}
+				} else if (!otgw_said) {
+					otgw_said = true;
+					say("iceusbh: otgfast: UCSI %s, source %d, opmode %d, rdo %#x, partner %d: VBUS now\n",
+					    fresh ? "fresh" : "none", fresh ? uc->source : -1, fresh ? uc->opmode : -1, fresh ? uc->rdo : 0u,
+					    fresh ? (int)uc->partner : -1);
+				}
+			} else if (fresh && uc->source == 1) {
+				if (!otgw_said) {
+					otgw_said = true;
+					say("iceusbh: otgwait: UCSI says we source (partner %d): the boost may start\n", (int)uc->partner);
+				}
+			} else if (!waited) {
+				ok = 0;
+				if (!otgw_said) {
+					otgw_said = true;
+					say("iceusbh: otgwait: no VBUS yet (UCSI %s, source %d): waiting for it, at most 3 s\n",
+					    fresh ? "answered" : "has no fresh status", fresh ? uc->source : -1);
+				}
+			} else if (!otgw_said) {
+				otgw_said = true;
+				say("iceusbh: otgwait: 3 s without UCSI saying we source (status %s, source %d): the rule as before\n",
+				    fresh ? "fresh" : "none", fresh ? uc->source : -1);
+				if (fresh && uc->source == 0) {
+					ok = 0;         /* UCSI says we SINK (a dock with a charger): never source it */
+				}
+			}
+			if (fast_word != 1 && fresh && uc->source == 0) {
+				ok = 0;                 /* a sink: the charger is in, the power flows to us */
+			}
+		}
 	}
 	if (ok && !vb.on) {
 		vb.on = set_property(OP_OPLUS_SET, OPLUS_OTG_BOOST_MA, vb.ma, "boost ma") &&

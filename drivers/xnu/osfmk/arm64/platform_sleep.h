@@ -52,6 +52,40 @@ struct platform_sleep_stats {
 
 extern volatile struct platform_sleep_stats platform_sleep_stats;
 
+/*
+ * Deeper sleep (boot-arg icesleep_deep=1, off by default; needs platform-sleep=1; IcelandSleep.cpp turns it on after the
+ * board registers). The boot processor, with the others off, waits in PSCI CPU_SUSPEND at the SoC's system idle state
+ * instead of a bare WFI (Gunyah only reaches the firmware through a vCPU's own CPU_SUSPEND), so the firmware may collapse the
+ * CPU subsystem and let the RPMh take CX and DDR down. States: kaanapali.dtsi (owner's Linux a2e1ea44d3c3, facts only)
+ * domain-sleep-0 0x0200c354 (system), cluster-sleep-0 0x01000054, cpu-sleep-0 0x00000004 (retention). Method: UniXNU piano
+ * 0061/0062 and ArmCpu psci idle (APSL-2.0 / BSD-2-Clause-Patent; written here, values ours).
+ */
+#define PLATFORM_SLEEP_STATE_SYSTEM     0x0200c354u
+#define PLATFORM_SLEEP_STATE_CLUSTER    0x01000054u
+#define PLATFORM_SLEEP_STATE_CORE       0x00000004u
+/* deepest state the boot processor's CPU_SUSPEND was accepted for during one sleep */
+#define PLATFORM_SLEEP_DEPTH_WFI        0u
+#define PLATFORM_SLEEP_DEPTH_CORE       1u
+#define PLATFORM_SLEEP_DEPTH_CLUSTER    2u
+#define PLATFORM_SLEEP_DEPTH_SYSTEM     3u
+
+struct platform_sleep_deep_stats {
+	int32_t         osi_set, osi_back;      /* PSCI SET_SUSPEND_MODE(1) before / (0) after the wait; INT32_MIN: not tried */
+	uint32_t        calls, ok, denied, invalid, other, immediate;   /* CPU_SUSPEND calls and what they returned (this sleep) */
+	int32_t         last_ret;
+	uint32_t        depth, sleeps;          /* PLATFORM_SLEEP_DEPTH_*, deepest accepted this sleep; deep sleeps so far */
+	uint64_t        suspend_ticks;          /* counter ticks spent inside CPU_SUSPEND (this sleep) */
+	uint64_t        wake_at_ticks;          /* the timer backstop's absolute deadline for this sleep, 0 none */
+};
+extern volatile struct platform_sleep_deep_stats platform_sleep_deep_stats;
+
+/* the board, after platform_sleep_register(): on = 1 turns the CPU_SUSPEND wait on (SMC conduit only); osi = 0 keeps the
+ * firmware's platform-coordinated mode; max_depth: the deepest PLATFORM_SLEEP_DEPTH_* tried (1..3), for a staged test; backstop_s: seconds after wake-after at which the timer wakes the system when the
+ * board's own timed wake (the PMIC RTC alarm) did not */
+void            platform_sleep_deep_config(uint32_t on, uint32_t osi, uint32_t backstop_s, uint32_t max_depth);
+/* the board's prepare(): 1 when its own timed wake is armed for wake-after, so the EL1 timer is only the backstop */
+void            platform_sleep_deep_timed_wake(uint32_t armed);
+
 /* GenericARMCPUsRegistered (the CPU count settled, the PSCI conduit read): installs the hook with platform-sleep=1. */
 boolean_t       platform_sleep_install(void);
 boolean_t       platform_sleep_installed(void);
