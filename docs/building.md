@@ -6,7 +6,7 @@ ships in binary form is in this repository; each build takes those inputs from y
 ## 1. Kernel sources
 
 ```sh
-scripts/apply-xnu.sh ../xnu-iceland            # the install-7.6k kernel (kern-4 f0c52b1b)
+scripts/apply-xnu.sh ../xnu-iceland            # the install-7.16r5e kernel (inst17r5e 0bb87668)
 ```
 
 The script fetches xnu-12377.121.6, applies the hakios-arm64e-dada kernel patch (commit 85896d8, SHA-256 pinned),
@@ -46,7 +46,7 @@ python3 drivers/xnu/iokit/Native/GopFramebuffer/gen_abi.py bindings FIXTURE.json
 - XnuPrelink places the built kernel into Apple's 26C5035r kernel collection (`board.toml` `[prelink]`;
   `tools/host/prelink-promote.sh`).
 - The EFI loader is HakiOS's `xnuloader` with `patches/hakios/0001-xnuloader-iceland-macos.patch`: it builds the
-  device tree (ADT) for the Mac identity and the board (`configs/install-7.6k-adt-variant.toml`).
+  device tree (ADT) for the Mac identity and the board (`configs/install-7.16r5e-adt-variant.toml`).
 - `tools/iceland/mk-xnu-image.sh`, `mk-userdata.py` and the install kit (`scripts/install/`) make the boot image, the
   payload and the Data store.
 - The GPU user space (Turnip, the Metal plugin, the shader cache app) is built by the public CI repository
@@ -69,6 +69,6 @@ tablet's values (`lsblk -o NAME,PARTUUID` on the tablet's Linux; `sgdisk -p` for
 
 ## 7. Boot line
 
-`configs/install-7.6k-kernel-args.toml` is the newest install line (65 words, 952 bytes). The loader limit is `len(kernel_args joined) + 18 <= 970`
+`configs/install-7.16r5e-kernel-args.toml` is the newest install line (64 words, 938 bytes). The loader limit is `len(kernel_args joined) + 18 <= 970`
 bytes on this port (the owner's rule; xnu's own limit is 1024). Most defaults are built into the kernel
 (`pexpert/arm/pe_builtin_args.c`), so the line stays short.

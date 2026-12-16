@@ -31,6 +31,15 @@ the branch's own patches for the Adreno 840 are listed in that repository, the n
 glitch fix), 0045 (WindowServer's render targets in system memory) and 0046 (FastSync on, after NativeMetal PR #69).
 The add-on's SHA-256s are in `configs/gpu-addon.pins`.
 
+Install 7.16r5e uses `addon-kit2-allk-25r5`: the fast-1 / allk add-on with the NativeMetal bundle of CI run
+[49509494146](https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/49509494146) (bundle tag 6000dd666e98,
+built from commit 9a11129d, which is in that repository's branch
+[`s16-k9`](https://github.com/mzakamin-hub/iceland-gpu-userland/tree/s16-k9): NativeMetal for the Adreno 840 with the
+patches 0120-0128, MIT) and the launch-daemon plists of the quiet system added by `tools/host/mk-gpu-addon.py`'s
+companions. Later NativeMetal patches (0129-0144) are in the branches `s16-k9` and `s18-nm-ci` of the same repository
+and are not in this install. The add-on's SHA-256s are in `configs/gpu-addon.pins`; the files themselves are not in this
+repository.
+
 ## How it plugs in
 
 1. A kernel lane that needs a user-space change pushes a branch to iceland-gpu-userland.

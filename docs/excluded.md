@@ -11,7 +11,7 @@
 | EDID and DPCD dumps of the test monitor and dock | they identify one person's equipment (the logs redact the serial) | the parsed facts in `docs/changelog.md` |
 | The kernel tree's committed `BUILD/obj` (5,424 files of build output; untracked in the source tree since K4) and its `.gitignore` | build products of Apple's sources | none needed |
 | The App cryptex image (Safari) that install 7.4 wrote, and its verified-root manifest | Apple material | its role in `docs/changelog.md`; nothing of it here |
-| GPL-derived kernel branches (`gpl-*`) | GPL code, kept private; none of it is in the install-7.6k kernel | facts-only versions where the code is ours (e.g. `icemem_cwarn`) |
+| GPL-derived kernel branches (`gpl-*`) | GPL code, kept private; none of it is in the published kernel sources | facts-only versions where the code is ours (e.g. `icemem_cwarn`) |
 | A stray editor backup of `hakios_iceland_harvest.c` | not source | the file itself |
 | The Wi-Fi driver object, its fetched Linux sources and the build recipe that edits Linux's MHI / QMI files | GPL-2.0 | `docs/wifi-ath12k.md` (upstream revisions) |
 | The U-Boot tree | a separate local tree with its own upstream | not published |

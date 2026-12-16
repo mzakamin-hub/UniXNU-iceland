@@ -1,5 +1,98 @@
 # Changelog
 
+## 16 December 2026: install 7.16r5e
+
+The published kernel moves from install 7.6k's (`kern-4` f0c52b1b) to install 7.16r5e's (`inst17r5e` 0bb87668): 272
+commits on top of f0c52b1b. `patches/xnu-12377/` and `drivers/xnu/` are regenerated from it against the same base
+(xnu-12377.121.6 + dada 85896d8; the reconstruction from base + drivers + series is checked identical to the source
+tree). `drivers/storage/` is unchanged (the same `stor-1` sources; the storage archive was rebuilt from them).
+`configs/` carries the 7.16r5e line, ADT variant and GPU add-on pins; `scripts/install/7.16r5e/` is the kit that built,
+copied and wrote it. The earlier kits stay as published.
+
+Install 7.16r5e was written on 16 Dec 2026 with the owner's approval: one range at the macOS boot slot, read back equal
+(macos-boot image 7b4110b4), the write protection re-armed. It replaced install 7.16r3c-sipoff (87f48046). Install 7.15
+(f9a73a60) is kept as the rollback (`scripts/install/7.16r5e/s4-slot-i784back-local.sh`, with its own owner word).
+
+| Install | Date | What it adds to the kernel |
+| --- | --- | --- |
+| 7.7 | 8 Dec | the DisplayPort steps (HBR3, wider than 2560, USB 3 beside DP, DDR vote), the docks that follow a powered dock, WIFI9 (block-ack, ring sizes, checksums by the radio) |
+| 7.8 to 7.14 | 8 - 14 Dec | the NativeMetal-only WindowServer route default, the DISP3 display kits (Mirror, double buffered DP-out), GAIN8 to GAIN10 and PERF11 / EN11 to EN14 (timed present, Wi-Fi M1 retransmit, GPU hang recovery, thermal trips from the device tree, CPU framing), the S10G and S12 lanes (display, touch, idle, clean-up) |
+| 7.15 | 15 Dec | S12 to S15 (touch SPI, hardware cursor, MC0 DDR floor on underruns, segment walk, GPU recovery), the `INST16` defaults |
+| 7.16 to 7.16r3c | 15 - 16 Dec | the S16 kits (GPU recovery by warm reset, late-frame kit, error and loop clean-up, launch-daemon lists), SIP file-system word `icecsr_fs` (owner gate) |
+| 7.16r4 | 16 Dec | `icedpo_lazyreg` off, the Wi-Fi country log |
+| 7.16r5 to 7.16r5e | 16 Dec | docks that do not power the tablet (`icebatt_otgfast`, `iceusb_ucsiev`, `icedpo_nomode`), Wi-Fi regulatory power / HT SM power save / VHT capability readers, receive batching 64 on the queue and flush path, the SysCfg service, the battery bank child, the camera PLL reset and anti-banding exposure, deeper sleep (off), the pen (off) |
+| **7.16r5e** (installed) | 16 Dec | `inst17r5e` 0bb87668 + the add-on `allk-25r5` + the 938-byte line |
+
+### What changed since install 7.6k
+
+- **DisplayPort out**: HBR3 (`icedp_hbr3`), outputs wider than 2560 with a layer-mixer pair (`icedpo_4k`), USB 3 beside a
+  2-lane DisplayPort (`iceusbh_ss_dp`), Mirror (scaled and letterboxed swaps), a double-buffered output latched at INTF_0's
+  vblank with write-combined buffers and a bandwidth vote that counts the DP head (`icedpo_dbuf`, `icedpo_wc`,
+  `icedpo_vsync`, `icedpo_bw`), one plug and publish per link generation (`icedpo_once`), the copy waiting for the GPU
+  fence (`icedpo_fence`), recovery from a flip that never latches (`icedpo_recover`), a quiet link (`icedpo_quiet`).
+  Docks that do not power the tablet: `icebatt_otgfast` (VBUS at once for an unpowered sink partner, never when a fresh
+  UCSI status shows a contract the tablet sinks from), `iceusb_ucsiev` (a new UCSI connector status reaches the USB thread
+  and the VBUS rule at once), `icedpo_nomode` (an unplugged output publishes no usable mode).
+- **Wi-Fi**: 802.11ax and 802.11be (`icewifi_he`, `icewifi_eht`), TWT (`icewifi_twt`), recovery from a WMI hang
+  (`icewifi_wmiwd`), block-ack requests answered and windows up to 256 (`icewifi_ba`, `icewifi_ba256`), the transmit
+  queue of 512 and the receive ring of 1024 (`icewifi_txlen`, `icewifi_rxring`), TCP / UDP checksums by the radio
+  (`icewifi_csum`), the M1 retransmit reader (`icewifi_m1rt`), link quality that follows the authorized link, the first
+  scan of a wake or boot auto-join on the join channels (`icewifi_fj`), a 1536-byte access-point information-element record
+  (`icewifi_ie`), the regulatory power from the firmware's own domain (`icewifi_regpwr`), the HT SM power save and
+  VHT capability readers (`icewifi_smps`, `icewifi_vhtcap`), and receive batching: each frame is queued on the input queue
+  and flushed once per driver pass, 64 frames by default (`icewifi_rxbatch`; `=0` is the old path).
+- **GPU**: GX dependency votes, a fence-deadline boost (`icegpu_fboost`), DCVS level 8 and wake, idle slumber with a DDR
+  floor behind a measured word, hang recovery that keeps a hang to its address space and skips only the hung job
+  (`icegpu_restart=3 / 4`), recovery by warm reset first, the fence wait ending at the GPU completion interrupt
+  (`iceagx_irqdone`), the scoped-import submit and status page, the manifest methods, the A840's context-switch registers
+  behind a test word (`iceagx_preempt`), a bandwidth tier (`icegpu_bwtop`) and bounded clean batches (`iceagx_cbatch`).
+- **CPU and scheduling**: the DDR vote that follows the CPUs, boot-time boost, the thermal trips of the device tree (90 /
+  105 / 112 C and the 114 C alert), the governor kick on touch, frame-time capped framing (`icecpu_framecap`), per-CPU idle
+  statistics, interrupt spreading (`iceirq_spread`), the window server's real-time wakes on an idle prime core
+  (`icesched_ws`), the macOS Low Power Mode honoured (`icepm_lpm`), the timer-slop counters (`kern.icetmr`).
+- **Display**: a timed present (`icetp`), the panel's hardware cursor plane (`icedisp_hwcur`), the vblank interrupt masked
+  while the display is off, a refresh-lock and wake fix, the idle vblank tick that stops 100 ms after the last swap
+  (`icedisp_vbidle`, off by default), the display's DDR floor raised only while underruns grow.
+- **Camera**: the sensor PLLs back into reset before a re-start (`icecam_pllreset`) and anti-banding exposure
+  (`icecam_band`).
+- **Input**: an Apple multitouch trackpad beside the digitizer (`icetouch_mtp`), touch noise isolation at the report level
+  (`icetouch_noise`), doze retries (`icetouch_doze`), a stale-interrupt drain, and the NT36536 stylus as a HID pen
+  (`icepen`, off by default).
+- **Storage**: `iceufs_q31` (31 queued tags, the sync a flush barrier), `iceufs_qos`, a UFS host reset with requeue
+  (`iceufs_reset`), the paired boot volume group for Spotlight and the Apps grid (`icevolgrp`), `/Library/Apple` as a real
+  directory on Data (`iceaplib`).
+- **System**: a read-only SysCfg service (`icesyscfg`: Safari's per-page MobileGestalt wait of 5 s is gone), the battery
+  pack and bank children, the audio engine period (`iceaud_lat`) and its self-healing (`iceaud_heal`), the Darwin 26
+  system call counters, `fcntl` close-on-fork and `pipe2` behind words, the compressor's free reserve, the `host_statistics64`
+  count, stand-ins and shorter launch-daemon lists (`launchd-disable=3`, the CommCenter and msrpc lists), the
+  Mac identity in the device tree (`iceid_mock`), `icecsr_fs` (the system volume's protection relaxed; owner gate, code
+  default off, set on the 7.16r5e line), and a log-only idle and sleep survey.
+- **Clean-up**: `icelid` removed, a set of words defaulting to off, the DEVELOPMENT configuration trimmed
+  (`MASTER.arm64.iceland`).
+
+### In the kernel but off by default (or off on the line), since 7.6k
+
+| Word | Why it is off |
+| --- | --- |
+| `icedisp_vbidle` | the idle vblank tick stops after 100 ms: code default off after the 16 Dec RAM results |
+| `icesleep_deep` (`icesleep_deep_depth` 1 core, 2 cluster, 3 system) | deeper sleep behind one master word: off after the 16 Dec RAM results |
+| `icepen`, `icepen_palm` | the stylus: no pen to test with, a self-test and finger regression only |
+| `icegpu_wakend` | the GPU wake boost never doubled: off after the 16 Dec RAM results |
+| `icegpu_wakelow`, `icedpo_lazyreg`, `icegpu_cxvote`, `icecpu_boostend`, `icekeystore_grant`, `locstand`, `icegpu_recover` | code default 0 (owner gates or opt-in until a device proof) |
+| `icecsr_fs` | owner gate: the kernel leaves the system volume protection on unless the line says `icecsr_fs=1` |
+| `iceagx_preempt`, `icestall`, `icevrr`, `icegpu_ifpc` | test or opt-in words |
+
+### Known issues (carried from 7.6k unless the row above fixes them)
+
+- **WCN7860 firmware hang** at a run's end, sometimes: `icepcie_stopsafe` keeps PCIe0 powered under the driver so the
+  run ends without a crash; the hang itself is open.
+- **WindowServer crash at the end of a test run** after the GPU stops at the test-only reset timer. Open, low priority.
+- **TRIM** costs ~8-10 s at each Data mount; `iceufs_trim=0` on the line turns it off.
+- Not changed: the APFS volume keybag (password changes, keychain), Wi-Fi HT40, the light and motion sensors on the line,
+  the DisplayPort audio rows that are only partly proven, and the one dock the external display was tested with.
+- This update does not restate each test run of installs 7.7 to 7.16r5e: the rows of [porting.toml](porting.toml) carry
+  the evidence the feature matrix holds, and rows without an own run are marked in-progress.
+
 ## 8 December 2026: install 7.6k
 
 The published kernel moves from install 7.2 / 7.3's (`kit2-dpa3` 83ad67cd) to install 7.6k's (`kern-4` f0c52b1b).

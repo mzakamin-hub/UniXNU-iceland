@@ -7,8 +7,8 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | --- | --- | --- |
 | `configs/gpu-addon.pins` | (ours) |  |
 | `configs/gpu-firmware.pins` | (ours) |  |
-| `configs/install-7.6k-adt-variant.toml` | (ours) |  |
-| `configs/install-7.6k-kernel-args.toml` | (ours) |  |
+| `configs/install-7.16r5e-adt-variant.toml` | (ours) |  |
+| `configs/install-7.16r5e-kernel-args.toml` | (ours) |  |
 | `configs/macos-qemu.config` | (ours) |  |
 | `configs/sm8850-README.md` | (ours) |  |
 | `configs/sm8850-soc.toml` | (ours) |  |
@@ -47,16 +47,20 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/bsd/dev/hakios_iceland_kdpframe.h` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_llcc.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_net.c` | (ours) |  |
+| `drivers/xnu/bsd/dev/hakios_iceland_net_lqm.h` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_pbkdf2.h` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_pcie.c` | BSD-3-Clause-Clear |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_pcie_tbl.h` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_sensors.c` | (ours) |  |
+| `drivers/xnu/bsd/dev/hakios_iceland_svooc.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_touch.c` | (ours) |  |
+| `drivers/xnu/bsd/dev/hakios_iceland_touch_noise.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_tsens.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_tsens.h` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_ucsi.h` | BSD-2-Clause-Patent | Copyright (c) 2026, UniXNU |
 | `drivers/xnu/bsd/dev/hakios_iceland_ufs.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_ufs_nat.h` | (ours) |  |
+| `drivers/xnu/bsd/dev/hakios_iceland_ufs_reset.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_usbcon.c` | (ours) | Copyright (c) 2026, UniXNU-piano contributors, |
 | `drivers/xnu/bsd/dev/hakios_iceland_usbh.h` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_usbh_smmu.h` | (ours) |  |
@@ -64,9 +68,12 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/bsd/dev/hakios_iceland_wifimenu.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/hakios_iceland_wlan.c` | (ours) |  |
 | `drivers/xnu/bsd/dev/redwood_focaltech_fw.h` | (ours) |  |
+| `drivers/xnu/bsd/vfs/native_volgrp.h` | APSL-2.0 |  |
 | `drivers/xnu/config/MASTER.arm64.iceland` | (ours) | Copyright (c) 1986 Carnegie-Mellon University |
 | `drivers/xnu/iokit/Kernel/AGXAccelerator.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/HakiosIcelandBacklightUI.cpp` | (ours) |  |
+| `drivers/xnu/iokit/Kernel/HakiosIcelandSmc.cpp` | (ours) |  |
+| `drivers/xnu/iokit/Kernel/HakiosIcelandSysCfg.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/HakiosIcelandThermalLevel.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/HakiosIcelandWifiMenu.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/IcelandCamera.cpp` | (ours) |  |
@@ -83,10 +90,12 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/iokit/Native/GopFramebuffer/OriginalLegacyFramebufferABI.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/GopFramebuffer/UPSTREAM` | (ours) | Copyright (c) 2026, Leo Zhang), unchanged but for its provenance block. |
 | `drivers/xnu/iokit/Native/GopFramebuffer/gen_abi.py` | BSD-2-Clause-Patent |  |
+| `drivers/xnu/iokit/Native/IcelandAudio/IcelandAudioDataSource.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandAudio/IcelandAudioDevice.cpp` | BSD-2-Clause-Patent | Copyright (c) 2026, UniXNU-piano contributors. All rights reserved. |
 | `drivers/xnu/iokit/Native/IcelandAudio/IcelandAudioVolume.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/IcelandHidProbe.cpp` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/IcelandHidReports.h` | BSD-2-Clause-Patent |  |
+| `drivers/xnu/iokit/Native/IcelandHid/IcelandMtp.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/NativeIcelandHid.cpp` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/gen_bindings.py` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandSleep/IcelandSleep.cpp` | (ours) |  |
@@ -106,6 +115,7 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/iokit/Native/SoftwareAES/gen_bindings.py` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/libkern/image4/image4_v2.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_frametime.c` | (ours) |  |
+| `drivers/xnu/osfmk/arm64/hakios_iceland_stall.c` | BSD-2-Clause-Patent | Copyright (c) Pudding authors; licence BSD-2-Clause-Patent (SPDX-License-Identifier: BSD-2-Cla |
 | `drivers/xnu/osfmk/arm64/hakios_memtel.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_memtel.h` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_touchlat.c` | (ours) |  |
@@ -318,6 +328,13 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `scripts/auto/stop-collect.sh` | (ours) |  |
 | `scripts/check-publishable.sh` | BSD-2-Clause-Patent |  |
 | `scripts/configure-paths.sh` | BSD-2-Clause-Patent |  |
+| `scripts/install/7.16r5e/c716r5e-sipoff-copy.sh` | (ours) |  |
+| `scripts/install/7.16r5e/img.sh` | (ours) |  |
+| `scripts/install/7.16r5e/ip716r5e-payload.sh` | (ours) |  |
+| `scripts/install/7.16r5e/mk-cinst17.py` | (ours) |  |
+| `scripts/install/7.16r5e/s4-slot-i784-local.sh` | (ours) |  |
+| `scripts/install/7.16r5e/s4-slot-i784back-local.sh` | (ours) |  |
+| `scripts/install/7.16r5e/step1-macos-boot-local683-batt.sh` | MIT |  |
 | `scripts/install/7.2/b72.sh` | (ours) |  |
 | `scripts/install/7.2/e01-mk-line72.py` | (ours) |  |
 | `scripts/install/7.2/e02-mk-ip72.sh` | (ours) |  |
