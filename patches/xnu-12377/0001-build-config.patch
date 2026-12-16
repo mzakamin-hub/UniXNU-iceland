@@ -1,8 +1,8 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
-index c99e22e8cd014b5ff181418308efe3cb5e1d075e..250c60f2ccf507997ccbd49558095e0b3a65af2e 100644
+index c99e22e8cd014b5ff181418308efe3cb5e1d075e..ca965f8a846eeea5baf142698e536c9f20766324 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,49 +109,43 @@ bsd/dev/unix_startup.c			standard
+@@ -109,49 +109,44 @@ bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
  bsd/dev/redwood_input.c	standard
@@ -22,6 +22,7 @@ index c99e22e8cd014b5ff181418308efe3cb5e1d075e..250c60f2ccf507997ccbd49558095e0b
 +bsd/dev/hakios_iceland_touch.c	standard
 +bsd/dev/hakios_iceland_buttons.c	standard
 +bsd/dev/hakios_iceland_backlight.c	standard
++bsd/dev/hakios_iceland_svooc.c	standard
 +bsd/dev/hakios_iceland_battery.c	standard
 +bsd/dev/hakios_iceland_adsp.c	standard
 +bsd/dev/hakios_iceland_llcc.c	standard
@@ -76,7 +77,7 @@ index c99e22e8cd014b5ff181418308efe3cb5e1d075e..250c60f2ccf507997ccbd49558095e0b
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -456,7 +450,6 @@ bsd/kern/kern_debug.c			standard
+@@ -456,7 +451,6 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -399,10 +400,10 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e
  	$(_v)for obj in ${OBJS}; do	\
  		 $(ECHO) $(TARGET)/$(CURRENT_KERNEL_CONFIG)/$${obj}; \
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 197834c6ea2c4959072af49010d170c79bfdefba..39437e9d4134be66cf240b67b0094bce9cae7e89 100644
+index 197834c6ea2c4959072af49010d170c79bfdefba..075d1e2b7e931afab9619aa710907ef99cc41d32 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -81,16 +81,63 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+@@ -81,16 +81,65 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
  iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
@@ -410,6 +411,8 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..39437e9d4134be66cf240b67b0094bce
 -iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
 +iokit/Kernel/HakiosIcelandBacklightUI.cpp		optional iokitcpp
 +iokit/Kernel/HakiosIcelandThermalLevel.cpp		optional iokitcpp
++iokit/Kernel/HakiosIcelandSmc.cpp			optional iokitcpp
++iokit/Kernel/HakiosIcelandSysCfg.cpp			optional iokitcpp
 +iokit/Kernel/IcelandCamera.cpp				optional iokitcpp
  iokit/Kernel/RedwoodGPU.cpp				optional iokitcpp
 -iokit/Kernel/RedwoodWLAN.cpp			optional iokitcpp
@@ -470,7 +473,7 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..39437e9d4134be66cf240b67b0094bce
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
  iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp
  
-@@ -120,8 +167,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -120,8 +169,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
@@ -499,7 +502,7 @@ index b71a49f691924c0c63ed17234e7e845d3e581753..70541f7a7ba9ec4b8ef88e12bec281d9
  libkern/stack_protector.c       standard
  libkern/ptrauth_utils.c         standard
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index ec4c59bf89b3d2a08bb29113b256c638a0c316ab..764dd0e7f6f1753a4959a10a3d44f159f09ccc76 100644
+index ec4c59bf89b3d2a08bb29113b256c638a0c316ab..8f72e729d4da00def00e97db2acffd2077beb3f7 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -522,7 +525,18 @@ index ec4c59bf89b3d2a08bb29113b256c638a0c316ab..764dd0e7f6f1753a4959a10a3d44f159
  MACHINE_FLAGS_ARM64_T8101 = -DARM64_BOARD_CONFIG_T8101			-mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103                  -mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000			-mcpu=apple-a14
-@@ -1032,6 +1034,15 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+@@ -774,7 +776,9 @@ ifeq ($(PLATFORM),iPhoneOS)
+ # CFLAGS_DEVELOPMENT is folded into CFLAGS_KASAN. For the time being we leave this check here,
+ # as we work (independently) to both break the CFLAGS direct dependency and commonize the
+ # sanitizer runtimes.
+-UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
++# S10G-K1 HM-01 (after UniXNU macos-perf-strip-dev-overhead.patch, CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"; method only): the signed-overflow
++# instrumentation is built only into DEBUG kernels. "?=" so the old behaviour is back with UBSAN_MINIMAL_RUNTIME="DEVELOPMENT DEBUG" on the make line.
++UBSAN_MINIMAL_RUNTIME ?= DEBUG
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
+ 
+ # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
+@@ -1032,6 +1036,15 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
  # 0xfffffff004000000 (16KB range to reserve the first available page)
  # 0xfffffff004004000 (48MB range for kexts)
  # 0xfffffff007004000 (Start of xnu proper).
@@ -538,7 +552,7 @@ index ec4c59bf89b3d2a08bb29113b256c638a0c316ab..764dd0e7f6f1753a4959a10a3d44f159
  LDFLAGS_KERNEL_GENARM64 = \
  	-Wl,-pie \
  	-Wl,-static \
-@@ -1055,6 +1066,7 @@ LDFLAGS_KERNEL_GENARM64 = \
+@@ -1055,6 +1068,7 @@ LDFLAGS_KERNEL_GENARM64 = \
  	-Wl,-rename_section,__DATA,__auth_ptr,__DATA_CONST,__auth_ptr \
  	-Wl,-rename_section,__DATA,__auth_got,__DATA_CONST,__auth_got \
  	-Wl,-rename_section,__DATA,__const,__DATA_CONST,__const \
@@ -546,7 +560,7 @@ index ec4c59bf89b3d2a08bb29113b256c638a0c316ab..764dd0e7f6f1753a4959a10a3d44f159
  	-Wl,-segprot,__DATA_CONST,r--,r-- \
  	-Wl,-rename_section,__KLD,__const,__KLDDATA,__const \
  	-Wl,-rename_section,__KLD,__cstring,__KLDDATA,__cstring \
-@@ -1153,10 +1165,10 @@ LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel -lpthread_kext
+@@ -1153,10 +1167,10 @@ LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel -lpthread_kext
  # redwood: objects made outside this tree (the Wi-Fi driver, redwood_lx.c), linked when given
  LD_KERNEL_ARCHIVES += $(REDWOOD_OBJECTS)
  
@@ -587,10 +601,10 @@ index d34009a69d0eee26115768c62f48c6b529a97cbb..718b435482c1563f3add5873cf44bc4e
  	$(_v)$(NEWVERS) $@ > /dev/null;
  
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
-index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..f879cb2b93b1bef312118ec29a8ef3af7ccf9cc3 100644
+index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..c47e3ced0e2b530d93ceeaff45253c8aaff4dbc2 100644
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
-@@ -126,11 +126,19 @@ osfmk/arm/counter.c	standard
+@@ -126,11 +126,20 @@ osfmk/arm/counter.c	standard
  osfmk/arm64/redwood_kernelsupport.c	standard
  osfmk/arm64/generic_arm64_support.c	optional nos_arm_asm
  osfmk/arm64/loader_return.c	optional nos_arm_asm
@@ -609,6 +623,7 @@ index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..f879cb2b93b1bef312118ec29a8ef3af
 +osfmk/arm64/hakios_frametime.c	standard
 +osfmk/arm64/hakios_touchlat.c	standard
 +osfmk/arm64/hakios_wsmt.c	standard
++osfmk/arm64/hakios_iceland_stall.c	standard
  
  # ECC Support
  osfmk/kern/ecc_init.c		standard

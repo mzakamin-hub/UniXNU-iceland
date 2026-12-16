@@ -114,10 +114,36 @@ index 6a00f0e957000463bea6ff24f68542ab38807228..90a49ba97bcf43928dd04eb94b701ea0
  			rv = mach_copyout(&addr, args->addr, sizeof(addr));
  		}
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..0a739f92c3abb0fefddab70a45070519e2c94d9e 100644
+index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..a1957574b652fa1429d9173cd020d2f303e3657c 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1273,8 +1273,12 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -515,6 +515,25 @@ void
+ debug_log_init(void)
+ {
+ #if defined(__arm64__)
++	if (!gPanicBase) {
++		/*
++		 * S16-K5 EL-06, boot-arg icepram (code default 1, =0 off: as before): no iBoot panic region on this board, so a buffer of
++		 * 256 KiB of kernel memory takes its place (zeroed, header and CRC handled by the platform expert as for the device tree's
++		 * region). A panic's text is then in debug_buf; reenter-uboot's log (osfmk/arm64/reenter_uboot.c, "=== panic ===") carries
++		 * it to U-Boot with the message buffer. Memory is not retained across a reset, only across the no-reset re-entry (A3).
++		 */
++		uint32_t pram = 1;
++		vm_offset_t pbase = 0;
++
++		(void)PE_parse_boot_argn("icepram", &pram, sizeof(pram));
++		if (pram != 0 && kmem_alloc(kernel_map, &pbase, 256 * 1024, KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_DIAG) == KERN_SUCCESS &&
++		    pbase != 0) {
++			extern void PE_panic_region_set(vm_offset_t base, unsigned int size);
++
++			PE_panic_region_set(pbase, 256 * 1024);
++			printf("debug_log_init: icepram=1: no panic region from the device tree: a 256 KiB kernel buffer holds the panic log\n");
++		}
++	}
+ 	if (!gPanicBase) {
+ 		printf("debug_log_init: Error!! gPanicBase is still not initialized\n");
+ 		return;
+@@ -1273,8 +1292,12 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  		panic_spin_forever();
  	}
  
@@ -132,7 +158,7 @@ index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..0a739f92c3abb0fefddab70a45070519
  		extern void loader_log_line(const char *);
  		char rbuf[256];
  		va_list ap;
-@@ -1387,11 +1391,99 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -1387,11 +1410,99 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  }
  
  extern void loader_return(void);
@@ -232,7 +258,7 @@ index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..0a739f92c3abb0fefddab70a45070519
  	/* redwood: hand the panic text to the loader log, so a QEMU bring-up boot shows why it stopped. */
  	{
  		extern char *debug_buf_base, *debug_buf_ptr;
-@@ -1405,6 +1497,17 @@ panic_spin_forever(void)
+@@ -1405,6 +1516,17 @@ panic_spin_forever(void)
  			loader_log_putc('\n');
  		}
  	}
@@ -250,7 +276,7 @@ index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..0a739f92c3abb0fefddab70a45070519
  	loader_return();
  	for (;;) {
  #if defined(__arm__) || defined(__arm64__)
-@@ -1426,6 +1529,10 @@ panic_stackshot_release_lock(void)
+@@ -1426,6 +1548,10 @@ panic_stackshot_release_lock(void)
  static void
  kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
  {
@@ -304,6 +330,50 @@ index d641a706711db11a731a30403ba21103c62d7290..e59f5490a4d01c778942ff411daa2882
  	bool ext_paniclog_exceeds = ((panic_info->eph_ext_paniclog_offset != 0) ?
  	    ((uint32_t)(debug_buf_ptr - gPanicBase) >= panic_info->eph_ext_paniclog_offset) :
  	    false);
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 891abed706850ac3d1e5a3eb42f64d9401255fea..7fdbacb2e80e4c66e1ff2aafd59971fcae305665 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -829,13 +829,32 @@ vm_stats(void *info, unsigned int *count)
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+ 	if (*count > HOST_VM_INFO64_COUNT) {
+-		vm_log_error("host_statistics64() count is larger than expected "
+-		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+-		    "%s [%d] and is likely to result in memory corruption. The buffer count "
+-		    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+-		    "used as shorthand.\n",
+-		    *count, HOST_VM_INFO64_COUNT,
+-		    task_best_name(current_task()), task_pid(current_task()));
++		/*
++		 * S16-K5 EL-05 (SURV14 EL), boot-arg icehoststat_quiet (code default 1, =0 every line as before): sysmond and top call with a
++		 * larger count on 27.3 (7 lines a run, 43 on the console with the harness polling top). The first 5 are said, then one at each
++		 * power of two with the count. The DTrace probe is unchanged. Method: UniXNU 4c85c584 / TongHuaQWQ c5e49246 / lenzhang
++		 * dff01b47 (print N then count; APSL), the same file in xnu-12377.
++		 */
++		static uint32_t hoststat_big;
++		static int hoststat_quiet = -1;
++
++		if (hoststat_quiet < 0) {
++			uint32_t v = 1;
++			(void)PE_parse_boot_argn("icehoststat_quiet", &v, sizeof(v));
++			hoststat_quiet = v != 0;
++		}
++		hoststat_big++;
++		/* INST17R5 F5 / F-020 (opp host.c:833, APSL): a count up to 104 integer_t's is sysmond's and top's own (macOS 27.3's larger
++		 * vm_statistics64), not a bug to say: those are accepted without a line (icehoststat_quiet=0 says every one, as before) */
++		if (!hoststat_quiet || (*count > 104 && (hoststat_big <= 5 || (hoststat_big & (hoststat_big - 1)) == 0))) {
++			vm_log_error("host_statistics64() count is larger than expected "
++			    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
++			    "%s [%d] and is likely to result in memory corruption. The buffer count "
++			    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
++			    "used as shorthand. (%u so far)\n",
++			    *count, HOST_VM_INFO64_COUNT,
++			    task_best_name(current_task()), task_pid(current_task()), hoststat_big);
++		}
+ 		DTRACE_VM2(vm_stats_bad_count,
+ 		    uint, *count,
+ 		    uint, HOST_VM_INFO64_COUNT);
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 index 768efa7f27332a3e95e42d13cecdcdd3771ec27c..4d667d6e1f358fb01fbb1dc5f03988e93aad1957 100644
 --- a/osfmk/kern/sched_clutch.c
@@ -679,10 +749,10 @@ index 768efa7f27332a3e95e42d13cecdcdd3771ec27c..4d667d6e1f358fb01fbb1dc5f03988e9
  	}
  }
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f82a9a944f 100644
+index 0c30c31c71bc454a0d4f0eb6464538c926fce222..d60c9d898c9c359f69e6361b883a8d56b5e03b83 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -5135,6 +5135,48 @@ choose_processor_smt(
+@@ -5135,6 +5135,359 @@ choose_processor_smt(
   *	The thread must be locked.  The pset must be locked,
   *	and the resulting pset is locked on return.
   */
@@ -728,10 +798,321 @@ index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f8
 +	}
 +}
 +
++/*
++ * GAIN8 item 3 (8 Dec), icesched_gpu (built in 1; set in osfmk/arm64/hakios_memtel.c, inert without icesched): the thread
++ * that last submitted GPU work keeps one prime core while its render lease is live. Port method: sheng #177
++ * (UniXNU/UniXNU-sheng, sheng-edge-prime-cpu.patch 8583713 / 7959b44, BSD-2-Clause-Patent patch to APSL): active GPU
++ * render threads pinned to Prime CPU 7 (a bound_runq there), WindowServer kept off it during active render, UT/BG off the
++ * primes; the note comes from the GPU driver after each successful submission of a non-render-server, non-kernel client
++ * (Adreno740 1b48524, MIT: sheng_sched_note_gpu_client_thread). Re-implemented here as the idle-core choice of
++ * choose_processor (the masks above), not a bound runqueue: the render thread prefers the prime core and avoids the
++ * rest, every other thread avoids the prime core, only while the lease is live; nothing is bound, a busy prime core
++ * leaves the thread to the stock search. Our prime pair from OUR DT (kaanapali.dtsi cluster1: cpu6 / cpu7, MPIDR
++ * 0x10000 / 0x10100, capacity-dmips-mhz 1894 against 1792 for cpu0-5): the set's fast mask (icesched, 0xc0); the prime
++ * core is its highest core, cpu7 as on sheng. The thread is only compared, never dereferenced (a freed thread whose
++ * address comes back gets at most one lease of preference).
++ */
++extern uint32_t iceland_gpu_pin;
++extern uint64_t iceland_gpu_lease_abs;
++extern uint32_t volatile iceland_gpu_changes, iceland_gpu_notes;
++extern bool iceland_sched_gpu_note(void);
++uint32_t iceland_gpu_pin;                       /* icesched_gpu: 1 = on (hakios_memtel.c, once at boot) */
++uint64_t iceland_gpu_lease_abs;                 /* the lease, absolute time units (100 ms) */
++static thread_t volatile iceland_gpu_thread;    /* compare only */
++static uint64_t volatile iceland_gpu_until;     /* absolute time the lease ends */
++uint32_t volatile iceland_gpu_changes, iceland_gpu_notes;
++
++/* the GPU driver, after a submission (AGXAccelerator.cpp): true when the render thread changed */
++bool
++iceland_sched_gpu_note(void)
++{
++	thread_t self = current_thread();
++	bool changed = false;
++
++	if (iceland_gpu_pin != 1) {
++		return false;
++	}
++	if (iceland_gpu_thread != self) {
++		iceland_gpu_thread = self;
++		os_atomic_inc(&iceland_gpu_changes, relaxed);
++		changed = true;
++	}
++	os_atomic_inc(&iceland_gpu_notes, relaxed);
++	iceland_gpu_until = mach_absolute_time() + iceland_gpu_lease_abs;
++	return changed;
++}
++
++static inline void
++iceland_gpu_masks(processor_set_t pset, thread_t thread, uint64_t *preferred, uint64_t *avoided)
++{
++	if (iceland_gpu_pin != 1 || iceland_gpu_thread == THREAD_NULL) {
++		return;
++	}
++	const uint64_t fast = pset->perfcontrol_cpu_preferred_bitmask & pset->cpu_bitmask;
++
++	if (fast == 0 || (fast & (fast - 1)) == 0 || mach_absolute_time() >= iceland_gpu_until) {
++		return;                 /* not two fast cores (icesched off), or no live lease */
++	}
++	const uint64_t prime = 1ULL << (63 - __builtin_clzll(fast));
++
++	if (thread == iceland_gpu_thread) {
++		*preferred = prime;
++		*avoided = (*avoided & (1ULL << 63)) | (pset->cpu_bitmask & ~prime);
++	} else if ((*preferred & prime) != 0) {
++		*preferred &= ~prime;
++		*avoided |= prime;
++	}
++}
++
++/*
++ * S10G-K1 HM-03 (14 Dec 2026), icesched_ws (built in =1 with icesched=1|2|3; icesched_ws=0 off): a real-time thread of the window
++ * server (task role TASK_GRAPHICS_SERVER, the role WindowServer takes; the same test task_policy.c uses for proc_graphics_timer_qos)
++ * wakes an IDLE prime core (the set's fast mask, cpu6/cpu7 from our DT) before the stock real-time choice, and every such wake keeps
++ * the prime domain's ui floor held (hakios_ui_rt_until, read by the CPU governor, bsd/dev/hakios_iceland_cpu.c: the floor level is its
++ * existing icecpu_floor1, 26 = 4396.8 MHz with icesched on, under the thermal caps; nothing new is voted). Method: sheng's
++ * UniXNU-sheng@f6a2e3f6 (choose_processor fast-track check for real-time wakes) and @c206c1f5 / @25d8b33d CpuFreqProbe.cpp:285,1507 (prime
++ * framing floor while the window server has real-time work), BSD-2-Clause-Patent. Adapted: two prime cores, one set; it reuses
++ * icesched's fast mask and icesched_gpu's lease (while the lease is live a window-server wake avoids the lease's core, cpu7, when
++ * the other prime core is idle, and takes the lowest idle prime core otherwise, so the two never fight for one core). Nothing is bound:
++ * no idle prime core leaves the choice to the stock search. Per-thread counters, said every 10 s (iceland_ws_report): picks by core and
++ * the stock choice's core, and how often no prime core was idle.
++ */
++uint32_t iceland_ws_rt;                         /* icesched_ws: 1 = on (hakios_memtel.c, once at boot) */
++uint64_t iceland_ws_window_abs;                 /* how long a wake holds the prime ui floor (100 ms) */
++volatile uint64_t hakios_ui_rt_until;           /* absolute time the real-time floor request ends (0: none yet) */
++static struct {
++	uint64_t tid;
++	uint32_t pick[8];                       /* idle prime core taken here */
++	uint32_t stock[8];                      /* where the stock search put it */
++	uint32_t none;                          /* no idle prime core */
++} iceland_ws_tab[8];
++
++static bool
++iceland_ws_thread(thread_t thread)
++{
++	task_t task = get_threadtask(thread);
++
++	return task != TASK_NULL && proc_get_effective_task_policy(task, TASK_POLICY_ROLE) == TASK_GRAPHICS_SERVER;
++}
++
++static int
++iceland_ws_slot(thread_t thread)
++{
++	const uint64_t tid = thread_tid(thread);
++
++	for (int i = 0; i < 8; i++) {
++		uint64_t cur = os_atomic_load(&iceland_ws_tab[i].tid, relaxed);
++
++		if (cur == tid) {
++			return i;
++		}
++		if (cur == 0 && os_atomic_cmpxchg(&iceland_ws_tab[i].tid, 0, tid, relaxed)) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++/* called by sched_rt_choose_processor, thread and starting_pset locked: an idle prime core, or PROCESSOR_NULL */
++processor_t iceland_ws_rt_pick(processor_set_t pset, thread_t thread);
++processor_t
++iceland_ws_rt_pick(processor_set_t pset, thread_t thread)
++{
++	if (iceland_ws_rt != 1 || !iceland_ws_thread(thread)) {
++		return PROCESSOR_NULL;
++	}
++	const uint64_t now = mach_absolute_time();
++
++	if (hakios_ui_rt_until < now + iceland_ws_window_abs / 2) {
++		hakios_ui_rt_until = now + iceland_ws_window_abs;       /* the prime domain's ui floor holds while the window server has real-time work */
++	}
++	const int slot = iceland_ws_slot(thread);
++	const uint64_t fast = pset->perfcontrol_cpu_preferred_bitmask & pset->cpu_bitmask;
++
++	if (fast == 0 || fast == pset->cpu_bitmask) {
++		return PROCESSOR_NULL;          /* icesched off: no fast mask to prefer */
++	}
++	uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & fast;
++	const uint64_t prime = 1ULL << (63 - __builtin_clzll(fast));
++
++	if (iceland_gpu_pin == 1 && iceland_gpu_thread != THREAD_NULL && mach_absolute_time() < iceland_gpu_until && (idle & ~prime) != 0) {
++		idle &= ~prime;                 /* icesched_gpu's lease holds that core: the other prime core first */
++	}
++	if (idle == 0) {
++		if (slot >= 0) {
++			os_atomic_inc(&iceland_ws_tab[slot].none, relaxed);
++		}
++		return PROCESSOR_NULL;
++	}
++	const int cpu = __builtin_ctzll(idle);
++	processor_t p = processor_array[cpu];
++
++	if (p == PROCESSOR_NULL || p->processor_set != pset) {
++		return PROCESSOR_NULL;
++	}
++	if (slot >= 0) {
++		os_atomic_inc(&iceland_ws_tab[slot].pick[cpu & 7], relaxed);
++	}
++	return p;
++}
++
++/* the stock choice for a window-server real-time thread, for the report */
++void iceland_ws_rt_note_stock(thread_t thread, processor_t processor);
++void
++iceland_ws_rt_note_stock(thread_t thread, processor_t processor)
++{
++	if (iceland_ws_rt != 1 || processor == PROCESSOR_NULL || !iceland_ws_thread(thread)) {
++		return;
++	}
++	const int slot = iceland_ws_slot(thread);
++
++	if (slot >= 0) {
++		os_atomic_inc(&iceland_ws_tab[slot].stock[processor->cpu_id & 7], relaxed);
++	}
++}
++
++/*
++ * S13-001 steps 1-2 (S13 lane, 14 Dec 2026), icesched_wsm (built in 1; 0 = off, nothing counted, nothing bound) and icesched_wsbind
++ * (built in 1; 0 = counted but never bound): where the window server's MAIN thread (the first thread of the task whose role is
++ * TASK_GRAPHICS_SERVER; the real-time threads stay with icesched_ws above) is put to run. Step 1, the counter: every wake
++ * (thread_setrun, both the unbound choice and a bound one) counts the core it is sent to; every 128 wakes the share that went to
++ * a core outside the set's fast mask (our prime pair, cpu6 / cpu7 from kaanapali.dtsi cluster1) is computed, and the last window's
++ * share is said every 10 s with the per-core counts (LT-02 measured 27 ms per window-server frame on an A510 in the drag run;
++ * the A840 run's placement was never measured). Step 2, the bind: when a window's share off the fast cores is 25 % or more, the
++ * thread is bound (thread_bind_internal) to the lowest fast core, cpu6, the one the GPU render thread's lease (icesched_gpu,
++ * cpu7) does not take; it stays bound while that core is recommended and online (an offline or unrecommended core: unbound at the
++ * next wake, back to the stock choice). Never for a thread at or above BASEPRI_RTQUEUES, and never over a binding that is not
++ * ours. Method: sheng's v188 note (27 ms per frame on an A510, repo log) and its 7959b44 "reserve Prime X3 from WindowServer"
++ * (BSD-2-Clause-Patent, the idea only). Adapted: the bind is made at the thread's own wake under its lock (thread_setrun: the
++ * thread is on no run queue there, so thread_bind_internal's precondition holds and no retry loop is needed; their retry loop
++ * exists because their caller binds from outside), the count decides whether to bind at all (a thread already on the fast
++ * cores is left alone), and one fast core is used because our set has two (the other is the GPU lease's). Edge / AMP stays out.
++ */
++uint32_t iceland_wsm_on;                        /* icesched_wsm: 1 = count (hakios_memtel.c, once at boot) */
++uint32_t iceland_wsm_bind_on;                   /* icesched_wsbind: 1 = bind when the count asks for it */
++static struct {
++	uint32_t wake[8];                       /* this 10 s: wakes by the core chosen */
++	uint32_t win_total, win_off;            /* this window (128 wakes): wakes, and those sent outside the fast mask */
++	uint32_t last_pct, evals, binds, unbinds;
++	uint32_t want_bind;                     /* the last window's share off the fast cores was 25 % or more */
++	uint64_t tid;                           /* the thread, last seen */
++	processor_t target;                     /* the core we bound it to (compare only); PROCESSOR_NULL: not bound by us */
++} iceland_wsm;
++
++static inline bool
++iceland_wsm_main(thread_t thread)
++{
++	task_t task = get_threadtask(thread);
++
++	return task != TASK_NULL && (thread_t)(void *)queue_first(&task->threads) == thread &&
++	       proc_get_effective_task_policy(task, TASK_POLICY_ROLE) == TASK_GRAPHICS_SERVER;
++}
++
++/* thread_setrun, thread locked and on no run queue: the bind of step 2 (and its undo when the core goes away) */
++static void
++iceland_wsm_bind(thread_t thread)
++{
++	processor_t cur = thread->bound_processor;
++
++	if (cur != PROCESSOR_NULL) {
++		if (cur == iceland_wsm.target && (cur->state == PROCESSOR_OFF_LINE || !cur->is_recommended)) {
++			thread_bind_internal(thread, PROCESSOR_NULL);
++			iceland_wsm.target = PROCESSOR_NULL;
++			iceland_wsm.unbinds++;
++		}
++		return;
++	}
++	if (iceland_wsm_bind_on != 1 || iceland_wsm.want_bind == 0 || thread->sched_pri >= BASEPRI_RTQUEUES) {
++		return;
++	}
++	processor_t p0 = processor_array[0];
++
++	if (p0 == PROCESSOR_NULL || p0->processor_set == PROCESSOR_SET_NULL) {
++		return;
++	}
++	const uint64_t fast = p0->processor_set->perfcontrol_cpu_preferred_bitmask & p0->processor_set->cpu_bitmask;
++
++	if (fast == 0 || fast == p0->processor_set->cpu_bitmask) {
++		return;                         /* icesched off: no fast mask to bind to */
++	}
++	processor_t p = processor_array[__builtin_ctzll(fast)];
++
++	if (p == PROCESSOR_NULL || p->state == PROCESSOR_OFF_LINE || !p->is_recommended) {
++		return;
++	}
++	thread_bind_internal(thread, p);
++	iceland_wsm.target = p;
++	iceland_wsm.binds++;
++}
++
++/* thread_setrun, the core chosen (or the bound one): step 1's counter and the window's share */
++static void
++iceland_wsm_note(thread_t thread, processor_t processor)
++{
++	const processor_set_t pset = processor->processor_set;
++	const uint64_t fast = pset->perfcontrol_cpu_preferred_bitmask & pset->cpu_bitmask;
++	const bool off = fast != 0 && fast != pset->cpu_bitmask && (fast & (1ULL << processor->cpu_id)) == 0;
++
++	iceland_wsm.tid = thread_tid(thread);
++	os_atomic_inc(&iceland_wsm.wake[processor->cpu_id & 7], relaxed);
++	iceland_wsm.win_total++;
++	iceland_wsm.win_off += off;
++	if (iceland_wsm.win_total >= 128) {
++		iceland_wsm.last_pct = iceland_wsm.win_off * 100 / iceland_wsm.win_total;
++		iceland_wsm.want_bind = iceland_wsm.last_pct >= 25;
++		iceland_wsm.evals++;
++		iceland_wsm.win_total = iceland_wsm.win_off = 0;
++	}
++}
++
++static void
++iceland_wsm_report(void)
++{
++	uint32_t w[8], n = 0;
++
++	for (int c = 0; c < 8; c++) {
++		w[c] = os_atomic_xchg(&iceland_wsm.wake[c], 0, relaxed);
++		n += w[c];
++	}
++	if (n == 0) {
++		return;
++	}
++	printf("icesched_wsm: window server main thread %llu, last 10 s: wakes %u, chosen cpu0..7 %u %u %u %u %u %u %u %u; "
++	    "off the fast cores in the last window %u%% (%u windows); %s (binds %u, unbinds %u)\n", iceland_wsm.tid, n,
++	    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], iceland_wsm.last_pct, iceland_wsm.evals,
++	    iceland_wsm.target != PROCESSOR_NULL ? "bound to a fast core" : iceland_wsm_bind_on == 1 ? "not bound" : "bind off (icesched_wsbind=0)",
++	    iceland_wsm.binds, iceland_wsm.unbinds);
++}
++
++/* hakios_memtel.c, every 10 s */
++void iceland_ws_report(void);
++void
++iceland_ws_report(void)
++{
++	iceland_wsm_report();
++	for (int i = 0; i < 8; i++) {
++		uint64_t tid = os_atomic_load(&iceland_ws_tab[i].tid, relaxed);
++		uint32_t pk[8], st[8], none = os_atomic_xchg(&iceland_ws_tab[i].none, 0, relaxed), n = none;
++
++		if (tid == 0) {
++			continue;
++		}
++		for (int c = 0; c < 8; c++) {
++			pk[c] = os_atomic_xchg(&iceland_ws_tab[i].pick[c], 0, relaxed);
++			st[c] = os_atomic_xchg(&iceland_ws_tab[i].stock[c], 0, relaxed);
++			n += pk[c] + st[c];
++		}
++		if (n != 0) {
++			printf("icesched_ws: window server real-time thread %llu, last 10 s: idle prime taken cpu6 %u cpu7 %u; stock choice cpu0..7 %u %u %u %u %u %u %u %u; "
++			    "no idle prime core %u\n", tid, pk[6], pk[7], st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], none);
++		}
++	}
++}
++
  processor_t
  choose_processor(
  	processor_set_t         starting_pset,
-@@ -5144,8 +5186,10 @@ choose_processor(
+@@ -5144,8 +5497,11 @@ choose_processor(
  {
  	processor_set_t pset = starting_pset;
  	processor_set_t nset;
@@ -739,10 +1120,11 @@ index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f8
  
  	assert3u(thread->sched_pri, <=, MAXPRI);
 +	iceland_qos_masks(pset, thread, &ice_preferred, &ice_avoided);
++	iceland_gpu_masks(pset, thread, &ice_preferred, &ice_avoided);  /* GAIN8 item 3: icesched_gpu */
  
  	/*
  	 * At this point, we may have a processor hint, and we may have
-@@ -5176,12 +5220,13 @@ choose_processor(
+@@ -5176,12 +5532,13 @@ choose_processor(
  				 */
  				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
  					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
@@ -758,7 +1140,7 @@ index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f8
  						return processor;
  					}
  				}
-@@ -5249,7 +5294,7 @@ choose_processor(
+@@ -5249,7 +5606,7 @@ choose_processor(
  		 * Choose an idle processor, in pset traversal order
  		 */
  		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
@@ -767,7 +1149,7 @@ index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f8
  
  		/* there shouldn't be a pending AST if the processor is idle */
  		assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
-@@ -5270,8 +5315,8 @@ choose_processor(
+@@ -5270,8 +5627,8 @@ choose_processor(
  		/*
  		 * Look at the cores that don't need to be avoided next.
  		 */
@@ -778,6 +1160,70 @@ index 0c30c31c71bc454a0d4f0eb6464538c926fce222..9cc9345b69398aca88225b98fd7722f8
  			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
  			if (cpuid < 0) {
  				cpuid = lsb_first(non_avoided_idle_map);
+@@ -5565,6 +5922,11 @@ thread_setrun(
+ 	}
+ 	thread->sfi_class = sfi_thread_classify(thread);
+ 
++	const bool wsm = iceland_wsm_on == 1 && iceland_wsm_main(thread);       /* S13-001: the window server's main thread */
++
++	if (wsm) {
++		iceland_wsm_bind(thread);
++	}
+ 	if (thread->bound_processor == PROCESSOR_NULL) {
+ 		/*
+ 		 * Unbound case.
+@@ -5651,6 +6013,9 @@ thread_setrun(
+ 		SCHED_DEBUG_CHOOSE_PROCESSOR_KERNEL_DEBUG_CONSTANT_IST(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_CHOOSE_PROCESSOR) | DBG_FUNC_NONE,
+ 		    (uintptr_t)thread_tid(thread), (uintptr_t)-2, processor->cpu_id, processor->state, 0);
+ 	}
++	if (wsm) {
++		iceland_wsm_note(thread, processor);
++	}
+ 
+ 	/*
+ 	 *	Dispatch the thread on the chosen processor.
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+index 531dbfecb981dd6d7da4eb05dc7cf856183c5da8..0e49fdcc4626288063af970c5d5e44860f41b876 100644
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -457,11 +457,37 @@ no_available_cpus:
+  * Called with thread and starting_pset locked. The returned processor's pset is
+  * locked on return.
+  */
++/* S10G-K1 HM-03 (osfmk/kern/sched_prim.c): icesched_ws, the window server's real-time wakes try an idle prime core first */
++extern processor_t iceland_ws_rt_pick(processor_set_t pset, thread_t thread);
++extern void iceland_ws_rt_note_stock(thread_t thread, processor_t processor);
++extern uint32_t iceland_ws_rt;
++static processor_t sched_rt_choose_processor_stock(const processor_set_t starting_pset, processor_t processor, thread_t thread);
++
+ processor_t
+ sched_rt_choose_processor(
+ 	const processor_set_t starting_pset,
+ 	processor_t processor,
+ 	thread_t thread)
++{
++	if (iceland_ws_rt == 1) {
++		processor_t p = iceland_ws_rt_pick(starting_pset, thread);      /* starting_pset is locked, as the prime core's set */
++
++		if (p != PROCESSOR_NULL) {
++			pset_assert_locked(p->processor_set);
++			return p;
++		}
++		p = sched_rt_choose_processor_stock(starting_pset, processor, thread);
++		iceland_ws_rt_note_stock(thread, p);
++		return p;
++	}
++	return sched_rt_choose_processor_stock(starting_pset, processor, thread);
++}
++
++static processor_t
++sched_rt_choose_processor_stock(
++	const processor_set_t starting_pset,
++	processor_t processor,
++	thread_t thread)
+ {
+ 	assert3u(thread->sched_pri, >=, BASEPRI_RTQUEUES);
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
 diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
 index 1111ccf74ca20ac159de1c6958414aa12765892e..069db94afcc4ad5b3a6e9b8629eebbdc91e29f54 100644
 --- a/osfmk/kern/stack.c
@@ -933,6 +1379,19 @@ index bac41b9376b7c1cadac5ed0ca09edd6807d0c458..4754f13329c6d836d3d83c29f5a4aff0
  boolean_t
  task_is_a_corpse(task_t task)
  {
+diff --git a/osfmk/kern/task_policy.c b/osfmk/kern/task_policy.c
+index e557e7714c892417b5ca95d99ccb1f123169daa6..97e06001496ce67d44bce7cefea3f303de3b8a70 100644
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -142,7 +142,7 @@ static void task_policy_update_internal_locked(task_t task, bool in_create, task
+ 
+ /* For attributes that have two scalars as input/output */
+ static void proc_set_task_policy2(task_t task, int category, int flavor, int value1, int value2);
+-static void proc_get_task_policy2(task_t task, int category, int flavor, int *value1, int *value2);
++void proc_get_task_policy2(task_t task, int category, int flavor, int *value1, int *value2);
+ 
+ static boolean_t task_policy_update_coalition_focal_tasks(task_t task, int prev_role, int next_role, task_pend_token_t pend_token);
+ 
 diff --git a/osfmk/kern/thread_act.c b/osfmk/kern/thread_act.c
 index 8e4e7460a1aebbfcc69b9d96776f19445ab0c23b..eea0188eea7f0a15e22bc0e15a37ba2b1152e589 100644
 --- a/osfmk/kern/thread_act.c
@@ -1063,21 +1522,58 @@ index 803ba82d9f98915d972e7197e4464041f4990e65..de0d47b950727091706f40a225da5804
  void            thread_group_flags_update_unlock(void);
  void            thread_group_set_flags(struct thread_group *tg, uint32_t flags);
 diff --git a/osfmk/kern/timer_call.c b/osfmk/kern/timer_call.c
-index ef2992227516403497c211042fa7aca20a94e1e7..b8a263ff550bf5e97c667560e84ea1eeb9a90978 100644
+index ef2992227516403497c211042fa7aca20a94e1e7..5299789350a97ab635853cf42b41982924d0fe3f 100644
 --- a/osfmk/kern/timer_call.c
 +++ b/osfmk/kern/timer_call.c
-@@ -41,6 +41,10 @@
+@@ -40,6 +40,14 @@
+ #include <kern/thread.h>
  #include <kern/thread_group.h>
  #include <kern/policy_internal.h>
- 
++#include <pexpert/pexpert.h>
++#include <kern/misc_protos.h>
++#include <kern/task.h>
++#include <string.h>
++
 +/* NXA: icecallout bit 0x2, the timer pops (osfmk/kern/boot_callout_probe.h, in thread_call.c) */
 +extern uint64_t boot_callout_pop_begin(uint64_t function, void *param0, uint64_t *key);
 +extern void boot_callout_pop_end(uint64_t t0, uint64_t key);
-+
+ 
  #include <sys/kdebug.h>
  
- #if CONFIG_DTRACE
-@@ -1028,7 +1032,9 @@ timer_queue_expire_with_options(
+@@ -212,12 +220,27 @@ mpqueue_head_t  *timer_call_dequeue_unlocked(
+ 
+ timer_coalescing_priority_params_t tcoal_prio_params;
+ 
+-#if TCOAL_PRIO_STATS
+-int32_t nc_tcl, rt_tcl, bg_tcl, kt_tcl, fp_tcl, ts_tcl, qos_tcl;
++/*
++ * S10G-K1 (14 Dec 2026), icetmr: stut6 (lane T) found every USER_NORMAL timer on this port, with an 8.33 ms request, firing about 41.7 ms
++ * later, i.e. a coalescing slop of 4 x the wait (only NOTE_CRITICAL, which has no slop, is on time; NOTE_LEEWAY 0 does not help because the
++ * kernel slop is a floor, timer_call_enter_internal: leeway only raises it). That is the shape of latency tier 4 (shift -2, 75 ms cap,
++ * tcoal_prio_params_init), not of the normal timeshare class (shift 3, 1 ms cap). Two parts, both in this file:
++ *  - always-on counters (kern.icetmr, read-only, any user): which class every user-urgency slop took, the latency tier seen by tcoal_qos_adjust,
++ *    a histogram of the slop and the largest one. Replaces the compile-time TCOAL_PRIO_STATS counters (they were off).
++ *  - icetmr_cap (built in =1, icetmr_cap=0 off): a thread whose latency tier is 4 or lower (a tier the normal desktop thread classes use,
++ *    not the background tiers 5 and 6) gets at most the timeshare class's 1 ms slop, as an unrestricted macOS thread does. The tier itself is
++ *    left as it is; only its cap is bounded. Nothing else in the slop maths changes.
++ */
++int32_t nc_tcl, rt_tcl, bg_tcl, kt_tcl, fp_tcl, ts_tcl, qos_tcl, sys_tcl;
+ #define TCOAL_PRIO_STAT(x) (x++)
+-#else
+-#define TCOAL_PRIO_STAT(x)
+-#endif
++static int32_t icetmr_tier[8];                  /* latency tier (0..7) tcoal_qos_adjust found, 0 = none */
++static int32_t icetmr_capped, icetmr_calls;
++static uint32_t icetmr_last_tier;               /* the tier tcoal_qos_adjust set last (the caller reads it right after) */
++static uint32_t icetmr_slop_hist[7], icetmr_slop_max_us;   /* < 100 us, < 1 ms, < 5 ms, < 20 ms, < 50 ms, < 100 ms, more */
++static bool icetmr_cap_on(void);
++int icetmr_format(char *buf, size_t size);
++static int icetmr_format_counters(char *buf, size_t size);
++static int32_t icetmr_cap = -1;                /* the word, read once at the first slop: 1 on (built in), 0 off */
+ 
+ static void
+ timer_call_init_abstime(void)
+@@ -1028,7 +1051,9 @@ timer_queue_expire_with_options(
  			 */
  			uint64_t *ttdp = &current_processor()->timer_call_ttd;
  			*ttdp = call->tc_ttd;
@@ -1087,6 +1583,184 @@ index ef2992227516403497c211042fa7aca20a94e1e7..b8a263ff550bf5e97c667560e84ea1ee
  			*ttdp = 0;
  #if CONFIG_DTRACE
  			DTRACE_TMR4(callout__end, timer_call_func_t, func,
+@@ -1838,6 +1863,8 @@ tcoal_qos_adjust(thread_t t, int32_t *tshift, uint64_t *tmax_abstime, boolean_t
+ 		assert(latency_qos <= NUM_LATENCY_QOS_TIERS);
+ 
+ 		if (latency_qos) {
++			icetmr_tier[latency_qos < 7 ? latency_qos : 7]++;      /* S10G-K1 icetmr */
++			icetmr_last_tier = latency_qos;
+ 			*tshift = tcoal_prio_params.latency_qos_scale[latency_qos - 1];
+ 			*tmax_abstime = tcoal_prio_params.latency_qos_abstime_max[latency_qos - 1];
+ 			*pratelimited = tcoal_prio_params.latency_tier_rate_limited[latency_qos - 1];
+@@ -1885,7 +1912,7 @@ timer_compute_leeway(thread_t cthread, int32_t urgency, int32_t *tshift, uint64_
+ 			*tshift = tcoal_prio_params.timer_coalesce_bg_shift;
+ 			*tmax_abstime = tcoal_prio_params.timer_coalesce_bg_abstime_max;
+ 			TCOAL_PRIO_STAT(bg_tcl);
+-		} else if (tpri >= MINPRI_KERNEL) {
++		} else if (tpri >= MINPRI_KERNEL) {   /* (S10G-K1: the stats macro now always counts) */
+ 			*tshift = tcoal_prio_params.timer_coalesce_kt_shift;
+ 			*tmax_abstime = tcoal_prio_params.timer_coalesce_kt_abstime_max;
+ 			TCOAL_PRIO_STAT(kt_tcl);
+@@ -1895,6 +1922,12 @@ timer_compute_leeway(thread_t cthread, int32_t urgency, int32_t *tshift, uint64_
+ 			TCOAL_PRIO_STAT(fp_tcl);
+ 		} else if (tcoal_qos_adjust(cthread, tshift, tmax_abstime, pratelimited)) {
+ 			TCOAL_PRIO_STAT(qos_tcl);
++			/* icetmr_cap: tiers 1..4 are bounded to the timeshare class's cap (1 ms); tiers 5 and 6 (background) keep theirs */
++			if (icetmr_cap_on() && icetmr_last_tier <= 4 &&
++			    *tmax_abstime > tcoal_prio_params.timer_coalesce_ts_abstime_max) {
++				*tmax_abstime = tcoal_prio_params.timer_coalesce_ts_abstime_max;
++				icetmr_capped++;
++			}
+ 		} else if (cthread->sched_mode == TH_MODE_TIMESHARE) {
+ 			*tshift = tcoal_prio_params.timer_coalesce_ts_shift;
+ 			*tmax_abstime = tcoal_prio_params.timer_coalesce_ts_abstime_max;
+@@ -1909,8 +1942,126 @@ timer_compute_leeway(thread_t cthread, int32_t urgency, int32_t *tshift, uint64_
+ 	} else {
+ 		*tshift = tcoal_prio_params.timer_coalesce_kt_shift;
+ 		*tmax_abstime = tcoal_prio_params.timer_coalesce_kt_abstime_max;
+-		TCOAL_PRIO_STAT(kt_tcl);
++		TCOAL_PRIO_STAT(sys_tcl);
++	}
++}
++
++static bool
++icetmr_cap_on(void)
++{
++	if (icetmr_cap < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("icetmr_cap", &v, sizeof(v));
++		icetmr_cap = v != 0;
++	}
++	return icetmr_cap == 1;
++}
++
++/*
++ * kern.icetmr_procs, one process (bsd/kern/kern_sysctl.c walks allproc and calls this for the names it wants): the effective latency
++ * QoS tier the timers of the task's first thread use, and where it comes from. Returns the number of characters written.
++ */
++extern void proc_get_task_policy2(task_t task, int category, int flavor, int *value1, int *value2);
++
++int
++icetmr_task_line(task_t task, const char *name, int pid, char *buf, size_t size)
++{
++	thread_t th = THREAD_NULL;
++
++	if (task == TASK_NULL) {
++		return 0;
++	}
++	task_lock(task);
++	if (!queue_empty(&task->threads)) {
++		th = (thread_t)queue_first(&task->threads);
++		thread_reference(th);
+ 	}
++	task_unlock(task);
++	if (th == THREAD_NULL) {
++		return 0;
++	}
++	int eff = proc_get_effective_thread_policy(th, TASK_POLICY_LATENCY_QOS);
++	int req = proc_get_thread_policy(th, TASK_POLICY_ATTRIBUTE, TASK_POLICY_LATENCY_QOS);
++	int qos = proc_get_effective_thread_policy(th, TASK_POLICY_QOS);
++	int teff = proc_get_effective_task_policy(task, TASK_POLICY_LATENCY_QOS);
++	int role = proc_get_task_policy(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_ROLE);
++	int sup = proc_get_effective_task_policy(task, TASK_POLICY_SUP_ACTIVE);
++	int tbase = 0, tover = 0, tthr = 0;
++	const char *src;
++
++	proc_get_task_policy2(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_BASE_LATENCY_AND_THROUGHPUT_QOS, &tbase, &tthr);
++	proc_get_task_policy2(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_OVERRIDE_LATENCY_AND_THROUGHPUT_QOS, &tover, &tthr);
++	if (eff == 0) {
++		src = "none";
++	} else if (eff == req) {
++		src = "thread request";
++	} else if (eff == teff) {
++		src = tover ? "task override" : sup ? "task suppression" : role == TASK_GRAPHICS_SERVER ? "task role (graphics)" : tbase == eff ? "task base" : "task (QoS clamp)";
++	} else {
++		src = "thread QoS table";
++	}
++	thread_deallocate(th);
++	return scnprintf(buf, size,
++	    "%s[%d]: tier %d from %s (thread req %d, task eff %d base %d over %d, role %d, suppress %d, thread QoS %d)\n",
++	    name, pid, eff, src, req, teff, tbase, tover, role, sup, qos);
++}
++
++/* the last 8 changes of the user idle level made through machdep.user_idle_level: when (ms since boot), old, new, and the writer */
++static struct {
++	uint32_t ms;
++	int16_t  oldv, newv;
++	int32_t  pid;
++	char     name[17];
++} icetmr_idle_hist[8];
++static uint32_t icetmr_idle_n;
++
++void
++icetmr_idle_note(int oldv, int newv, int pid, const char *name)
++{
++	uint64_t ns = 0, now = mach_absolute_time();
++	uint32_t i = icetmr_idle_n++ % 8;
++
++	absolutetime_to_nanoseconds(now, &ns);
++	icetmr_idle_hist[i].ms = (uint32_t)(ns / NSEC_PER_MSEC);
++	icetmr_idle_hist[i].oldv = (int16_t)oldv;
++	icetmr_idle_hist[i].newv = (int16_t)newv;
++	icetmr_idle_hist[i].pid = pid;
++	strlcpy(icetmr_idle_hist[i].name, name, sizeof(icetmr_idle_hist[i].name));
++}
++
++/* kern.icetmr (bsd/kern/kern_sysctl.c, read only): the counters above as one line, then the idle level history */
++int
++icetmr_format(char *buf, size_t size)
++{
++	int n = icetmr_format_counters(buf, size);
++
++	n = n < 0 ? 0 : n;
++	n += scnprintf(buf + n, size - n, "\nidle level history (%u changes, newest first; ms since boot):", icetmr_idle_n);
++	for (uint32_t k = 0; k < 8 && k < icetmr_idle_n; k++) {
++		uint32_t i = (icetmr_idle_n - 1 - k) % 8;
++
++		n += scnprintf(buf + n, size - n, "\n  %u ms: %d -> %d by %s[%d]", icetmr_idle_hist[i].ms,
++		    icetmr_idle_hist[i].oldv, icetmr_idle_hist[i].newv, icetmr_idle_hist[i].name, icetmr_idle_hist[i].pid);
++	}
++	return n;
++}
++
++static int
++icetmr_format_counters(char *buf, size_t size)
++{
++	extern int timer_user_idle_level;
++	uint64_t one_ms = 0;
++
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &one_ms);
++	return scnprintf(buf, size,
++	    "calls %d capped %d cap %s; class rt %d bg %d kt %d fp %d qos %d ts %d nc %d sys %d; tier 1..6 %d %d %d %d %d %d (other %d, none seen as the class ts/nc); "
++	    "slop <0.1ms %u <1ms %u <5ms %u <20ms %u <50ms %u <100ms %u more %u, largest %u us; user_idle_level %d; coalescing %d; 1 ms = %llu ticks, ts cap %llu, tier4 cap %llu, tier4 shift %d",
++	    icetmr_calls, icetmr_capped, icetmr_cap_on() ? "on" : "off", rt_tcl, bg_tcl, kt_tcl, fp_tcl, qos_tcl, ts_tcl, nc_tcl, sys_tcl,
++	    icetmr_tier[1], icetmr_tier[2], icetmr_tier[3], icetmr_tier[4], icetmr_tier[5], icetmr_tier[6], icetmr_tier[7] + icetmr_tier[0],
++	    icetmr_slop_hist[0], icetmr_slop_hist[1], icetmr_slop_hist[2], icetmr_slop_hist[3], icetmr_slop_hist[4], icetmr_slop_hist[5],
++	    icetmr_slop_hist[6], icetmr_slop_max_us, timer_user_idle_level, (int)mach_timer_coalescing_enabled,
++	    (unsigned long long)one_ms, (unsigned long long)tcoal_prio_params.timer_coalesce_ts_abstime_max,
++	    (unsigned long long)tcoal_prio_params.latency_qos_abstime_max[3], (int)tcoal_prio_params.latency_qos_scale[3]);
+ }
+ 
+ 
+@@ -1935,6 +2086,18 @@ timer_call_slop(uint64_t deadline, uint64_t now, uint32_t flags, thread_t cthrea
+ 		}
+ 		/* Apply adjustments derived from "user idle level" heuristic */
+ 		adjval += (adjval * timer_user_idle_level) >> 7;
++		if ((urgency & TIMER_CALL_USER_MASK) != 0) {   /* S10G-K1 icetmr: the slop a user-urgency timer got */
++			uint64_t ns = 0;
++			uint32_t us;
++
++			absolutetime_to_nanoseconds(adjval, &ns);
++			us = (uint32_t)MIN(ns / 1000, (uint64_t)0xffffffffu);
++			icetmr_calls++;
++			icetmr_slop_hist[us < 100 ? 0 : us < 1000 ? 1 : us < 5000 ? 2 : us < 20000 ? 3 : us < 50000 ? 4 : us < 100000 ? 5 : 6]++;
++			if (us > icetmr_slop_max_us) {
++				icetmr_slop_max_us = us;
++			}
++		}
+ 		return adjval;
+ 	} else {
+ 		return 0;
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 index a9e57324c1300ec7933d7b1a08c879fe0474373d..afd8e0c3888adddd5c643ede4b73d55332b9619a 100644
 --- a/osfmk/kern/work_interval.c

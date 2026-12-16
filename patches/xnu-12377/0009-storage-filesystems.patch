@@ -6272,10 +6272,10 @@ index b4a583264d25af54f0488afa5d491801f8830504..01afa70a605ec586a08da40d09e90d0a
  	post_event_if_success(vp, _err, NOTE_WRITE);
  
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
-index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069afbdc02035 100644
+index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..5702287c8db2508a7956c3edf2a18e620c93d04f 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -237,6 +237,29 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+@@ -237,6 +237,33 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
  	attrlist_pack_variable2(ab, source, count, NULL, 0);
  }
  
@@ -6284,6 +6284,10 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
 +extern bool native_union_bulk;
 +extern void native_union_note(const char *word, _Atomic uint32_t *count, vnode_t vp, const char *what);
 +#endif /* CONFIG_UNION_MOUNTS */
++
++/* APPS1 icevolgrp (bsd/vfs/native_volgrp.h): getvolattrlist's mount flags and volume-group capability */
++#include "native_volgrp.h"
++extern uint32_t native_union_visflags(mount_t mp);
 +
 +#if XNU_TARGET_OS_OSX
 +extern mount_t native_union_identity(mount_t mp);
@@ -6305,7 +6309,7 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  /*
   * Attempt to pack a string. This is a special case of a variable width attribute.
   *
-@@ -1016,6 +1039,9 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+@@ -1016,6 +1043,9 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
  	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
  	mnt = vp->v_mount;
@@ -6315,7 +6319,41 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  
  	/* Check for invalid or dead mounts. */
  	if (!mnt || mnt == dead_mountp) {
-@@ -1764,7 +1790,17 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+@@ -1581,7 +1611,15 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		ab.actual.volattr |= ATTR_VOL_NAME;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
+-		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag);
++		/*
++		 * APPS1 icevolgrp (yzddmr6 PR #135, APSL-2.0): with the boot volume group paired, the root union's MNT_ROOTFS as statfs
++		 * gives it (vfs_subr.c native_union_visflags); mds takes the root volume from these flags (rootFS).
++		 */
++		uint32_t mountflags = (uint32_t)mnt->mnt_flag;
++		if (NATIVE_VOLGRP_CLAIM_ATTRLIST && native_volgrp_active()) {   /* SURV11 D6 d6-2: see native_volgrp.h */
++			mountflags =native_volgrp_mountflags(mountflags, native_union_visflags(mnt), MNT_ROOTFS);
++		}
++		ATTR_PACK_CAST(&ab, uint32_t, mountflags);
+ 		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {
+@@ -1624,6 +1662,16 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 
++		/*
++		 * APPS1 icevolgrp (PR #135): the paired boot volumes (Data: MNTK_SYSTEMDATA; the root union: MNT_ROOTFS as statfs shows
++		 * it and MNTK_SYSTEM) report VOL_CAP_FMT_VOL_GROUPS, as a Mac's System and Data volumes do; mds pairs them by it.
++		 */
++		if (NATIVE_VOLGRP_CLAIM_ATTRLIST && native_volgrp_active() && native_volgrp_has_boot_volgroup(mnt->mnt_kern_flag, native_union_visflags(mnt), MNT_ROOTFS,
++		    MNTK_SYSTEM, MNTK_SYSTEMDATA)) {
++			vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++			vs.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++		}
++
+ 		ATTR_PACK(&ab, vs.f_capabilities);
+ 		ab.actual.volattr |= ATTR_VOL_CAPABILITIES;
+ 	}
+@@ -1764,7 +1812,17 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  		attrlist_pack_string(abp, cnp, cnl);
  		abp->actual.commonattr |= ATTR_CMN_NAME;
  	}
@@ -6333,7 +6371,7 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  		if (mp) { /* caller needs real devid */
  			ATTR_PACK4((*abp),
  			    mp->mnt_vfsstat.f_fsid.val[0]);
-@@ -1784,6 +1820,12 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+@@ -1784,6 +1842,12 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  		}
  	}
  	if (alp->commonattr & ATTR_CMN_FSID) {
@@ -6346,7 +6384,7 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  		if (mp) { /* caller needs real fsid */
  			ATTR_PACK8((*abp),
  			    mp->mnt_vfsstat.f_fsid);
-@@ -2493,7 +2535,16 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+@@ -2493,7 +2557,16 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
  		abp->actual.forkattr |= ATTR_CMNEXT_NOFIRMLINKPATH;
  	}
  
@@ -6363,7 +6401,7 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  		if (mp) {
  			ATTR_PACK4((*abp),
  			    mp->mnt_vfsstat.f_fsid.val[0]);
-@@ -2511,6 +2562,12 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+@@ -2511,6 +2584,12 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
  	}
  
  	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
@@ -6376,7 +6414,7 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  		if (mp) {
  			ATTR_PACK8((*abp),
  			    mp->mnt_vfsstat.f_fsid);
-@@ -4372,6 +4429,9 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
+@@ -4372,6 +4451,9 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
  
  	FV_LOCK(fvdata);
  
@@ -6386,7 +6424,7 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  	/*
  	 * getattrlistbulk(2) maintains its offset in fv_offset. However
  	 * if the offset in the file glob is set (or reset) to 0, the directory
-@@ -4434,8 +4494,10 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
+@@ -4434,8 +4516,10 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
  			 * filesystem to be rapidly aged.
  			 */
  			ut->uu_flag |= UT_KERN_RAGE_VNODES;
@@ -6397,7 +6435,7 @@ index f83e29bc16e6a90d5ef13ebb59a0aa064bad7b87..bdd12b060785a2e5fa118e87817069af
  			ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
  
  			zfree(ZV_NAMEI, va_name);
-@@ -4459,11 +4521,63 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
+@@ -4459,11 +4543,63 @@ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
  		count = 0;
  
  		ut->uu_flag |= UT_KERN_RAGE_VNODES;
@@ -6535,7 +6573,7 @@ index 7ae2f39bbc4bf60c3f4f26625f1156ebf9a12217..12f9d35839163b11f4893460571c2f15
  static void
  cluster_update_state_internal(vnode_t vp, struct cl_extent *cl, int flags, boolean_t defer_writes,
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
-index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200c541e060 100644
+index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0c6198370 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
 @@ -96,6 +96,12 @@
@@ -6551,7 +6589,46 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  
  #if NAMEDRSRCFORK
  #include <sys/xattr.h>
-@@ -1167,6 +1173,24 @@ lookup_handle_found_vnode(struct nameidata *ndp, struct componentname *cnp, int
+@@ -108,6 +114,7 @@
+ 
+ 
+ #if CONFIG_VOLFS
++#include "native_volgrp.h"   /* APPS1 icevolgrp */
+ __static_testable int vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_context_t ctx, vnode_t *volfs_vpp);
+ #define MAX_VOLFS_RESTARTS 5
+ #endif
+@@ -883,10 +890,30 @@ error_out:
+ 	return error;
+ }
+ 
++#if CONFIG_UNION_MOUNTS
++/* S10G S4 iceunion_copen: default off until the read-only probe has counted ENOENTs; its start line is with the others below */
++TUNABLE(bool, native_union_copen, "iceunion_copen", false);
++extern void native_union_note(const char *word, _Atomic uint32_t *count, vnode_t vp, const char *what);
++static _Atomic uint32_t native_union_copen_n;
++#endif /* CONFIG_UNION_MOUNTS */
++
+ int
+ namei_compound_available(vnode_t dp, struct nameidata *ndp)
+ {
+ 	if ((ndp->ni_flag & NAMEI_COMPOUNDOPEN) != 0) {
++#if CONFIG_UNION_MOUNTS
++		/*
++		 * S10G S4, iceunion_copen=1 (off until the read-only probe has counted ENOENTs; lenzhang's k27 patch 0142, method
++		 * only): a compound open in a directory of a union mount makes the filesystem answer ENOENT itself for names the union
++		 * covers (multi-linked files), and the union retry in lookup() never runs. Declining here takes the plain VNOP_LOOKUP
++		 * path, so the retry applies. Costs the union directories one batched VNOP.
++		 */
++		if (native_union_copen && dp != NULLVP && dp->v_mount != NULL && (dp->v_mount->mnt_flag & MNT_UNION) != 0 &&
++		    vnode_compound_open_available(dp)) {
++			native_union_note("copen declined", &native_union_copen_n, dp, NULL);
++			return 0;
++		}
++#endif /* CONFIG_UNION_MOUNTS */
+ 		return vnode_compound_open_available(dp);
+ 	}
+ 
+@@ -1167,6 +1194,24 @@ lookup_handle_found_vnode(struct nameidata *ndp, struct componentname *cnp, int
  		goto out;
  	}
  
@@ -6576,7 +6653,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  #if CONFIG_MACF
  	if (vfs_flags(vnode_mount(dp)) & MNT_MULTILABEL) {
  		error = vnode_label(vnode_mount(dp), NULL, dp, NULL, 0, ctx);
-@@ -1423,6 +1447,85 @@ out:
+@@ -1423,6 +1468,86 @@ out:
   *		VFS_ROOT:ENOENT
   *		VFS_ROOT:???
   */
@@ -6655,6 +6732,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
 +	printf("iceunion: %s=%u\n", "iceunion_lower", (unsigned)native_union_lower);
 +	printf("iceunion: %s=%u\n", "iceunion_rdeof", (unsigned)native_union_rdeof);
 +	printf("iceunion: %s=%u\n", "iceunion_bulk", (unsigned)native_union_bulk);
++	printf("iceunion: %s=%u\n", "iceunion_copen", (unsigned)native_union_copen);
 +}
 +STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, native_union_words);
 +#endif /* CONFIG_UNION_MOUNTS */
@@ -6662,7 +6740,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  int
  lookup(struct nameidata *ndp)
  {
-@@ -1441,6 +1544,9 @@ lookup(struct nameidata *ndp)
+@@ -1441,6 +1566,9 @@ lookup(struct nameidata *ndp)
  	vnode_t last_dp = NULLVP;
  	int keep_going;
  	int atroot;
@@ -6672,7 +6750,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  
  	/*
  	 * Setup: break out flag bits into variables.
-@@ -1577,6 +1683,27 @@ dirloop:
+@@ -1577,6 +1705,27 @@ dirloop:
  			}
  		}
  
@@ -6700,7 +6778,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  		for (;;) {
  			if (dp == ndp->ni_rootdir || dp == rootvnode) {
  				ndp->ni_dvp = dp;
-@@ -1631,6 +1758,7 @@ dirloop:
+@@ -1631,6 +1780,7 @@ dirloop:
  	 */
  #if CONFIG_UNION_MOUNTS
  unionlookup:
@@ -6708,7 +6786,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  #endif /* CONFIG_UNION_MOUNTS */
  	ndp->ni_vp = NULLVP;
  
-@@ -1693,18 +1821,50 @@ unionlookup:
+@@ -1693,18 +1843,50 @@ unionlookup:
  	 * not fix whether or not you should or should not get /tmp/a vs. /foo/b.
  	 */
  
@@ -6760,7 +6838,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  			if (error) {
  				dp = NULLVP;
  				goto bad;
-@@ -1839,6 +1999,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1839,6 +2021,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  	*new_dvp = NULL;
  
  	if (vp && vp->v_flag & VROOT) {
@@ -6768,7 +6846,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  		*new_dvp = vp->v_mount->mnt_vnodecovered;
  		if (vnode_getwithref(*new_dvp)) {
  			return ENOENT;
-@@ -1846,6 +2007,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1846,6 +2029,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  		return 0;
  	}
  
@@ -6776,7 +6854,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  	path = namei_alloc(MAXPATHLEN);
  
  	/*
-@@ -1856,6 +2018,41 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1856,6 +2040,41 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  	pp = path + (MAXPATHLEN - 1);
  	*pp = '\0';
  
@@ -6818,7 +6896,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  	while (1) {
  		name = vnode_getname(vp);
  		if (name == NULL) {
-@@ -1880,15 +2077,32 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1880,15 +2099,32 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  		*--pp = '/';
  	}
  
@@ -6852,8 +6930,90 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..696f5332068c8c0673504c921bd41200
  	if (path) {
  		namei_free(path, MAXPATHLEN);
  	}
+@@ -2511,7 +2747,11 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 	if (id > INT_MAX) {
+ 		return ENOENT;
+ 	}
+-	mp = mount_lookupby_volfsid((int)id, 1);
++	/* APPS1 icevolgrp (bsd/vfs/native_volgrp.h): the volfs id in use, and whether the peer boot volume was tried */
++	int active_volfs_id = (int)id;
++	int tried_volgroup_peer = 0;
++
++	mp = mount_lookupby_volfsid(active_volfs_id, 1);
+ 	if (mp == NULL) {
+ 		return EINVAL;  /* unexpected failure */
+ 	}
+@@ -2524,6 +2764,28 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 		ino = strtouq(str, &str, 10);
+ 	}
+ 
++	/*
++	 * APPS1 icevolgrp (yzddmr6 PR #135, APSL-2.0): the volume group's root (Data's file ID 2) is the System root ("/"), as in a
++	 * single-container APFS volume group. Nothing unless the boot volume group is paired (kern_exec.c).
++	 */
++	{
++		int redirect_id = native_volgrp_boot_redirect_volfsid(active_volfs_id, (uint64_t)ino, 0);
++		if (redirect_id != 0) {
++			vfs_unbusy(mp);
++			mp = mount_lookupby_volfsid(redirect_id, 1);
++			if (mp == NULL) {
++				mp = mount_lookupby_volfsid(active_volfs_id, 1);
++				if (mp == NULL) {
++					return EINVAL;
++				}
++			} else {
++				active_volfs_id = redirect_id;
++			}
++			tried_volgroup_peer = 1;
++		}
++	}
++
++unionget:
+ 	/* Get the target vnode. */
+ 	if (ino == 2) {
+ 		struct vfs_attr vfsattr;
+@@ -2547,7 +2809,39 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 	} else {
+ 		error = VFS_VGET(mp, ino, &vp, ctx);
+ 	}
++#if CONFIG_UNION_MOUNTS
++	/*
++	 * APPS1 icevolgrp (yzddmr6 f1a4b8e, PR #131, APSL-2.0): as vnode_getfromid does, a file ID the union mount does not have is
++	 * looked for in the volume it covers. stat and getattrlist give the root union's fsid for files of the OS volume below it
++	 * (vfs_subr.c native_union_identity), so /.vol/<that fsid>/<their ID> failed with ENOENT and Spotlight's mds lost every
++	 * such parent (_oidParentForOid "getattrlist returned error 2"). Only with the word (native_volgrp_on).
++	 */
++	if (native_volgrp_on && error == ENOENT && (mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP) {
++		struct mount *tmp = mp;
++		mp = vnode_mount(tmp->mnt_vnodecovered);
++		vfs_unbusy(tmp);
++		if (mp != NULL && vfs_busy(mp, LK_NOWAIT) == 0) {
++			goto unionget;
++		}
++	} else {
++		vfs_unbusy(mp);
++	}
++#else
+ 	vfs_unbusy(mp);
++#endif /* CONFIG_UNION_MOUNTS */
++
++	/* APPS1 icevolgrp (PR #135): once, a file ID of the peer boot volume's namespace goes to the peer volume */
++	if (error == ENOENT && !tried_volgroup_peer) {
++		int peer_id = native_volgrp_boot_fallback_volfsid(active_volfs_id, (uint64_t)ino, 0, tried_volgroup_peer);
++		if (peer_id != 0) {
++			tried_volgroup_peer = 1;
++			active_volfs_id = peer_id;
++			mp = mount_lookupby_volfsid(active_volfs_id, 1);
++			if (mp != NULL) {
++				goto unionget;
++			}
++		}
++	}
+ 	if (error) {
+ 		goto out;
+ 	}
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index 5b038ca9cf7e1fa15c487e377ac74a4813f84ca6..56d16c437bc9bdfe62d77b9a23a3a8bf396ec130 100644
+index 5b038ca9cf7e1fa15c487e377ac74a4813f84ca6..87336b970fe88adeaf6068a1922ff56a946d62a4 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -4274,6 +4274,24 @@ struct unmount_info {
@@ -6961,7 +7121,7 @@ index 5b038ca9cf7e1fa15c487e377ac74a4813f84ca6..56d16c437bc9bdfe62d77b9a23a3a8bf
  			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
  
  			/*
-@@ -13504,3 +13549,43 @@ vnode_isappendonly(vnode_t vp)
+@@ -13504,3 +13549,85 @@ vnode_isappendonly(vnode_t vp)
  {
  	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
  }
@@ -7005,8 +7165,50 @@ index 5b038ca9cf7e1fa15c487e377ac74a4813f84ca6..56d16c437bc9bdfe62d77b9a23a3a8bf
 +	}
 +	return flags;
 +}
++
++/*
++ * APPS1 item 2 (8 Dec 2026), icevolgrp=1 built in: the paired boot volume group's state (bsd/vfs/native_volgrp.h; yzddmr6 PR #135
++ * bsd/vfs/vfs_subr.c k27_register_boot_volgroup_fsids and its two readers, APSL-2.0). native_volgrp_on is set by kern_exec.c's
++ * native_owner_macos_volgroup when the word is 1, before launchd; the readers change nothing while it is 0.
++ */
++#include "native_volgrp.h"
++
++int native_volgrp_on = 0;
++/* The paired boot System/Data volfs IDs (native_volgrp_pack_volfsids), 0 until paired. */
++static uint64_t native_volgrp_volfsids = 0;
++
++void
++native_volgrp_register_fsids(int sys_volfsid, int data_volfsid)
++{
++	if (!native_volgrp_can_pair_volfsids(sys_volfsid, data_volfsid)) {
++		return;
++	}
++	__atomic_store_n(&native_volgrp_volfsids, native_volgrp_pack_volfsids(sys_volfsid, data_volfsid), __ATOMIC_RELEASE);
++}
++
++int
++native_volgrp_active(void)
++{
++	return native_volgrp_on && __atomic_load_n(&native_volgrp_volfsids, __ATOMIC_ACQUIRE) != 0;
++}
++
++int
++native_volgrp_boot_redirect_volfsid(int volfs_id, uint64_t objid, int realfsid)
++{
++	uint64_t ids = __atomic_load_n(&native_volgrp_volfsids, __ATOMIC_ACQUIRE);
++	return native_volgrp_on ? native_volgrp_redirect_volfsid(volfs_id, objid, realfsid, native_volgrp_packed_sys(ids),
++	           native_volgrp_packed_data(ids)) : 0;
++}
++
++int
++native_volgrp_boot_fallback_volfsid(int volfs_id, uint64_t objid, int realfsid, int tried_peer)
++{
++	uint64_t ids = __atomic_load_n(&native_volgrp_volfsids, __ATOMIC_ACQUIRE);
++	return native_volgrp_on ? native_volgrp_fallback_volfsid(volfs_id, objid, realfsid, tried_peer, native_volgrp_packed_sys(ids),
++	           native_volgrp_packed_data(ids)) : 0;
++}
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d4602ad904c 100644
+index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed59d4e88b 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -2712,6 +2712,25 @@ checkdirs_callback(proc_t p, void * arg)
@@ -7035,7 +7237,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	/*
  	 * Ok, we will have to do some work.  Always take two refs
  	 * because we might need that many.  We'll dispose of whatever
-@@ -3748,6 +3767,20 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+@@ -3748,6 +3767,21 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
   *	vfs_update_vfsstat:???
   *	munge_statfs:EFAULT
   */
@@ -7046,6 +7248,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
 + * f_flags has MNT_ROOTFS.
 + */
 +extern uint32_t native_union_visflags(mount_t mp);
++#include "native_volgrp.h"   /* APPS1 icevolgrp: vnode_getfromid */
 +#if XNU_TARGET_OS_OSX
 +extern mount_t native_union_identity(mount_t mp);
 +#define NATIVE_UNION_IDENTITY(mp) native_union_identity(mp)
@@ -7056,7 +7259,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  /* ARGSUSED */
  int
  statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
-@@ -3765,7 +3798,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+@@ -3765,7 +3799,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
  		return error;
  	}
  	vp = nd.ni_vp;
@@ -7065,7 +7268,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	nameidone(&nd);
  
  	error = statfs_internal(p, mp, uap->buf);
-@@ -3794,7 +3827,7 @@ fstatfs(proc_t p, struct fstatfs_args *uap, __unused int32_t *retval)
+@@ -3794,7 +3828,7 @@ fstatfs(proc_t p, struct fstatfs_args *uap, __unused int32_t *retval)
  
  	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
  
@@ -7074,7 +7277,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	if (!mp) {
  		error = EBADF;
  		goto out_vnode;
-@@ -3830,7 +3863,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+@@ -3830,7 +3864,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
  	sfs->f_fsid = vsfs->f_fsid;
  	sfs->f_owner = vsfs->f_owner;
  	sfs->f_type = mp->mnt_vtable->vfc_typenum;
@@ -7083,7 +7286,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	sfs->f_fssubtype = vsfs->f_fssubtype;
  	sfs->f_flags_ext = vfs_getextflags(mp);
  	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
-@@ -3866,7 +3899,7 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
+@@ -3866,7 +3900,7 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
  		goto out;
  	}
  	vp = ndp->ni_vp;
@@ -7092,7 +7295,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	nameidone(ndp);
  
  #if CONFIG_MACF
-@@ -3924,7 +3957,7 @@ fstatfs64(__unused struct proc *p, struct fstatfs64_args *uap, __unused int32_t
+@@ -3924,7 +3958,7 @@ fstatfs64(__unused struct proc *p, struct fstatfs64_args *uap, __unused int32_t
  
  	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
  
@@ -7101,7 +7304,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	if (!mp) {
  		error = EBADF;
  		goto out;
-@@ -3974,6 +4007,10 @@ getfsstat_callback(mount_t mp, void * arg)
+@@ -3974,6 +4008,10 @@ getfsstat_callback(mount_t mp, void * arg)
  	int error, my_size;
  	vfs_context_t ctx = vfs_context_current();
  
@@ -7112,7 +7315,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	if (fstp->sfsp && fstp->count < fstp->maxcount) {
  #if CONFIG_MACF
  		error = mac_mount_check_stat(ctx, mp);
-@@ -4157,6 +4194,10 @@ getfsstat64_callback(mount_t mp, void * arg)
+@@ -4157,6 +4195,10 @@ getfsstat64_callback(mount_t mp, void * arg)
  	struct statfs64 sfs;
  	int error;
  
@@ -7123,7 +7326,64 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	if (fstp->sfsp && fstp->count < fstp->maxcount) {
  #if CONFIG_MACF
  		error = mac_mount_check_stat(vfs_context_current(), mp);
-@@ -5363,6 +5404,52 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
+@@ -4276,15 +4318,32 @@ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, v
+ 	int error = 0;
+ 	vnode_t vp = NULLVP;
+ 	struct mount *mp = NULL;
++	/*
++	 * APPS1 icevolgrp (yzddmr6 PR #135, APSL-2.0; bsd/vfs/native_volgrp.h): with the boot volume group paired, Data's file ID 2
++	 * is the System root and a file ID of the peer volume's namespace is looked for there once (FSOPT_ISREALFSID: never).
++	 * Without the pairing both helpers answer 0 and this is the original lookup.
++	 */
++	int active_volfs_id = volfs_id;
++	int tried_volgroup_peer = 0;
++	int redirect_id = native_volgrp_boot_redirect_volfsid(volfs_id, objid, realfsid);
+ 
+-	if ((mp = mount_lookupby_volfsid(volfs_id, 1)) == NULL) {
+-		error = ENOTSUP; /* unexpected failure */
+-		return ENOTSUP;
++	if (redirect_id != 0) {
++		active_volfs_id = redirect_id;
++		tried_volgroup_peer = 1;
++	}
++
++	if ((mp = mount_lookupby_volfsid(active_volfs_id, 1)) == NULL) {
++		if (redirect_id != 0) {
++			active_volfs_id = volfs_id;
++			mp = mount_lookupby_volfsid(active_volfs_id, 1);
++		}
++		if (mp == NULL) {
++			error = ENOTSUP; /* unexpected failure */
++			return ENOTSUP;
++		}
+ 	}
+ 
+-#if CONFIG_UNION_MOUNTS
+ unionget:
+-#endif /* CONFIG_UNION_MOUNTS */
+ 	if (objid == 2) {
+ 		struct vfs_attr vfsattr;
+ 		int use_vfs_root = TRUE;
+@@ -4329,6 +4388,18 @@ unionget:
+ 	vfs_unbusy(mp);
+ #endif /* CONFIG_UNION_MOUNTS */
+ 
++	if (error == ENOENT && !tried_volgroup_peer) {   /* APPS1 icevolgrp (PR #135) */
++		int peer_id = native_volgrp_boot_fallback_volfsid(active_volfs_id, objid, realfsid, tried_volgroup_peer);
++		if (peer_id != 0) {
++			tried_volgroup_peer = 1;
++			active_volfs_id = peer_id;
++			mp = mount_lookupby_volfsid(active_volfs_id, 1);
++			if (mp != NULL) {
++				goto unionget;
++			}
++		}
++	}
++
+ 	if (!error) {
+ 		*vpp = vp;
+ 	}
+@@ -5363,6 +5434,52 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
  	return error;
  }
  
@@ -7176,7 +7436,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  int
  openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, int32_t *retval)
  {
-@@ -5370,8 +5457,14 @@ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, i
+@@ -5370,8 +5487,14 @@ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, i
  		return EINVAL;
  	}
  
@@ -7193,7 +7453,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  }
  
  int
-@@ -5423,6 +5516,8 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+@@ -5423,6 +5546,8 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
  	    segflg, path, ctx);
  
  	error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, fd, AUTH_OPEN_NOAUTHFD);
@@ -7202,10 +7462,17 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  
  out:
  	kfree_type(typeof(*__open_data), __open_data);
-@@ -8007,6 +8102,59 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
+@@ -8007,6 +8132,70 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
  	return error;
  }
  
++/*
++ * GAIN8 item 6b (8 Dec), iceabi_chflg (code default 0, built in =1; 0 = as before): fchflagsat refuses AT_UNIQUE with
++ * EINVAL, as yzddmr6 found the macOS 27.3 kernel binary's flag mask (yzddmr6 d46d254, APSL-2.0 patch: facts,
++ * re-implemented; the probe 81a2e7b's fchflagsat check). Apple's xnu-12377.121.6 source here takes it. Sheng: nothing.
++ */
++static TUNABLE(uint32_t, iceabi_chflg, "iceabi_chflg", 0);
++
 +/*
 + * Change flags of a file given a path name relative to a directory
 + * descriptor; flag takes the AT_* lookup flags of fchmodat(2).
@@ -7214,6 +7481,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
 +int
 +fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(2); }   /* S15 Y2 */
 +	vnode_t vp;
 +	vfs_context_t ctx = vfs_context_current();
 +	int error, follow;
@@ -7222,6 +7490,9 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
 +
 +	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
 +		return EINVAL;
++	}
++	if (iceabi_chflg == 1 && (uap->flag & AT_UNIQUE)) {
++		return EINVAL;          /* GAIN8 item 6b */
 +	}
 +
 +#if CONFIG_FILE_LEASES
@@ -7262,7 +7533,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  /*
   * Serialize chmod/chown operations to prevent race conditions.
   * Returns 0 on success, or error from msleep if interrupted.
-@@ -8837,27 +8985,59 @@ truncate(proc_t p, struct truncate_args *uap, __unused int32_t *retval)
+@@ -8837,27 +9026,60 @@ truncate(proc_t p, struct truncate_args *uap, __unused int32_t *retval)
   * Truncate a file given a file descriptor.
   */
  /* ARGSUSED */
@@ -7282,6 +7553,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
 +int
 +guarded_ftruncate_np(proc_t p, struct guarded_ftruncate_np_args *uap, int32_t *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(7); }   /* S15 Y2 */
 +	guardid_t uguard;
 +	int error;
 +
@@ -7326,7 +7598,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  		goto out;
  	case DTYPE_VNODE:
  		break;
-@@ -8893,7 +9073,7 @@ ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
+@@ -8893,7 +9115,7 @@ ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
  
  	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
  
@@ -7335,7 +7607,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	    vfs_context_current(), false);
  	if (!error) {
  		fp->fp_glob->fg_flag |= FWASWRITTEN;
-@@ -8904,7 +9084,7 @@ out:
+@@ -8904,7 +9126,7 @@ out:
  		vnode_put(vp);
  	}
  
@@ -7344,7 +7616,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	return error;
  }
  
-@@ -10026,6 +10206,12 @@ skipped_lookup:
+@@ -10026,6 +10248,12 @@ skipped_lookup:
  	    tdvp, &tvp, &tond->ni_cnd, tvap,
  	    flags, ctx);
  
@@ -7357,7 +7629,26 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	if (locked_vp) {
  		vnode_link_unlock(fvp);
  		locked_vp = NULLVP;
-@@ -11008,6 +11194,36 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
+@@ -10898,6 +11126,18 @@ rmdir(__unused proc_t p, struct rmdir_args *uap, __unused int32_t *retval)
+ 	           CAST_USER_ADDR_T(uap->path), UIO_USERSPACE, 0);
+ }
+ 
++/*
++ * SURV12 S12-003 (D6): rmdir from kernel context for a path in kernel memory; used only by the AssetsV2 staging reclaim in
++ * kern_exec.c (mastaging). Method: caihong cc0a82ec patches/xnu/opd2404-assets-staging-reclaim.patch (BSD-2-Clause-Patent);
++ * written here.
++ */
++int s12_rmdir_kernel(const char *path);
++int
++s12_rmdir_kernel(const char *path)
++{
++	return rmdirat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++
+ /* Get direntry length padded to 8 byte alignment */
+ #define DIRENT64_LEN(namlen) \
+ 	((sizeof(struct direntry) + (namlen) - (MAXPATHLEN-1) + 7) & ~7)
+@@ -11008,6 +11248,36 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
  
  #define GETDIRENTRIES_MAXBUFSIZE        (128 * 1024 * 1024U)
  
@@ -7394,7 +7685,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  /*
   * Read a block of directory entries in a file system independent format.
   */
-@@ -11096,18 +11312,24 @@ unionread:
+@@ -11096,18 +11366,24 @@ unionread:
  	if ((user_ssize_t)bufsize == uio_resid(auio) &&
  	    (vp->v_mount->mnt_flag & MNT_UNION)) {
  		vnode_t uvp;
@@ -7421,7 +7712,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  					fp_set_data(fp, uvp);
  					/* Close the old vnode to maintain proper lifecycle */
  					VNOP_CLOSE(vp, fp->fp_glob->fg_flag, &context);
-@@ -11117,15 +11339,30 @@ unionread:
+@@ -11117,15 +11393,30 @@ unionread:
  					vp = uvp;
  					goto unionread;
  				} else {
@@ -7452,7 +7743,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  #endif /* CONFIG_UNION_MOUNTS */
  
  	vnode_put(vp);
-@@ -11248,6 +11485,18 @@ umask(proc_t p, struct umask_args *uap, int32_t *retval)
+@@ -11248,6 +11539,19 @@ umask(proc_t p, struct umask_args *uap, int32_t *retval)
  	return umask1(p, uap->newmask, UMASK_NOXSECURITY, retval);
  }
  
@@ -7462,6 +7753,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
 +int
 +getumask(proc_t p, __unused struct getumask_args *uap, int32_t *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(3); }   /* S15 Y2 */
 +	proc_fdlock(p);
 +	*retval = p->p_fd.fd_cmask;
 +	proc_fdunlock(p);
@@ -7471,7 +7763,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  #define REVOKE_MOUNTED_DEVICE_ENTITLEMENT                               \
  	"com.apple.private.vfs.revoke-mounted-device"
  
-@@ -13696,9 +13945,28 @@ outdrop:
+@@ -13696,9 +14000,37 @@ outdrop:
  	return error;
  }
  
@@ -7486,10 +7778,19 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
 +	           (user_addr_t)uap->data, uap->options);
 +}
 +
++/*
++ * GAIN8 item 6c (8 Dec), iceabi_fsctl (code default 0, built in =1; 0 = as before): fsctlat (and fsctl) honour
++ * FSOPT_RESOLVE_BENEATH (sys/attr.h, already in this tree) as the *at calls honour AT_RESOLVE_BENEATH: the lookup may not
++ * leave the directory fd ("..": ENOTCAPABLE). Facts from yzddmr6 d46d254 (APSL-2.0 patch: "forward FSOPT_RESOLVE_BENEATH
++ * in fsctlat to match the macOS 27.3 kernel binary"); re-implemented; the probe 81a2e7b's fsctlat check. Sheng: nothing.
++ */
++static TUNABLE(uint32_t, iceabi_fsctl, "iceabi_fsctl", 0);
++
 +/* ARGSUSED */
 +int
 +fsctlat(proc_t p, struct fsctlat_args *uap, __unused int32_t *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(6); }   /* S15 Y2 */
 +	return fsctlat_internal(p, uap->fd, uap->path, uap->cmd,
 +	           (user_addr_t)uap->data, uap->options);
 +}
@@ -7500,7 +7801,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  {
  	int error;
  	struct nameidata nd;
-@@ -13706,8 +13974,8 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+@@ -13706,8 +14038,8 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
  	vnode_t vp = NULL;
  	vfs_context_t ctx = vfs_context_current();
  
@@ -7511,7 +7812,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  	/* Get the vnode for the file we are getting info on:  */
  	nameiflags = 0;
  	//
-@@ -13716,38 +13984,38 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+@@ -13716,38 +14048,41 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
  	// lest the caller mistakenly thinks the only open is their own (but in
  	// reality it's someone elses).
  	//
@@ -7535,6 +7836,9 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
  	}
 -	if (uap->options & FSOPT_UNIQUE) {
++	if (iceabi_fsctl == 1 && (options & FSOPT_RESOLVE_BENEATH)) {
++		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;    /* GAIN8 item 6c */
++	}
 +	if (options & FSOPT_UNIQUE) {
  		nd.ni_flag |= NAMEI_UNIQUE;
  	}
@@ -7559,7 +7863,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  
  done:
  	if (vp) {
-@@ -14493,7 +14761,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14493,7 +14828,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		struct user64_statfs sfs;
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
@@ -7568,7 +7872,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..807e58164fe7d78b905159cc4e643d46
  		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
-@@ -14519,7 +14787,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14519,7 +14854,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
  

@@ -955,18 +955,28 @@ index b11ab26e7e4b7c48087bb94db88751a07b856eb9..d033ef797c9bfda4ad603d11a9f77304
 +}
 +#endif /* XNU_TARGET_OS_OSX */
 diff --git a/iokit/Kernel/RedwoodBattery.cpp b/iokit/Kernel/RedwoodBattery.cpp
-index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..95103ef95035ac1061aa76209c3a7915d63b6a1a 100644
+index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e3248903bf720b1 100644
 --- a/iokit/Kernel/RedwoodBattery.cpp
 +++ b/iokit/Kernel/RedwoodBattery.cpp
-@@ -27,6 +27,7 @@
+@@ -23,10 +23,17 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <IOKit/pwr_mgt/RootDomain.h>	/* PEER1 3.2: IOPMrootDomain::receivePowerNotification / requestUserActive */
++#include <IOKit/pwr_mgt/IOPMPrivate.h>	/* PEER1 3.2: kIOPMSetACAdaptorConnected / kIOPMSetValue */
+ #include <libkern/c++/OSBoolean.h>
  #include <libkern/c++/OSDictionary.h>
  #include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>	/* PEER1 3.3: the pack's serial strings */
  #include <libkern/c++/OSSymbol.h>
++#include <kern/clock.h>			/* PEER1 3.2: clock_get_uptime for the debounce */
++#include <mach/mach_time.h>		/* PEER1 3.2: absolutetime_to_nanoseconds */
++#include <pexpert/pexpert.h>		/* PEER1 3.2/3.3: PE_parse_boot_argn() once per word */
 +extern "C" int hakios_chk_word(const char *name, unsigned int bit);     /* CHK: pexpert/arm/pe_builtin_args.c */
  
  /* The same as struct redwood_battery_state in bsd/sys/redwood_input.h, which is not seen from here. */
  struct redwood_battery_state {
-@@ -39,6 +40,8 @@ struct redwood_battery_state {
+@@ -39,9 +46,41 @@ struct redwood_battery_state {
  	int32_t charge_uah, full_uah, design_uah, cycles;
  	int32_t usb_type;
  	int32_t usb_voltage_uv, usb_current_ua;
@@ -975,7 +985,391 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..95103ef95035ac1061aa76209c3a7915
  };
  
  extern "C" void RedwoodBatteryReport(const void * state, unsigned size);
-@@ -144,6 +147,112 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
++extern "C" void hakios_iceland_syscfg_publish(void);	/* INST17R5 F3: iokit/Kernel/HakiosIcelandSysCfg.cpp (icesyscfg, code default 1) */
++extern "C" void hakios_iceland_smc_report(uint32_t millivolts, bool online, bool valid);	/* PERF11A rank17: iokit/Kernel/HakiosIcelandSmc.cpp (icesmc=1) */
++
++/*
++ * PEER1 item 3.3 (8 Dec), icebatpack=1 (built in; =0 on a line: no pack child, as before): the child service macOS
++ * 27.3's powerd Battery Health Management looks up ("AppleSmartBatteryPack", ID=0) for the pack's BatteryData;
++ * without it powerd logs "Failed to validate battery health data (packId=0 serial=(null))" and System Information
++ * says "Service Recommended" / no Maximum Capacity (method and keys: Allenwdk/UniXNU-uke PR #11 3e6e056,
++ * BSD-2-Clause-Patent, published before the battery registers; written here against our gauge state). The class
++ * name is the lookup's, as in uke's; the serial string is ours (below), never uke's "UKE-SM7675-8850".
++ */
++class AppleSmartBatteryPack : public IOService
++{
++	OSDeclareDefaultStructors(AppleSmartBatteryPack);
++};
++
++OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
++
++/*
++ * INST17R5 F1 / F-073 (16 Dec 2026), icebatbank=1 (code default 1; =0 on a line: no bank child, as before): the child powerd's
++ * battery code looks for under the pack, "AppleSmartBatteryBank" with ID 0 (opp yzddmr6/onepluspad-2pro-macos RedwoodBattery.cpp
++ * :368, BSD-2-Clause-Patent: the pack with BankCount, then one bank child). The class name and the ID are the lookup's; the
++ * serial and the capacities are OUR gauge's, and the properties are set before attach and registration, as the pack's are.
++ */
++class AppleSmartBatteryBank : public IOService
++{
++	OSDeclareDefaultStructors(AppleSmartBatteryBank);
++};
++
++OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService);
+ 
+ class RedwoodBattery : public IOPMPowerSource
+ {
+@@ -49,11 +88,24 @@ class RedwoodBattery : public IOPMPowerSource
+ 
+ public:
+ 	void report(const struct redwood_battery_state * b);
++	void publishPack(const struct redwood_battery_state * b);	/* PEER1 3.3 */
++	virtual void free(void);
+ 
+ private:
+ 	void number(const char * key, long long value);
+ 	void flag(const char * key, bool value);
+ 	void object(const char * key, OSObject * value);
++	void string(const char * key, const char * value);		/* PEER1 3.3: serial strings */
++	void acSync(bool external);					/* PEER1 3.2 */
++
++	AppleSmartBatteryPack * packNode = nullptr;			/* PEER1 3.3 (uke's shape) */
++	AppleSmartBatteryBank * bankNode = nullptr;			/* INST17R5 F1: the pack's bank 0 */
++	bool packLive = false;						/* registered already */
++	uint32_t packCycles = 0;					/* PERF11A rank3: latched cycle count (object state, not __DATA) */
++	bool packCyclesKnown = false;					/* a positive gauge reading has been latched */
++	int acSent = -1;						/* PEER1 3.2: -1 root domain not told yet, else 0/1 last told */
++	bool acPending = false;						/* a 1->0 seen once, awaiting its spaced confirmation */
++	uint64_t acPendingAtNS = 0;
+ };
+ 
+ OSDefineMetaClassAndStructors(RedwoodBattery, IOPMPowerSource);
+@@ -95,6 +147,20 @@ RedwoodBattery::object(const char * key, OSObject * value)
+ 	OSSafeReleaseNULL(symbol);
+ }
+ 
++/* PEER1 3.3: a string property, the number() / flag() shape above */
++void
++RedwoodBattery::string(const char * key, const char * value)
++{
++	const OSSymbol * symbol = OSSymbol::withCString(key);
++	OSString * s = OSString::withCString(value);
++
++	if (symbol != NULL && s != NULL) {
++		setPSProperty(symbol, s);
++	}
++	OSSafeReleaseNULL(s);
++	OSSafeReleaseNULL(symbol);
++}
++
+ /*
+  * What iOS calls the charger by (IOPSKeysPrivate.h's kIOPSFamilyCode*, iokit_family_err(sub_iokit_usb, n)),
+  * from Linux's POWER_SUPPLY_USB_TYPE_*, as the DSP gives it.
+@@ -112,6 +178,304 @@ family_code(int usb_type)
+ 	}
+ }
+ 
++/* PEER1 3.2: uptime in ns for the AC debounce (monotonic; only differences are read) */
++static uint64_t
++icebat_now_ns(void)
++{
++	AbsoluteTime now;
++	uint64_t ns = 0;
++
++	clock_get_uptime(&now);
++	absolutetime_to_nanoseconds(now, &ns);
++	return ns;
++}
++
++/*
++ * PEER1 item 3.2 (8 Dec), icebat_acsync=1 (built in; =0 on a line: nothing here, as before): keep
++ * IOPMrootDomain's AC state in step with the gauge. The root domain starts with acAdaptorConnected true
++ * (IOPMrootDomain.cpp:1878) and nothing told it otherwise, so a battery boot left it "on AC" (its displaysleep
++ * and lid re-evaluation follow that bit). Method: sheng #174 160a0ae (BSD-2-Clause-Patent), ShengBattery /
++ * ShengBattmgr's debounced sync, without its SM8550 smart_chg bypass (their hardware) and without its UCSI
++ * immediate-disconnect exception (our state carries no UCSI disconnect bit; the gauge's external bit is all
++ * we have). The power source's own ExternalConnected property above stays immediate, as before; only the
++ * root domain is debounced: the first known reading is told at once (the boot fix), 0->1 at once, and a 1->0
++ * only once a second report at least 500 ms later still says battery (their 2 x 500 ms spaced confirmation;
++ * our reports arrive about every 5 s between rounds, bsd/dev/hakios_iceland_battery.c, so in practice two
++ * consecutive battery readings). A confirmed edge also asks for user activity, as sheng's plug/unplug does;
++ * the first sync is not an edge and asks for nothing. One line per sent change.
++ */
++void
++RedwoodBattery::acSync(bool external)
++{
++	static int on = -1;
++	IOPMrootDomain * root;
++	UInt32 msg;
++	bool edge;
++
++	if (on < 0) {
++		uint32_t w = 0;
++
++		(void)PE_parse_boot_argn("icebat_acsync", &w, sizeof(w));
++		on = (w == 1);
++	}
++	if (!on) {
++		return;
++	}
++	if (acSent >= 0 && external == (acSent != 0)) {
++		acPending = false;		/* back where the root domain already is: drop any pending 1->0 */
++		return;
++	}
++	if (acSent >= 0 && !external) {		/* 1->0: confirm with a second, spaced, reading */
++		const uint64_t now = icebat_now_ns();
++
++		if (!acPending) {
++			acPending = true;
++			acPendingAtNS = now;
++			return;
++		}
++		if (now - acPendingAtNS < 500000000ULL) {
++			return;
++		}
++	}
++	root = IOService::getPMRootDomain();
++	if (root == NULL) {			/* not up yet: acSent stays -1, the next report retries */
++		return;
++	}
++	edge = acSent >= 0;
++	msg = kIOPMSetACAdaptorConnected | (external ? kIOPMSetValue : 0);
++	acSent = external ? 1 : 0;
++	acPending = false;
++	root->receivePowerNotification(msg);
++	if (edge) {
++		root->requestUserActive(this, external ? "AC adaptor connected" : "AC adaptor disconnected");
++	}
++	IOLog("RedwoodBattery: icebat_acsync=1: root domain AC state %s%s\n", external ? "connected" : "battery",
++	    edge ? "" : " (first reading)");
++}
++
++/*
++ * PEER1 3.3 (above): the pack child and its BatteryData, refreshed with every report. Created and registered
++ * here (RedwoodBatteryReport calls this after start() and before registerService(), uke's order, so powerd
++ * finds the pack before the battery). PERF11A rank3 (yzddmr6 PR #178, BSD): properties (ID=0, BankCount=0,
++ * the full BatteryData) are set before attach and registration is synchronous, with the cycle count latched
++ * (below). DesignCapacity: the gauge's design charge when given (our battery
++ * driver fills it from DESIGN_UAH there), else our DT's number -- charge-full-design-microamp-hours =
++ * <13380000> in the battery node of arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts (our Linux tree,
++ * q92n:58; = 13380 mAh, the plan's value checked there, not trusted blind). The serial is a constant board
++ * string: the gauge state above carries no serial field to publish, so nothing per-device is invented or
++ * read from the platform (uke's "UKE-SM7675-8850" is theirs; sheng's battery serial is likewise a constant).
++ */
++#define ICELAND_BAT_SERIAL	"ICELAND-BAT-0001"
++#define ICELAND_DESIGN_MAH	13380	/* our DT's charge-full-design-microamp-hours <13380000>, in mAh */
++
++static void
++icebat_pack_number(IOService * pack, const char * key, long long value)
++{
++	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
++
++	if (n != NULL) {
++		pack->setProperty(key, n);
++		n->release();
++	}
++}
++
++/* PERF11A rank3 (yzddmr6 PR #178, BSD-2-Clause-Patent; method and keys only, written here): a BatteryData
++ * number of the given width. Signed quantities (temperature, currents) go in as 64-bit so a negative
++ * reading is not truncated to a large unsigned 32-bit value. */
++static void
++icebat_dict_number(OSDictionary * data, const char * key, long long value, unsigned bits)
++{
++	OSNumber * n = OSNumber::withNumber((unsigned long long) (int64_t) value, bits);
++
++	if (n != NULL) {
++		data->setObject(key, n);
++		n->release();
++	}
++}
++
++void
++RedwoodBattery::publishPack(const struct redwood_battery_state * b)
++{
++	static int on = -1;
++	static bool said;
++	OSDictionary * data;
++	const long long design = b->design_uah > 0 ? b->design_uah / 1000 : ICELAND_DESIGN_MAH;
++	const long long full = b->full_uah > 0 ? b->full_uah / 1000 : 0;
++	int percent = (b->percent_hundredths + 50) / 100;
++
++	if (on < 0) {
++		uint32_t w = 0;
++
++		(void)PE_parse_boot_argn("icebatpack", &w, sizeof(w));
++		on = (w == 1);
++	}
++	if (!on) {
++		return;
++	}
++	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
++	/*
++	 * PERF11A rank3 (yzddmr6 PR #178, BSD-2-Clause-Patent; method, keys and order only, written here
++	 * against our gauge state): the cycle latch. bsd/dev/hakios_iceland_battery.c leaves cycles 0 when the
++	 * gauge reading is absent or insane, so only a positive reading latches here (yz accepts a genuine 0;
++	 * ours cannot tell that from its unknown sentinel); a later 0 keeps the last known count instead of
++	 * dropping the key again.
++	 */
++	if (b->cycles > 0) {
++		packCycles = (uint32_t) b->cycles;
++		packCyclesKnown = true;
++	}
++	const long long cycles = packCyclesKnown ? (long long) packCycles : 0;
++	const long long avgMa = (b->avg_n > 0 ? b->avg_ua : b->current_ua) / 1000;
++	const bool fully = b->external && (b->status == 4 || percent == 100);
++	/*
++	 * BatteryData first, on the battery service and on the pack (uke's dictionary, our values, completed
++	 * per PR #178): temperatures and currents signed 64-bit, FullyCharged an int (not a boolean), and
++	 * MaxCapacity the learnt full charge in mAh -- b->full_uah, the same source as AppleRawMaxCapacity
++	 * below -- omitted until the gauge has learnt one. (The percent-shaped MaxCapacity=100 remains, as
++	 * before, only as the pack node's top-level property.)
++	 */
++	data = OSDictionary::withCapacity(20);
++	if (data == NULL) {
++		return;
++	}
++	icebat_dict_number(data, "StateOfCharge", percent, 32);
++	{
++		OSString * s = OSString::withCString(ICELAND_BAT_SERIAL);
++
++		if (s != NULL) {
++			data->setObject("Serial", s);
++			data->setObject("Battery Serial", s);
++			s->release();
++		}
++	}
++	icebat_dict_number(data, "DesignCapacity", design, 32);
++	if (full > 0) {
++		icebat_dict_number(data, "AppleRawMaxCapacity", full, 32);
++		icebat_dict_number(data, "NominalChargeCapacity", full, 32);
++		icebat_dict_number(data, "MaxCapacity", full, 32);
++	}
++	icebat_dict_number(data, "PermanentFailureStatus", 0, 32);
++	icebat_dict_number(data, "Temperature", b->temperature_hundredths, 64);
++	icebat_dict_number(data, "VirtualTemperature", b->temperature_hundredths, 64);
++	icebat_dict_number(data, "AverageCurrent", avgMa, 64);
++	icebat_dict_number(data, "InstantAmperage", b->current_ua / 1000, 64);
++	icebat_dict_number(data, "FullyCharged", fully ? 1 : 0, 32);
++	if (packCyclesKnown) {
++		icebat_dict_number(data, "CycleCount", cycles, 32);
++	}
++	if (b->voltage_uv > 0) {
++		icebat_dict_number(data, "Voltage", b->voltage_uv / 1000, 32);
++	}
++	/* the battery's own serial keys (uke's setStr set; ours by string() above) */
++	string("Serial", ICELAND_BAT_SERIAL);
++	string("Battery Serial", ICELAND_BAT_SERIAL);
++	string("BatterySerialNumber", ICELAND_BAT_SERIAL);
++	string("Hardware Serial Number", ICELAND_BAT_SERIAL);
++	if (packNode == NULL) {
++		AppleSmartBatteryPack * pack = OSTypeAlloc(AppleSmartBatteryPack);
++
++		if (pack == NULL || !pack->init()) {
++			OSSafeReleaseNULL(pack);
++			data->release();
++			return;
++		}
++		pack->setName("AppleSmartBatteryPack");
++		/* properties before attach (PR #178's order): ID and BankCount first, BatteryData included */
++		icebat_pack_number(pack, "ID", 0);
++		icebat_pack_number(pack, "BankCount", 0);
++		pack->setProperty("BatteryInstalled", b->present != 0);
++		pack->setProperty("Serial", ICELAND_BAT_SERIAL);
++		pack->setProperty("Battery Serial", ICELAND_BAT_SERIAL);
++		pack->setProperty("BatterySerialNumber", ICELAND_BAT_SERIAL);
++		pack->setProperty("Hardware Serial Number", ICELAND_BAT_SERIAL);
++		icebat_pack_number(pack, "MaxCapacity", 100);
++		icebat_pack_number(pack, "CycleCount", cycles);
++		icebat_pack_number(pack, "PermanentFailureStatus", 0);
++		icebat_pack_number(pack, "DesignCapacity", design);
++		if (full > 0) {
++			icebat_pack_number(pack, "AppleRawMaxCapacity", full);
++			icebat_pack_number(pack, "NominalChargeCapacity", full);
++		}
++		pack->setProperty("BatteryData", data);
++		if (!pack->attach(this) || !pack->start(this)) {
++			pack->detach(this);
++			pack->release();
++			data->release();
++			return;
++		}
++		packNode = pack;
++		packNode->registerService(kIOServiceSynchronous);	/* before the battery's own registerService() */
++		packLive = true;
++		/* INST17R5 F1 (icebatbank, code default 1): bank 0 under the pack, made after the pack is registered */
++		{
++			static int bank_on = -1;
++
++			if (bank_on < 0) {
++				uint32_t w = 1;
++
++				(void)PE_parse_boot_argn("icebatbank", &w, sizeof(w));
++				bank_on = (w != 0);
++			}
++			if (bank_on && bankNode == NULL) {
++				AppleSmartBatteryBank * bank = OSTypeAlloc(AppleSmartBatteryBank);
++
++				if (bank != NULL && bank->init()) {
++					bank->setName("AppleSmartBatteryBank");
++					icebat_pack_number(bank, "ID", 0);
++					bank->setProperty("BatteryInstalled", b->present != 0);
++					bank->setProperty("Serial", ICELAND_BAT_SERIAL);
++					icebat_pack_number(bank, "DesignCapacity", design);
++					if (full > 0) {
++						icebat_pack_number(bank, "AppleRawMaxCapacity", full);
++					}
++					if (bank->attach(packNode) && bank->start(packNode)) {
++						bankNode = bank;
++						bankNode->registerService(kIOServiceSynchronous);
++						IOLog("RedwoodBattery: icebatbank=1: AppleSmartBatteryBank (ID=0) published under the pack\n");
++					} else {
++						bank->detach(packNode);
++						bank->release();
++					}
++				} else {
++					OSSafeReleaseNULL(bank);
++				}
++			}
++		}
++	} else {
++		/* the pack node's refreshed properties (ours-only fields kept, values as before) */
++		packNode->setProperty("BatteryInstalled", b->present != 0);
++		icebat_pack_number(packNode, "CycleCount", cycles);
++		icebat_pack_number(packNode, "DesignCapacity", design);
++		if (full > 0) {
++			icebat_pack_number(packNode, "AppleRawMaxCapacity", full);
++			icebat_pack_number(packNode, "NominalChargeCapacity", full);
++		}
++	}
++	object("BatteryData", data);
++	packNode->setProperty("BatteryData", data);
++	data->release();
++	if (!said) {
++		said = true;
++		IOLog("RedwoodBattery: icebatpack=1: AppleSmartBatteryPack (ID=0) published: design %lld mAh, "
++		    "full %lld mAh, cycles %lld\n", design, full, cycles);
++	}
++}
++
++void
++RedwoodBattery::free(void)
++{
++	if (bankNode != NULL && packNode != NULL) {
++		bankNode->detach(packNode);
++		OSSafeReleaseNULL(bankNode);
++	}
++	if (packNode != NULL) {
++		packNode->detach(this);
++		OSSafeReleaseNULL(packNode);
++		packLive = false;
++	}
++	IOPMPowerSource::free();
++}
++
+ void
+ RedwoodBattery::report(const struct redwood_battery_state * b)
+ {
+@@ -144,6 +508,157 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
  	if (b->cycles > 0) {
  		setCycleCount((unsigned) b->cycles);
  	}
@@ -1084,11 +1478,66 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..95103ef95035ac1061aa76209c3a7915
 +		setAtWarnLevel(!b->external && percent <= 10);
 +		setAtCriticalLevel(!b->external && percent <= 3);
 +	}
++	/*
++	 * PEER1 3.2 (above), icebat_acsync=1: the root domain's AC state, debounced (acSync()), and the
++	 * ChargerData dictionary powerd validates (sheng #174: IsCharging mirrors setIsCharging() above;
++	 * NotChargingReason 0 while charging or on the battery, 1 while on a charger that is not charging --
++	 * their 0x400000 is a charge-bypass hold, which we do not have; SlowChargingReason 0: no slow-charge
++	 * state is known here). With the word off both stay out, exactly as before. ChargerData follows
++	 * icebat_acsync's own gate only: it is part of the same gain.
++	 */
++	{
++		static int acsync = -1;
++
++		if (acsync < 0) {
++			uint32_t w = 0;
++
++			(void)PE_parse_boot_argn("icebat_acsync", &w, sizeof(w));
++			acsync = (w == 1);
++		}
++		if (acsync == 1) {
++			OSDictionary * charger = OSDictionary::withCapacity(3);
++			OSNumber * n;
++
++			acSync(b->external != 0);
++			if (charger != NULL) {
++				charger->setObject("IsCharging", charging ? kOSBooleanTrue : kOSBooleanFalse);
++				if ((n = OSNumber::withNumber(charging || !b->external ? 0ULL : 1ULL, 32)) != NULL) {
++					charger->setObject("NotChargingReason", n);
++					n->release();
++				}
++				if ((n = OSNumber::withNumber(0ULL, 32)) != NULL) {
++					charger->setObject("SlowChargingReason", n);
++					n->release();
++				}
++				object("ChargerData", charger);
++				charger->release();
++			}
++		}
++		/* PEER1 3.3: refresh the pack child once it exists (created in RedwoodBatteryReport, below) */
++		if (packNode != NULL) {
++			publishPack(b);
++		}
++		hakios_iceland_syscfg_publish();   /* INST17R5 F3: once (the first report), no-op after */
++		/* PERF11A rank17: feed the AppleSMC stand-in (HakiosIcelandSmc.cpp; a no-op without icesmc=1) */
++		hakios_iceland_smc_report(b->voltage_uv > 0 ? uint32_t(b->voltage_uv / 1000) : 0, b->external != 0,
++		    b->voltage_uv > 0);
++	}
 +#endif
  
  	if (b->external) {
  		OSDictionary * adapter = OSDictionary::withCapacity(6);
-@@ -227,4 +336,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
+@@ -220,6 +735,9 @@ RedwoodBatteryReport(const void * state, unsigned size)
+ 			made->release();
+ 			return;
+ 		}
++#if defined(XNU_TARGET_OS_OSX)
++		made->publishPack(b);	/* PEER1 3.3: the pack registers inside, before this battery does */
++#endif
+ 		made->registerService();
+ 		battery = made;
+ 		IOLog("RedwoodBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
+@@ -227,4 +745,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
  		return;
  	}
  	battery->report(b);

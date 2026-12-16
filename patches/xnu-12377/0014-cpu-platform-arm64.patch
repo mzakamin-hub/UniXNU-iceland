@@ -1589,7 +1589,7 @@ index 0f9a0e0042c00c45c05a6b62a779198e2feec2dd..00000000000000000000000000000000
 -	}
 -}
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..622d6144995b829a02f35426c92a2f0059aa857e 100644
+index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..0a7399db0a798181a297d8e25117282817a20895 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -364,6 +364,12 @@ arm_init(
@@ -1651,8 +1651,85 @@ index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..622d6144995b829a02f35426c92a2f00
  	}
  
  	if (cpu_data_ptr == &BootCpuData && ml_is_quiescing()) {
+@@ -951,7 +973,9 @@ arm_init_idle_cpu(
+ #if __arm64__
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+-	flush_mmu_tlb();
++	flush_core_tlb();	/* GAIN9 item 5 (9 Dec): UniXNU 06e5e42 -- idle resume needs only this core's TLB
++				 * flushed (its TTBR was just rewritten above); the all-cores flush_mmu_tlb() IPI'd
++				 * every other core for nothing. arm_init_cpu's flush above stays all-cores. */
+ #endif
+ 
+ #ifdef  APPLETYPHOON
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9356e6d3b5361100a0c1724a8c5a77c65b..8d9acb76e55b5ff451493a085548147e1618a94f 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -148,8 +148,53 @@ dcache_incoherent_io_flush64(
+ 	unsigned int remaining,
+ 	unsigned int *res)
+ {
++	pmap_paddr_t paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++	/*
++	 * GAIN9 item 5 (9 Dec): UniXNU 06e5e42's IO/WC/RT skip, as dcache_incoherent_io_store64 below already
++	 * does for its first page -- a range whose every page is non-cacheable (IO, write-combined or realtime)
++	 * has no D-cache lines to flush, so neither the bulk FlushPoC nor the per-region walk runs. A mixed
++	 * range falls through to the flush exactly as before.
++	 */
++	if (size == 0) {
++		return;
++	}
++
++	if (isphysmem(paddr)) {
++		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
++
++		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
++			vm_size_t first_chunk = PAGE_SIZE - (paddr & PAGE_MASK);
++
++			if (size <= first_chunk) {
++				return;
++			}
++			bool all_noncacheable = true;
++			pmap_paddr_t scan = paddr + first_chunk;
++			unsigned int rem = size - (unsigned int)first_chunk;
++
++			while (rem > 0) {
++				unsigned int w;
++
++				if (!isphysmem(scan)) {
++					all_noncacheable = false;
++					break;
++				}
++				w = pmap_cache_attributes((ppnum_t) (scan >> PAGE_SHIFT));
++				if ((w != VM_WIMG_IO) && (w != VM_WIMG_WCOMB) && (w != VM_WIMG_RT)) {
++					all_noncacheable = false;
++					break;
++				}
++				scan += (rem > PAGE_SIZE) ? PAGE_SIZE : rem;
++				rem -= (rem > PAGE_SIZE) ? PAGE_SIZE : rem;
++			}
++			if (all_noncacheable) {
++				return;
++			}
++		}
++	}
++
+ 	if ((cache_info()->c_bulksize_op != 0) && (remaining >= (cache_info()->c_bulksize_op))) {
+ 		FlushPoC_Dcache();
+ 		if (cpu_data_ptr->cpu_cache_dispatch != NULL) {
+@@ -158,7 +203,6 @@ dcache_incoherent_io_flush64(
+ 		*res = BWOpDone;
+ 	} else {
+ 		vm_offset_t     vaddr;
+-		pmap_paddr_t    paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 		vm_size_t       count;
+ 		unsigned int    wimg_bits, index;
+ 
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
-index 29846632027fa1bd13c1d34809106e2188810a85..5d411004bac73b31e6840abae32992caa6b7d3c9 100644
+index 29846632027fa1bd13c1d34809106e2188810a85..058f82e363507fe139fe64a397ea67788893c68f 100644
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
 @@ -154,8 +154,13 @@ commpage_populate(void)
@@ -1669,31 +1746,29 @@ index 29846632027fa1bd13c1d34809106e2188810a85..5d411004bac73b31e6840abae32992ca
  #endif /* __arm64__ */
  
  	commpage_update_timebase();
-@@ -449,6 +454,33 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+@@ -449,6 +454,31 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
  	gARM_FEAT_AES = 1;
  	gARM_FEAT_SHA256 = 1;
  	bits |= kHasARMv8Crypto;
 +#else
 +	/*
-+	 * PUD-X1 (hakios-xnu-kernel-pudding c41e8ff2), boot-arg icecpufeat=1 (default 0: as before, the four reported absent):
-+	 * a board configuration that does not say (BCM2837's, this port's) -- what the processor says of itself in
-+	 * ID_AA64ISAR0_EL1. SM8850's cores and QEMU's have all four; user space then uses them (hw.optional.arm.FEAT_AES,
-+	 * FEAT_PMULL, FEAT_SHA1, FEAT_SHA256, the commpage's kHasARMv8Crypto).
++	 * PUD-X1 (hakios-xnu-kernel-pudding c41e8ff2), S10G A-G1: built in ON, icecpufeat=0 brings back the old answer (the four
++	 * reported absent): a board configuration that does not say (BCM2837's, this port's) -- what the processor says of itself
++	 * in ID_AA64ISAR0_EL1, field by field: AES >= 1, PMULL (AES >= 2), SHA1 >= 1, SHA256 (SHA2 >= 1). SM8850's cores and
++	 * QEMU's have all four; user space then uses them (hw.optional.arm.FEAT_AES, FEAT_PMULL, FEAT_SHA1, FEAT_SHA256, the
++	 * commpage's kHasARMv8Crypto, set only when all four are there).
 +	 */
 +	{
-+		uint32_t feat = 0;
++		uint32_t feat = 1;
 +
-+		if (PE_parse_boot_argn("icecpufeat", &feat, sizeof(feat)) && feat != 0) {
-+			if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN &&
-+			    (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN &&
-+			    (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
-+				gARM_FEAT_AES = 1;
-+				gARM_FEAT_SHA1 = 1;
-+				gARM_FEAT_SHA256 = 1;
-+				gARM_FEAT_PMULL = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
-+				if (gARM_FEAT_PMULL) {
-+					bits |= kHasARMv8Crypto;
-+				}
++		(void)PE_parse_boot_argn("icecpufeat", &feat, sizeof(feat));
++		if (feat != 0) {
++			gARM_FEAT_AES = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN;
++			gARM_FEAT_PMULL = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
++			gARM_FEAT_SHA1 = (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN;
++			gARM_FEAT_SHA256 = (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN;
++			if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++				bits |= kHasARMv8Crypto;
 +			}
 +			printf("icecpufeat: ID_AA64ISAR0_EL1 %#llx: FEAT_AES %u FEAT_PMULL %u FEAT_SHA1 %u FEAT_SHA256 %u, "
 +			    "kHasARMv8Crypto %s\n", isar0, (unsigned)gARM_FEAT_AES, (unsigned)gARM_FEAT_PMULL, (unsigned)gARM_FEAT_SHA1,
@@ -1773,8 +1848,137 @@ index eadffaf4d9ab6479a611df426a41d915a5bf042d..1be53000ed16b6d51c694c3dc9600d07
  	hw_wait_while_equals32(__DEVOLATILE(uint32_t*, &cpu_data_ptr->cpu_signal), SIGPdisabled);
  }
  
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 2b838e7291420703168006812aa07cd41f05f0e7..599cae1d549327a2702f85b1964967acde045293 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -411,6 +411,58 @@ arm_mvfp_info(void)
+ }
+ 
+ 
++/*
++ * S10G A-G2 (survey syscall-abi G2): icecacheid, log only (built in on; icecacheid=0 off). do_cacheid() decodes CCSIDR_EL1 in
++ * the 32-bit format; with FEAT_CCIDX (ID_AA64MMFR2_EL1.CCIDX != 0) the register is 64-bit (LineSize [2:0], Assoc [23:3],
++ * NumSets [55:32]) and the decode would misread NumSets / Assoc. No tablet capture exists, so once per cluster type this says
++ * what the CPU holds -- CLIDR, CTR, DCZID, CCIDX, the raw CCSIDR of L1D / L1I / L2 / L3 and both decodes -- next to what
++ * do_cacheid() made of it. Nothing is changed. The fix waits for the tablet's numbers (icecacheid=2 is reserved for it).
++ */
++static void
++icecacheid_one(const char *what, csselr_cache_level level, csselr_cache_type type, int ccidx)
++{
++	uint64_t raw;
++
++	machine_write_csselr(level, type);
++	__asm__ volatile ("mrs %0, CCSIDR_EL1" : "=r"(raw));
++	const uint32_t line32 = 4u * (1u << ((raw & 7u) + 2u));
++	const uint64_t sets32 = ((raw >> 13) & 0x7fffu) + 1u, assoc32 = ((raw >> 3) & 0x3ffu) + 1u;
++	const uint64_t sets64 = ((raw >> 32) & 0xffffffu) + 1u, assoc64 = ((raw >> 3) & 0x1fffffu) + 1u;
++
++	printf("icecacheid:   %s raw CCSIDR %#llx: 32-bit decode %llu sets x %llu-way x %u B = %llu B; CCIDX decode %llu sets x %llu-way x %u B = %llu B%s\n",
++	    what, raw, sets32, assoc32, line32, sets32 * assoc32 * line32, sets64, assoc64, line32, sets64 * assoc64 * line32,
++	    ccidx ? " (CCIDX present: the 64-bit one is right)" : "");
++}
++
++static void
++icecacheid_probe(const cache_info_t *c, cluster_type_t cluster_type, const arm_cache_clidr_info_t *clidr)
++{
++	uint32_t word = 1;
++
++	(void)PE_parse_boot_argn("icecacheid", &word, sizeof(word));
++	if (word == 0) {
++		return;
++	}
++	uint64_t ctr, dczid, mmfr2;
++
++	__asm__ volatile ("mrs %0, CTR_EL0" : "=r"(ctr));
++	__asm__ volatile ("mrs %0, DCZID_EL0" : "=r"(dczid));
++	__asm__ volatile ("mrs %0, ID_AA64MMFR2_EL1" : "=r"(mmfr2));
++	const int ccidx = (int)((mmfr2 >> 20) & 0xf);
++
++	printf("icecacheid: cpu %d cluster type %d: CLIDR %#x (Ctype1 %u Ctype2 %u Ctype3 %u), CTR_EL0 %#llx, DCZID_EL0 %#llx, "
++	    "ID_AA64MMFR2_EL1 %#llx (CCIDX %d)\n", ml_get_cpu_number_local(), (int)cluster_type, (unsigned)clidr->value,
++	    (unsigned)clidr->bits.Ctype1, (unsigned)clidr->bits.Ctype2, (unsigned)clidr->bits.Ctype3, ctr, dczid, mmfr2, ccidx);
++	icecacheid_one("L1D", CSSELR_L1, CSSELR_DATA_UNIFIED, ccidx);
++	icecacheid_one("L1I", CSSELR_L1, CSSELR_INSTR, ccidx);
++	icecacheid_one("L2 ", CSSELR_L2, CSSELR_DATA_UNIFIED, ccidx);
++	if (clidr->bits.Ctype3 != 0) {
++		icecacheid_one("L3 ", CSSELR_L3, CSSELR_DATA_UNIFIED, ccidx);
++	}
++	printf("icecacheid: do_cacheid made: line %u B, %u-way, I %u B, D %u B, L2 %u B, unified %u, colors %d\n",
++	    c->c_linesz, c->c_assoc, c->c_isize, c->c_dsize, c->c_l2size, c->c_unified, vm_cache_geometry_colors);
++}
++
+ void
+ do_cacheid(void)
+ {
+@@ -532,6 +584,8 @@ do_cacheid(void)
+ 		thread_wakeup((event_t)&cpuid_cache_info_p->c_valid);
+ 	}
+ 
++	icecacheid_probe(cpuid_cache_info_p, cluster_type, &arm_cache_clidr_info);
++
+ 	kprintf("%s() - %u bytes %s cache (I:%u D:%u (%s)), %u-way assoc, %u bytes/line\n",
+ 	    __FUNCTION__,
+ 	    cpuid_cache_info_p->c_dsize + cpuid_cache_info_p->c_isize,
+diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
+index f81176e5c72018d57b466218a4b8a60cc0655a65..107ecd2ea2d926a143dc6ba24dfef8365a5edd13 100644
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -59,6 +59,9 @@
+ #include <san/kasan.h>
+ 
+ extern vm_offset_t virtual_space_start;     /* Next available kernel VA */
++static void io_map_note(vm_offset_t va, vm_map_offset_t pa, vm_size_t size);
++extern void kprintf(const char *fmt, ...);
++void io_map_dump(vm_offset_t far);
+ 
+ /*
+  * Allocate and map memory for devices that may need to be mapped before
+@@ -113,5 +116,42 @@ io_map(
+ 		    VM_KERN_MEMORY_IOKIT);
+ 		pmap_map(start, phys_addr, phys_addr + alloc_size, prot, flags);
+ 	}
++	io_map_note(start, phys_addr, alloc_size);
+ 	return start + start_offset;
+ }
++
++/*
++ * The last IO_MAP_NOTES device mappings (VA, PA page, pages), for the panic path (io_map_dump): an external abort names a
++ * VA only (S10G-K1, vrr1: far 0xfffffff05f85d000). 16 B each, filled in call order; later calls overwrite the oldest.
++ */
++#define IO_MAP_NOTES 32u
++static struct { uint64_t va; uint32_t pa_pg; uint32_t pages; } io_map_ring[IO_MAP_NOTES];
++static uint32_t io_map_count;
++
++static void
++io_map_note(vm_offset_t va, vm_map_offset_t pa, vm_size_t size)
++{
++	uint32_t i = __atomic_fetch_add(&io_map_count, 1, __ATOMIC_RELAXED) % IO_MAP_NOTES;
++
++	io_map_ring[i].va = va;
++	io_map_ring[i].pa_pg = (uint32_t)(pa >> PAGE_SHIFT);
++	io_map_ring[i].pages = (uint32_t)(size >> PAGE_SHIFT);
++}
++
++/* the panic path: every noted mapping, marked where it holds far; no locks, plain reads */
++void
++io_map_dump(vm_offset_t far)
++{
++	const uint32_t n = io_map_count < IO_MAP_NOTES ? io_map_count : IO_MAP_NOTES;
++	bool hit = false;
++
++	for (uint32_t i = 0; i < n; i++) {
++		const uint64_t va = io_map_ring[i].va, len = (uint64_t)io_map_ring[i].pages << PAGE_SHIFT;
++		const bool in = far >= va && far - va < len;
++
++		hit |= in;
++		kprintf("iomap: va 0x%llx + 0x%llx -> pa 0x%llx%s\n", va, len, (uint64_t)io_map_ring[i].pa_pg << PAGE_SHIFT, in ? "  <== far" : "");
++	}
++	kprintf("iomap: %u mappings noted (last %u kept); far 0x%llx %s\n", io_map_count, IO_MAP_NOTES, (uint64_t)far,
++	    hit ? "is in the one marked" : "is in none of them");
++}
 diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
-index 128d5f6c80ef7638b575f09e7bf72d98768642cb..42b7e9647f74f3413bff4b4bbe46ed476f327883 100644
+index 128d5f6c80ef7638b575f09e7bf72d98768642cb..5972bc83e5a2e53755fc8518a07ec2a66e19906f 100644
 --- a/osfmk/arm/machine_cpuid.c
 +++ b/osfmk/arm/machine_cpuid.c
 @@ -55,9 +55,27 @@ machine_read_clidr(void)
@@ -1806,11 +2010,11 @@ index 128d5f6c80ef7638b575f09e7bf72d98768642cb..42b7e9647f74f3413bff4b4bbe46ed47
  	return (uint32_t)ccsidr;
  }
  
-@@ -93,11 +111,25 @@ machine_arm_debug_info(void)
+@@ -93,11 +111,26 @@ machine_arm_debug_info(void)
  void
  machine_do_mvfpid()
  {
-+	uint32_t feat = 0;
++	uint32_t feat = 1;     /* S10G A-G1: built in on, icecpufeat=0 off */
 +
  	cpuid_mvfp_info.neon = 1;
  	cpuid_mvfp_info.neon_hpfp = 1;
@@ -1818,12 +2022,13 @@ index 128d5f6c80ef7638b575f09e7bf72d98768642cb..42b7e9647f74f3413bff4b4bbe46ed47
  	cpuid_mvfp_info.neon_fp16 = 1;
  #endif /* defined(__ARM_ARCH_8_2__) */
 +	/*
-+	 * PUD-X2 (hakios-xnu-kernel-pudding 0952d375), boot-arg icecpufeat=1 (default 0: as before): half precision in
++	 * PUD-X2 (hakios-xnu-kernel-pudding 0952d375), boot-arg icecpufeat (built in 1 since S10G A-G1, =0 as before): half precision in
 +	 * AdvSIMD as the processor says it (ID_AA64PFR0_EL1.AdvSIMD, bits 23:20, is 1), not as the kernel was compiled: a
 +	 * kernel built for ARMv8.0 runs on cores that have it, and hw.optional.neon_fp16 (gARM_FEAT_FP16, from the same
 +	 * register) must agree with this (kern_mib.c's arm_cpu_capabilities_legacy_test).
 +	 */
-+	if (PE_parse_boot_argn("icecpufeat", &feat, sizeof(feat)) && feat != 0) {
++	(void)PE_parse_boot_argn("icecpufeat", &feat, sizeof(feat));
++	if (feat != 0) {
 +		uint64_t pfr0;
 +
 +		__asm__ volatile ("mrs %0, ID_AA64PFR0_EL1" : "=r"(pfr0));
@@ -1868,7 +2073,7 @@ index 144dab531cce108886d28d4573863bce062359cf..ea0ce2b0e7bde3237f3fdafe03cbcb1c
  	return 0;
  #endif /* HAS_PARAVIRTUALIZED_PAC */
 diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
-index 58ad17ee87847094a449e987dd3825799f3df5b8..24751e0ff859f3542788858cbe9098afac96a13c 100644
+index 58ad17ee87847094a449e987dd3825799f3df5b8..9cbdd995354d35d580d8bd407427576b045957d4 100644
 --- a/osfmk/arm/rtclock.c
 +++ b/osfmk/arm/rtclock.c
 @@ -138,7 +138,28 @@ timebase_callback(struct timebase_freq_t * freq)
@@ -1939,7 +2144,32 @@ index 58ad17ee87847094a449e987dd3825799f3df5b8..24751e0ff859f3542788858cbe9098af
  
  	cdp = getCpuDatap();
  
-@@ -468,7 +518,7 @@ absolutetime_to_microtime(uint64_t       abstime,
+@@ -417,6 +467,13 @@ SetIdlePop(void)
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
++
++	/* GAIN9 item 5 (9 Dec): UniXNU 06e5e42's shortcut -- with no idle latency there is no early pop to
++	 * arm (time would be rtcPop itself), so report it set without touching the decrementer. */
++	if (cdp->cpu_idle_latency == 0x0ULL) {
++		return TRUE;
++	}
++
+ 	current_time = mach_absolute_time();
+ 
+ 	if (((cdp->rtcPop < current_time) ||
+@@ -443,6 +500,10 @@ ClearIdlePop(
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
++	/* GAIN9 item 5 (9 Dec): UniXNU 06e5e42's shortcut -- nothing armed, nothing to clear on the WFI path. */
++	if (wfi && cdp->cpu_idle_pop == 0x0ULL) {
++		return;
++	}
+ 	cdp->cpu_idle_pop = 0x0ULL;
+ 
+ 	/*
+@@ -468,7 +529,7 @@ absolutetime_to_microtime(uint64_t       abstime,
  	*secs = t64 = abstime / rtclock_sec_divisor;
  	abstime -= (t64 * rtclock_sec_divisor);
  
@@ -2581,10 +2811,68 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  	enable_preemption();
  }
 diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
-index 1588830aedbf96b7b6bb75cbfbe2bce7f7956592..30900f70ca9d397970bd0f87ea407231f556bc9d 100644
+index 1588830aedbf96b7b6bb75cbfbe2bce7f7956592..1d0983f4ee34ba44dc6e3def1c1fbaebc3be04b3 100644
 --- a/osfmk/arm64/caches_asm.s
 +++ b/osfmk/arm64/caches_asm.s
-@@ -119,7 +119,16 @@ L_ipui_loop:
+@@ -44,9 +44,9 @@
+ LEXT(InvalidatePoU_Icache)
+ LEXT(invalidate_mmu_icache)
+ 	ARM64_PROLOG
+-	dsb		sy
++	dsb		ish
+ 	ic		ialluis								// Invalidate icache
+-	dsb		sy
++	dsb		ish
+ 	isb		sy
+ 	ret
+ 
+@@ -61,9 +61,24 @@ LEXT(invalidate_mmu_icache)
+ LEXT(InvalidatePoU_IcacheRegion)
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
++	cbz		x1, L_ipui_done
+ 	bl		EXT(CleanPoU_DcacheRegion)
+-#if __ARM_IC_NOALIAS_ICACHE__
+-	mov		x9, #((1<<MMU_I_CLINE)-1) 
++	/*
++	 * GAIN9 item 5 (9 Dec): UniXNU 06e5e42's PIPT fast path, adapted -- on this (non-Apple-family) build
++	 * __ARM_IC_NOALIAS_ICACHE__ is 0, so the by-VA loop below was compiled out for the full ialluis.
++	 * CTR_EL0 is read on every call (no stored state: upstream's arm64_icache_pipt_state global would grow
++	 * __DATA, and per-core reading is also the heterogeneous-safe form): L1Ip==PIPT (bits [15:14]==3) and
++	 * IminLine (4<<bits[3:0]) >= 1<<MMU_I_CLINE (bits[3:0] >= 4 for MMU_I_CLINE=6) -> the by-VA loop;
++	 * anything else -> ic ialluis, as before.
++	 */
++	mrs		x9, CTR_EL0
++	ubfx	x10, x9, #14, #2
++	cmp		x10, #3
++	b.ne	L_ipui_ialluis
++	ubfx	x10, x9, #0, #4
++	cmp		x10, #(MMU_I_CLINE-2)
++	b.lo	L_ipui_ialluis
++	mov		x9, #((1<<MMU_I_CLINE)-1)
+ 	and		x2, x0, x9
+ 	bic		x0, x0, x9							// Cached aligned
+ 	add		x1, x1, x2
+@@ -74,11 +89,14 @@ L_ipui_loop:
+ 	add		x0, x0, #1<<MMU_I_CLINE				// Get next cache aligned addr
+ 	subs	x1, x1, #1							// Decrementer cache line counter
+ 	b.pl	L_ipui_loop							// Loop in counter not null
+-	dsb		sy
++	dsb		ish
+ 	isb		sy
+-#else
+-	bl		EXT(InvalidatePoU_Icache)
+-#endif
++	b		L_ipui_done
++L_ipui_ialluis:
++	ic		ialluis
++	dsb		ish
++	isb		sy
++L_ipui_done:
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG EXT(InvalidatePoU_IcacheRegion)
+ 
+@@ -119,7 +137,16 @@ L_ipui_loop:
  	mov		$2, #1
  	lsl		$1, $2, $1							// calculate set increment
  
@@ -2601,8 +2889,36 @@ index 1588830aedbf96b7b6bb75cbfbe2bce7f7956592..30900f70ca9d397970bd0f87ea407231
  	add		$2, $2, #1							// calculate number of sets
  	mul		$2, $1, $2							// calculate last valid set
  .endmacro
+@@ -256,21 +283,24 @@ LEXT(CleanPoU_DcacheRegion)
+ 	ARM64_PROLOG
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* "Fully Coherent." */
++	dsb		sy
+ #else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
++	cbz		x1, L_cpudr_done
+ 	mov		x9, #((1<<MMU_CLINE)-1)
+ 	and		x2, x0, x9
+ 	bic		x3, x0, x9							// Cached aligned
+ 	add		x4, x1, x2
+ 	sub		x4, x4, #1
+ 	lsr		x4, x4, #MMU_CLINE					// Set cache line counter
+-	dmb		sy
++	dmb		ish
+ L_cpudr_loop:
+-	dc		cvau, x3							// Clean dcache line to PoU 
++	dc		cvau, x3							// Clean dcache line to PoU
+ 	add		x3, x3, #(1<<MMU_CLINE)				// Get next cache aligned addr
+ 	subs	x4, x4, #1							// Decrementer cache line counter
+ 	b.pl	L_cpudr_loop						// Loop in counter not null
++L_cpudr_done:
++	dsb		ish
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
+-	dsb		sy
+ 	ret
+ 
+ .macro CLEANPOC_DCACHEREGION
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
-index 6a1e1641eca37b6b2f65ccca00f5cf5149cb48de..243584109dfb4a0d9d614f79dee3ca68c167773b 100644
+index 6a1e1641eca37b6b2f65ccca00f5cf5149cb48de..1e0a74ee43e9d056357322b23d9db0702605d58c 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
 @@ -99,6 +99,16 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
@@ -2622,7 +2938,133 @@ index 6a1e1641eca37b6b2f65ccca00f5cf5149cb48de..243584109dfb4a0d9d614f79dee3ca68
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
-@@ -615,6 +625,12 @@ cpu_idle(void)
+@@ -379,6 +389,93 @@ cpu_proximate_timer(void)
+ 	return !SetIdlePop();
+ }
+ 
++/*
++ * S12-021 iceidlewfe (built in 1: COUNTERS ONLY; iceidlewfe=0 off). The idle path's proximate-timer WFE below is unbounded: it
++ * issues WFEs until the timer's FIQ arrives (assert(ipending)), so a timer that never arrives (the UKE peer's lost vGIC
++ * delivery, TH-06) would leave the core in WFE for good. Nothing here changes what the core does. Per core: the entries, the time
++ * spent, the wakes later than the timer's deadline + 50 us (late: the "rearm would have been needed" figure of the peer's patch,
++ * macOS-ForUke 9cbd32b patches/xnu-12377/uke-idle-timer-rearm.patch, BSD-2-Clause-Patent; the 50 us is their grace, to be
++ * measured on A840), the worst lateness, and a once-a-second check of a core still in the WFE more than 1 ms past its own
++ * deadline (stuck: it could not be counted at its exit). The bound itself (a re-arm of the timer) is built only if these show
++ * rearms > 0, as the survey says. Arrays are indexed by the core's own number, 16 entries: SM8850's 8 never alias.
++ */
++#define ICE_WFE_CPUS 16
++extern uint32_t hakios_icequiet(uint32_t family);       /* osfmk/arm64/loader_return.c: 0x02 = the periodic statistics */
++static uint32_t ice_wfe_on = 1;
++static uint64_t ice_wfe_grace = 1200;              /* 50 us at 24 MHz until the start function sets it */
++static struct {
++	uint64_t n, wait, late_n, late_max, stuck_n;
++	volatile uint64_t since, pop;
++	uint64_t flagged;
++} ice_wfe[ICE_WFE_CPUS];
++
++static void
++ice_idlewfe_thread(__unused void *arg, __unused wait_result_t w)
++{
++	uint64_t last_n = 0, last_late = 0, last_stuck = 0, grace1ms = 0, sec = 0;
++	uint32_t ticks = 0;
++
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &grace1ms);
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &sec);
++	for (;;) {
++		delay_for_interval(1000, NSEC_PER_MSEC);
++		const uint64_t now = mach_absolute_time();
++		uint64_t n = 0, late = 0, stuck = 0, wait = 0, worst = 0;
++
++		for (unsigned i = 0; i < ICE_WFE_CPUS; i++) {
++			const uint64_t since = ice_wfe[i].since, pop = ice_wfe[i].pop;
++
++			if (since != 0 && pop != 0 && now > pop + grace1ms && ice_wfe[i].flagged != since) {
++				ice_wfe[i].flagged = since;
++				ice_wfe[i].stuck_n++;
++				printf("iceidlewfe: cpu%u is still in its timer WFE %llu us after the timer's deadline (stuck %llu so far)\n", i,
++				    (uint64_t)(((now - pop) * 1000000ull) / (sec ? sec : 1)), ice_wfe[i].stuck_n);
++			}
++			n += ice_wfe[i].n;
++			late += ice_wfe[i].late_n;
++			stuck += ice_wfe[i].stuck_n;
++			wait += ice_wfe[i].wait;
++			if (ice_wfe[i].late_max > worst) {
++				worst = ice_wfe[i].late_max;
++			}
++		}
++		if (++ticks % 30 == 0 && (n != last_n || late != last_late || stuck != last_stuck) && !hakios_icequiet(0x02u)) {
++			uint64_t wait_ms = 0, worst_us = 0;
++
++			absolutetime_to_nanoseconds(wait, &wait_ms);
++			absolutetime_to_nanoseconds(worst, &worst_us);
++			printf("iceidlewfe: 30 s: %llu timer WFEs (%llu ms in them), late by more than 50 us %llu (worst %llu us), stuck %llu; "
++			    "rearms needed = late + stuck\n", n - last_n, wait_ms / 1000000ull, late - last_late, worst_us / 1000ull, stuck);
++			last_n = n;
++			last_late = late;
++			last_stuck = stuck;
++		}
++	}
++}
++
++void ice_idlewfe_start(void);
++void
++ice_idlewfe_start(void)
++{
++	static bool started;
++	thread_t th;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("iceidlewfe", &ice_wfe_on, sizeof(ice_wfe_on));
++	if (!ice_wfe_on) {
++		return;
++	}
++	nanoseconds_to_absolutetime(50 * NSEC_PER_USEC, &ice_wfe_grace);
++	printf("iceidlewfe=1: counters only: the idle path's timer WFE is timed per core (late wakes, stuck cores), behaviour unchanged "
++	    "(iceidlewfe=0 off)\n");
++	if (kernel_thread_start(ice_idlewfe_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
+ #ifdef ARM64_BOARD_CONFIG_T6000
+ int wfe_allowed = 0;
+ #else
+@@ -550,9 +647,31 @@ cpu_idle(void)
+ 			/* Poll issuing WFEs until the expected
+ 			 * timer FIQ arrives.
+ 			 */
++			const uint32_t wfe_me = cpu_data_ptr->cpu_number;
++			uint64_t wfe_t0 = 0;
++
++			if (__improbable(ice_wfe_on != 0 && wfe_me < ICE_WFE_CPUS)) {      /* S12-021: counters only */
++				wfe_t0 = mach_absolute_time();
++				ice_wfe[wfe_me].pop = cpu_data_ptr->rtcPop;
++				ice_wfe[wfe_me].since = wfe_t0;
++			}
+ 			KDBG(CPUPM_IDLE_TIMER_WFE | DBG_FUNC_START, ipending, cpu_data_ptr->wfe_count, ~0ULL);
+ 			ipending = wfe_to_deadline_or_interrupt(cid, ~0ULL, cpu_data_ptr, false, false);
+ 			KDBG(CPUPM_IDLE_TIMER_WFE | DBG_FUNC_END, ipending, cpu_data_ptr->wfe_count, ~0ULL);
++			if (wfe_t0 != 0) {
++				const uint64_t wfe_t1 = mach_absolute_time();
++				const uint64_t pop = ice_wfe[wfe_me].pop;
++
++				ice_wfe[wfe_me].since = 0;
++				ice_wfe[wfe_me].n++;
++				ice_wfe[wfe_me].wait += wfe_t1 - wfe_t0;
++				if (pop != 0 && wfe_t1 > pop + ice_wfe_grace) {
++					ice_wfe[wfe_me].late_n++;
++					if (wfe_t1 - pop > ice_wfe[wfe_me].late_max) {
++						ice_wfe[wfe_me].late_max = wfe_t1 - pop;
++					}
++				}
++			}
+ 			assert(ipending == true);
+ 		}
+ 		/* Back to machine_idle() */
+@@ -615,6 +734,12 @@ cpu_idle(void)
  		__builtin_arm_dsb(DSB_SY);
  #if HAS_RETENTION_STATE
  		arm64_retention_wfi();
@@ -2635,7 +3077,7 @@ index 6a1e1641eca37b6b2f65ccca00f5cf5149cb48de..243584109dfb4a0d9d614f79dee3ca68
  #else
  		__builtin_arm_wfi();
  #endif
-@@ -976,6 +992,10 @@ cpu_start(int cpu)
+@@ -976,6 +1101,10 @@ cpu_start(int cpu)
  }
  
  
@@ -2646,7 +3088,7 @@ index 6a1e1641eca37b6b2f65ccca00f5cf5149cb48de..243584109dfb4a0d9d614f79dee3ca68
  void
  cpu_timebase_init(boolean_t from_boot)
  {
-@@ -1004,6 +1024,21 @@ cpu_timebase_init(boolean_t from_boot)
+@@ -1004,6 +1133,21 @@ cpu_timebase_init(boolean_t from_boot)
  		 */
  		rtclock_base_abstime = wake_abstime - ml_get_hwclock();
  	} else if (from_boot) {
@@ -2668,7 +3110,7 @@ index 6a1e1641eca37b6b2f65ccca00f5cf5149cb48de..243584109dfb4a0d9d614f79dee3ca68
  #if DEBUG || DEVELOPMENT
  		if (PE_parse_boot_argn("timebase_offset", &timebase_offset, sizeof(timebase_offset))) {
  			rtclock_base_abstime += timebase_offset;
-@@ -1114,6 +1149,11 @@ ml_arm_sleep(void)
+@@ -1114,6 +1258,11 @@ ml_arm_sleep(void)
  #if CONFIG_CPU_COUNTERS
  		mt_sleep();
  #endif /* CONFIG_CPU_COUNTERS */
@@ -2680,7 +3122,7 @@ index 6a1e1641eca37b6b2f65ccca00f5cf5149cb48de..243584109dfb4a0d9d614f79dee3ca68
  		/* ARM64-specific preparation */
  #if APPLEVIRTUALPLATFORM
  		extern bool test_sleep_in_vm;
-@@ -1156,6 +1196,10 @@ ml_arm_sleep(void)
+@@ -1156,6 +1305,10 @@ ml_arm_sleep(void)
  			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
  		}
  
@@ -2725,7 +3167,7 @@ index 43b73c02bf5420f05d8d4d586a76d8a202ff9651..208cb80e86957756f544cfa9e7e28986
  #if XNU_MONITOR
  	DECLARE("PMAP_CPU_DATA_INFLIGHT_PMAP", offsetof(struct pmap_cpu_data, inflight_pmap));
 diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
-index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a140033291d 100644
+index d4d75ad3f82c4809ae7d8ff94dac56282a944554..c80d88576d1f01b1650e8a0be83f12ac9ff4a730 100644
 --- a/osfmk/arm64/gic_v3_irq.c
 +++ b/osfmk/arm64/gic_v3_irq.c
 @@ -12,9 +12,9 @@
@@ -2741,16 +3183,18 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
   *   - any other interrupt that fires is masked and counted, until a real
   *     driver registers a handler for it
   *
-@@ -26,6 +26,8 @@
+@@ -26,6 +26,10 @@
   */
  #include <mach/mach_types.h>
  #include <kern/debug.h>
 +#include <kern/startup.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
 +#include <kern/misc_protos.h>
  #include <kern/simple_lock.h>
  #include <os/atomic_private.h>
  #include <arm/cpu_data_internal.h>
-@@ -76,12 +78,42 @@
+@@ -76,12 +80,42 @@
  #define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
  #define GIC_INTID_SPI_MIN       32
  #define GIC_INTID_SPURIOUS_MIN  1020
@@ -2793,7 +3237,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  
  /*
   * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
-@@ -99,9 +131,18 @@ uint32_t        gic_last_unhandled;
+@@ -99,20 +133,55 @@ uint32_t        gic_last_unhandled;
   * The attached SPIs. A slot is filled before its interrupt is enabled and emptied after it has
   * been disabled and no handler of it runs any more (busy), so the handler path reads the table
   * without a lock.
@@ -2812,7 +3256,35 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  	void   (*handler)(void *context, uint32_t intid);
  	void    *context;
  	uint32_t busy;                      /* handlers of it running now */
-@@ -113,6 +154,8 @@ static decl_simple_lock_data(, gic_spi_lock);
+ 	uint64_t count;
+ };
+ static struct gic_spi gic_spi[GIC_SPI_MOST];
++/* S10G-K1 HM-02 (the spread, below gic_v3_spread_start): per-slot state */
++static uint8_t  gic_spi_cpu[GIC_SPI_MOST];      /* the core a slot's line is routed to now (0: the boot processor) */
++static uint64_t gic_spi_prev[GIC_SPI_MOST];
++static uint32_t gic_spi_rate[GIC_SPI_MOST];     /* arrivals per second over the last 10 s */
++static uint64_t gic_cpu_route[MAX_CPUS];        /* GICD_IROUTER form of each core, set when it comes up (0: not up) */
++static volatile uint32_t gic_spread_stop;
+ static decl_simple_lock_data(, gic_spi_lock);
++/*
++ * S16-K7 / S15-04 census (SURV15 FINDINGS, L3-19), iceirq_cpucount (built in on; iceirq_cpucount=0 off): LOG ONLY. Which interrupts land
++ * on which core, so the drag's "all WindowServer frame work on cpu6" can be matched against what the interrupt side puts there:
++ * one cell per (attached line, core) counted in gic_spi_handle, and per core the timer, the two inter-processor signals, the SPI
++ * total and the unhandled ones counted in gic_irq_handler. Each cell is written only by its own core (an exclusive line has one
++ * handler; the cell index is the running core), read without locks by the spread thread, which prints the 10 s deltas
++ * ("iceirq: census: ..."). Method (not code): yzddmr6/onepluspad-2pro-macos PR 145 (platform/armcpu-spi-counts.patch: one cell per
++ * (SPI, CPU) in the dispatch path, read-only sysctl; BSD-2-Clause-Patent) with Linux /proc/interrupts as the reference. Ours is the
++ * same cell, printed instead of exported. Values: our counters only.
++ */
++#define GIC_CENSUS_CPUS         8
++#define GIC_CENSUS_CORE         6       /* the core iceft shows all WindowServer frame work on ('w: cpu 0,0,0,0,0,0,2266,0') */
++enum { GIC_K_TIMER, GIC_K_SIGNAL, GIC_K_STOP, GIC_K_SPI, GIC_K_UNHANDLED, GIC_K_N };
++static uint32_t gic_census_on;
++static uint64_t gic_spi_cpuct[GIC_SPI_MOST][GIC_CENSUS_CPUS];
++static uint64_t gic_spi_cpuprev[GIC_SPI_MOST][GIC_CENSUS_CPUS];
++static uint64_t gic_cpu_kind[GIC_CENSUS_CPUS][GIC_K_N];
++static uint64_t gic_cpu_kindprev[GIC_CENSUS_CPUS][GIC_K_N];
+ 
  void gic_v3_irq_cpu_init(void);
  void gic_v3_irq_quiesce(void);
  kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
@@ -2821,7 +3293,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  void gic_v3_spi_mask(uint32_t intid);
  void gic_v3_spi_unmask(uint32_t intid);
  void gic_v3_spi_detach(uint32_t intid);
-@@ -121,16 +164,49 @@ void gic_v3_irq_cpu_shutdown(void);
+@@ -121,16 +190,49 @@ void gic_v3_irq_cpu_shutdown(void);
  void gic_v3_irq_signal(uint32_t phys_id);
  void gic_v3_irq_signal_stop(uint32_t phys_id);
  
@@ -2873,7 +3345,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  }
  
  static void
-@@ -138,9 +214,16 @@ gic_mask(uint32_t intid)
+@@ -138,9 +240,16 @@ gic_mask(uint32_t intid)
  {
  	if (intid < 32) {
  		gic_write32(gicr_cpu_base[cpu_number()] + GICR_ICENABLER0, 1u << intid);
@@ -2891,7 +3363,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  }
  
  /*
-@@ -154,6 +237,12 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+@@ -154,6 +263,12 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
  {
  	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff, aff2 = (phys_id >> 16) & 0xff;
  
@@ -2904,7 +3376,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  	/* (Aff2 in [39:32]: dada's prime cores are a cluster of their own, 0x10000 and 0x10100) */
  	__builtin_arm_wsr64("ICC_SGI1R_EL1", ((uint64_t)sgi << 24) | (aff2 << 32) | (aff1 << 16) | (1ULL << (aff0 & 15)));
  	__builtin_arm_isb(ISB_SY);
-@@ -172,24 +261,37 @@ gic_v3_irq_signal_stop(uint32_t phys_id)
+@@ -172,24 +287,40 @@ gic_v3_irq_signal_stop(uint32_t phys_id)
  	gic_send_sgi(phys_id, GIC_SGI_STOP);
  }
  
@@ -2914,7 +3386,8 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
 + * of an exclusive line. false: nobody has it.
 + */
  static bool
- gic_spi_handle(uint32_t intid)
+-gic_spi_handle(uint32_t intid)
++gic_spi_handle(uint32_t intid, int cpu)
  {
 +	bool handled = false;
 +
@@ -2932,6 +3405,9 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
 +			os_atomic_inc(&spi->busy, seq_cst);
 +			if (os_atomic_load(&spi->intid, seq_cst) == intid) {
  				spi->count++;
++				if (gic_census_on) {
++					gic_spi_cpuct[i][cpu & (GIC_CENSUS_CPUS - 1)]++;        /* S16-K7 / S15-04 census */
++				}
  				spi->handler(spi->context, intid);
  			}
  			os_atomic_dec(&spi->busy, release);
@@ -2947,7 +3423,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  }
  
  static void
-@@ -219,25 +321,51 @@ gic_v3_spi_unmask(uint32_t intid)
+@@ -219,25 +350,51 @@ gic_v3_spi_unmask(uint32_t intid)
  
  /*
   * A driver takes an SPI: edge- or level-triggered, Group 1, the default priority, routed to the
@@ -3008,12 +3484,17 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  		}
  		if (slot == NULL && gic_spi[i].intid == 0 && gic_spi[i].busy == 0) {
  			slot = &gic_spi[i];
-@@ -250,25 +378,88 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+@@ -250,25 +407,93 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
  	slot->handler = handler;
  	slot->context = context;
  	slot->count = 0;
++	bzero(gic_spi_cpuct[slot - gic_spi], sizeof(gic_spi_cpuct[0]));     /* S16-K7 census: the slot's cells start over */
++	bzero(gic_spi_cpuprev[slot - gic_spi], sizeof(gic_spi_cpuprev[0]));
 +	slot->shared = shared;
 +	slot->edge = edge;
++	gic_spi_cpu[slot - gic_spi] = 0;            /* HM-02: a new line starts on the boot processor (its route is written below) */
++	gic_spi_prev[slot - gic_spi] = 0;
++	gic_spi_rate[slot - gic_spi] = 0;
  	os_atomic_store(&slot->intid, intid, release);
 -	simple_unlock(&gic_spi_lock);
 +	if (live) {
@@ -3102,7 +3583,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  void
  gic_v3_spi_detach(uint32_t intid)
  {
-@@ -278,8 +469,8 @@ gic_v3_spi_detach(uint32_t intid)
+@@ -278,14 +503,203 @@ gic_v3_spi_detach(uint32_t intid)
  	}
  	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
  		if (gic_spi[i].intid == intid) {
@@ -3113,7 +3594,202 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  				/* a handler of it on another processor is finishing */
  			}
  		}
-@@ -298,24 +489,85 @@ gic_v3_spi_count(uint32_t intid)
+ 	}
+ }
+ 
++/*
++ * S10G-K1 HM-02 (14 Dec 2026), iceirq_spread (built in =1; iceirq_spread=0: every SPI stays on the boot processor, IRQA I1 as before):
++ * the busy SPIs are spread over cpu1..cpu5, off cpu0 and never onto the prime pair cpu6/cpu7. Method: UniXNU ArmCpu 3c6a409
++ * (ArmCpu.cpp:352, 798-827, 871, BSD-2-Clause-Patent: round-robin over the online non-boot P cores, the top core left out, a kill
++ * switch, the boot CPU taking them back around sleep); adapted to this SoC:
++ *  - WHY every SPI was on cpu0 (IRQA I1, above): tsens core shedding (bsd/dev/hakios_iceland_tsens.c, icecpu_shed) takes cores out
++ *    of the scheduler's recommended set and "cpu0 is never shed"; and piano's kexts expect the boot processor. So a line may sit on
++ *    another core only while that core is not shed (and is up). The thread below checks every second: a line whose core is shed moves
++ *    back to cpu0 (or to another allowed core), so no line stays on a core that can be shed for longer than one second. Cores are
++ *    taken out of service only by the shed mask here: nothing is hot-unplugged while the kernel runs, and gic_v3_irq_cpu_shutdown() /
++ *    gic_v3_irq_quiesce() (loader return, panic) disable every SPI first (the spread thread then stops touching routes).
++ *  - WHICH lines: measured, not guessed. Every 10 s each exclusive line's arrival rate is taken from its own count; a line at or above
++ *    iceirq_spread_min (default 20 per s) on cpu0 goes to the least loaded allowed core among cpu1..5 (sticky: it stays there until its
++ *    rate falls under half the minimum or the core is shed). Shared lines (the TLMM summary) and quiet ones stay on cpu0.
++ *  - The route is rewritten in place (GICD_IROUTER while enabled), as Linux's gic_set_affinity does; nothing is masked, so a line that a
++ *    driver itself masked stays masked.
++ * One line "iceirq: spread: ..." per move, and one with every line's rate and core each 60 s while any line is off cpu0.
++ * iceirq_avoid0 (default 1 with the spread; 0 off) sets sched_avoid_cpu0 = 1: real-time threads avoid cpu0 (sheng's sched_rt_avoid_cpu0=1,
++ * UniXNU-sheng@3568ff51 sheng-cpu-sched-ccidx.patch:56, BSD-2-Clause-Patent), as ArmCpu does for the same reason.
++ */
++extern volatile uint32_t hakios_shed_mask;      /* bsd/dev/hakios_iceland_tsens.c: cores out of the recommended set */
++extern int sched_avoid_cpu0;
++
++/* S16-K7 / S15-04 census: one line, the 10 s deltas (the spread thread calls it every 10th second, after any moves) */
++static void
++gic_census_say(void)
++{
++	char core[GIC_CENSUS_CPUS * 48 + 1], six[GIC_SPI_MOST * 24 + 1];
++	int a = 0, b = 0;
++	const unsigned ncpu = ml_get_cpu_count() < GIC_CENSUS_CPUS ? (unsigned)ml_get_cpu_count() : GIC_CENSUS_CPUS;
++
++	core[0] = six[0] = 0;
++	for (unsigned c = 0; c < ncpu; c++) {
++		uint64_t d[GIC_K_N];
++
++		for (unsigned k = 0; k < GIC_K_N; k++) {
++			const uint64_t n = gic_cpu_kind[c][k];
++
++			d[k] = n >= gic_cpu_kindprev[c][k] ? n - gic_cpu_kindprev[c][k] : n;
++			gic_cpu_kindprev[c][k] = n;
++		}
++		a += snprintf(core + a, sizeof(core) - (size_t)a, " c%u %llu/%llu/%llu/%llu/%llu", c, d[GIC_K_TIMER], d[GIC_K_SIGNAL],
++		    d[GIC_K_STOP], d[GIC_K_SPI], d[GIC_K_UNHANDLED]);
++	}
++	for (unsigned i = 0; i < GIC_SPI_MOST && b < (int)sizeof(six) - 24; i++) {
++		uint64_t cur[GIC_CENSUS_CPUS], total = 0, here;
++
++		for (unsigned c = 0; c < GIC_CENSUS_CPUS; c++) {
++			const uint64_t n = gic_spi_cpuct[i][c];
++
++			cur[c] = n >= gic_spi_cpuprev[i][c] ? n - gic_spi_cpuprev[i][c] : n;
++			gic_spi_cpuprev[i][c] = n;
++			total += cur[c];
++		}
++		here = cur[GIC_CENSUS_CORE];
++		if (gic_spi[i].intid != 0 && here != 0) {
++			b += snprintf(six + b, sizeof(six) - (size_t)b, " %u:%llu/%llu@c%u", gic_spi[i].intid, here, total,
++			    (unsigned)gic_spi_cpu[i]);
++		}
++	}
++	printf("iceirq: census: 10 s, per core timer/signal/stop/spi/unhandled:%s; cpu%d's lines (INTID:on cpu%d/all cores@routed core)%s "
++	    "(iceirq_cpucount=0 off)\n", core, GIC_CENSUS_CORE, GIC_CENSUS_CORE, b != 0 ? six : " none");
++}
++
++static void
++gic_spread_thread(__unused void *arg, __unused wait_result_t w)
++{
++	uint32_t min_rate = 20, tick = 0, ncpu = ml_get_cpu_count();
++
++	(void)PE_parse_boot_argn("iceirq_spread_min", &min_rate, sizeof(min_rate));
++	if (min_rate == 0) {
++		min_rate = 1;
++	}
++	printf("iceirq: spread: on (iceirq_spread=0 off): lines at %u per s or more go to cpu1..5 (never the prime pair), back to cpu0 on a shed; "
++	    "sched_avoid_cpu0 %d\n", min_rate, sched_avoid_cpu0);
++	for (;;) {
++		uint32_t allowed = 0, load[MAX_CPUS] = { 0 }, nchg = 0, anyoff = 0;
++		uint32_t chg_intid[GIC_SPI_MOST], chg_from[GIC_SPI_MOST], chg_to[GIC_SPI_MOST], chg_rate[GIC_SPI_MOST];
++		bool measure;
++
++		delay_for_interval(1000, NSEC_PER_MSEC);
++		if (gic_spread_stop) {
++			return;
++		}
++		tick++;
++		measure = (tick % 10) == 0;
++		for (uint32_t c = 1; c <= 5 && c < ncpu && c < MAX_CPUS; c++) {
++			if (gicr_cpu_base[c] != 0 && !(hakios_shed_mask & (1u << c))) {   /* up (its redistributor was found) and not shed */
++				allowed |= 1u << c;
++			}
++		}
++		simple_lock(&gic_spi_lock, LCK_GRP_NULL);
++		for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
++			uint32_t intid = gic_spi[i].intid;
++
++			if (intid == 0 || gic_spi[i].shared) {
++				gic_spi_rate[i] = 0;
++				continue;
++			}
++			if (measure) {
++				uint64_t n = gic_spi[i].count;
++
++				gic_spi_rate[i] = n >= gic_spi_prev[i] ? (uint32_t)((n - gic_spi_prev[i]) / 10) : 0;
++				gic_spi_prev[i] = n;
++			}
++			load[gic_spi_cpu[i]] += gic_spi_rate[i];
++		}
++		for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
++			uint32_t intid = gic_spi[i].intid, cur = gic_spi_cpu[i], want = cur, best = 0;
++
++			if (intid == 0 || gic_spi[i].shared) {
++				continue;
++			}
++			for (uint32_t c = 1; c < MAX_CPUS; c++) {
++				if ((allowed & (1u << c)) && (best == 0 || load[c] < load[best])) {
++					best = c;
++				}
++			}
++			if (cur != 0 && !(allowed & (1u << cur))) {
++				want = (best != 0 && gic_spi_rate[i] >= min_rate) ? best : 0;      /* its core is shed (or gone): off it, now */
++			} else if (measure && cur == 0 && best != 0 && gic_spi_rate[i] >= min_rate) {
++				want = best;
++			} else if (measure && cur != 0 && gic_spi_rate[i] < min_rate / 2) {
++				want = 0;
++			}
++			if (want != cur) {
++				load[cur] -= load[cur] >= gic_spi_rate[i] ? gic_spi_rate[i] : load[cur];
++				load[want] += gic_spi_rate[i];
++				gic_write64(gicd_base + GICD_IROUTER(intid), want == 0 ? gic_boot_route : gic_cpu_route[want]);
++				gic_spi_cpu[i] = (uint8_t)want;
++				chg_intid[nchg] = intid;
++				chg_from[nchg] = cur;
++				chg_to[nchg] = want;
++				chg_rate[nchg++] = gic_spi_rate[i];
++			}
++			if (gic_spi_cpu[i] != 0) {
++				anyoff = 1;
++			}
++		}
++		simple_unlock(&gic_spi_lock);
++		for (uint32_t k = 0; k < nchg; k++) {
++			printf("iceirq: spread: INTID %u (%u per s) cpu%u -> cpu%u (shed mask %#x, allowed %#x)\n", chg_intid[k], chg_rate[k],
++			    chg_from[k], chg_to[k], hakios_shed_mask, allowed);
++		}
++		if (measure && gic_census_on) {
++			gic_census_say();
++		}
++		if (tick % 60 == 0 && anyoff) {
++			char sum[GIC_SPI_MOST * 16 + 1];
++			int at = 0;
++
++			sum[0] = 0;
++			for (unsigned i = 0; i < GIC_SPI_MOST && at < (int)sizeof(sum) - 20; i++) {
++				if (gic_spi[i].intid != 0 && !gic_spi[i].shared && (gic_spi_rate[i] != 0 || gic_spi_cpu[i] != 0)) {
++					at += snprintf(sum + at, sizeof(sum) - (size_t)at, " %u:%u/s@%u", gic_spi[i].intid, gic_spi_rate[i], gic_spi_cpu[i]);
++				}
++			}
++			printf("iceirq: spread: lines (INTID:rate@cpu)%s; per-core load %u %u %u %u %u %u per s\n", sum, load[0], load[1], load[2],
++			    load[3], load[4], load[5]);
++		}
++	}
++}
++
++/* from hakios_iceland_cpu_init (bsd/dev/hakios_iceland_cpu.c), after the sensors' thread: once */
++void gic_v3_spread_start(void);
++void
++gic_v3_spread_start(void)
++{
++	static bool started;
++	uint32_t on = 1, avoid0 = 1;
++	thread_t thread;
++
++	if (started || gicd_base == 0) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("iceirq_spread", &on, sizeof(on));
++	(void)PE_parse_boot_argn("iceirq_avoid0", &avoid0, sizeof(avoid0));
++	if (on == 0 || ml_get_cpu_count() < 4 || gic_route_caller) {
++		return;
++	}
++	if (avoid0 != 0) {
++		sched_avoid_cpu0 = 1;
++	}
++	if (kernel_thread_start(gic_spread_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /* How many have arrived since it was attached. */
+ uint64_t
+ gic_v3_spi_count(uint32_t intid)
+@@ -298,34 +712,103 @@ gic_v3_spi_count(uint32_t intid)
  	return 0;
  }
  
@@ -3179,6 +3855,11 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
 +		first = false;
  		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
  
++		if (gic_census_on) {
++			/* S16-K7 / S15-04 census: what this core took, by kind (its own row) */
++			gic_cpu_kind[cpu & (GIC_CENSUS_CPUS - 1)][intid == GIC_INTID_VTIMER ? GIC_K_TIMER : intid == GIC_SGI_SIGNAL ? GIC_K_SIGNAL :
++			    intid == GIC_SGI_STOP ? GIC_K_STOP : GIC_K_SPI]++;
++		}
  		if (intid == GIC_INTID_VTIMER) {
  			/* same sequence as the FIQ path in sleh_fiq() */
  			getCpuDatap()->cpu_decrementer = -1; /* Large */
@@ -3200,7 +3881,29 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  		} else if (intid == GIC_SGI_SIGNAL) {
  			cpu_signal_handler();
  		} else if (intid == GIC_SGI_STOP) {
-@@ -405,7 +657,7 @@ gic_find_redistributor(void)
+ 			/* comes back only if nobody has in fact asked for that */
+ 			psci_smp_stop_here();
+-		} else if (intid >= GIC_INTID_SPI_MIN && gic_spi_handle(intid)) {
++		} else if (intid >= GIC_INTID_SPI_MIN && gic_spi_handle(intid, cpu)) {
+ 			/* a driver's */
+ 		} else {
+ 			/* nobody owns this interrupt yet: keep it from storming */
+ 			gic_mask(intid);
++			if (gic_census_on) {
++				gic_cpu_kind[cpu & (GIC_CENSUS_CPUS - 1)][GIC_K_UNHANDLED]++;
++			}
+ 			gic_unhandled_count++;
+ 			gic_last_unhandled = intid;
+ 		}
+@@ -351,6 +834,7 @@ gic_v3_irq_quiesce(void)
+ 		return;         /* as early as this there is no interrupt, nor a cpu number to ask for */
+ 	}
+ 	cpu = cpu_number();
++	gic_spread_stop = 1;    /* HM-02: every SPI is disabled below; the spread thread stops touching routes */
+ 	/* (what drivers had of the shared interrupts goes with this kernel: none of them may fire under the loader) */
+ 	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+ 		uint32_t intid = gic_spi[i].intid;
+@@ -405,7 +889,7 @@ gic_find_redistributor(void)
  	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
  
  	for (vm_offset_t frame = gicr_base; frame + GICR_FRAME_SIZE <= gicr_base + gicr_size;) {
@@ -3209,12 +3912,15 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  
  		if ((uint32_t)(typer >> 32) == affinity) {
  			return frame;
-@@ -440,6 +692,17 @@ gic_v3_irq_cpu_init(void)
+@@ -440,6 +924,20 @@ gic_v3_irq_cpu_init(void)
  		vm_offset_t soc_base = pe_arm_get_soc_base_phys();
  
  		simple_lock_init(&gic_spi_lock, 0);
 +		gic_irqstat_on = 1;                     /* KBT: icecpu_irqstat (default 1), the boot processor's turn */
 +		(void)PE_parse_boot_argn("icecpu_irqstat", &gic_irqstat_on, sizeof(gic_irqstat_on));
++		gic_census_on = 1;                      /* S16-K7 / S15-04 census: iceirq_cpucount (default 1), =0 off */
++		(void)PE_parse_boot_argn("iceirq_cpucount", &gic_census_on, sizeof(gic_census_on));
++		gic_census_on = gic_census_on != 0;
 +		{
 +			/* IRQA I1: the boot processor's route, for every SPI attached from now on (icegic_route=0: the caller's) */
 +			uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
@@ -3227,7 +3933,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
  		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
  		gicr_size = reg[3];
-@@ -450,6 +713,17 @@ gic_v3_irq_cpu_init(void)
+@@ -450,6 +948,17 @@ gic_v3_irq_cpu_init(void)
  		if (gicd_base == 0 || gicr_base == 0) {
  			panic("gic: cannot map the distributor/redistributor");
  		}
@@ -3245,7 +3951,20 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  	} else if (gicr_cpu_base[cpu] != 0) {
  		return;
  	}
-@@ -478,15 +752,15 @@ gic_v3_irq_cpu_init(void)
+@@ -459,6 +968,12 @@ gic_v3_irq_cpu_init(void)
+ 	__builtin_arm_isb(ISB_SY);
+ 
+ 	gicr = gicr_cpu_base[cpu] = gic_find_redistributor();
++	{
++		/* HM-02: this core's GICD_IROUTER form, for the spread (cpu0's is gic_boot_route) */
++		uint64_t m = __builtin_arm_rsr64("MPIDR_EL1");
++
++		gic_cpu_route[cpu] = (m & 0xff00000000ull) | (m & 0xffffff);
++	}
+ 
+ 	uint32_t waker = gic_read32(gicr + GICR_WAKER);
+ 	if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
+@@ -478,15 +993,15 @@ gic_v3_irq_cpu_init(void)
  
  		gic_write32(gicr + GICR_ICACTIVER0, sgis);
  		gic_write32(gicr + GICR_ICPENDR0, sgis);        /* ... or one that it never took */
@@ -3264,7 +3983,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  	gic_write32(gicr + GICR_ISENABLER0, mine);
  
  	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
-@@ -511,8 +785,17 @@ gic_v3_irq_cpu_init(void)
+@@ -511,8 +1026,17 @@ gic_v3_irq_cpu_init(void)
  	__builtin_arm_isb(ISB_SY);
  
  	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
@@ -3285,7 +4004,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..3d87163cd54189217e50aba5eefe7a14
  
  #endif /* GENERIC_GIC_V3_IRQ */
 diff --git a/osfmk/arm64/hakios_cpu_idle.c b/osfmk/arm64/hakios_cpu_idle.c
-index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d99f568f77 100644
+index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..dca5d09dbbd7d53f3ecc4fbc8aa890ecc25ede89 100644
 --- a/osfmk/arm64/hakios_cpu_idle.c
 +++ b/osfmk/arm64/hakios_cpu_idle.c
 @@ -11,10 +11,15 @@ uint64_t hakios_cpu_idle_mach(int cpu);
@@ -3305,7 +4024,7 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
  	if (p == PROCESSOR_NULL) {
  		return 0;
  	}
-@@ -33,3 +38,486 @@ hakios_cpu_cluster(int cpu)
+@@ -33,3 +38,800 @@ hakios_cpu_cluster(int cpu)
  	}
  	return (int)((topology->cpus[cpu].phys_id >> 16) & 0xff);
  }
@@ -3323,15 +4042,40 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 + * ShueiTsuki/data-a-live wsl/pandora_cpu_idle.c (patch 0215, the same SoC and the same DT values).
 + */
 +#include <kern/clock.h>
++#include <kern/kalloc.h>
 +#include <kern/misc_protos.h>
++#include <kern/timer_queue.h>
++#include <arm/cpu_data_internal.h>
++#include <pexpert/pexpert.h>
 +
 +#define ICEIDLE_CPUS      8
 +#define ICEIDLE_STATE_RET 0x4u
 +
++/*
++ * iceidle_late (boot-arg iceidle_late, default 1): log-only wake-lateness counters for the SM8850
++ * core-retention timer question (the owner's Linux tree found timers 100-220 ms late in the retention
++ * states). A decision rule is applied from the logs by the test judge; nothing in the idle path
++ * changes. The counters live in one heap block (weak kernel __DATA has only ~100 bytes free), so
++ * iceidle_late_p is the only new static; it is published once at start, each CPU writes only its
++ * own slot in hakios_iceland_idle_wfi.
++ */
++struct iceidle_late_cpu { uint64_t n[2]; uint64_t l1[2]; uint64_t l10[2]; uint64_t max_abs[2]; uint64_t mig_ok, mig_no; };  /* index 0 = retention path, 1 = WFI path; l1 = wakes late by more than 1 ms, l10 = more than 10 ms, max_abs = largest lateness in mach ticks; mig_ok / mig_no = timers migrated to the boot CPU / migration refused (plain WFI) */
++struct iceidle_late { uint64_t thr1, thr10; uint32_t mig; struct iceidle_late_cpu c[ICEIDLE_CPUS]; };   /* thr* = 1 ms / 10 ms in mach absolute ticks; mig = iceidle_mig (timer migration to the boot CPU, default 0 = off) */
++static struct iceidle_late *iceidle_late_p;
++
 +static uint64_t iceidle_res[2];
 +static int iceidle_mode;               /* 0 = WFI, 1 = core retention */
 +static int32_t iceidle_error;
-+static uint64_t iceidle_ret[ICEIDLE_CPUS], iceidle_ret_time[ICEIDLE_CPUS], iceidle_wfi[ICEIDLE_CPUS], iceidle_fail[ICEIDLE_CPUS];
++
++/*
++ * K-G2: the per-CPU idle statistics in one heap block, allocated in hakios_iceland_idle_start, so __DATA carries
++ * only the pointer below. Method: UniXNU/ArmCpu 02b510f (BSD-2-Clause-Patent) 'heap-allocate PSCI idle core
++ * stats'; written here for this file's counters (shown_* included, so the log needs no function-static arrays).
++ */
++struct iceidle_cpu_stat {
++	uint64_t ret, ret_time, wfi, fail, ui_skips, shown_ret, shown_time, shown_wfi;
++};
++static struct iceidle_cpu_stat *iceidle_stat;   /* NULL until hakios_iceland_idle_start allocates it */
 +
 +static int32_t
 +iceidle_smc(uint64_t fn, uint64_t arg)
@@ -3375,8 +4119,31 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +void
 +hakios_iceland_idle_start(void)
 +{
++	struct iceidle_cpu_stat *st = kalloc_data(ICEIDLE_CPUS * sizeof(struct iceidle_cpu_stat), Z_WAITOK | Z_ZERO);
++	uint32_t late = 1, mig = 0;
++	struct iceidle_late *lp = NULL;
++
++	if (st == NULL) {
++		printf("iceidle: no memory for the statistics: WFI stays\n");
++		return;
++	}
 +	nanoseconds_to_absolutetime(560 * 1000ull, &iceidle_res[0]);
 +	nanoseconds_to_absolutetime(686 * 1000ull, &iceidle_res[1]);
++	__atomic_store_n(&iceidle_stat, st, __ATOMIC_RELEASE);   /* published before the mode that lets CPUs use it */
++	(void)PE_parse_boot_argn("iceidle_late", &late, sizeof(late));   /* default 1 = on, 0 = off */
++	if (late != 0) {
++		lp = kalloc_data(sizeof(struct iceidle_late), Z_WAITOK | Z_ZERO);
++		if (lp != NULL) {
++			nanoseconds_to_absolutetime(1000000ull, &lp->thr1);
++			nanoseconds_to_absolutetime(10000000ull, &lp->thr10);
++			(void)PE_parse_boot_argn("iceidle_mig", &mig, sizeof(mig));   /* default 0 = off; parsed only with the block, so iceidle_mig has no effect when iceidle_late=0 (no block) */
++			lp->mig = mig;
++			__atomic_store_n(&iceidle_late_p, lp, __ATOMIC_RELEASE);   /* publish only once filled */
++		}
++	}
++	printf("iceidle: late-wake counters %s (iceidle_late=0 turns them off)\n", lp != NULL ? "on" : "off");
++	printf("iceidle: timer migration to the boot CPU %s (iceidle_mig=1 on, needs the counters)\n",
++	    lp != NULL && lp->mig != 0 ? "on" : "off");
 +	__atomic_store_n(&iceidle_mode, 1, __ATOMIC_RELEASE);
 +	printf("iceidle: core retention on (PSCI CPU_SUSPEND 0x%x when the next timer is >= 560 us / 686 us away)\n",
 +	    ICEIDLE_STATE_RET);
@@ -3389,14 +4156,30 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 + * of the DT meets 2 us (retention exit 129 / 130 us, kaanapali.dtsi:252-270), so there every idle is WFI then. Returns the
 + * mode found (1 retention on, 0 WFI).
 + */
-+static int iceidle_hold;
++static uint32_t iceidle_hold;
++
++/*
++ * PERF1 item 8 (8 Dec): the hold is a bit mask, one bit per holder, every idle WFI while any bit is set: 0x1 the USB host
++ * role (UH9, hakios_iceland_idle_hold below, as before), 0x2 the UFS queue with commands in flight (iceufs_qos,
++ * bsd/dev/hakios_iceland_ufs.c). Returns the mode found (1 retention on, 0 WFI).
++ */
++int hakios_iceland_idle_hold_bit(uint32_t bit, int on);
++int
++hakios_iceland_idle_hold_bit(uint32_t bit, int on)
++{
++	if (on) {
++		__atomic_fetch_or(&iceidle_hold, bit, __ATOMIC_ACQ_REL);
++	} else {
++		__atomic_fetch_and(&iceidle_hold, ~bit, __ATOMIC_ACQ_REL);
++	}
++	return __atomic_load_n(&iceidle_mode, __ATOMIC_ACQUIRE);
++}
 +
 +int hakios_iceland_idle_hold(int on);
 +int
 +hakios_iceland_idle_hold(int on)
 +{
-+	__atomic_store_n(&iceidle_hold, on != 0, __ATOMIC_RELEASE);
-+	return __atomic_load_n(&iceidle_mode, __ATOMIC_ACQUIRE);
++	return hakios_iceland_idle_hold_bit(0x1, on);   /* UH9: the USB host role's bit */
 +}
 +
 +/*
@@ -3405,11 +4188,10 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 + * (Thxsry/unixnu-elden e46c7d4 xnu-patches/elden-24b156-r31-fluidity-power.patch, osfmk/arm64/cpu.c hunk; BSD-2-Clause-Patent;
 + * written here). The window's end (mach time) is hakios_idle_ui_until: the CPU governor writes it every tick from the
 + * SwapEnd, touch and fling windows, the work-interval callback below from a UI work interval. iceidle_ui_on is set by the
-+ * governor; the skipped entries are counted (iceidle_ui_skips) and said in the iceidle line.
++ * governor; the skipped entries are counted (the per-CPU ui_skips counter) and said in the iceidle line.
 + */
 +volatile uint64_t hakios_idle_ui_until;
 +uint32_t hakios_iceidle_ui_on;
-+static uint64_t iceidle_ui_skips[ICEIDLE_CPUS];
 +
 +/*
 + * ELD1, D-6 CLPC-lite, boot-arg icecpu_wi=1 (default 0; iceeld bit 0x1): the scheduler's perfcontrol callout for work
@@ -3428,6 +4210,20 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +/* ELD1: bsd/kern/sys_work_interval.c's counts: creates ok / failed, notifies ok / failed, joins ok, other operations */
 +volatile uint32_t hakios_wi_diag[6];
 +static uint64_t wi_hold_abs, wi_ovr_abs, wi_dl_abs;
++/*
++ * S13-042 / S14 item 2 (14 Dec 2026), boot-arg icewi_run (built in 1; icewi_run=0 = the hold on every UI notify, as before): the UI floor
++ * is held only by a RUN of frames, a UI notify that follows another within 50 ms. VERIFIED at the line above (survey): the hold
++ * until max(deadline, now + 120 ms) on EVERY UI notify kept a 10 Hz idle redraw (100 ms period) at about 100 % held, both
++ * clusters pinned for a blinking caret. With the gate the first notify of a burst is counted and does NOT hold; the second within
++ * 50 ms does (as does every one after it while the run lasts), so a drag (8.3 ms period) holds from its second frame and a
++ * 10 Hz redraw never does. 50 ms = six frames of our 120 Hz panel (8333 us): a run is two frames inside six. Method: survey
++ * S13-042 / HK-04, an idea of the UniXNU-piano governor (not read for this item; the numbers are ours). Counts: hakios_wi_run
++ * [0] UI notifies that started a run (not held), [1] held (a run), [2] runs longer than 8 in a row; said by
++ * hakios_wi_run_report() from the governor's 10 s / 30 s line.
++ */
++static uint64_t wi_run_abs, wi_ui_last;
++static uint32_t wi_run_on = 1, wi_run_len;
++volatile uint32_t hakios_wi_run[3];
 +
 +static void
 +eld_store_max(volatile uint64_t *at, uint64_t v)
@@ -3455,6 +4251,20 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +	}
 +	__atomic_fetch_add(&hakios_wi_seen[1], 1, __ATOMIC_RELAXED);
 +	const uint64_t now = mach_absolute_time();
++
++	if (wi_run_on == 1) {
++		const uint64_t last = __atomic_exchange_n(&wi_ui_last, now, __ATOMIC_RELAXED);
++
++		if (last == 0 || now - last > wi_run_abs) {
++			__atomic_store_n(&wi_run_len, 1, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&hakios_wi_run[0], 1, __ATOMIC_RELAXED);
++			return;                 /* the first frame of a burst: counted, no hold */
++		}
++		if (__atomic_add_fetch(&wi_run_len, 1, __ATOMIC_RELAXED) == 9) {
++			__atomic_fetch_add(&hakios_wi_run[2], 1, __ATOMIC_RELAXED);
++		}
++		__atomic_fetch_add(&hakios_wi_run[1], 1, __ATOMIC_RELAXED);
++	}
 +	const uint64_t until = wi->deadline > now + wi_hold_abs ? wi->deadline : now + wi_hold_abs;
 +
 +	eld_store_max(&hakios_wi_ui_until, until);
@@ -3475,10 +4285,70 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +		.work_interval_notify = eld_wi_notify,
 +	};
 +
++	(void)PE_parse_boot_argn("icewi_run", &wi_run_on, sizeof(wi_run_on));
++	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &wi_run_abs);
++	if (wi_run_on == 1) {
++		printf("icecpu: icewi_run=1: a UI work-interval notify holds the UI floor only as the second frame within 50 ms (icewi_run=0 every notify holds)\n");
++	}
 +	nanoseconds_to_absolutetime(120 * NSEC_PER_MSEC, &wi_hold_abs);
 +	nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &wi_ovr_abs);
 +	nanoseconds_to_absolutetime(18 * NSEC_PER_MSEC, &wi_dl_abs);
 +	sched_perfcontrol_register_callbacks(&cb, 0);
++}
++
++/*
++ * PEER1 item 2.1 (8 Dec), the QUANTUM_EXPIRY stamp (icecpu_fpoll>=256 in bsd/dev/hakios_iceland_cpu.c, built in
++ * there as =257; a plain icecpu_fpoll=<ms> or =0 registers nothing). Method: yzddmr6/onepluspad-2pro-macos PR #146
++ * (BSD-2-Clause-Patent; written fresh here): re-evaluate SCMI demand when a thread's perfcontrol quantum expires --
++ * rise-only, try-lock, rate-limited -- so a thread hogging one core across quanta raises its domain without waiting
++ * for a context switch or the next poll. XNU's hook is osfmk/kern/priority.c:258 QUANTUM_EXPIRY through
++ * machine_switch_perfcontrol_state_update (osfmk/arm/machine_routines_common.c:481), called with the thread already
++ * unlocked (priority.c:244) but still in scheduler expiry context: no lock, no printf, no allocation -- atomics
++ * only, like eld_wi_notify above. The callout is set by direct store, as hakios_pelt_start sets sched_perfcontrol_csw
++ * below (a fresh sched_perfcontrol_register_callbacks at version 2, eld_wi's, would reset this slot to its default;
++ * the governor starts this after eld_wi's registration). Registration is all the callback does: it stamps the
++ * expiry's mach time in hakios_qexp_at, rate-limited to qexp_min_abs (the governor's poll interval, its FW
++ * interval here), and counts stamps kept (seen[0]) and limited away (seen[1]) for the governor's lines. The
++ * governor thread reads the stamp's age at its poll subdivision's entry, both rise-only under the tick's own
++ * ceilings; nothing here votes a clock, touches a channel, or takes a lock the governor could contend.
++ */
++volatile uint64_t hakios_qexp_at;         /* the last kept QUANTUM_EXPIRY stamp (mach time); 0 = none yet */
++volatile uint32_t hakios_qexp_seen[2];    /* kept, rate-limited away */
++uint32_t hakios_qexp_on;                  /* read by hakios_iceland_cpu.c's governor */
++static uint64_t qexp_min_abs;
++
++static void
++qexp_notify(perfcontrol_event event, uint32_t cpu_id __unused, uint64_t timestamp, uint32_t flags __unused,
++    struct perfcontrol_thread_data * thr_data __unused, uint64_t * timeout_ticks __unused)
++{
++	uint64_t last = __atomic_load_n(&hakios_qexp_at, __ATOMIC_RELAXED);
++
++	if (event != QUANTUM_EXPIRY || (timestamp > last && timestamp - last < qexp_min_abs) ||
++	    timestamp < last) {
++		__atomic_add_fetch(&hakios_qexp_seen[1], 1, __ATOMIC_RELAXED);
++		return;
++	}
++	if (__atomic_compare_exchange_n(&hakios_qexp_at, &last, timestamp, true, __ATOMIC_RELEASE,
++	    __ATOMIC_RELAXED)) {
++		__atomic_add_fetch(&hakios_qexp_seen[0], 1, __ATOMIC_RELAXED);
++	} else {
++		__atomic_add_fetch(&hakios_qexp_seen[1], 1, __ATOMIC_RELAXED);
++	}
++}
++
++extern sched_perfcontrol_state_update_t sched_perfcontrol_state_update;  /* osfmk/arm/machine_routines_common.c */
++
++/* from the CPU governor's thread, once (after hakios_eld_wi_start): the callout set; min_ms = its poll interval */
++void hakios_qexp_start(uint32_t min_ms);
++void
++hakios_qexp_start(uint32_t min_ms)
++{
++	if (hakios_qexp_on != 0) {
++		return;
++	}
++	nanoseconds_to_absolutetime((uint64_t)min_ms * NSEC_PER_MSEC, &qexp_min_abs);
++	__atomic_store_n(&sched_perfcontrol_state_update, qexp_notify, __ATOMIC_RELEASE);
++	__atomic_store_n(&hakios_qexp_on, 1, __ATOMIC_RELEASE);
 +}
 +
 +/*
@@ -3659,36 +4529,144 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +	return true;
 +}
 +
++/*
++ * iceidle_mig (boot-arg iceidle_mig=1, default 0 = off, kept in lp->mig): SM8850 core retention may not wake for
++ * the core's own timer -- the owner's Linux tree found timers 100-220 ms late in these states, cured there by
++ * marking the states local-timer-stop (the core's timer is stopped, so no local timer is owed a wake). The XNU
++ * equivalent here: leave no timer on a core that enters retention, by moving its rtclock queue to the boot CPU
++ * (the method of timer_queue_migrate_cpu, osfmk/i386/i386_timer.c; the boot CPU is the only legal target,
++ * timer_call.c) and clearing its pop. Default off until the iceidle_late counters above prove the lateness on
++ * this kernel; then on, a core takes retention only after this succeeds, and plain WFI otherwise -- never
++ * retention with a live local timer. The boot CPU itself never takes retention under iceidle_mig: it stays in
++ * WFI, because it takes every SPI (icegic_route=1) and now the migrated timers, and its timer is the one that
++ * must work. (Its number is boot_cpu_id, kern/cpu_number.h: not redwood's master_cpu, which nothing sets in
++ * this kernel and which stays -1, psci_smp.c:44 -- as an index that would be out of bounds.) Interrupts are
++ * masked here (cpu_idle), as timer_queue_migrate asserts.
++ */
++static bool
++iceidle_mig_try(unsigned cpu, uint64_t now __unused, uint64_t *pop)
++{
++	struct iceidle_late *lp = __atomic_load_n(&iceidle_late_p, __ATOMIC_ACQUIRE);
++	cpu_data_t *cdp = getCpuDatap();
++	cpu_data_t *tdp;
++	int n;
++
++	if ((int)cdp->cpu_number == boot_cpu_id) {
++		return true;	/* the boot CPU never migrates (the caller forces WFI for it instead) */
++	}
++	if (cdp->idle_timer_deadline != 0 || cdp->rtclock_timer.deadline != *pop) {
++		/* the pop is not (only) the rtclock queue's earliest: an idle or running timer precedes it, so moving this queue would still leave a local pop to miss */
++		if (lp != NULL && cpu < ICEIDLE_CPUS) {
++			lp->c[cpu].mig_no++;
++		}
++		return false;
++	}
++	tdp = (cpu_data_t *)CpuDataEntries[boot_cpu_id].cpu_data_vaddr;
++	if (tdp == NULL) {
++		if (lp != NULL && cpu < ICEIDLE_CPUS) {
++			lp->c[cpu].mig_no++;
++		}
++		return false;
++	}
++	n = timer_queue_migrate(&cdp->rtclock_timer.queue, &tdp->rtclock_timer.queue);
++	if (n > 0) {
++		cdp->rtclock_timer.deadline = EndOfAllTime;
++		setPop(EndOfAllTime);
++		*pop = EndOfAllTime;
++		if (lp != NULL && cpu < ICEIDLE_CPUS) {
++			lp->c[cpu].mig_ok++;
++		}
++		return true;
++	}
++	if (n == -2 && *pop == EndOfAllTime) {
++		return true;	/* this queue is empty and there is no local pop to miss (nothing moved: no mig_ok) */
++	}
++	if (lp != NULL && cpu < ICEIDLE_CPUS) {
++		lp->c[cpu].mig_no++;
++	}
++	return false;	/* 0, -1, -3, -4: the first timer precedes the boot CPU's, its queue is empty, a timer is local-only, or migration is off there (timer_call.c) */
++}
++
 +/* in place of WFI, interrupts masked; POP = the CPU's next timer pop (mach time) */
 +void hakios_iceland_idle_wfi(unsigned cpu, uint64_t pop);
 +void
 +hakios_iceland_idle_wfi(unsigned cpu, uint64_t pop)
 +{
-+	if (cpu < ICEIDLE_CPUS && __atomic_load_n(&iceidle_mode, __ATOMIC_ACQUIRE) == 1 &&
-+	    !__atomic_load_n(&iceidle_hold, __ATOMIC_ACQUIRE)) {
++	struct iceidle_cpu_stat *st = __atomic_load_n(&iceidle_stat, __ATOMIC_ACQUIRE);
++	struct iceidle_late *lp = __atomic_load_n(&iceidle_late_p, __ATOMIC_ACQUIRE);
++	const uint64_t entry = lp != NULL ? mach_absolute_time() : 0;   /* only when the counters are on: off keeps the old timing */
++
++	if (cpu < ICEIDLE_CPUS && st != NULL && __atomic_load_n(&iceidle_mode, __ATOMIC_ACQUIRE) == 1 &&
++	    __atomic_load_n(&iceidle_hold, __ATOMIC_ACQUIRE) == 0) {
 +		const uint64_t now = mach_absolute_time();
 +		const unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xff) != 0;
 +
 +		if (hakios_iceidle_ui_on && now < __atomic_load_n(&hakios_idle_ui_until, __ATOMIC_RELAXED)) {
-+			iceidle_ui_skips[cpu]++;        /* ELD1 iceidle_ui: a UI window is open: WFI */
++			st[cpu].ui_skips++;        /* ELD1 iceidle_ui: a UI window is open: WFI */
 +		} else if (pop > now && pop - now >= iceidle_res[big]) {
++			uint64_t pop_local = pop;	/* the copy iceidle_mig_try may clear; pop itself stays as the late-wake base below */
++
++			if (lp != NULL && lp->mig != 0) {
++				/* iceidle_mig: the boot CPU never takes retention (WFI, counted as a WFI below); another CPU only
++				 * with no live local timer left, tested on the possibly updated pop */
++				if ((int)getCpuDatap()->cpu_number == boot_cpu_id ||
++				    !iceidle_mig_try(cpu, now, &pop_local) ||
++				    pop_local <= now || pop_local - now < iceidle_res[big]) {
++					goto idle_plain_wfi;
++				}
++			}
 +			const int32_t r = iceidle_smc(0xc4000001u, ICEIDLE_STATE_RET);   /* CPU_SUSPEND, entry point 0 */
 +
 +			if (r == 0) {
-+				iceidle_ret[cpu]++;
-+				iceidle_ret_time[cpu] += mach_absolute_time() - now;
++				st[cpu].ret++;
++				if (lp != NULL) {
++					const uint64_t wake = mach_absolute_time();
++					const uint64_t base = pop > entry ? pop : entry;
++					const uint64_t lateness = wake > base ? wake - base : 0;
++
++					st[cpu].ret_time += wake - now;
++					lp->c[cpu].n[0]++;
++					if (lateness > lp->thr1) {
++						lp->c[cpu].l1[0]++;
++					}
++					if (lateness > lp->thr10) {
++						lp->c[cpu].l10[0]++;
++					}
++					if (lateness > lp->c[cpu].max_abs[0]) {
++						lp->c[cpu].max_abs[0] = lateness;
++					}
++				} else {
++					st[cpu].ret_time += mach_absolute_time() - now;
++				}
 +				return;
 +			}
 +			iceidle_error = r;
-+			if (++iceidle_fail[cpu] >= 8) {
++			if (++st[cpu].fail >= 8) {
 +				__atomic_store_n(&iceidle_mode, 0, __ATOMIC_RELAXED);   /* refused: WFI from now on */
 +			}
 +		}
 +	}
-+	if (cpu < ICEIDLE_CPUS) {
-+		iceidle_wfi[cpu]++;
++idle_plain_wfi:
++	if (cpu < ICEIDLE_CPUS && st != NULL) {
++		st[cpu].wfi++;
 +	}
 +	__builtin_arm_wfi();
++	if (lp != NULL && cpu < ICEIDLE_CPUS) {
++		const uint64_t wake = mach_absolute_time();
++		const uint64_t base = pop > entry ? pop : entry;
++		const uint64_t lateness = wake > base ? wake - base : 0;
++
++		lp->c[cpu].n[1]++;
++		if (lateness > lp->thr1) {
++			lp->c[cpu].l1[1]++;
++		}
++		if (lateness > lp->thr10) {
++			lp->c[cpu].l10[1]++;
++		}
++		if (lateness > lp->c[cpu].max_abs[1]) {
++			lp->c[cpu].max_abs[1] = lateness;
++		}
++	}
 +}
 +
 +/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
@@ -3704,28 +4682,63 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +void
 +hakios_iceland_idle_log(void)
 +{
-+	static uint64_t shown_ret[ICEIDLE_CPUS], shown_time[ICEIDLE_CPUS], shown_wfi[ICEIDLE_CPUS];
++	struct iceidle_cpu_stat *st = __atomic_load_n(&iceidle_stat, __ATOMIC_ACQUIRE);
 +	char line[400];
 +	int at = 0;
 +	uint64_t ui = 0;
 +
++	if (st == NULL) {
++		/* no statistics block (start never ran, or no memory for it): no iceidle line, the other two still speak */
++		gic_v3_irqstat_say();
++		boot_callout_say();
++		return;
++	}
 +	for (unsigned c = 0; c < ICEIDLE_CPUS; c++) {
-+		ui += iceidle_ui_skips[c];      /* ELD1 iceidle_ui: retention skipped for a UI window, all CPUs, the run */
++		ui += st[c].ui_skips;      /* ELD1 iceidle_ui: retention skipped for a UI window, all CPUs, the run */
 +	}
 +
 +	for (unsigned c = 0; c < ICEIDLE_CPUS && at < (int)sizeof(line); c++) {
-+		const uint64_t ret = iceidle_ret[c] - shown_ret[c], wfi = iceidle_wfi[c] - shown_wfi[c];
++		const uint64_t ret = st[c].ret - st[c].shown_ret, wfi = st[c].wfi - st[c].shown_wfi;
 +		uint64_t ns = 0;
 +
-+		absolutetime_to_nanoseconds(iceidle_ret_time[c] - shown_time[c], &ns);
-+		shown_ret[c] += ret;
-+		shown_wfi[c] += wfi;
-+		shown_time[c] = iceidle_ret_time[c];
++		absolutetime_to_nanoseconds(st[c].ret_time - st[c].shown_time, &ns);
++		st[c].shown_ret += ret;
++		st[c].shown_wfi += wfi;
++		st[c].shown_time = st[c].ret_time;
 +		at += snprintf(line + at, sizeof(line) - at, " %u: %llu x %llu us / %llu", c, ret, ret ? ns / 1000 / ret : 0, wfi);
 +	}
 +	printf("iceidle: %s; retention x avg / wfi:%s; refusals %llu %llu %llu %llu %llu %llu %llu %llu, last error %d; ui %llu\n",
-+	    iceidle_mode ? "on" : "OFF (refused)", line, iceidle_fail[0], iceidle_fail[1], iceidle_fail[2], iceidle_fail[3],
-+	    iceidle_fail[4], iceidle_fail[5], iceidle_fail[6], iceidle_fail[7], iceidle_error, ui);
++	    iceidle_mode ? "on" : "OFF (refused)", line, st[0].fail, st[1].fail, st[2].fail, st[3].fail,
++	    st[4].fail, st[5].fail, st[6].fail, st[7].fail, iceidle_error, ui);
++	if (iceidle_late_p != NULL) {
++		struct iceidle_late *lp = __atomic_load_n(&iceidle_late_p, __ATOMIC_ACQUIRE);
++		char lline[480];
++
++		at = snprintf(lline, sizeof(lline),
++		    "iceidle: late-wake (n / >1ms / >10ms / max us, since start) retention R, wfi W:");
++		for (unsigned c = 0; c < ICEIDLE_CPUS && at < (int)sizeof(lline); c++) {
++			uint64_t rns = 0, wns = 0;
++
++			absolutetime_to_nanoseconds(lp->c[c].max_abs[0], &rns);
++			absolutetime_to_nanoseconds(lp->c[c].max_abs[1], &wns);
++			at += snprintf(lline + at, sizeof(lline) - at,
++			    " %u: R %llu/%llu/%llu/%llu W %llu/%llu/%llu/%llu", c, lp->c[c].n[0],
++			    lp->c[c].l1[0], lp->c[c].l10[0], rns / 1000, lp->c[c].n[1], lp->c[c].l1[1],
++			    lp->c[c].l10[1], wns / 1000);
++		}
++		printf("%s\n", lline);
++		if (lp->mig != 0) {
++			char mline[200];
++			int mat = snprintf(mline, sizeof(mline),
++			    "iceidle: mig (ok / refused, per CPU, since start):");
++
++			for (unsigned c = 0; c < ICEIDLE_CPUS && mat < (int)sizeof(mline); c++) {
++				mat += snprintf(mline + mat, sizeof(mline) - mat, " %u: %llu/%llu", c,
++				    lp->c[c].mig_ok, lp->c[c].mig_no);
++			}
++			printf("%s\n", mline);
++		}
++	}
 +	gic_v3_irqstat_say();           /* KBT: ArmCpu #1's per-core spurious-IRQ and timer-lead counters (icecpu_irqstat) */
 +	boot_callout_say();             /* NXA: icecallout=<bits>: who the timers and callouts wake, per second */
 +}
@@ -3777,12 +4790,14 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +}
 +
 +void hakios_iceland_idle_init(void);
++extern void pe_seed_fingerprint_say(void);
 +void
 +hakios_iceland_idle_init(void)
 +{
 +	int mode = 0;
 +	thread_t thread;
 +
++	pe_seed_fingerprint_say();      /* S10G A-G3: iceseedfp, once (pexpert/gen/pe_gen.c) */
 +	if (!PE_parse_boot_argn("iceidle", &mode, sizeof(mode)) || mode <= 0) {
 +		return;
 +	}
@@ -3792,6 +4807,24 @@ index 6b9e93152e66d6ca6f30c35985b26b3f4e443344..05715d839ea0504ad923bd98410e89d9
 +	}
 +}
 +#endif /* XNU_TARGET_OS_OSX */
++
++/* the gate's counts, said next to the governor's work-interval line */
++void hakios_wi_run_report(void);
++void
++hakios_wi_run_report(void)
++{
++	static uint32_t prev[3];
++	uint32_t cur[3] = { hakios_wi_run[0], hakios_wi_run[1], hakios_wi_run[2] };
++
++	if (wi_run_on != 1 || (cur[0] == prev[0] && cur[1] == prev[1])) {
++		return;
++	}
++	printf("icecpu: wi: run gate: UI notifies that started a run (no hold) %u, held as part of a run %u, runs over 8 frames %u (since the last line: %u / %u)\n",
++	    cur[0], cur[1], cur[2], cur[0] - prev[0], cur[1] - prev[1]);
++	for (int i = 0; i < 3; i++) {
++		prev[i] = cur[i];
++	}
++}
 diff --git a/osfmk/arm64/hakios_prof.c b/osfmk/arm64/hakios_prof.c
 deleted file mode 100644
 index 0e4da5c0872393094984af4ee420cb28c678fccb..0000000000000000000000000000000000000000
@@ -4105,7 +5138,7 @@ index 0e4da5c0872393094984af4ee420cb28c678fccb..00000000000000000000000000000000
 -	}
 -}
 diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
-index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf070e6774 100644
+index b8793677eb835cb04ae4f11b1eab925ccb027324..0fb27f7637270b3051a035214cd437380cf3d916 100644
 --- a/osfmk/arm64/loader_return.c
 +++ b/osfmk/arm64/loader_return.c
 @@ -34,9 +34,27 @@
@@ -4359,7 +5392,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	for (; *line != 0; line++) {
  		if (*line != '\r') {
  			loader_log_put_locked(*line);
-@@ -277,11 +416,104 @@ loader_log_line(const char *line)
+@@ -277,11 +416,107 @@ loader_log_line(const char *line)
  	__builtin_arm_wsr64("DAIF", daif);
  }
  
@@ -4381,6 +5414,9 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
 + *     0x20  the two "hakios: posix_spawn" lines of a program the exec_deny list refuses
 + *     0x40  the USB console: it carries no log and takes no command (the port's roles stay)
 + *     0x80  Apple's "triggered unnest" line (vm.shared_region_unnest_logging starts at 0)
++ *     0x100 the lines that repeat every few ms in a RAM boot (S12-014): the GMU interrupt set / clear writes, the DSP's GLINK
++ *           rx-done-reuse pairs and adsp_listener frpc pairs, the Wi-Fi menu's repeated requests, the governor's 2 s line.
++ *           A diagnostic boot with icequiet=0 prints them as before; icequiet=0xfe (0x100 left out of the mask) also does.
 + * Error, fault and panic lines are in no family. One start line says what is off, or that nothing is.
 + * Sheng first: UniXNU-sheng 2ba1857 (package/, read by object) keeps its diagnostics behind line words that turn them
 + * ON (log=1 the log writer, BootLog.c:3184; log-wifi= WifiNet.cpp:940, log-bluetooth=, log-video=, tlog=): quiet unless
@@ -4415,7 +5451,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
 +		uint32_t v = 0;
 +
 +		printf("icequiet: icequiet=%u: families %#x are off (0x02 statistics, 0x04 Wi-Fi statistics, 0x08 GPU trace, "
-+		    "0x10 icekit copy, 0x20 exec_deny spawn lines, 0x40 USB console, 0x80 unnest); errors, faults and panics stay "
++		    "0x10 icekit copy, 0x20 exec_deny spawn lines, 0x40 USB console, 0x80 unnest, 0x100 repeating traces); errors, faults and panics stay "
 +		    "(%s; icequiet=0 on the line: every family prints)\n", icequiet_word, hakios_icequiet(0xfeu),
 +		    PE_parse_boot_argn("icequiet", &v, sizeof(v)) ? "the line's word" : "the default");
 +	} else {
@@ -4464,7 +5500,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	}
  	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
  		if (loader_log_len < LOADER_LOG_SIZE) {
-@@ -299,11 +531,49 @@ loader_log_put_locked(char c)
+@@ -299,11 +534,49 @@ loader_log_put_locked(char c)
  	}
  }
  
@@ -4515,7 +5551,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	uint32_t older = LOADER_LOG_RING - loader_log_ring_at, n = LOADER_LOG_HEAD;
  
  	if (loader_log_linear) {
-@@ -388,8 +658,20 @@ loader_jump(uint64_t reason, uint64_t code)
+@@ -388,8 +661,20 @@ loader_jump(uint64_t reason, uint64_t code)
  
  	tcr = __builtin_arm_rsr64("TCR_EL1");
  	t0sz = tcr & 0x3f;
@@ -4538,7 +5574,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  		return;
  	}
  	loader_return_entered = true;
-@@ -414,23 +696,24 @@ loader_jump(uint64_t reason, uint64_t code)
+@@ -414,23 +699,24 @@ loader_jump(uint64_t reason, uint64_t code)
  
  	/*
  	 * The stub turns the MMU off, and on real hardware dirty cache lines do
@@ -4572,7 +5608,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  
  	register uint64_t r_ttbr0 __asm__("x0") = static_kvtophys(loader_l1);
  	register uint64_t r_log __asm__("x2") = static_kvtophys(loader_log);
-@@ -461,6 +744,60 @@ loader_jump(uint64_t reason, uint64_t code)
+@@ -461,6 +747,60 @@ loader_jump(uint64_t reason, uint64_t code)
  #endif /* ARM_PGSHIFT == 12 */
  }
  
@@ -4633,7 +5669,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  extern char *debug_buf_base, *debug_buf_ptr;
  
  /* bsd/sys/msgbuf.h (not includable from osfmk) */
-@@ -486,20 +823,41 @@ loader_log_puts(const char *s)
+@@ -486,20 +826,41 @@ loader_log_puts(const char *s)
   * buffer (what dmesg shows), whether or not a console displayed it.
   */
  static void
@@ -4676,7 +5712,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  				loader_log_putc(mb->msg_bufc[i]);
  			}
  		}
-@@ -509,7 +867,19 @@ loader_log_append_msgbuf(void)
+@@ -509,7 +870,19 @@ loader_log_append_msgbuf(void)
  void
  loader_return(void)
  {
@@ -4697,7 +5733,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  #if defined(GENERIC_PSCI_SMP)
  	/*
  	 * With more than one processor: the others switch themselves off first, and the rest of
-@@ -518,31 +888,45 @@ loader_return(void)
+@@ -518,31 +891,45 @@ loader_return(void)
  	 */
  	psci_smp_stop_others();
  #endif
@@ -4755,7 +5791,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
  	    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
  		loader_log_puts("\n--- panic buffer ---\n");
-@@ -550,7 +934,20 @@ loader_return(void)
+@@ -550,7 +937,20 @@ loader_return(void)
  			loader_log_putc(*c);
  		}
  	}
@@ -4776,7 +5812,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  }
  
  /* Bring-up aid: stop here if the loader asked for checkpoint n. */
-@@ -619,6 +1016,24 @@ hk_stack_snapshot_call(__unused thread_call_param_t p0, __unused thread_call_par
+@@ -619,6 +1019,24 @@ hk_stack_snapshot_call(__unused thread_call_param_t p0, __unused thread_call_par
  	hk_stack_snapshot();
  }
  
@@ -4801,7 +5837,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  static void
  loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
  {
-@@ -636,10 +1051,16 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
+@@ -636,10 +1054,16 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
  		hk_stack_snapshot();
  	}
  	if (!as_panic) {
@@ -4821,7 +5857,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	}
  	/*
  	 * The return is the boot processor's to make (it is the core the loader gave the kernel; the others
-@@ -680,6 +1101,18 @@ loader_return_timer_init(void)
+@@ -680,6 +1104,18 @@ loader_return_timer_init(void)
  	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
  	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
  	thread_call_enter_delayed(call, deadline);
@@ -4840,7 +5876,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	/* the snapshot of the watched processes ten seconds before: the host's last look at the live log has it */
  	if (seconds > 20) {
  		thread_call_t snap = thread_call_allocate(hk_stack_snapshot_call, NULL);
-@@ -705,10 +1138,8 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
+@@ -705,10 +1141,8 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
  		for (const char *c = banner; *c; c++) {
  			loader_log_putc(*c);
  		}
@@ -4852,7 +5888,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  		loader_return();
  	}
  	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
-@@ -742,7 +1173,6 @@ extern unsigned int memorystatus_available_pages, memorystatus_available_pages_c
+@@ -742,7 +1176,6 @@ extern unsigned int memorystatus_available_pages, memorystatus_available_pages_c
      memorystatus_available_pages_critical_base;
  extern uint32_t c_segment_pages_compressed;
  extern _Atomic uint64_t ramfs_pages_in_use;
@@ -4860,7 +5896,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  
  /*
   * Where the memory is, in megabytes: for reading a session's log afterwards. "available" is what
-@@ -760,7 +1190,6 @@ redwood_memory_line(char *buf, size_t len)
+@@ -760,7 +1193,6 @@ redwood_memory_line(char *buf, size_t len)
  	uint32_t surfaces = 0;
  	uint64_t surface_bytes = 0;
  
@@ -4868,7 +5904,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	snprintf(buf, len, "memory: free %u, files %u, programs %u, wired %u (%u surfaces %u, ramfs %u), compressor %u "
  	    "(holding %u) MB; available %u, kills below %u (the idle) and %u (anybody)\n",
  	    MB(vm_page_free_count), MB(vm_page_pageable_external_count), MB(vm_page_pageable_internal_count),
-@@ -797,8 +1226,11 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+@@ -797,8 +1229,11 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
  		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
  		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
  	}
@@ -4881,7 +5917,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	}
  	if (loader_live.heartbeat == 1) {
  		extern void hk_ib_report(const char *where);
-@@ -923,7 +1355,16 @@ hk_stack_snapshot(void)
+@@ -923,7 +1358,16 @@ hk_stack_snapshot(void)
  	char line[200];
  	task_t task, found[HK_TASKS];
  	unsigned nfound = 0;
@@ -4898,7 +5934,7 @@ index b8793677eb835cb04ae4f11b1eab925ccb027324..f3527a3996850ce04805befe0016d2cf
  	PE_parse_boot_arg_str("stacks", wanted, sizeof(wanted));
  	lck_mtx_lock(&tasks_threads_lock);
  	queue_iterate(&tasks, task, task_t, tasks) {
-@@ -1021,4 +1462,5 @@ hk_stack_snapshot(void)
+@@ -1021,4 +1465,5 @@ hk_stack_snapshot(void)
  		}
  		task_deallocate(task);
  	}
@@ -7297,7 +8333,7 @@ index 1d9a693c0fb602f551325b2ba16ba6a06548294d..26b7d1528dcec383f1d621d7226ba927
  extern void             psci_smp_stop_others(void);
  extern void             psci_smp_stop_here(void);
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e6d2b5581 100644
+index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..dc08bb20bfe9c29d9a7fb5062e5784e265baf444 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -64,6 +64,7 @@
@@ -7426,19 +8462,50 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  static inline int
  is_vm_fault(fault_status_t status)
  {
-@@ -550,8 +634,9 @@ __dead2 __unused
+@@ -550,8 +634,40 @@ __dead2 __unused
  static void
  arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
  {
 -#pragma unused (state, esr, far)
 -	panic_plain("Unhandled implementation specific error\n");
-+#pragma unused (state)
++	/*
++	 * S10G-K1 (vrr1 panicked with only esr and far): the kernel slide, pc, lr and up to 8 frame-pointer frames, each also unslid,
++	 * so the next one symbolizes against the build's kernel.macho; and iomap: the last device mappings (io_map_dump) with the one
++	 * holding far marked. Kernel pointers only (PAC bits stripped by sign-extending from bit 47); every frame is checked
++	 * with ml_validate_nofault before it is read; nothing here takes a lock.
++	 */
++	extern vm_offset_t vm_kernel_slide;
++	extern boolean_t ml_validate_nofault(vm_offset_t, vm_size_t);
++	extern void io_map_dump(vm_offset_t);
++#define SLEH_STRIP(x) ((x) & (1ull << 47) ? (x) | 0xffff000000000000ull : (x) & 0xffffffffffffull)
++	const uint64_t slide = vm_kernel_slide, pc = SLEH_STRIP(get_saved_state_pc(state)), lr = SLEH_STRIP(get_saved_state_lr(state));
++	uint64_t bt[8], fp = get_saved_state_fp(state);
++	unsigned nbt = 0;
++
++	while (nbt < 8 && fp != 0 && (fp & 0xf) == 0 && ml_validate_nofault((vm_offset_t)fp, 16)) {
++		const uint64_t *f = (const uint64_t *)fp;
++		const uint64_t next = f[0];
++
++		bt[nbt++] = SLEH_STRIP(f[1]);
++		if (next <= fp) {
++			break;
++		}
++		fp = next;
++	}
++	kprintf("slide 0x%llx: pc 0x%llx (unslid 0x%llx) lr 0x%llx (unslid 0x%llx)\n", (unsigned long long)slide, (unsigned long long)pc,
++	    (unsigned long long)(pc - slide), (unsigned long long)lr, (unsigned long long)(lr - slide));
++	for (unsigned i = 0; i < nbt; i++) {
++		kprintf("  bt[%u] 0x%llx (unslid 0x%llx)\n", i, (unsigned long long)bt[i], (unsigned long long)(bt[i] - slide));
++	}
++	io_map_dump(far);
 +	/* The syndrome and the address name the access the system refused (an external abort: memory another owner keeps). */
-+	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx\n", (unsigned long long)esr, (unsigned long long)far);
++	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx pc 0x%llx (unslid 0x%llx) lr 0x%llx (unslid 0x%llx) "
++	    "slide 0x%llx\n", (unsigned long long)esr, (unsigned long long)far, (unsigned long long)pc, (unsigned long long)(pc - slide),
++	    (unsigned long long)lr, (unsigned long long)(lr - slide), (unsigned long long)slide);
  }
  
  #if CONFIG_KERNEL_INTEGRITY
-@@ -604,6 +689,16 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
+@@ -604,6 +720,16 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
  	kernel_integrity_error_handler(esr, far);
  #endif
  
@@ -7455,7 +8522,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  	(void)source;
  	cpu_data_t *cdp = getCpuDatap();
  
-@@ -768,6 +863,23 @@ is_platform_error(uint64_t esr)
+@@ -768,6 +894,23 @@ is_platform_error(uint64_t esr)
  
  extern void loader_log_line(const char *line);
  
@@ -7479,7 +8546,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  void
  sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
  {
-@@ -810,14 +922,7 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -810,14 +953,7 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  		/* hakios: the first user-mode faults, on one line each, before they become signals */
  		static uint32_t hk_user_faults;
  		if (hk_user_faults++ < 16) {
@@ -7495,7 +8562,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  		}
  	}
  
-@@ -995,6 +1100,13 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -995,6 +1131,13 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif /* HAS_ARM_FEAT_SME */
  
  	case ESR_EC_IABORT_EL0:
@@ -7509,7 +8576,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  		handle_abort(state, esr, far, inspect_instruction_abort, handle_user_abort, expected_fault_handler);
  		break;
  
-@@ -1522,6 +1634,83 @@ find_user_brk_descriptor_by_comment(uint16_t comment)
+@@ -1522,6 +1665,83 @@ find_user_brk_descriptor_by_comment(uint16_t comment)
  	return NULL;
  }
  
@@ -7593,7 +8660,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  static void
  handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
  {
-@@ -1529,6 +1718,9 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
+@@ -1529,6 +1749,9 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
  	mach_exception_data_type_t codes[2]  = {EXC_ARM_BREAKPOINT};
  	mach_msg_type_number_t     numcodes  = 2;
  
@@ -7603,7 +8670,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  	if (ESR_EC(esr) == ESR_EC_BRK_AARCH64) {
  		/*
  		 * Consult the trap labels we know about to decide whether userspace
-@@ -1678,7 +1870,7 @@ user_fault_matches_pac_error_code(vm_offset_t fault_addr, uint64_t pc, bool data
+@@ -1678,7 +1901,7 @@ user_fault_matches_pac_error_code(vm_offset_t fault_addr, uint64_t pc, bool data
  		 * EnhancedPAC2 CPUs don't encode error codes at fixed positions, so
  		 * treat all non-canonical address bits like potential poison bits.
  		 */
@@ -7612,7 +8679,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  		if (!tbi) {
  			mask |= fault_addr_bitmask(56, 63);
  		}
-@@ -2233,8 +2425,7 @@ handle_kernel_abort_recover_with_error_code(
+@@ -2233,8 +2456,7 @@ handle_kernel_abort_recover_with_error_code(
  	    "bl		_panic_on_invalid_recovery_handler		\n"
  	    "brk	#0						\n"
  	    "1:								\n"
@@ -7622,7 +8689,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  	    "str	x1, [x0, %[SS64_PC]]				\n",
  	    [recover] "r"(recover),
  	    [SIZEOF_RECOVER] "r"((sizeof(*recover))),
-@@ -2661,6 +2852,11 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+@@ -2661,6 +2883,11 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
  		if (__improbable(fault_addr >= physmap_base) && (fault_addr < physmap_end)) {
  			panic_with_thread_kernel_state("Unexpected fault in kernel physical aperture", state);
  		}
@@ -7634,7 +8701,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  		if (__improbable(fault_addr >= gVirtBase && fault_addr < static_memory_end)) {
  			panic_with_thread_kernel_state("Unexpected fault in kernel static region", state);
  		}
-@@ -2803,10 +2999,14 @@ handle_svc(arm_saved_state_t *state)
+@@ -2803,10 +3030,14 @@ handle_svc(arm_saved_state_t *state)
  	}
  }
  
@@ -7649,7 +8716,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  	saved_state64(state)->x[0] = now;
  }
  
-@@ -2814,6 +3014,7 @@ static void
+@@ -2814,6 +3045,7 @@ static void
  handle_mach_continuous_time_trap(arm_saved_state_t *state)
  {
  	uint64_t now = mach_continuous_time();
@@ -7657,7 +8724,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  	saved_state64(state)->x[0] = now;
  }
  
-@@ -2939,6 +3140,8 @@ handle_pac_fail(arm_saved_state_t *state, uint64_t esr)
+@@ -2939,6 +3171,8 @@ handle_pac_fail(arm_saved_state_t *state, uint64_t esr)
  		panic_with_thread_kernel_state(msg, state);
  	}
  
@@ -7666,7 +8733,7 @@ index cd1c2a6f62e9df0f5f82987d7005ad876a81883f..66a04d69397d4ad2fe1470d130a5672e
  	codes[1] = instr;
  
  	exception_triage(exception, codes, numcodes);
-@@ -3277,6 +3480,52 @@ sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t fa
+@@ -3277,6 +3511,52 @@ sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t fa
  	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
  	kernel_stack_bottom = round_page(kstackptr) - KERNEL_STACK_SIZE;
  

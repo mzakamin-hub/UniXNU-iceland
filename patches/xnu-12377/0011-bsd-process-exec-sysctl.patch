@@ -1,3 +1,54 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 3bf7979fc2b6ab285019cdf5c2437a07afb49737..413b239932bbff2afb6fc4915a417e51cd715c32 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -264,6 +264,10 @@ unix_syscall(
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
++	if (__improbable(callp->sy_call == nosys)) {
++		extern void hakios_abi_nosys(unsigned code, proc_t p);
++		hakios_abi_nosys(code, proc);   /* S15 Y2 (iceabi_cnt) */
++	}
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index f380ae5880cccbd3ac23f97b602b40b08e03aa76..febaf12dac41d9d453eecf2fc1682041d1cb4f0e 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -234,15 +234,22 @@ sysctl_load_brand_string(void)
+ 	void const *value = NULL;
+ 	unsigned int size = 0;
+ 
+-	if (kSuccess != SecureDTLookupEntry(0, "/product", &node)) {
+-		return;
+-	}
+-
+-	if (kSuccess != SecureDTGetProperty(node, "product-soc-name", (void const **) &value, &size)) {
+-		return;
+-	}
+-
+-	if (size == 0) {
++	/*
++	 * S10G ID-1 (lane ID's SPEC, iceid_mock group 0x04 "brand"; built in on, iceid_mock=0 off): the ADT has no
++	 * product-soc-name, so say the CPU's name, "Apple M3", from a static string (no zalloc). The registry key is set by
++	 * iceid_mock_apply() (iokit/Kernel/IOPlatformExpert.cpp).
++	 */
++	uint32_t mock = 1;
++
++	(void)PE_parse_boot_argn("iceid_mock", &mock, sizeof(mock));
++	const bool brand_mock = (mock & 0x80) ? ((mock & 0x04) != 0) : (mock != 0);
++
++	if (kSuccess != SecureDTLookupEntry(0, "/product", &node) ||
++	    kSuccess != SecureDTGetProperty(node, "product-soc-name", (void const **) &value, &size) || size == 0) {
++		if (brand_mock) {
++			brand_string = (char *)(uintptr_t)"Apple M3";
++			brand_string_len = sizeof("Apple M3");
++		}
+ 		return;
+ 	}
+ 
 diff --git a/bsd/dev/redwood_guard.c b/bsd/dev/redwood_guard.c
 deleted file mode 100644
 index ebcb79dc7a1152669181bc3112c852184ced5459..0000000000000000000000000000000000000000
@@ -498,7 +549,7 @@ index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..d2d2f257f8b2770d9baeaf4a1e838cbb
  bsdinit_task(void)
  {
 diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
-index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..a2274720be8eab962678bd1b0b25d9038204f427 100644
+index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..e7624d1aeb3ee6e35fe1866ac7a017edec8ebecb 100644
 --- a/bsd/kern/hvg_sysctl.c
 +++ b/bsd/kern/hvg_sysctl.c
 @@ -27,6 +27,8 @@
@@ -582,7 +633,7 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..a2274720be8eab962678bd1b0b25d903
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,9 +214,67 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+@@ -147,9 +214,106 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
  #endif
  
  	vmm_present = !!vmm_present;
@@ -614,6 +665,45 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..a2274720be8eab962678bd1b0b25d903
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
  }
  
++/*
++ * KERN-P2 item 5 / PERF rank 12 (10 Dec), boot-arg icehvvt (default off): the target the collection rebind binds
++ * ONLY com.apple.security.sandbox's _sysctlbyname GOT slot to (the build's kept-pointer rebind, kernp2 scripts),
++ * so Seatbelt's (system-attribute virtual-device) sees kern.hv_vmm_present=1 and allows the VT client in
++ * WebKit.GPU / Chromium's gpu.sb, while AMFI, IOCryptoAcceleratorFamily and userland still read the real value
++ * above (printed 0 to the listed procs, the DT's for everyone else). Method: yzddmr6 local/0109
++ * (k27_sandbox_sysctlbyname; APSL patch shape, BSD repo; facts/method only, written fresh here). Off on the line
++ * (or no rebind in the collection): an exact forwarder, so the binding alone changes nothing. Stateless parse per
++ * call (Sandbox asks once at policy init): no new __DATA, no built-in word. The sysctl itself is unchanged.
++ */
++extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++
++__attribute__((used)) int
++iceland_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
++{
++	uint32_t on = 0;
++
++	if (name != NULL && newp == NULL && newlen == 0 &&
++	    PE_parse_boot_argn("icehvvt", &on, sizeof(on)) && on != 0 &&
++	    strcmp(name, "kern.hv_vmm_present") == 0) {
++		const int one = 1;
++
++		if (oldp != NULL && (oldlenp == NULL || *oldlenp < sizeof(one))) {
++			if (oldlenp != NULL) {
++				*oldlenp = sizeof(one);
++			}
++			return ENOMEM;
++		}
++		if (oldp != NULL) {
++			memcpy(oldp, &one, sizeof(one));
++		}
++		if (oldlenp != NULL) {
++			*oldlenp = sizeof(one);
++		}
++		return 0;
++	}
++	return kernel_sysctlbyname(name, oldp, oldlenp, newp, newlen);
++}
++
 +/*
 + * SGN (30 Nov, owner 13b): kern.unixnu_fairplay_diag, after UniXNU-sheng #150 (4da14116, package/BootDiagExport.c:39-64 +
 + * package/FairPlayDiagExport.h, BSD-2-Clause-Patent): one read-only text line of SoftwareAES's counters
@@ -650,7 +740,7 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..a2274720be8eab962678bd1b0b25d903
  static SYSCTL_NODE(_kern, OID_AUTO, hvg,
      CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, 0,
      "hypervisor guest");
-@@ -207,6 +332,9 @@ hvg_sysctl_init(void)
+@@ -207,6 +371,9 @@ hvg_sysctl_init(void)
  			sysctl_register_oid_early(hvg_sysctl[i].oid);
  		}
  	}
@@ -661,10 +751,10 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..a2274720be8eab962678bd1b0b25d903
  
  STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, hvg_sysctl_init);
 diff --git a/bsd/kern/kern_aio.c b/bsd/kern/kern_aio.c
-index 91b250178e312f3a0fff94c62de3bd8e8454a3a3..9e14341b234178ecd3e644339f606054c8b1b5d1 100644
+index 91b250178e312f3a0fff94c62de3bd8e8454a3a3..fad6c503f2bb8369b044cb8566cb20fc4959a662 100644
 --- a/bsd/kern/kern_aio.c
 +++ b/bsd/kern/kern_aio.c
-@@ -830,6 +830,25 @@ aio_read(proc_t p, struct aio_read_args *uap, int *retval)
+@@ -830,6 +830,27 @@ aio_read(proc_t p, struct aio_read_args *uap, int *retval)
  	return error;
  }
  
@@ -676,6 +766,7 @@ index 91b250178e312f3a0fff94c62de3bd8e8454a3a3..9e14341b234178ecd3e644339f606054
 +int
 +aio_readv(__unused proc_t p, __unused struct aio_readv_args *uap, int *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(4); }   /* S15 Y2 */
 +	*retval = -1;
 +	return ENOTSUP;
 +}
@@ -683,6 +774,7 @@ index 91b250178e312f3a0fff94c62de3bd8e8454a3a3..9e14341b234178ecd3e644339f606054
 +int
 +aio_writev(__unused proc_t p, __unused struct aio_writev_args *uap, int *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(5); }   /* S15 Y2 */
 +	*retval = -1;
 +	return ENOTSUP;
 +}
@@ -690,11 +782,61 @@ index 91b250178e312f3a0fff94c62de3bd8e8454a3a3..9e14341b234178ecd3e644339f606054
  
  /*
   * aio_return - return the return status associated with the async IO
+diff --git a/bsd/kern/kern_csr.c b/bsd/kern/kern_csr.c
+index 604f16a3db0206fbcc321d19ed48afb7918d851d..1deca11ae3420c5670ab541c92f569164cc43cfb 100644
+--- a/bsd/kern/kern_csr.c
++++ b/bsd/kern/kern_csr.c
+@@ -48,6 +48,7 @@
+ #endif
+ 
+ static SECURITY_READ_ONLY_LATE(csr_config_t) csr_config = 0;
++static SECURITY_READ_ONLY_LATE(bool) csr_ice_fs_applied = false;      /* S17 icecsr_fs */
+ 
+ // WARNING: Used extremely early during boot. See csr_bootstrap().
+ static bool
+@@ -226,9 +227,37 @@ csr_bootstrap(void)
+ 	} else {
+ 		csr_config &= ~CSR_ALLOW_UNAUTHENTICATED_ROOT;
+ 	}
++
++	/*
++	 * S17 icecsr_fs (OWNER GATE, code default 0 = SIP's filesystem protection stays on; icecsr_fs=1 on the boot line turns
++	 * it off): the same single bit the OnePlus Pad 2 Pro port sets with lp-sip0 = 2 (yzddmr6/onepluspad-2pro-macos
++	 * boards/erhai/board.toml:40, from 19f23120fc): CSR_ALLOW_UNRESTRICTED_FS (0x2). Nothing else is added: lp-sip1 stays as
++	 * the device tree has it, and no other bit changes. A boot-arg here, not a device tree edit, so the install line carries
++	 * the choice and a boot without the word is as locked as before.
++	 */
++	uint32_t icecsr_fs = 0;
++
++	if (PE_parse_boot_argn("icecsr_fs", &icecsr_fs, sizeof(icecsr_fs)) && icecsr_fs == 1) {
++		csr_config |= CSR_ALLOW_UNRESTRICTED_FS;
++		csr_ice_fs_applied = true;
++	}
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, csr_bootstrap);
+ 
++/* S17 icecsr_fs: the one boot line with the mask the kernel runs with (printf is ready from EARLY_BOOT) */
++__startup_func
++static void
++csr_ice_log(void)
++{
++	printf("icecsr: active csr mask %#x (CSR_VALID_FLAGS applied): %s%s%s; icecsr_fs=%u (code default 0; 1 = CSR_ALLOW_UNRESTRICTED_FS 0x2 on)\n",
++	    (unsigned)(csr_config & CSR_VALID_FLAGS),
++	    (csr_config & CSR_ALLOW_UNRESTRICTED_FS) ? "UNRESTRICTED_FS " : "fs protected ",
++	    (csr_config & CSR_ALLOW_UNAUTHENTICATED_ROOT) ? "UNAUTHENTICATED_ROOT " : "",
++	    (csr_config & ~(CSR_ALLOW_UNRESTRICTED_FS | CSR_ALLOW_UNAUTHENTICATED_ROOT) & CSR_VALID_FLAGS) ? "+other bits" : "no other bits",
++	    csr_ice_fs_applied ? 1u : 0u);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, csr_ice_log);
++
+ int
+ csr_get_active_config(csr_config_t * config)
+ {
 diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
-index fac307fcbc80bd6b6e5fc34d61aa172db10e21c5..8adfaf2e0b57b200177154c14147bc009675dc3b 100644
+index fac307fcbc80bd6b6e5fc34d61aa172db10e21c5..8ac329fdb09dcda558dcc7bb4c6e8a84473c1609 100644
 --- a/bsd/kern/kern_descrip.c
 +++ b/bsd/kern/kern_descrip.c
-@@ -2525,8 +2525,43 @@ sys_dup2(proc_t p, struct dup2_args *uap, int32_t *retval)
+@@ -2525,8 +2525,44 @@ sys_dup2(proc_t p, struct dup2_args *uap, int32_t *retval)
  	return dup2(p, p_cred, uap->from, uap->to, retval);
  }
  
@@ -708,6 +850,7 @@ index fac307fcbc80bd6b6e5fc34d61aa172db10e21c5..8adfaf2e0b57b200177154c14147bc00
 +int
 +sys_dup3(proc_t p, struct dup3_args *uap, int32_t *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(1); }   /* S15 Y2 */
 +	kauth_cred_t p_cred = current_cached_proc_cred(p);
 +	fileproc_flags_t fp_flags = 0;
 +
@@ -738,7 +881,7 @@ index fac307fcbc80bd6b6e5fc34d61aa172db10e21c5..8adfaf2e0b57b200177154c14147bc00
  {
  	struct filedesc *fdp = &p->p_fd;
  	struct fileproc *fp, *nfp;
-@@ -2605,7 +2640,7 @@ closeit:
+@@ -2605,7 +2641,7 @@ closeit:
  		panic("dup2: unreserved fileflags with new %d", new);
  	}
  #endif
@@ -747,11 +890,150 @@ index fac307fcbc80bd6b6e5fc34d61aa172db10e21c5..8adfaf2e0b57b200177154c14147bc00
  	fp_drop(p, old, fp, 1);
  	proc_fdunlock(p);
  
+@@ -2841,6 +2877,41 @@ outdrop:
+ 	return sys_fcntl_outdrop(p, fd, fp, vp, error);
+ }
+ 
++/*
++ * GAIN8 item 6a (8 Dec), iceabi27 (code default 0, built in =1; 0 = as before): fcntl's close-on-fork, as yzddmr6 found
++ * the macOS 27.3 kernel binary does it (yzddmr6 d46d254 bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch,
++ * APSL-2.0 patch with a BSD-2-Clause-Patent helper, k27_fd_clofork.h; its F_GETFD hunk is lenzhang e6b67916 0003: both
++ * re-implemented here, nothing copied; its 9-check probe 81a2e7b, BSD-2-Clause-Patent, is staged by GAIN8 as is):
++ *   F_GETFD          also answers FD_CLOFORK for an fd with FP_CLOFORK (O_CLOFORK, dup3, pipe2, guarded fds, ...);
++ *   F_SETFD          FD_CLOFORK sets FP_CLOFORK; without it FP_CLOFORK is cleared, except where the kernel itself keeps
++ *                    it: a guarded fd (fp_guard_attrs != 0: fdt_fork() asserts no guarded fd is inherited) and the
++ *                    types made close-on-fork at birth (kqueue, necp, Skywalk channel / nexus); FD_CLOEXEC as before;
++ *   F_DUPFD_CLOFORK  (115, not in this tree's headers) a dup with FP_CLOFORK, as F_DUPFD_CLOEXEC with FP_CLOEXEC.
++ * Sheng: nothing (no fcntl change). Apple's own xnu-12377.121.6 source here has none of the three.
++ */
++#define ICE_F_DUPFD_CLOFORK     115
++#ifndef FD_CLOFORK
++#define FD_CLOFORK              2               /* (sys/fcntl_private.h) */
++#endif
++static TUNABLE(uint32_t, iceabi27, "iceabi27", 0);
++
++static bool
++ice_clofork_kept(const struct fileproc *fp)
++{
++	if (fp->fp_guard_attrs != 0) {
++		return true;
++	}
++	switch (FILEGLOB_DTYPE(fp->fp_glob)) {
++	case DTYPE_KQUEUE:
++	case DTYPE_NETPOLICY:
++	case DTYPE_CHANNEL:
++	case DTYPE_NEXUS:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ int
+ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ {
+@@ -2898,6 +2969,12 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 	}
+ #endif
+ 
++	/* GAIN8 item 6a (iceabi27): F_DUPFD_CLOFORK goes the way of F_DUPFD, with FP_CLOFORK (MACF saw cmd 115 above) */
++	const bool ice_dup_clofork = cmd == ICE_F_DUPFD_CLOFORK && iceabi27 == 1;
++
++	if (ice_dup_clofork) {
++		cmd = F_DUPFD;
++	}
+ 	switch (cmd) {
+ 	case F_DUPFD:
+ 	case F_DUPFD_CLOEXEC:
+@@ -2916,16 +2993,27 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 		}
+ 		p_cred = current_cached_proc_cred(p);
+ 		error = finishdup(p, p_cred, fd, i,
+-		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC : 0, retval);
++		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC : ice_dup_clofork ? FP_CLOFORK : 0, retval);
+ 		goto out;
+ 
+ 	case F_GETFD:
+ 		*retval = (fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0;
++		if (iceabi27 == 1 && (fp->fp_flags & FP_CLOFORK)) {
++			*retval |= FD_CLOFORK;          /* GAIN8 item 6a */
++		}
+ 		error = 0;
+ 		goto out;
+ 
+ 	case F_SETFD:
+ 		AUDIT_ARG(value32, (uint32_t)uap->arg);
++		if (iceabi27 == 1) {
++			/* GAIN8 item 6a: FD_CLOFORK set / cleared (kept where the kernel keeps it); FD_CLOEXEC below as before */
++			if (uap->arg & FD_CLOFORK) {
++				fp->fp_flags |= FP_CLOFORK;
++			} else if (!ice_clofork_kept(fp)) {
++				fp->fp_flags &= ~FP_CLOFORK;
++			}
++		}
+ 		if (uap->arg & FD_CLOEXEC) {
+ 			fp->fp_flags |= FP_CLOEXEC;
+ 			error = 0;
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
-index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..4ea68d61e84239a6a338da6ec7c4d306be422a5e 100644
+index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..0fa3d4d191584c30327e231b9fb41936d6e11eaf 100644
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
-@@ -2413,6 +2413,33 @@ out:
+@@ -2055,6 +2055,17 @@ filt_wlupdate_inheritor(struct kqworkloop *kqwl, struct turnstile *ts,
+ #define FILT_WLTOUCH  1
+ #define FILT_WLDROP   2
+ 
++/*
++ * INST17R5 F4 / F-029 (UniXNU O1), icekq_wl200 (code default 1; =0 on a line: 0x200 is taken as a plain SYNC_WAKE, as before):
++ * Darwin 27's libdispatch sends NOTE_WL_DISCOVER_OWNER_ONLY (0x200) with NOTE_WL_SYNC_WAKE for a nested dispatch_sync's owner
++ * discovery. Taken as a plain SYNC_WAKE it woke the waiter of a workloop it only meant to look at. Now such an update learns
++ * the owner from the loaded value, exactly as NOTE_WL_DISCOVER_OWNER does, and wakes nobody. Method: UniXNU PR #372
++ * (BSD-2-Clause-Patent; elden xnu-patches/elden-24b156-workloop-discover-only.patch the same, facts) and opp (APSL). Counted:
++ * the first 8 uses and then each power of two are logged; icewl_0x200 (below) keeps counting the 0x200 touches.
++ */
++static TUNABLE(uint32_t, icekq_wl200, "icekq_wl200", 1);
++static uint32_t icekq_wl200_n;
++
+ __result_use_check
+ static int
+ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
+@@ -2071,6 +2082,16 @@ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
+ 	uint64_t mask = kev->ext[EV_EXTIDX_WL_MASK];
+ 	uint64_t udata = 0;
+ 	struct turnstile *ts = TURNSTILE_NULL;
++	uint32_t fl = kev->fflags;      /* INST17R5 F4: the update bits acted on (0x200 + SYNC_WAKE become DISCOVER_OWNER, no wake) */
++
++	if (icekq_wl200 != 0 && (fl & NOTE_WL_DISCOVER_OWNER_ONLY) && (fl & NOTE_WL_SYNC_WAKE)) {
++		uint32_t n = os_atomic_inc(&icekq_wl200_n, relaxed);
++
++		fl = (fl & ~(NOTE_WL_DISCOVER_OWNER_ONLY | NOTE_WL_SYNC_WAKE)) | NOTE_WL_DISCOVER_OWNER;
++		if (n <= 8 || (n & (n - 1)) == 0) {
++			printf("icekq_wl200: workloop update %u with 0x200 + SYNC_WAKE: owner discovered, nobody woken\n", n);
++		}
++	}
+ 
+ 	filt_wllock(kqwl);
+ 
+@@ -2127,7 +2148,7 @@ again:
+ 
+ 		if ((udata & mask) != (kdata & mask)) {
+ 			error = ESTALE;
+-		} else if (kev->fflags & NOTE_WL_DISCOVER_OWNER) {
++		} else if (fl & NOTE_WL_DISCOVER_OWNER) {
+ 			/*
+ 			 * Decipher the owner port name, and translate accordingly.
+ 			 * The low 2 bits were borrowed for other flags, so mask them off.
+@@ -2166,8 +2187,8 @@ again:
+ 			 * debugging a lot.
+ 			 */
+ 			kn->kn_sfflags &= ~NOTE_WL_UPDATES_MASK;
+-			kn->kn_sfflags |= kev->fflags;
+-			if (kev->fflags & NOTE_WL_SYNC_WAKE) {
++			kn->kn_sfflags |= fl;
++			if (fl & NOTE_WL_SYNC_WAKE) {
+ 				needs_wake = (kn->kn_thread != THREAD_NULL);
+ 			}
+ 		} else if (op == FILT_WLDROP) {
+@@ -2413,6 +2434,33 @@ out:
  	return error;
  }
  
@@ -785,7 +1067,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..4ea68d61e84239a6a338da6ec7c4d306
  static int
  filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
  {
-@@ -2425,6 +2452,9 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+@@ -2425,6 +2473,9 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
  		error = ENOTSUP;
  		goto out;
  	}
@@ -795,7 +1077,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..4ea68d61e84239a6a338da6ec7c4d306
  
  	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
  	switch (command) {
-@@ -2714,6 +2744,9 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+@@ -2714,6 +2765,9 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
  	thread_qos_t qos_index = THREAD_QOS_UNSPECIFIED;
  	int result = 0;
  
@@ -805,7 +1087,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..4ea68d61e84239a6a338da6ec7c4d306
  	int error = filt_wlvalidate_kev_flags(kn, kev, &qos_index);
  	if (error) {
  		goto out;
-@@ -8912,22 +8945,25 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+@@ -8912,22 +8966,25 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
  	}
  #endif /* SKYWALK && XNU_TARGET_OS_OSX */
  
@@ -841,7 +1123,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..4ea68d61e84239a6a338da6ec7c4d306
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472e97b06da 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac74d53f934 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -1084,7 +1366,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn returns %d, last stage %d (uid %d)\n", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
  	}
  	return error;
-@@ -6909,12 +7068,13 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+@@ -6909,12 +7068,43 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
  }
  
  /*
@@ -1097,13 +1379,93 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 + * nothing, with the cores at 102-105 C (launchd starts it on demand for a Mach service, from a definition outside the
 + * image's job list, g2k48). On macOS the same daemon is a normal LaunchDaemon and must run: q40 showed it refused with
 + * EPERM here, the only daemon left that could not exec. The lever stays for a run that needs it.
++ */
++static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "");
++
++/*
++ * S16-K5 EL-01 (SURV14 EL, = OB S12-002), boot-arg icelocdis (code default 1, =0 off: as before). With locstand=0 (the install default
++ * since 0eeef567) the line's exec_deny=locationd is EPERM at every exec, and launchd starts the job again every 3.0 s for the whole
++ * run (181-184 spawns in con12 / cs15on, ~0.5-1.5 s CPU and a wake every 3 s; icequiet's family 0x20 hides it on the install line).
++ * The cure is not to be asked: the launchd override database says the job is disabled, so launchd does not try. The merge
++ * (native_owner_macos_launchd_disable, below) already writes com.apple.<name> for every exec_deny name, but only when launchd-disable
++ * is on the line; with icelocdis it also runs, for the one label com.apple.locationd, when launchd-disable is not (mode 1, one key),
++ * and sets native_locdis_merged when the file holds the key. exec_deny stays the safety net (a real locationd ran at 131 % CPU and
++ * 86-89 C in the stand-in runs). When launchd starts locationd although the key is there, that is said (3 times) and counted: the
++ * override is ignored on this build (S5-09's doubt: critical / force-enabled jobs) and the verdict for this item is "no". Method:
++ * UniXNU-sheng 85c6ccb1 / 47b350d1 package/BootWatchdogPolicy.c (MIT; the disabled.plist + disabled.migrated marker); lenzhang d05ed0e5
++ * (GPL, method only: a label per job). The label is ours from our census; nothing is copied.
   */
 -static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "PerfPowerServices");
-+static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "");
++static volatile int native_locdis_merged;       /* 1: disabled.plist holds com.apple.locationd (this boot); 2: launchd started it anyway */
++static uint32_t native_locdis_started;
++static bool
++native_locdis_on(void)
++{
++	static int on = -1;
++
++	if (on < 0) {
++		uint32_t v = 1, loc = 0;
++
++		(void)PE_parse_boot_argn("icelocdis", &v, sizeof(v));
++		(void)PE_parse_boot_argn("locstand", &loc, sizeof(loc));
++		on = v != 0 && loc == 0;
++	}
++	return on == 1;
++}
  
  static bool
  exec_denied(struct image_params *imgp)
-@@ -6978,6 +7138,7 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6942,6 +7132,34 @@ exec_denied(struct image_params *imgp)
+ 			    imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL ? imgp->ip_ndp->ni_cnd.cn_pnbuf : "(no path)");
+ 		}
+ 	}
++	/*
++	 * SURV11 HM-06, boot-arg icepwbreach (default 1; 0 = as before): PasswordBreachAgent (the Passwords-app breach check,
++	 * /System/Volumes/Preboot/Cryptexes/App/usr/libexec/PasswordBreachAgent, a gui/501 LaunchAgent started about 5 min after
++	 * boot) is refused like an exec_deny name. On sheng it runs scrypt for about 42 s at 100 % of a core on every boot (53 CPU-s)
++	 * because the key store has no aks_ref_key (secd's canary item fails, the agent retries); our MiniAppleKeyStore has the
++	 * same gap (iokit/Kernel/MiniAppleKeyStore.cpp: wrap/unwrap only). Nothing is stored; the agent only checks saved
++	 * passwords against a breach list, and this tablet has no iCloud keychain. After lenzhang/UniXNU-huanmeng 0a1655c
++	 * HANDOFF.md:49-58 (facts only). A launchd disable (storage write) is a separate, owner-approved step: d6-4.
++	 */
++	{
++		static int pw_on = -1;
++		static const char pw_name[] = "PasswordBreachAgent";
++		static uint32_t pw_refused;
++
++		if (pw_on < 0) {
++			int v = 1;
++
++			(void)PE_parse_boot_argn("icepwbreach", &v, sizeof(v));
++			pw_on = v != 0;
++		}
++		if (pw_on && namelen == sizeof(pw_name) - 1 && strncmp(pw_name, name, namelen) == 0) {
++			pw_refused++;
++			if (pw_refused <= 4 || (pw_refused & (pw_refused - 1)) == 0) {
++				printf("exec: %s refused (icepwbreach), %u so far\n", pw_name, pw_refused);
++			}
++			return true;
++		}
++	}
+ 	if (*p == 0) {
+ 		return false;
+ 	}
+@@ -6957,6 +7175,14 @@ exec_denied(struct image_params *imgp)
+ 			if (said++ < 8) {
+ 				printf("exec: %.*s refused (boot-arg exec_deny)\n", (int)namelen, name);
+ 			}
++			if (namelen == 9 && strncmp(name, "locationd", 9) == 0 && native_locdis_merged != 0) {
++				/* S16-K5 EL-01: launchd started a job its override database says is disabled */
++				native_locdis_merged = 2;
++				if (native_locdis_started++ < 3) {
++					printf("icelocdis: launchd started locationd although com.apple.locationd is disabled in its override database (%u so far): "
++					    "the override is ignored here, exec_deny refuses it as before\n", native_locdis_started);
++				}
++			}
+ 			return true;
+ 		}
+ 		if (*p == ',') {
+@@ -6978,6 +7204,7 @@ exec_extract_strings(struct image_params *imgp)
  	user_addr_t     envv = imgp->ip_user_envv;
  
  	if (exec_denied(imgp)) {
@@ -1111,7 +1473,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  		return EPERM;
  	}
  
-@@ -7736,6 +7897,241 @@ bad:
+@@ -7736,6 +7963,298 @@ bad:
   *	vnode_getattr:???
   *	vnode_authorize:???
   */
@@ -1287,6 +1649,61 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	}
 +	return true;
 +}
++/*
++ * SURV12 wave (D6, 14 Dec 2026, owner "yes also build"): five daemons the tablet runs for nothing, each refused like a deny-exec
++ * entry so the stand-in (unixnu-absentd: it takes the job's Mach services and answers every client "connection invalid" at once)
++ * runs in its place. The refusal is by file name in any directory, kept apart from the deny-exec default so a line's deny-exec=
++ * list does not drop it (as icelite). Every word is BUILT IN =1; word=0 on a line lets the daemon run as before. Names and
++ * symptoms are read from OUR kmsg (runs/auto/results seed1b, stut6, zc2 ...), no reference port does any of this:
++ *   airplayoff   AirPlayXPCHelper  S12-001: spins a core ("caught burning CPU", 50 pct over 180 s) and floods the log with the
++ *                denied com.apple.BluetoothServices lookup (3000-7200 lines a run); nothing here sends to AirPlay. AWDL / AirDrop
++ *                (rapportd, wifip2pd) are NOT touched.
++ *   locstand     locationd         S12-002: today the bare exec_deny=locationd EPERM, which launchd answers by respawning it every
++ *                2-3 s all run (157-164 "posix_spawn returns 1" lines); the stand-in stays resident (absentd.c), so there is no respawn.
++ *   mastand      mobileassetd      S12-003 (cheap variant): it retries 1200-1600 staging unlinks the sandbox denies and keeps the
++ *                network busy (SYN_SENT) all run. Does not stop the APFS purge burst: that is mastaging below.
++ *   amsoff       amsengagementd    S12-005: denied lookups of com.apple.coreservices.launchservicesd in its retry loop; sheng's lite list
++ *                disables it too (BootWatchdogPolicy.c, method only). rapportd stays (owner AirDrop exclusion); no Apple ID daemon.
++ *   ctxoff       contextstored     S12-020: fails the AppleKeyStoreUserClient MACF check 44 times a run (our key-store stand-in);
++ *                sheng's BootWatchdogPolicy.c names it in a synchronous XPC wait cycle (fact only).
++ * Each refusal is said ("icestandin12:", the first 3 of each). Read with PE_parse_boot_argn() only when a name matches.
++ */
++static bool
++native_s12_denied(const char *path)
++{
++	/* INST16 (15 Dec): dflt is the value when the word is not on the line. locstand is 0 (OFF) by default: on the tablet
++	 * (con..con8, 14-15 Dec) its stand-in set off a CoreLocationAgent / locationd / trustd reconnect storm (193 / 131 / 94 % cpu)
++	 * and 86-89 C for the whole run; locstand=0 (con12) removed it. locstand=1 on a line still turns the stand-in on. */
++	static const struct { const char *name; const char *word; uint32_t dflt; } tab[] = {
++		{ "AirPlayXPCHelper", "airplayoff", 1 }, { "locationd", "locstand", 0 }, { "mobileassetd", "mastand", 1 },
++		{ "amsengagementd", "amsoff", 1 }, { "contextstored", "ctxoff", 1 },
++	};
++	static uint32_t said[5];
++	const char *base = path;
++
++	for (const char *c = path; *c; c++) {
++		if (*c == '/') {
++			base = c + 1;
++		}
++	}
++	for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
++		if (strcmp(base, tab[i].name) != 0) {
++			continue;
++		}
++		uint32_t on = tab[i].dflt;
++
++		(void)PE_parse_boot_argn(tab[i].word, &on, sizeof(on));
++		if (on == 0) {
++			return false;
++		}
++		if (os_atomic_inc_orig(&said[i], relaxed) < 3) {
++			printf("icestandin12: %s refused for %s[%d] (%s=1: the stand-in answers)\n", path,
++			    proc_best_name(current_proc()), proc_pid(current_proc()), tab[i].word);
++		}
++		return true;
++	}
++	return false;
++}
 +#endif /* XNU_TARGET_OS_OSX */
 +static bool
 +native_exec_denied(struct vnode *vp)
@@ -1303,6 +1720,8 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +		aerial = aerial || (have && native_wifip2p_denied(apath));
 +		/* MPOL: spindump, tailspind, ReportMemoryException (icelite=1), likewise independent of the deny-exec list */
 +		aerial = aerial || (have && native_lite_denied(apath));
++		/* SURV12 (D6): AirPlayXPCHelper, locationd, mobileassetd, amsengagementd, contextstored: each its own word, built in =1 */
++		aerial = aerial || (have && native_s12_denied(apath));
 +#endif
 +		zfree(ZV_NAMEI, apath);
 +		if (aerial) {
@@ -1353,7 +1772,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  static int
  exec_check_permissions(struct image_params *imgp)
  {
-@@ -7749,6 +8145,9 @@ exec_check_permissions(struct image_params *imgp)
+@@ -7749,6 +8268,9 @@ exec_check_permissions(struct image_params *imgp)
  	if (!vnode_isreg(vp)) {
  		return EACCES;
  	}
@@ -1363,12 +1782,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,112 +8693,2530 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,53 +8816,3522 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
--static int
--load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
 +#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
 +#if !DEVELOPMENT && !DEBUG
 +#error The offline owner cache mount is a development instrument
@@ -1398,60 +1815,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +void native_owner_cache_checkpoint(int, int);
 +__attribute__((noinline)) void
 +native_owner_cache_checkpoint(int status, int authorized)
- {
--	int retval[2];
--	int error;
--	struct execve_args init_exec_args;
--	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
--
--	/*
--	 * Validate inputs and pre-conditions
--	 */
--	assert(p);
--	assert(scratch_addr);
--	assert(path);
--
--	/*
--	 * Copy out program name.
--	 */
--	size_t path_length = strlen(path) + 1;
--	argv0 = scratch_addr;
--	error = copyout(path, argv0, path_length);
--	if (error) {
--		return error;
--	}
--
--	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
--
--	/*
--	 * Put out first (and only) argument, similarly.
--	 * Assumes everything fits in a page as allocated above.
--	 */
--	if (boothowto & RB_SINGLE) {
--		const char *init_args = "-s";
--		size_t init_args_length = strlen(init_args) + 1;
--
--		argv1 = scratch_addr;
--		error = copyout(init_args, argv1, init_args_length);
--		if (error) {
--			return error;
--		}
--
--		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
--	}
--
--	if (proc_is64bit(p)) {
--		user64_addr_t argv64bit[3] = {};
--
--		argv64bit[0] = argv0;
--		argv64bit[1] = argv1;
--		argv64bit[2] = USER_ADDR_NULL;
++{
 +	__asm__ volatile("" : : "r"(status), "r"(authorized) : "memory");
 +}
- 
--		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
--		if (error) {
--			return error;
++
 +/*
 + * The SystemOS volume is the APFS volume of a verified window of its own. IOKit's matching threads publish its IOMedia and
 + * the BSD node; nothing in bsd_init waits for them (IOFindBSDRoot waits for the root volume only), and
@@ -1462,9 +1829,14 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 + * owner-volume-wait ms (default 30000; 0 = the one look, as before), and the log names the wait. A volume that never comes
 + * still ends in the caller's panic.
 + */
-+static int
+ static int
+-load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
 +native_owner_volume_device_wait(const char *name, const char *uuid, dev_t *device, char *path, size_t size)
-+{
+ {
+-	int retval[2];
+-	int error;
+-	struct execve_args init_exec_args;
+-	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
 +	extern void IOSleep(unsigned int);
 +	uint32_t limit_ms = 30000, looks = 1;
 +	uint64_t start = mach_absolute_time(), waited_ns = 0;
@@ -1475,60 +1847,34 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +			printf("offline owner: the %s volume %s did not come in %llu ms (%u looks)\n", name, uuid,
 +			    waited_ns / NSEC_PER_MSEC, looks);
 +			return 0;
- 		}
--	} else {
--		user32_addr_t argv32bit[3] = {};
--
--		argv32bit[0] = (user32_addr_t)argv0;
--		argv32bit[1] = (user32_addr_t)argv1;
--		argv32bit[2] = USER_ADDR_NULL;
--
--		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
--		if (error) {
--			return error;
++		}
 +		if (looks == 1) {
 +			printf("offline owner: waiting for the %s volume %s (not published yet; at most %u ms)\n", name, uuid,
 +			    limit_ms);
- 		}
++		}
 +		IOSleep(50);
 +		looks++;
- 	}
--
--	/*
--	 * Set up argument block for fake call to execve.
--	 */
--	init_exec_args.fname = argv0;
--	init_exec_args.argp = scratch_addr;
--	init_exec_args.envp = USER_ADDR_NULL;
--
--	/*
--	 * So that init task is set with uid,gid 0 token
--	 *
--	 * The access to the cred is safe:
--	 * the proc isn't running yet, it's stable.
--	 */
--	set_security_token(p, proc_ucred_unsafe(p));
--
--	return execve(p, &init_exec_args, retval);
++	}
 +	if (looks > 1) {
 +		absolutetime_to_nanoseconds(mach_absolute_time() - start, &waited_ns);
 +		printf("offline owner: the %s volume %s came after %llu ms (%u looks): %s\n", name, uuid,
 +		    waited_ns / NSEC_PER_MSEC, looks, path);
 +	}
 +	return 1;
- }
++}
  
--static const char * init_programs[] = {
--#if DEBUG
--	"/usr/appleinternal/sbin/launchd.debug",
+-	/*
+-	 * Validate inputs and pre-conditions
+-	 */
+-	assert(p);
+-	assert(scratch_addr);
+-	assert(path);
 +static int
 +native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
 +{
 +#ifndef XNU_OWNER_CACHE_VOLUME_UUID
 +#define XNU_OWNER_CACHE_VOLUME_UUID "7A23BAC7-E86D-4DF4-B181-E6D80F212AE5"
- #endif
--#if DEVELOPMENT || DEBUG
--	"/usr/appleinternal/sbin/launchd.development",
++#endif
 +	const char *volume = XNU_OWNER_CACHE_VOLUME_UUID;
 +#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
 +#if !CONFIG_UNION_MOUNTS
@@ -1652,20 +1998,14 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	native_owner_cache_checkpoint(error, cache_authorized);
 +	return error;
 +}
- #endif
--	"/sbin/launchd",
--};
++#endif
  
--/*
-- * load_init_program
-- *
-- * Description:	Load the "init" program; in most cases, this will be "launchd"
-- *
-- * Parameters:	p			Process to call execve() to create
-- *					the "init" program
-- *
-- * Returns:	(void)
-- *
+-	/*
+-	 * Copy out program name.
+-	 */
+-	size_t path_length = strlen(path) + 1;
+-	argv0 = scratch_addr;
+-	error = copyout(path, argv0, path_length);
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
 +#if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
 +#error Scratch Data mounting requires the authenticated original OS startup path
@@ -1707,10 +2047,26 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	int error;
 +	*stage = 1;
 +	error = vnode_lookup(source, 0, &probe, vfs_context_current());
-+	if (error) {
+ 	if (error) {
+-		return error;
 +		*status = error;
 +		return;
-+	}
+ 	}
+-
+-	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
+-
+-	/*
+-	 * Put out first (and only) argument, similarly.
+-	 * Assumes everything fits in a page as allocated above.
+-	 */
+-	if (boothowto & RB_SINGLE) {
+-		const char *init_args = "-s";
+-		size_t init_args_length = strlen(init_args) + 1;
+-
+-		argv1 = scratch_addr;
+-		error = copyout(init_args, argv1, init_args_length);
+-		if (error) {
+-			return error;
 +	vnode_put(probe);
 +	probe = NULLVP;
 +	*stage = 2;
@@ -1742,7 +2098,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +			vnode_put(probe);
 +			probe = NULLVP;
 +			*stage = 5;
-+		}
+ 		}
+-
+-		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
 +	}
 +	*status = error;
 +}
@@ -2969,6 +3327,582 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	printf("owner Data: /System/Volumes/VM -> /private/var/vm: %d\n", error);
 +}
 +
++/*
++ * APPS1 (8 Dec 2026; the owner approved this Data write), iceaplib=1 built in (iceaplib=0 on a line: nothing is done, the link
++ * stays): /Library/Apple becomes a real directory of the owner Data volume. The Data seed (hakios-macos mk-macos-data-seed.py
++ * READONLY, the rule of UniXNU's make-macos-data-seed.py) makes Data's Library/Apple a symbolic link to the read-only
++ * /System/Library/Templates/Data/Library/Apple, so PackageKit's mkdir of /Library/Apple/System/Library/InstallerSandboxes for an
++ * Apple-signed package fails with EROFS, which Installer reports as Code=100 "Authorization is required". Method of
++ * Droid-VM/macOS-DroidVM 59ba19d k27/TODO.md:449-450 (no licence: the fact and the method only, written here): the link replaced
++ * by a real directory holding a copy of the template (theirs a ditto by hand, 121 MB; ours 117.8 MiB: 333 directories, 909 files,
++ * 30 links, all root:wheel). sheng has nothing for this (UniXNU's seed tool keeps the same READONLY rule). The installed Data store
++ * keeps its seed (an install writes macos-boot only), so the seed is not remade (DroidVM's TODO says the same); the kernel does
++ * the conversion once, before launchd:
++ *   1 the template, as "/" shows it, is copied into Data's Library/.Apple.iceaplib: directories, regular files (read to the
++ *     end: most are compressed on the OS volume) and symbolic links, each with the template's mode, owner and group, each file
++ *     synced before the next (the staged-apps copy above stalled without it); a copy a power loss cut is redone over itself at
++ *     the next boot (files truncated, directories and links that exist kept);
++ *   2 only a copy without a failure replaces the link: the link is unlinked, the copy renamed to Library/Apple;
++ *   3 every entry then gets SF_RESTRICTED, as every entry of the template has it (a Mac's /Library/Apple is SIP-protected:
++ *     system_installd writes it, other processes do not), parents before children and Library/Apple itself last, in the
++ *     kernel's context (a restricted file no longer takes changes from processes). A restricted Library/Apple is the done mark.
++ * A failed step leaves the link (or the unprotected directory) and is retried at the next boot. Never fatal. Lines
++ * "owner Data: iceaplib: ...". Stage: 1 copying, 2 replaced, 3 protected (done this boot), 4 done before; status: first error.
++ */
++#define NATIVE_APLIB_TEMPLATE "/System/Library/Templates/Data/Library/Apple"
++#define NATIVE_APLIB_TARGET NATIVE_OWNER_DATA_MOUNT_POINT "/Library/Apple"
++#define NATIVE_APLIB_WORK NATIVE_OWNER_DATA_MOUNT_POINT "/Library/.Apple.iceaplib"
++#define NATIVE_APLIB_DIRS 4096
++#define NATIVE_APLIB_POOL (256 * 1024)
++#define NATIVE_APLIB_SCRATCH_PATH 0x400   /* each of the two scratch paths (0x600, 0xa00) is shorter than this */
++volatile int native_aplib_stage = 0;
++volatile int native_aplib_status = -1;
++static struct {
++	int dirs, files, links, flagged, failed, error;
++	uint64_t bytes;
++} native_aplib;
++
++static void
++native_aplib_fail(int error)
++{
++	native_aplib.failed++;
++	if (!native_aplib.error) {
++		native_aplib.error = error;
++	}
++}
++
++static int
++native_aplib_owner(vnode_t vp, struct vnode_attr *from, int with_mode, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	if (with_mode && VATTR_IS_SUPPORTED(from, va_mode)) {
++		VATTR_SET(&va, va_mode, from->va_mode & 07777);
++	}
++	if (VATTR_IS_SUPPORTED(from, va_uid)) {
++		VATTR_SET(&va, va_uid, from->va_uid);
++	}
++	if (VATTR_IS_SUPPORTED(from, va_gid)) {
++		VATTR_SET(&va, va_gid, from->va_gid);
++	}
++	return vnode_setattr(vp, &va, ctx);
++}
++
++static int
++native_aplib_mkdir(proc_t p, user_addr_t scratch, const char *path, struct vnode_attr *from, vfs_context_t ctx)
++{
++	struct mkdir_args request = {.path = scratch + 0xa00, .mode = 0700};
++	int32_t result = 0;
++	size_t n = strlen(path) + 1;
++	int error = n <= NATIVE_APLIB_SCRATCH_PATH ? copyout(path, request.path, n) : ENAMETOOLONG;
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	if (error == EEXIST) {
++		error = 0;                      /* a copy a power loss cut */
++	}
++	vnode_t vp = NULLVP;
++	if (!error) {
++		error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	}
++	if (!error && vnode_vtype(vp) != VDIR) {
++		error = ENOTDIR;
++	}
++	if (!error) {
++		error = native_aplib_owner(vp, from, 1, ctx);
++	}
++	if (vp) {
++		vnode_put(vp);
++	}
++	return error;
++}
++
++static int
++native_aplib_file(vnode_t source, const char *path, struct vnode_attr *from, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
++{
++	int error = VNOP_OPEN(source, FREAD, ctx);
++	if (error) {
++		return error;
++	}
++	vnode_t vp = NULLVP;
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0600, 0, &vp, ctx);
++	for (off_t at = 0; !error;) {
++		int resid = 0;
++		error = vn_rdwr(UIO_READ, source, (caddr_t)buffer, (int)chunk, at, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		int length = (int)chunk - resid;
++		if (error || !length) {
++			break;
++		}
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)buffer, length, at, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++		at += length;
++		native_aplib.bytes += (uint64_t)length;
++	}
++	if (vp) {
++		if (!error) {
++			error = native_aplib_owner(vp, from, 1, ctx);
++		}
++		if (!error) {
++			error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		}
++		int close_error = vnode_close(vp, FWRITE, ctx);
++		if (!error) {
++			error = close_error;
++		}
++	}
++	VNOP_CLOSE(source, FREAD, ctx);
++	return error;
++}
++
++static int
++native_aplib_link(proc_t p, user_addr_t scratch, vnode_t source, const char *path, struct vnode_attr *from, vfs_context_t ctx)
++{
++	char *text = kalloc_data(NATIVE_APLIB_SCRATCH_PATH, Z_WAITOK | Z_ZERO);
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	int error = text && uio ? 0 : ENOMEM;
++	if (!error) {
++		uio_addiov(uio, CAST_USER_ADDR_T(text), NATIVE_APLIB_SCRATCH_PATH - 1);
++		error = VNOP_READLINK(source, uio, ctx);
++	}
++	size_t length = error ? 0 : (size_t)(NATIVE_APLIB_SCRATCH_PATH - 1 - uio_resid(uio));
++	size_t n = strlen(path) + 1;
++	if (!error && (length == 0 || length >= NATIVE_APLIB_SCRATCH_PATH - 1 || n > NATIVE_APLIB_SCRATCH_PATH)) {
++		error = ENAMETOOLONG;
++	}
++	struct symlink_args request = {.path = scratch + 0x600, .link = scratch + 0xa00};
++	int32_t result = 0;
++	if (!error) {
++		text[length] = '\0';
++		error = copyout(text, request.path, length + 1);
++	}
++	if (!error) {
++		error = copyout(path, request.link, n);
++	}
++	if (!error) {
++		error = symlink(p, &request, &result);
++	}
++	if (error == EEXIST) {
++		error = 0;                      /* a copy a power loss cut: the same template's link */
++	}
++	vnode_t vp = NULLVP;
++	if (!error) {
++		error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	}
++	if (!error) {
++		error = native_aplib_owner(vp, from, 0, ctx);
++		vnode_put(vp);
++	}
++	if (uio) {
++		uio_free(uio);
++	}
++	if (text) {
++		kfree_data(text, NATIVE_APLIB_SCRATCH_PATH);
++	}
++	return error;
++}
++
++static int
++native_aplib_restrict(vnode_t vp)
++{
++	vfs_context_t kctx = vfs_context_kernel();
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	int error = vnode_getattr(vp, &va, kctx);
++	if (!error && !VATTR_IS_SUPPORTED(&va, va_flags)) {
++		error = ENOTSUP;
++	}
++	if (!error && !(va.va_flags & SF_RESTRICTED)) {
++		uint32_t flags = va.va_flags | SF_RESTRICTED;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_flags, flags);
++		error = vnode_setattr(vp, &va, kctx);
++	}
++	if (!error) {
++		native_aplib.flagged++;
++	}
++	return error;
++}
++
++/*
++ * One directory of the walk (the staged-apps walk's shape: iterative, the subdirectories queued as paths relative to the walk's
++ * root, which start at REL inside PATH). Copying (protect 0): DIR is a template directory, PATH its Data copy. Protecting
++ * (protect 1): DIR is a directory of Library/Apple itself and each entry gets SF_RESTRICTED before its own entries.
++ */
++static void
++native_aplib_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, size_t path_size, size_t rel, int protect,
++    struct native_staged_apps_pending *pending, uint8_t *entries, uint32_t entries_size, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
++{
++	size_t base = strlen(path);
++	int error = VNOP_OPEN(dir, FREAD, ctx);
++	if (error) {
++		native_aplib_fail(error);
++		return;
++	}
++	off_t offset = 0;
++	for (int eof = 0; !error && !eof;) {
++		uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++		if (!uio) {
++			error = ENOMEM;
++			break;
++		}
++		uio_addiov(uio, CAST_USER_ADDR_T(entries), entries_size);
++		int count = 0;
++		error = vnode_readdir64(dir, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
++		uint32_t filled = entries_size - (uint32_t)uio_resid(uio);
++		offset = uio_offset(uio);
++		uio_free(uio);
++		if (error || !filled) {
++			break;
++		}
++		for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++			struct direntry *entry = (struct direntry *)(entries + at);
++			if (!entry->d_reclen || at + entry->d_reclen > filled) {
++				error = EINVAL;
++				break;
++			}
++			at += entry->d_reclen;
++			const char *name = entry->d_name;
++			if (!entry->d_ino || !strcmp(name, ".") || !strcmp(name, "..")) {
++				continue;
++			}
++			if (base + 1 + strlen(name) >= path_size) {
++				native_aplib_fail(ENAMETOOLONG);
++				continue;
++			}
++			path[base] = '/';
++			strlcpy(path + base + 1, name, path_size - base - 1);
++			vnode_t child = NULLVP;
++			int child_error = vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &child, ctx, dir);
++			if (!child_error) {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_WANTED(&va, va_mode);
++				VATTR_WANTED(&va, va_uid);
++				VATTR_WANTED(&va, va_gid);
++				child_error = vnode_getattr(child, &va, ctx);
++				enum vtype type = vnode_vtype(child);
++				if (child_error) {
++				} else if (protect) {
++					child_error = native_aplib_restrict(child);
++				} else if (type == VDIR) {
++					child_error = native_aplib_mkdir(p, scratch, path, &va, ctx);
++					if (!child_error) {
++						native_aplib.dirs++;
++					}
++				} else if (type == VREG) {
++					child_error = native_aplib_file(child, path, &va, buffer, chunk, ctx);
++					if (!child_error) {
++						native_aplib.files++;
++					}
++				} else if (type == VLNK) {
++					child_error = native_aplib_link(p, scratch, child, path, &va, ctx);
++					if (!child_error) {
++						native_aplib.links++;
++					}
++				} else {
++					child_error = ENOTSUP;
++				}
++				if (!child_error && type == VDIR) {
++					size_t length = strlen(path + rel) + 1;
++					if (pending->count == NATIVE_APLIB_DIRS || NATIVE_APLIB_POOL - pending->used < length) {
++						child_error = ENOSPC;
++					} else {
++						memcpy(pending->pool + pending->used, path + rel, length);
++						pending->at[pending->count++] = pending->used;
++						pending->used += (uint32_t)length;
++					}
++				}
++				vnode_put(child);
++			}
++			if (child_error) {
++				native_aplib_fail(child_error);
++			}
++			path[base] = '\0';
++		}
++	}
++	if (error) {
++		native_aplib_fail(error);
++	}
++	VNOP_CLOSE(dir, FREAD, ctx);
++}
++
++/* The tree below ROOT: copied into PATH (an existing directory), or protected (PATH = ROOT's own path). */
++static void
++native_aplib_walk(proc_t p, user_addr_t scratch, vnode_t root, char *path, size_t path_size, int protect, uint8_t *buffer,
++    uint32_t chunk, vfs_context_t ctx)
++{
++	const uint32_t entries_size = 8192;
++	struct native_staged_apps_pending pending = {
++		.pool = kalloc_data(NATIVE_APLIB_POOL, Z_WAITOK),
++		.at = kalloc_data(NATIVE_APLIB_DIRS * sizeof(uint32_t), Z_WAITOK),
++	};
++	uint8_t *entries = kalloc_data(entries_size, Z_WAITOK);
++	size_t top = strlen(path);
++	if (pending.pool && pending.at && entries) {
++		native_aplib_dir(p, scratch, root, path, path_size, top + 1, protect, &pending, entries, entries_size, buffer, chunk, ctx);
++		while (pending.count) {
++			const char *rel = pending.pool + pending.at[--pending.count];
++			if (top + 1 + strlen(rel) >= path_size) {
++				native_aplib_fail(ENAMETOOLONG);
++				continue;
++			}
++			path[top] = '/';
++			strlcpy(path + top + 1, rel, path_size - top - 1);
++			vnode_t dir = NULLVP;
++			int error = vnode_lookupat(rel, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &dir, ctx, root);
++			if (!error && vnode_vtype(dir) != VDIR) {
++				error = ENOTDIR;
++			}
++			if (!error) {
++				native_aplib_dir(p, scratch, dir, path, path_size, top + 1, protect, &pending, entries, entries_size, buffer, chunk,
++				    ctx);
++			} else {
++				native_aplib_fail(error);
++			}
++			if (dir) {
++				vnode_put(dir);
++			}
++			path[top] = '\0';
++		}
++	} else {
++		native_aplib_fail(ENOMEM);
++	}
++	if (entries) {
++		kfree_data(entries, entries_size);
++	}
++	if (pending.at) {
++		kfree_data(pending.at, NATIVE_APLIB_DIRS * sizeof(uint32_t));
++	}
++	if (pending.pool) {
++		kfree_data(pending.pool, NATIVE_APLIB_POOL);
++	}
++}
++
++static void
++native_owner_macos_aplib(proc_t p, user_addr_t scratch)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("iceaplib", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	const uint32_t chunk = 1024 * 1024;
++	uint8_t *buffer = NULL;
++	char *path = NULL;
++	vnode_t target = NULLVP, source = NULLVP;
++	struct vnode_attr va;
++	uint64_t start = mach_absolute_time(), ns = 0;
++	int is_dir = 0, is_link = 0;
++	int error = vnode_lookup(NATIVE_APLIB_TARGET, VNODE_LOOKUP_NOFOLLOW, &target, ctx);
++	if (!error) {
++		is_dir = vnode_vtype(target) == VDIR;
++		is_link = vnode_vtype(target) == VLNK;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_flags);
++		if (is_dir && !vnode_getattr(target, &va, vfs_context_kernel()) && VATTR_IS_SUPPORTED(&va, va_flags) &&
++		    (va.va_flags & SF_RESTRICTED)) {
++			vnode_put(target);
++			native_aplib_stage = 4;
++			native_aplib_status = 0;
++			printf("owner Data: iceaplib: %s is a protected directory already: nothing to do\n", NATIVE_APLIB_TARGET);
++			return;
++		}
++		vnode_put(target);
++		target = NULLVP;
++		if (!is_dir && !is_link) {
++			error = EFTYPE;         /* neither the seed's link nor our directory: left alone */
++		}
++	} else if (error == ENOENT) {
++		error = 0;                      /* no entry at all (a cut step 2): the copy is made and renamed */
++	}
++	buffer = kalloc_data(chunk, Z_WAITOK);
++	path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (!error && (!buffer || !path)) {
++		error = ENOMEM;
++	}
++	if (!error && !is_dir) {
++		native_aplib_stage = 1;
++		error = vnode_lookup(NATIVE_APLIB_TEMPLATE, 0, &source, ctx);
++		if (!error && vnode_vtype(source) != VDIR) {
++			error = ENOTDIR;
++		}
++		if (!error) {
++			VATTR_INIT(&va);
++			VATTR_WANTED(&va, va_mode);
++			VATTR_WANTED(&va, va_uid);
++			VATTR_WANTED(&va, va_gid);
++			error = vnode_getattr(source, &va, ctx);
++		}
++		if (!error) {
++			error = native_aplib_mkdir(p, scratch, NATIVE_APLIB_WORK, &va, ctx);
++		}
++		if (!error) {
++			strlcpy(path, NATIVE_APLIB_WORK, MAXPATHLEN);
++			native_aplib_walk(p, scratch, source, path, MAXPATHLEN, 0, buffer, chunk, ctx);
++			error = native_aplib.failed ? native_aplib.error : 0;
++		}
++		if (source) {
++			vnode_put(source);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++		printf("owner Data: iceaplib: copy of %s: %d directories, %d files (%llu MiB), %d links, %d failed (%d), %llu ms\n",
++		    NATIVE_APLIB_TEMPLATE, native_aplib.dirs, native_aplib.files, native_aplib.bytes >> 20, native_aplib.links,
++		    native_aplib.failed, native_aplib.error, ns / NSEC_PER_MSEC);
++		if (!error && is_link) {
++			error = unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(NATIVE_APLIB_TARGET), UIO_SYSSPACE, 0);
++		}
++		if (!error) {
++			struct rename_args request = {.from = scratch + 0x600, .to = scratch + 0xa00};
++			int32_t result = 0;
++			error = copyout(NATIVE_APLIB_WORK, request.from, sizeof(NATIVE_APLIB_WORK));
++			if (!error) {
++				error = copyout(NATIVE_APLIB_TARGET, request.to, sizeof(NATIVE_APLIB_TARGET));
++			}
++			if (!error) {
++				error = rename(p, &request, &result);
++			}
++			printf("owner Data: iceaplib: link %s, copy renamed to %s: %d\n", is_link ? "unlinked" : "absent", NATIVE_APLIB_TARGET,
++			    error);
++		}
++		if (!error) {
++			native_aplib_stage = 2;
++		}
++	}
++	if (!error) {
++		error = vnode_lookup(NATIVE_APLIB_TARGET, VNODE_LOOKUP_NOFOLLOW, &target, ctx);
++		if (!error && vnode_vtype(target) != VDIR) {
++			error = ENOTDIR;
++		}
++		if (!error) {
++			int failed = native_aplib.failed;
++			strlcpy(path, NATIVE_APLIB_TARGET, MAXPATHLEN);
++			native_aplib_walk(p, scratch, target, path, MAXPATHLEN, 1, buffer, chunk, ctx);
++			error = native_aplib.failed != failed ? native_aplib.error : 0;
++			if (!error) {
++				error = native_aplib_restrict(target);   /* the done mark, last */
++			}
++		}
++		if (target) {
++			vnode_put(target);
++		}
++		if (!error) {
++			native_aplib_stage = 3;
++		}
++		printf("owner Data: iceaplib: SF_RESTRICTED on %d entries of %s: %d\n", native_aplib.flagged, NATIVE_APLIB_TARGET, error);
++	}
++	if (buffer) {
++		kfree_data(buffer, chunk);
++	}
++	if (path) {
++		kfree_data(path, MAXPATHLEN);
++	}
++	native_aplib_status = error;
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	printf("owner Data: iceaplib: stage %d, status %d, %llu ms\n", native_aplib_stage, error, ns / NSEC_PER_MSEC);
++}
++
++/*
++ * APPS1 item 2 (8 Dec 2026), icevolgrp=1 built in (icevolgrp=0 on a line: none of this, every reader as before): "/" and
++ * /System/Volumes/Data shown as the paired boot volume group of a Mac, so Spotlight indexes "/" and the Dock's Apps grid lists
++ * apps installed into /Applications. Method of yzddmr6/onepluspad-2pro-macos PR #135 (wuyi-levard, open, "kernel: expose
++ * paired boot volume group flags and APFS properties", APSL-2.0) on top of its f1a4b8e (PR #131, APSL-2.0: the union fallback
++ * in volfs, bsd/vfs/vfs_lookup.c); their native_owner_data_prepare is the same UniXNU lineage as ours, mounting Data without
++ * the KERNEL_MOUNT_DATAVOL flags of a Mac. sheng has none. Their on-device record (erhai, issue #93): with f1a4b8e alone mds
++ * resolved /.vol but "/" stayed "Indexing disabled" and DMG-installed apps were missing from the Apps grid; with #135, mds paired
++ * the two volumes (MDSDiskAPFS ... isROSP:1 pairedVTargetMedia:1 / pairedVIndexMedia:1), both "Indexing enabled", a fresh app
++ * dropped into /Applications was registered under /Applications and found by mdfind in 5 s. Here:
++ *   - Data's mount gets MNTK_SYSTEM | MNTK_SYSTEMDATA (vfs_setmntsystem / vfs_setmntsystemdata, a Mac's KERNEL_MOUNT_DATAVOL
++ *     marks), the root union (the SystemOS volume) and the OS volume it covers MNTK_SYSTEM;
++ *   - their volfs ids are registered (bsd/vfs/vfs_subr.c native_volgrp_register_fsids): getvolattrlist then reports the
++ *     union's MNT_ROOTFS and VOL_CAP_FMT_VOL_GROUPS for the pair, and volfs / openbyid send Data's ID 2 to "/" and a file ID
++ *     of the other volume's namespace to that volume once (vfs_lookup.c, vfs_syscalls.c);
++ *   - their AppleAPFSVolume nodes get RoleValue / Role / VolGroupUUID where they have none (iokit/bsddev/IOKitBSDInit.cpp).
++ * Never fatal. One line "owner Data: icevolgrp: ...".
++ */
++#include <uuid/uuid.h>
++extern int native_volgrp_on;
++extern void native_volgrp_register_fsids(int sys_volfsid, int data_volfsid);
++extern int native_pair_boot_apfs_volgroup(const char *sys_uuid, const char *data_uuid);
++volatile int native_volgrp_status = -1;
++
++static int
++native_volgrp_uuid(mount_t mp, uuid_string_t out)
++{
++	struct vfs_attr va;
++	VFSATTR_INIT(&va);
++	VFSATTR_WANTED(&va, f_uuid);
++	if (vfs_getattr(mp, &va, vfs_context_kernel()) != 0 || !VFSATTR_IS_SUPPORTED(&va, f_uuid)) {
++		out[0] = '\0';
++		return 0;
++	}
++	uuid_unparse_upper(va.f_uuid, out);
++	return 1;
++}
++
++static void
++native_owner_macos_volgroup(mount_t data_mount)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("icevolgrp", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	mount_t root_mp = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++	mount_t lower = NULL;
++	uuid_string_t sys_uuid, data_uuid;
++	int paired = -1;
++	if (root_mp == NULL || root_mp == data_mount) {
++		native_volgrp_status = ENOENT;
++		printf("owner Data: icevolgrp: no root mount apart from Data: nothing done\n");
++		return;
++	}
++	native_volgrp_on = 1;
++	vfs_setmntsystem(data_mount);
++	vfs_setmntsystemdata(data_mount);
++	vfs_setmntsystem(root_mp);
++	if ((root_mp->mnt_flag & MNT_UNION) && root_mp->mnt_vnodecovered != NULLVP && root_mp->mnt_vnodecovered->v_mount != NULL) {
++		lower = root_mp->mnt_vnodecovered->v_mount;
++		vfs_setmntsystem(lower);
++	}
++	int sys_fsid = vfs_statfs(root_mp)->f_fsid.val[0], data_fsid = vfs_statfs(data_mount)->f_fsid.val[0];
++	native_volgrp_register_fsids(sys_fsid, data_fsid);
++	if (native_volgrp_uuid(root_mp, sys_uuid) && native_volgrp_uuid(data_mount, data_uuid)) {
++		paired = native_pair_boot_apfs_volgroup(sys_uuid, data_uuid);
++	}
++	native_volgrp_status = paired == 2 ? 0 : ENOENT;
++	printf("owner Data: icevolgrp: Data %s (volfs %d) MNTK_SYSTEM|SYSTEMDATA, root %s (volfs %d)%s MNTK_SYSTEM; "
++	    "AppleAPFSVolume roles / group: %d of 2\n", data_uuid, data_fsid, sys_uuid, sys_fsid,
++	    lower != NULL ? " and the OS volume below it" : "", paired);
++	/*
++	 * SURV11 D6 d6-2: the identity each of these paths has, once, so a boot shows whether two of them share a (device, file ID)
++	 * (Finder's FindRenamedChild keys nodes by volume and file ID). Read only.
++	 */
++	{
++		static const char *const probe[] = {"/", "/System/Applications", "/System/Library/CoreServices", "/Applications", "/System/Volumes/Data"};
++		for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
++			vnode_t pvp = NULLVP;
++			struct vnode_attr pva;
++			if (vnode_lookup(probe[i], 0, &pvp, vfs_context_kernel()) != 0) {
++				printf("owner Data: icevolgrp: id %s: not found\n", probe[i]);
++				continue;
++			}
++			VATTR_INIT(&pva);
++			VATTR_WANTED(&pva, va_fileid);
++			VATTR_WANTED(&pva, va_fsid);
++			if (vnode_getattr(pvp, &pva, vfs_context_kernel()) == 0) {
++				printf("owner Data: icevolgrp: id %s: file id 0x%llx fsid %u on %s\n", probe[i],
++				    (unsigned long long)pva.va_fileid, (unsigned)pva.va_fsid,
++				    pvp->v_mount != NULL ? pvp->v_mount->mnt_vfsstat.f_mntonname : "?");
++			}
++			vnode_put(pvp);
++		}
++	}
++}
++
 +#ifdef XNU_OWNER_APP_VOLUME_UUID
 +/*
 + * The application cryptex (Cryptex1,AppOS: Safari). Data's /Applications/Safari.app links to
@@ -3243,6 +4177,227 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	    "shader cache shown again %d\n", error, cover, again);
 +}
 +
++/*
++ * SURV12 S12-003 deep variant (D6, owner approved 14 Dec ~12:00: the one write is clearing SF_RESTRICTED / immutable on the
++ * orphaned staging directories themselves, nothing else), boot-arg mastaging, BUILT IN =1: 0 = nothing (as before), 2 = only
++ * the census line, 1 = census + reclaim. At the owner-Data stage (Data mounted, before launchd) the Data volume's
++ * /System/Volumes/Data/System/Library/AssetsV2/staging is read: one line says its file id and how many entries it has and how many
++ * of those are named com_apple_MobileAsset_UAF_*.auto.*; mode 1 then removes exactly those entries (and what is inside them,
++ * flags cleared first, depth 8), nothing else in the directory. Why: mobileassetd cannot remove these orphaned UAF staging
++ * directories (the sandbox denies the unlink, 1200-1600 times a run) and APFS's authorize_purge prints ~4500-5000 kernel lines
++ * ("failed to authorize rmdir for ino N (parent 47218): 1") in a 10 s burst at 270-280 s into every run, where the stutter blocks
++ * start. The directory is on the DATA volume (through the firmlink), not on the sealed system volume (lane EF-03 was wrong about
++ * that). Never fatal; one summary line "owner Data: AssetsV2 staging: ...". Method: UniXNU-caihong cc0a82ec
++ * patches/xnu/opd2404-assets-staging-reclaim.patch (BSD-2-Clause-Patent; written here: its OPD2404 define is dropped, the word
++ * and census are ours, the match is by name prefix and ".auto." as there).
++ */
++extern int s12_rmdir_kernel(const char *path);
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++
++static void
++native_assets_clear_flags(vnode_t vp, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_flags)) {
++		return;
++	}
++	const uint32_t mask = SF_RESTRICTED | SF_IMMUTABLE | UF_IMMUTABLE;
++	if (va.va_flags & mask) {
++		const uint32_t nflags = va.va_flags & ~mask;
++
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_flags, nflags);
++		(void)vnode_setattr(vp, &va, ctx);
++	}
++}
++
++/* names of up to 'max' entries of directory vp (not . and ..) into names[i * 256]; those with prefix and ".auto." only when
++ * 'only_uaf'; 'total' counts every entry seen; returns how many were stored */
++static unsigned
++native_assets_list(vnode_t vp, vfs_context_t ctx, char *dirbuf, char *names, unsigned max, bool only_uaf, unsigned *total,
++    unsigned *matched)
++{
++	static const char prefix[] = "com_apple_MobileAsset_UAF_";
++	unsigned found = 0;
++	int eof = 0;
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++
++	while (uio != NULL && !eof) {
++		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++		uio_addiov(uio, CAST_USER_ADDR_T(dirbuf), 4096);
++		int entries = 0;
++		if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++			break;
++		}
++		const size_t used = 4096 - (size_t)uio_resid(uio);
++		if (used == 0) {
++			break;
++		}
++		for (size_t at = 0; at + 8 <= used;) {
++			const struct dirent *de = (const struct dirent *)(dirbuf + at);
++			if (de->d_reclen == 0 || at + de->d_reclen > used) {
++				break;
++			}
++			const unsigned nl = de->d_namlen;
++			if (nl > 0 && nl < 256 && !(nl == 1 && de->d_name[0] == '.') && !(nl == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
++				const bool m = nl > sizeof(prefix) - 1 && strncmp(de->d_name, prefix, sizeof(prefix) - 1) == 0 &&
++				    strnstr(de->d_name, ".auto.", nl) != NULL;
++
++				if (total != NULL) {
++					(*total)++;
++				}
++				if (matched != NULL && m) {
++					(*matched)++;
++				}
++				if (found < max && (!only_uaf || m)) {
++					memcpy(names + found * 256, de->d_name, nl);
++					names[found * 256 + nl] = 0;
++					found++;
++				}
++			}
++			at += de->d_reclen;
++		}
++	}
++	if (uio != NULL) {
++		uio_free(uio);
++	}
++	return found;
++}
++
++/* removes path and what is inside it; counts */
++static void
++native_assets_remove_tree(const char *path, int depth, vfs_context_t ctx, int *dirs, int *files, int *errs)
++{
++	vnode_t vp = NULLVP;
++
++	if (depth > 8 || vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return;
++	}
++	native_assets_clear_flags(vp, ctx);
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		if (unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0) == 0) {
++			(*files)++;
++		} else {
++			(*errs)++;
++		}
++		return;
++	}
++	char *dirbuf = kalloc_data(4096, Z_WAITOK);
++	char *names = kalloc_data(16 * 256, Z_WAITOK);
++	char *child = kalloc_data(MAXPATHLEN, Z_WAITOK);
++
++	if (dirbuf == NULL || names == NULL || child == NULL) {
++		vnode_put(vp);
++		if (dirbuf) {
++			kfree_data(dirbuf, 4096);
++		}
++		if (names) {
++			kfree_data(names, 16 * 256);
++		}
++		if (child) {
++			kfree_data(child, MAXPATHLEN);
++		}
++		(*errs)++;
++		return;
++	}
++	for (int pass = 0; pass < 256; pass++) {
++		const unsigned found = native_assets_list(vp, ctx, dirbuf, names, 16, false, NULL, NULL);
++		if (found == 0) {
++			break;
++		}
++		const int before = *dirs + *files;
++		for (unsigned i = 0; i < found; i++) {
++			snprintf(child, MAXPATHLEN, "%s/%s", path, names + i * 256);
++			native_assets_remove_tree(child, depth + 1, ctx, dirs, files, errs);
++		}
++		if (*dirs + *files == before) {
++			break;
++		}
++	}
++	vnode_put(vp);
++	kfree_data(child, MAXPATHLEN);
++	kfree_data(names, 16 * 256);
++	kfree_data(dirbuf, 4096);
++	if (s12_rmdir_kernel(path) == 0) {
++		(*dirs)++;
++	} else {
++		(*errs)++;
++	}
++}
++
++static void
++native_owner_macos_assets_staging(void)
++{
++	static const char staging[] = "/System/Volumes/Data/System/Library/AssetsV2/staging";
++	uint32_t mode = 1;
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++
++	(void)PE_parse_boot_argn("mastaging", &mode, sizeof(mode));
++	if (mode == 0) {
++		return;
++	}
++	int error = vnode_lookup(staging, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error != 0) {
++		printf("owner Data: AssetsV2 staging: lookup %d (mastaging=%u): nothing to do\n", error, mode);
++		return;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_fileid);
++	VATTR_WANTED(&va, va_flags);
++	(void)vnode_getattr(vp, &va, ctx);
++	char *dirbuf = kalloc_data(4096, Z_WAITOK);
++	char *names = kalloc_data(32 * 256, Z_WAITOK);
++	char *child = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	int dirs = 0, files = 0, errs = 0;
++	unsigned total = 0, uaf = 0;
++
++	if (vnode_vtype(vp) == VDIR && dirbuf != NULL && names != NULL && child != NULL) {
++		/* the census: every entry counted once, the UAF ones counted by name (the 32 stored are only for the reclaim) */
++		(void)native_assets_list(vp, ctx, dirbuf, names, 0, true, &total, &uaf);
++		printf("owner Data: AssetsV2 staging: file id %llu flags 0x%x, %u entries, %u named com_apple_MobileAsset_UAF_*.auto.* (mastaging=%u)\n",
++		    VATTR_IS_SUPPORTED(&va, va_fileid) ? (unsigned long long)va.va_fileid : 0ULL,
++		    VATTR_IS_SUPPORTED(&va, va_flags) ? va.va_flags : 0u, total, uaf, mode);
++		if (mode == 1) {
++			for (int pass = 0; pass < 256; pass++) {
++				const unsigned found = native_assets_list(vp, ctx, dirbuf, names, 32, true, NULL, NULL);
++				if (found == 0) {
++					break;
++				}
++				const int before = dirs + files;
++				for (unsigned i = 0; i < found; i++) {
++					snprintf(child, MAXPATHLEN, "%s/%s", staging, names + i * 256);
++					native_assets_remove_tree(child, 0, ctx, &dirs, &files, &errs);
++				}
++				if (dirs + files == before) {
++					break;
++				}
++			}
++			printf("owner Data: AssetsV2 staging reclaim: %d dirs, %d files, %d errors\n", dirs, files, errs);
++			unsigned total2 = 0, uaf2 = 0;
++
++			(void)native_assets_list(vp, ctx, dirbuf, names, 0, true, &total2, &uaf2);
++			printf("owner Data: AssetsV2 staging after: %u entries, %u named com_apple_MobileAsset_UAF_*.auto.* (before: %u, %u)\n",
++			    total2, uaf2, total, uaf);
++		}
++	}
++	vnode_put(vp);
++	if (child) {
++		kfree_data(child, MAXPATHLEN);
++	}
++	if (names) {
++		kfree_data(names, 32 * 256);
++	}
++	if (dirbuf) {
++		kfree_data(dirbuf, 4096);
++	}
++}
++
 +static void
 +native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
 +{
@@ -3476,7 +4631,8 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	"com.apple.adid,com.apple.eyereliefd,com.apple.siriknowledged,com.apple.siriinferenced,"
 +	"com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
 +	"com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
-+	"com.apple.ReportCrashService,com.apple.diagnosticservicesd";
++	"com.apple.ReportCrashService,com.apple.diagnosticservicesd,"
++	"com.apple.contextstored";      /* SURV12 S12-020: its AppleKeyStoreUserClient MACF failures (44 a run) and sheng's XPC wait cycle note */
 +/* gains2 (icecrash=1): a label found disabled is set back to <false/>: 1 lifted, 0 not there or not disabled, -1 no room */
 +static int
 +native_launchd_lift(char *out, size_t room, const char *label, char *lifted, size_t list_room)
@@ -3558,19 +4714,196 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	}
 +	return result;
 +}
++/*
++ * S16 K4 PT-02 / PT-04 / EL-09 / S13-032 (15 Dec 2026; the owner approved the gui domain, the diet and the user-visible daemons):
++ *
++ * icediet_ai (code default 1; icediet_ai=0 off): the labels of OUR cinst16 boot window (0-90 s) and deny census that the curated list
++ * above does not name: the Intelligence / knowledge set (no Apple Intelligence on this hardware), game, ad-privacy and diagnostic
++ * helpers, the user-visible daemons the owner approved (homed, nfcd, the game controller daemons, Stocks and weather), and EL-09's
++ * deny-flood sources (studentd 171-10823 duplicate reports, sirittsd, syncdefaultsd, CommCenter: this tablet has no cellular). Merged
++ * with the same per-label merge as mode 3 (mode 2 and 3; mode 4 takes them back). Labels are method-and-facts from lenzhang's
++ * piano-boot-quiet.sh bucket 1 (GPL: the label set is facts; the code is written here); never rapportd / sharingd (the AirDrop
++ * exclusion), never an Apple ID daemon (iceappleid), never locationd (EL-01 / K5).
++ *
++ * icelaunch_gui (code default 1; icelaunch_gui=0 off): the same two lists ALSO into the console user's per-uid override database,
++ * /private/var/db/com.apple.xpc.launchd/disabled.501.plist, so the LaunchAgent copies of those labels (siriknowledged at 41.2 s, passd
++ * at 44.2 s in cinst16) no longer start in the gui/501 domain. CAUTION, from our own evidence (the install6 comment at deny-exec above):
++ * a pre-session write of this file was "clobbered at the gui/501 domain's creation" on three tablet cycles for ReportCrashService.
++ * Whether it holds for the labels here is the question the cdiet2 case answers (0 "Sandbox apply" lines for the labels in 0-300 s);
++ * if it does not, the gui half is a no-op and costs one small file. uid 501 is the owner's user in our image (the staged-apps owner,
++ * NATIVE_STAGED_APPS_OWNER). Lines "owner Data: launchd-disable: gui ...". Never fatal.
++ */
++static const char native_launchd_diet_ai[] =
++	"com.apple.intelligenceflowd,com.apple.intelligencecontextd,com.apple.knowledge-agent,"
++	"com.apple.spotlightknowledged.updater,com.apple.modelmanagerd,com.apple.hybridsearchd,com.apple.chronod,"
++	"com.apple.gamed,com.apple.GamePolicyAgent,com.apple.gamepolicyd,com.apple.ap.adprivacyd,"
++	"com.apple.accessoryupdaterd,com.apple.SubmitDiagInfo,"
++	"com.apple.homed,com.apple.nfcd,com.apple.gamecontrollerd,com.apple.GameController.gamecontrolleragentd,"
++	"com.apple.StocksKitService,com.apple.weatherd,"
++	"com.apple.studentd,com.apple.sirittsd,com.apple.syncdefaultsd,com.apple.CommCenter";
++static bool
++native_diet_word(const char *name)
++{
++	uint32_t v = 1;
++
++	(void)PE_parse_boot_argn(name, &v, sizeof(v));
++	return v != 0;
++}
++/* the labels of LIST (comma separated, each begins com.apple.), each copied out on its own: MODE 0 merge into OUT, 1 lift (way back).
++ * The three labels mode 3 keeps enabled and the Apple ID ones (iceappleid=1) are never touched. Returns how many were merged / lifted. */
++static unsigned
++native_launchd_list_each(char *out, size_t room, const char *list, int mode, bool appleid, char *add, size_t add_room, char *added,
++    char *flipped, char *kept, size_t list_room)
++{
++	unsigned n_done = 0;
++
++	for (const char *n = list; *n != 0;) {
++		size_t length = 0;
++		char one[64];
++
++		while (n[length] != 0 && n[length] != ',') {
++			length++;
++		}
++		snprintf(one, sizeof(one), "%.*s", (int)(length < 64 ? length : 0), n);
++		if (length != 0 && length < 64 && strcmp(one, "com.apple.identityservicesd") != 0 &&
++		    strcmp(one, "com.apple.findmy.findmybeaconingd") != 0 && strcmp(one, "com.apple.fairplayd.A2") != 0 &&
++		    !(appleid && native_appleid_label(one)) &&
++		    !(native_crash_reports_on() && native_crash_entry(one, strlen(one)))) {
++			if (mode == 0) {
++				n_done += native_launchd_merge(out, one, add, add_room, added, flipped, kept, list_room) >= 0;
++			} else {
++				n_done += native_launchd_lift(out, room, one, flipped, list_room) > 0;
++			}
++		}
++		n += length;
++		n += *n == ',';
++	}
++	return n_done;
++}
++static void
++native_owner_macos_launchd_disable_gui(proc_t p, user_addr_t scratch)
++{
++	uint32_t enabled = 0;
++	static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.501.plist";
++	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n";
++	static const char tail[] = "</dict>\n</plist>\n";
++	const size_t cap = 16384, room = cap + 1024, add_room = 4096, list_room = 1024;
++	vfs_context_t ctx = vfs_context_current();
++	char *old, *out, *add, *added, *flipped, *kept;
++	uint32_t appleid_word = 0;
++	unsigned merged = 0;
++	size_t old_length = 0;
++	vnode_t vp = NULLVP;
++	int error, written = 0;
++
++	if (!PE_parse_boot_argn("launchd-disable", &enabled, sizeof(enabled)) || enabled < 2 || enabled > 4 ||
++	    !native_diet_word("icelaunch_gui")) {
++		return;
++	}
++	const bool appleid = PE_parse_boot_argn("iceappleid", &appleid_word, sizeof(appleid_word)) && appleid_word == 1;
++	old = kalloc_data(cap, Z_WAITOK | Z_ZERO);
++	out = kalloc_data(room, Z_WAITOK | Z_ZERO);
++	add = kalloc_data(add_room, Z_WAITOK | Z_ZERO);
++	added = kalloc_data(list_room, Z_WAITOK | Z_ZERO);
++	flipped = kalloc_data(list_room, Z_WAITOK | Z_ZERO);
++	kept = kalloc_data(list_room, Z_WAITOK | Z_ZERO);
++	error = (old && out && add && added && flipped && kept) ? 0 : ENOMEM;
++	if (!error) {
++		error = native_gpu_addon_parents(p, scratch, path);
++	}
++	if (!error) {
++		int open_error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++
++		if (!open_error) {
++			int resid = 0;
++
++			error = vn_rdwr(UIO_READ, vp, old, (int)(cap - 1), 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++			    vfs_context_proc(ctx));
++			old_length = error ? 0 : cap - 1 - (size_t)resid;
++			vnode_close(vp, FREAD, ctx);
++			if (!error && (old_length == cap - 1 || strlen(old) != old_length || native_launchd_strstr(old, "</dict>") == NULL)) {
++				error = EFTYPE;         /* binary, oversized or not a dictionary: left alone, as the system file */
++			}
++		} else if (open_error != ENOENT) {
++			error = open_error;
++		}
++	}
++	if (!error) {
++		const int mode = enabled == 4 ? 1 : 0;
++
++		strlcpy(out, old_length ? old : head, room);
++		if (!old_length) {
++			strlcat(out, tail, room);
++		}
++		merged = native_launchd_list_each(out, room, native_launchd_curated, mode, appleid, add, add_room, added, flipped, kept,
++		    list_room);
++		if (native_diet_word("icediet_ai")) {
++			merged += native_launchd_list_each(out, room, native_launchd_diet_ai, mode, appleid, add, add_room, added, flipped,
++			    kept, list_room);
++		}
++		if (add[0]) {
++			char *last = NULL;
++
++			for (char *f = native_launchd_strstr(out, "</dict>"); f != NULL; f = native_launchd_strstr(f + 1, "</dict>")) {
++				last = f;
++			}
++			const size_t extra = strlen(add);
++
++			if (last == NULL || strlen(out) + extra + 1 > room) {
++				error = E2BIG;
++			} else {
++				memmove(last + extra, last, strlen(last) + 1);
++				memcpy(last, add, extra);
++			}
++		}
++	}
++	if (!error) {
++		written = native_gpu_addon_write(path, (const uint8_t *)out, strlen(out), 0644, ctx);
++		error = written > 0 ? written : 0;
++	}
++	if (error != ENOMEM) {
++		printf("owner Data: launchd-disable: gui %s: %u labels %s (%lu B before): added [%s], <false/> made <true/> [%s], already "
++		    "disabled [%s]; %s; status %d\n", path, merged, enabled == 4 ? "taken back" : "merged", (unsigned long)old_length,
++		    added, flipped, kept, written < 0 ? "same bytes, nothing written" : error ? "not written" : "written", error);
++	}
++	if (old) {
++		kfree_data(old, cap);
++	}
++	if (out) {
++		kfree_data(out, room);
++	}
++	if (add) {
++		kfree_data(add, add_room);
++	}
++	if (added) {
++		kfree_data(added, list_room);
++	}
++	if (flipped) {
++		kfree_data(flipped, list_room);
++	}
++	if (kept) {
++		kfree_data(kept, list_room);
++	}
++}
 +static void
 +native_owner_macos_launchd_disable(proc_t p, user_addr_t scratch)
 +{
 +	uint32_t enabled = 0;
++	bool locdis_only = false;       /* S16-K5 EL-01: icelocdis alone (launchd-disable not on the line): the one label com.apple.locationd */
 +	if (!PE_parse_boot_argn("launchd-disable", &enabled, sizeof(enabled)) || enabled < 1 || enabled > 4) {
-+		return;
++		if (!native_locdis_on()) {
++			return;
++		}
++		enabled = 1;
++		locdis_only = true;
 +	}
 +	static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
 +	static const char marker[] = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
 +	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
 +	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n";
 +	static const char tail[] = "</dict>\n</plist>\n";
-+	const size_t cap = 16384, room = cap + 1024, add_room = 4096, list_room = 1024;
++	const size_t cap = 16384, room = cap + 1024, add_room = 6144, list_room = 1536;
 +	vfs_context_t ctx = vfs_context_current();
 +	/* w8-gains: the working buffers are heap (the kernel's __DATA is at its limit); the function only runs with the gate on */
 +	char *old = kalloc_data(cap, Z_WAITOK | Z_ZERO), *out = kalloc_data(room, Z_WAITOK | Z_ZERO);
@@ -3618,7 +4951,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +			while (n[length] != 0 && n[length] != ',') {
 +				length++;
 +			}
-+			if (length != 0 && length < 64) {
++			if (length != 0 && length < 64 && (!locdis_only || (length == 9 && strncmp(n, "locationd", 9) == 0))) {
 +				char label[80];
 +
 +				snprintf(label, sizeof(label), "com.apple.%.*s", (int)length, n);
@@ -3629,7 +4962,61 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +		}
 +		/* launchd-disable=2 (w8-gains, G4): sheng's measured labels too, verbatim (they begin com.apple.) */
 +		if (enabled >= 2) {
-+			for (const char *n = native_launchd_curated; *n != 0;) {
++			/*
++			 * S16-K5 EL-09 + C1-09 (SURV14 EL), boot-arg icedaemons (code default 1, =0 off: the list as installed): two more labels from
++			 * OUR deny census (cinst16 / con12 / cs15on console, EL/raw): studentd (171 duplicate sandbox reports, the largest single
++			 * source after the speech plug-ins) and syncdefaultsd (14 + 20). Not added: fskitd, pfd, backupd (absent from our census);
++			 * nearbyd (7 events; it is the proximity helper behind AirDrop / Continuity, an AWDL-adjacent area we leave alone);
++			 * CommCenter (95 reports, but the ipcc driver exists: a modem path is the owner's call); sharingd / rapportd / Apple ID
++			 * daemons never. Method: sheng d2f49500 / 1ffaf513 and 25a0eaa (MIT; a measured label list), yz PR #192; the labels are ours.
++			 */
++			/*
++			 * S16-K5 EL-15 (SURV14 EL; approved by the owner), boot-arg icewatchdogd (code default 1, =0 off: watchdogd runs as before):
++			 * com.apple.watchdogd is disabled too, so launchd never starts the userspace watchdog (the daemon that pats the kernel's
++			 * userspace-watchdog service and panics the machine when a monitored daemon, logd among them, stops answering). With no
++			 * watchdogd there is nothing to check in and no such panic; the safety net is gone, so a hung daemon is no longer cut
++			 * short: the panic side is covered by icepram (a panic's text is kept) and the kernel's own watchdog stays. Method:
++			 * limingerf 652f95c BootWatchdogPolicy.c (MIT; the job label disabled in the override database) and Kizashi3 702b368
++			 * sweet-watchdog.patch (method only: no watchdog, no userspace panic).
++			 */
++			static char curated_all[sizeof(native_launchd_curated) + 320];
++			bool k5_list;
++			uint32_t daemons = 1, wdog = 1, commc = 1, msrpc = 1;
++
++			/*
++			 * S16-K5 (owner), boot-arg icecommcenter (code default 1, =0 off: CommCenter is left alone): com.apple.CommCenter, the
++			 * telephony daemon (IPSW 26C5035r: /System/Library/LaunchAgents/com.apple.CommCenter-osx.plist, Label com.apple.CommCenter,
++			 * a per-user agent; there is no CommCenterRootHelper job and no LaunchDaemon plist). The tablet has no cellular modem path
++			 * in use; 95 sandbox reports a run (mach-lookup, file-issue-extension) come from it. The label goes through the same merge
++			 * as the other curated labels (each on its own, modes 2 and 3). Caveat, from the tree: this file is the SYSTEM domain's
++			 * override database; the agent runs in gui/<uid>, whose own disabled.<uid>.plist is clobbered at domain creation (see the
++			 * deny-exec note at NATIVE_DENY_EXEC_DEFAULT), and launchd ignores the enabled state of SIP-protected /System jobs
++			 * ("Ignoring enabled state due to rootless restrictions", seen for contextstored, PerfPowerServices, watchdogd). So the
++			 * label may have no effect; exec_deny is not used as a fallback (respawn loop).
++			 */
++			(void)PE_parse_boot_argn("icedaemons", &daemons, sizeof(daemons));
++			(void)PE_parse_boot_argn("icewatchdogd", &wdog, sizeof(wdog));
++			(void)PE_parse_boot_argn("icecommcenter", &commc, sizeof(commc));
++			/*
++			 * S16-K8 (SURV15 round 2, F1), boot-arg icemsrpc (code default 1, =0 off: the msrpc jobs run as installed): the six
++			 * com.apple.msrpc.* jobs (wkssvc, netlogon, srvsvc, echosvc, lsarpc, mdssvc), each a LaunchDaemon in the system domain
++			 * (IPSW 26C5035r /System/Library/LaunchDaemons/com.apple.msrpc.<name>.plist; read on the PC with 7-Zip: socket-activated,
++			 * ProgramArguments /usr/libexec/rpcsvchost -launchd <name>.bundle, no RunAtLoad / KeepAlive; echosvc is already Disabled in
++			 * its plist). /usr/libexec/rpcsvchost burns one core from t = 23 s in all eight K1 tablet runs ("caught burning CPU" at
++			 * 160-164 s, load 5 at 283 s). The tablet is no SMB/RPC server. The labels go through the same per-label merge as
++			 * icecommcenter. Method: yzddmr6/onepluspad-2pro-macos image/seed_settings.py:34-35 (BSD-2-Clause-Patent; the job list is
++			 * theirs as a method, the labels are Apple's names); our values: the plists above. Caveat as for icecommcenter: if launchd
++			 * ignores the key (rootless), rpcsvchost still runs; no exec_deny fallback here.
++			 */
++			(void)PE_parse_boot_argn("icemsrpc", &msrpc, sizeof(msrpc));
++			k5_list = daemons != 0 || wdog != 0 || commc != 0 || msrpc != 0;
++			snprintf(curated_all, sizeof(curated_all), "%s%s%s%s%s", native_launchd_curated,
++			    daemons != 0 ? ",com.apple.studentd,com.apple.syncdefaultsd" : "",
++			    wdog != 0 ? ",com.apple.watchdogd" : "",
++			    commc != 0 ? ",com.apple.CommCenter" : "",
++			    msrpc != 0 ? ",com.apple.msrpc.wkssvc,com.apple.msrpc.netlogon,com.apple.msrpc.srvsvc,com.apple.msrpc.echosvc,"
++			    "com.apple.msrpc.lsarpc,com.apple.msrpc.mdssvc" : "");
++			for (const char *n = curated_all; *n != 0;) {
 +				size_t length = 0;
 +				while (n[length] != 0 && n[length] != ',') {
 +					length++;
@@ -3643,8 +5030,15 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +				    strncmp(n, "com.apple.ReportCrash", 21) == 0) {
 +					/* gains2: icecrash=1 lifts the crash reporter's label (ReportCrashService) for this boot */
 +					crash_lifted += native_launchd_lift(out, room, one, crash_names, sizeof(crash_names)) > 0;
++				} else if (length != 0 && length < 64 && enabled == 2 && k5_list) {
++					/* S16-K5 (S15-06): with a K5 list word on, mode 2 merges each label on its own as mode 3 does (below
++					 * the three mode-3 exceptions do not apply: mode 2 keeps identityservicesd / findmybeaconingd /
++					 * fairplayd.A2 disabled as installed). The comma-list pointer made the merge's strnlen(label, 64)
++					 * read the rest of the list: bogus keys, and contextstored / diagnosticservicesd never really disabled. */
++					curated_seen += native_launchd_merge(out, one, add, add_room, added, flipped, kept,
++					    list_room) >= 0;
 +				} else if (length != 0 && length < 64 && enabled == 2) {
-+					/* mode 2 kept byte-for-byte as installed: N points into the comma list, so the merge's
++					/* mode 2 kept byte-for-byte as installed (icedaemons=0 icewatchdogd=0): N points into the comma list, so the merge's
 +					 * strnlen(label, 64) sees the rest of the list and only the tail fits (gains2 REPORT 2) */
 +					curated_seen += native_launchd_merge(out, n, add, add_room, added, flipped, kept,
 +					    list_room) >= 0;
@@ -3668,6 +5062,14 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +				curated_seen += native_launchd_lift(out, room, "com.apple.ReportCrashService,com.apple.diagnosticservicesd",
 +				    flipped, list_room) > 0;
 +			}
++		}
++		/* S16 K4 icediet_ai (code default 1): the Intelligence / knowledge / game / deny-flood labels, modes 2 and 3 merge, mode 4 takes back */
++		if (enabled >= 2 && native_diet_word("icediet_ai")) {
++			const unsigned diet = native_launchd_list_each(out, room, native_launchd_diet_ai, enabled == 4 ? 1 : 0, appleid, add,
++			    add_room, added, flipped, kept, list_room);
++
++			printf("owner Data: launchd-disable: icediet_ai=1: %u of the diet labels %s (mode %u)\n", diet,
++			    enabled == 4 ? "taken back" : "merged", enabled);
 +		}
 +		/* SGN, iceappleid=1 (any mode): the Apple ID daemons found disabled go back to <false/> */
 +		if (appleid) {
@@ -3705,6 +5107,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +		}
 +	}
 +	native_owner_launchd_disable_status = error;
++	if (!error && native_locdis_on() && native_launchd_strstr(out, "<key>com.apple.locationd</key>") != NULL) {
++		native_locdis_merged = 1;       /* S16-K5 EL-01: the key is in the file just written (or the same bytes were there) */
++	}
 +	if (error == ENOMEM) {
 +		/* w8-gains: the buffers are heap now; with none of them the report line is skipped, not printed over NULL */
 +		printf("owner Data: launchd-disable: no memory for the merge: status %d\n", error);
@@ -3862,8 +5267,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +		extern volatile int native_owner_rosv_state;
 +		native_owner_rosv_state = 2;
 +	}
++	if (!error) native_owner_macos_volgroup(data_mount);   /* APPS1: icevolgrp=1 (built in), the paired boot volume group */
 +	if (!error) native_owner_macos_hardware_volume(p, scratch);
 +	if (!error) native_owner_macos_vm_volume(p, scratch);
++	if (!error) native_owner_macos_aplib(p, scratch);   /* APPS1: iceaplib=1 (built in), /Library/Apple a real Data directory */
 +	if (!error) native_owner_macos_cryptex_view(p, scratch);
 +#ifdef XNU_OWNER_APP_VOLUME_UUID
 +	if (!error) native_owner_macos_app_cryptex(p, scratch);
@@ -3872,6 +5279,8 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +	if (!error) native_owner_macos_addon_sbin(p, scratch);
 +	if (!error) native_owner_macos_boot_shims(p, scratch);
 +	if (!error) native_owner_macos_launchd_disable(p, scratch);   /* w3-power: launchd-disable=1 */
++	if (!error) native_owner_macos_launchd_disable_gui(p, scratch);   /* S16 K4 PT-02: icelaunch_gui (code default 1) */
++	if (!error) native_owner_macos_assets_staging();   /* SURV12 S12-003: mastaging=1 (built in), 0 off, 2 census only */
 +	if (!error) native_owner_macos_icebt_marker(p, scratch);   /* icebt_marker=1: one empty file in Data's /private/etc */
 +	if (!error) native_gpu_addon_release();   /* kit2 g-mem K3: boot-payload-release (default 1) */
 +done:
@@ -3923,74 +5332,27 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
 +		}
 +
 +		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
-+	}
-+
+ 	}
+ 
+-	if (proc_is64bit(p)) {
+-		user64_addr_t argv64bit[3] = {};
+-
 +	if (proc_is64bit(p)) {
 +		user64_addr_t argv64bit[3] = {};
 +
-+		argv64bit[0] = argv0;
-+		argv64bit[1] = argv1;
-+		argv64bit[2] = USER_ADDR_NULL;
-+
-+		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
-+		if (error) {
-+			return error;
-+		}
-+	} else {
-+		user32_addr_t argv32bit[3] = {};
-+
-+		argv32bit[0] = (user32_addr_t)argv0;
-+		argv32bit[1] = (user32_addr_t)argv1;
-+		argv32bit[2] = USER_ADDR_NULL;
-+
-+		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
-+		if (error) {
-+			return error;
-+		}
-+	}
-+
-+	/*
-+	 * Set up argument block for fake call to execve.
-+	 */
-+	init_exec_args.fname = argv0;
-+	init_exec_args.argp = scratch_addr;
+ 		argv64bit[0] = argv0;
+ 		argv64bit[1] = argv1;
+ 		argv64bit[2] = USER_ADDR_NULL;
+@@ -8367,7 +12358,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	 */
+ 	init_exec_args.fname = argv0;
+ 	init_exec_args.argp = scratch_addr;
+-	init_exec_args.envp = USER_ADDR_NULL;
 +	init_exec_args.envp = envp;
-+
-+	/*
-+	 * So that init task is set with uid,gid 0 token
-+	 *
-+	 * The access to the cred is safe:
-+	 * the proc isn't running yet, it's stable.
-+	 */
-+	set_security_token(p, proc_ucred_unsafe(p));
-+
-+	return execve(p, &init_exec_args, retval);
-+}
-+
-+static const char * init_programs[] = {
-+#if DEBUG
-+	"/usr/appleinternal/sbin/launchd.debug",
-+#endif
-+#if DEVELOPMENT || DEBUG
-+	"/usr/appleinternal/sbin/launchd.development",
-+#endif
-+	"/sbin/launchd",
-+};
-+
-+/*
-+ * load_init_program
-+ *
-+ * Description:	Load the "init" program; in most cases, this will be "launchd"
-+ *
-+ * Parameters:	p			Process to call execve() to create
-+ *					the "init" program
-+ *
-+ * Returns:	(void)
-+ *
-  * Notes:	The process that is passed in is the first manufactured
-  *		process on the system, and gets here via bsd_ast() firing
-  *		for the first time.  This is done to ensure that bsd_init()
-@@ -8435,6 +11252,20 @@ load_init_program(proc_t p)
+ 
+ 	/*
+ 	 * So that init task is set with uid,gid 0 token
+@@ -8435,6 +12426,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -4011,7 +5373,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +11280,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +12454,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -4020,7 +5382,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +11291,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +12465,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -4029,7 +5391,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +11304,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +12478,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -4038,7 +5400,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..105c1ce914ffd23d585591e733582472
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +11652,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +12826,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  
@@ -4667,7 +6029,7 @@ index d3d99936e8335389fba4f29b4925306ae99070b9..dd8e31949232669fd5ebf4ec3e088bf9
  		    docow, prot, maxprot,
  		    (flags & MAP_SHARED) ?
 diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
-index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..ca97b104b1ed1dc491a477047229c0231a5346c7 100644
+index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..6dbaf0ae050173a3fcbefef2191a4ae6340839e2 100644
 --- a/bsd/kern/kern_newsysctl.c
 +++ b/bsd/kern/kern_newsysctl.c
 @@ -1732,6 +1732,47 @@ can_write_legacy_experiment_factors(__unused struct sysctl_req *req)
@@ -4733,9 +6095,46 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..ca97b104b1ed1dc491a477047229c023
  	/*
  	 * Reference the OID and drop the geometry lock; this prevents the
  	 * OID from being deleted out from under the handler call, but does
-@@ -1920,7 +1969,8 @@ found:
+@@ -1919,8 +1968,45 @@ found:
+ 
  	lck_rw_done(&sysctl_geometry_lock);
  
++#if XNU_TARGET_OS_OSX
++	/*
++	 * S16-K5 EL-04 (SURV14 EL), boot-arg iceausp_quiet (code default 1, =0 off: as before). The speech Audio Unit plug-ins (SiriAUSP,
++	 * KonaSynthesizer, MacinTalkAUSP, MauiAUSP) retry a write to vm.footprint_suspend that the sandbox refuses: ~207 sandbox reports each
++	 * per boot, 84207 for SiriAUSP on con12 (a 40-55 s burst of denied syscalls and report accounting). The write is refused here with
++	 * the same EPERM, before the MACF hook, so the Sandbox kext has nothing to report. Nothing is granted (the write still fails);
++	 * no AMFI or sandbox policy is touched; only those host names, only a write, only that one leaf. Method: GIT-LINCC 0c052f6 (a MACF
++	 * sysctl hook answering one sysctl for one process quietly; MPL-2.0, method only); the names are ours from our deny census.
++	 */
++	if (!from_kernel && req->newptr != USER_ADDR_NULL && oid->oid_name != NULL && strcmp(oid->oid_name, "footprint_suspend") == 0) {
++		static uint32_t ausp_n;
++		static int ausp_on = -1;
++
++		if (ausp_on < 0) {
++			uint32_t v = 1;
++			(void)PE_parse_boot_argn("iceausp_quiet", &v, sizeof(v));
++			ausp_on = v != 0;
++		}
++		if (ausp_on == 1) {
++			char who[20] = "";
++			size_t wl;
++
++			proc_selfname(who, sizeof(who));
++			wl = strlen(who);
++			if ((wl >= 4 && strcmp(who + wl - 4, "AUSP") == 0) || (wl >= 11 && strcmp(who + wl - 11, "Synthesizer") == 0)) {
++				if (ausp_n++ < 3) {
++					printf("iceausp: %s[%d] vm.footprint_suspend write: EPERM with no sandbox report (iceausp_quiet=1; %u so far)\n",
++					    who, proc_selfpid(), ausp_n);
++				}
++				error = EPERM;
++				goto dropref;
++			}
++		}
++	}
++#endif /* XNU_TARGET_OS_OSX */
++
  #if CONFIG_MACF
 -	if (!from_kernel) {
 +	if (!from_kernel && !(icepgsz_ro && req->newptr == USER_ADDR_NULL &&
@@ -4743,7 +6142,7 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..ca97b104b1ed1dc491a477047229c023
  		error = mac_system_check_sysctlbyname(kauth_cred_get(),
  		    namestring,
  		    name,
-@@ -2178,6 +2228,31 @@ sys_sysctlbyname(proc_t p, struct sysctlbyname_args *uap, __unused int32_t *retv
+@@ -2178,6 +2264,31 @@ sys_sysctlbyname(proc_t p, struct sysctlbyname_args *uap, __unused int32_t *retv
  	return error;
  }
  
@@ -4775,7 +6174,7 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..ca97b104b1ed1dc491a477047229c023
  /*
   * This is used from various compatibility syscalls too.  That's why name
   * must be in kernel space.
-@@ -2188,8 +2263,9 @@ userland_sysctl(boolean_t string_is_canonical,
+@@ -2188,8 +2299,9 @@ userland_sysctl(boolean_t string_is_canonical,
      int *name, u_int namelen, struct sysctl_req *req,
      size_t *retval)
  {
@@ -4786,7 +6185,7 @@ index 20d071c63e17d02f8730dc8e7d28928bf2f427c0..ca97b104b1ed1dc491a477047229c023
  
  	do {
  		/* if EAGAIN, reset output cursor */
-@@ -2199,6 +2275,11 @@ userland_sysctl(boolean_t string_is_canonical,
+@@ -2199,6 +2311,11 @@ userland_sysctl(boolean_t string_is_canonical,
  		}
  
  		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
@@ -4858,6 +6257,81 @@ index dfb3a45064614be24b7fed96d0a05e0dbdb36d41..4d8b2522f7324c8e74cf6d9e5da7f46c
  	/* Make sure existing limits aren't exceeded already */
  	kqworkloop_check_limit_exceeded(fdp);
  
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 433e88abf5113a939e69adf87cb3936fd1c11a2f..8f6625ad253395be9c5c83382f5eb57828020492 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -181,6 +181,10 @@ extern lck_mtx_t vm_swap_data_lock;
+ extern int vm_swapfile_create_thread_running;
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
++#if XNU_TARGET_OS_OSX && defined(__arm64__)
++#include <pexpert/pexpert.h>                    /* GAIN8 item 5: PE_parse_boot_argn */
++extern void icewdt_beat(void);                /* GAIN8 item 5: osfmk/arm64/psci_halt.c, the watchdog's ping when armed */
++#endif
+ 
+ int
+ reboot_kernel(int howto, char *message)
+@@ -192,10 +196,28 @@ reboot_kernel(int howto, char *message)
+ 		panic_kernel(howto, message);
+ 	}
+ 
++#if XNU_TARGET_OS_OSX && defined(__arm64__)
++	/*
++	 * GAIN8 item 5 (8 Dec), icerb_swap (code default 0, built in =1; 0 = as before): the swapfile wait below bounded to
++	 * 10 tries of 1 s (assert_wait_timeout), the watchdog pinged at each (osfmk/arm64/psci_halt.c icewdt_beat), the
++	 * counters printed when the bound is hit; and a line on the silent EBUSY of a second restart. Facts from xifan
++	 * UniXNU-xiaomipad8pro k27 0089 e5ba74fa40 (and 0088 a150c7f13e: a restart that stopped silently in either place;
++	 * the fork's own code on APSL xnu: facts only, re-implemented). Sheng: nothing (no vm_swapfile_* reader).
++	 */
++	uint32_t rb_swap = 0, rb_tries = 0;
++
++	(void)PE_parse_boot_argn("icerb_swap", &rb_swap, sizeof(rb_swap));
++#endif
++
+ 	if (!OSCompareAndSwap(0, 1, &system_inshutdown)) {
+ 		if ((howto & RB_QUICK) == RB_QUICK) {
+ 			goto force_reboot;
+ 		}
++#if XNU_TARGET_OS_OSX && defined(__arm64__)
++		if (rb_swap == 1) {
++			printf("reboot_kernel: a shutdown is already under way: EBUSY (howto %#x) (icerb_swap)\n", howto);
++		}
++#endif
+ 		return EBUSY;
+ 	}
+ 
+@@ -206,6 +228,18 @@ reboot_kernel(int howto, char *message)
+ 
+ 	/* wait for any current swapfile work to end */
+ 	while (vm_swapfile_create_thread_running || vm_swapfile_gc_thread_running) {
++#if XNU_TARGET_OS_OSX && defined(__arm64__)
++		if (rb_swap == 1) {
++			if (rb_tries == 10) {
++				printf("reboot_kernel: swapfile work still running after 10 s (create thread %d, gc thread %d): the "
++				    "restart goes on (icerb_swap)\n", vm_swapfile_create_thread_running, vm_swapfile_gc_thread_running);
++				break;
++			}
++			rb_tries++;
++			icewdt_beat();
++			assert_wait_timeout((event_t)&compressor_store_stop_compaction, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++		} else
++#endif
+ 		assert_wait((event_t)&compressor_store_stop_compaction, THREAD_UNINT);
+ 
+ 		lck_mtx_unlock(&vm_swap_data_lock);
+@@ -216,6 +250,11 @@ reboot_kernel(int howto, char *message)
+ 	}
+ 
+ 	lck_mtx_unlock(&vm_swap_data_lock);
++#if XNU_TARGET_OS_OSX && defined(__arm64__)
++	if (rb_swap == 1 && rb_tries != 0) {
++		printf("reboot_kernel: waited %u x 1 s for swapfile work (icerb_swap)\n", rb_tries);
++	}
++#endif
+ 
+ 	/*
+ 	 * Notify the power management root domain that the system will shut down.
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 index 7f7a00ed5d0b51e1f93beaec0627c7c1155a5462..109c7e7460ea3aa9caaf8d165d204bc85100eb07 100644
 --- a/bsd/kern/kern_sig.c
@@ -4877,7 +6351,7 @@ index 7f7a00ed5d0b51e1f93beaec0627c7c1155a5462..109c7e7460ea3aa9caaf8d165d204bc8
  
  	target_act = (thread_t)port_name_to_thread(uap->thread_port,
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 94a949b572cc652d4dbc66e8987d3dad7e816564..e188a63937c8c72f12eed33f86e312070ff332cc 100644
+index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d4cb12290218214ec4df26576d7d5b63b6fff2d 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
 @@ -2361,6 +2361,8 @@ sysctl_sysctl_bootargs
@@ -4905,7 +6379,95 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..e188a63937c8c72f12eed33f86e31207
  #if DEVELOPMENT || DEBUG
  /* These sysctls are used to test the wired limit. */
  SYSCTL_INT(_vm, OID_AUTO, page_wire_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_wire_count, 0,
-@@ -7150,3 +7161,32 @@ SCALABLE_COUNTER_DEFINE(mach_eventlink_handoff_success_count);
+@@ -5300,6 +5311,72 @@ sysctl_timer_user_us_kernel_abstime SYSCTL_HANDLER_ARGS
+ 	return error;
+ }
+ 
++/* S10G-K1 icetmr: the timer slop counters of osfmk/kern/timer_call.c as one line; read only, any user */
++extern int icetmr_format(char *buf, size_t size);
++static int
++sysctl_icetmr SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char buf[1536];
++	int n = icetmr_format(buf, sizeof(buf));
++
++	return SYSCTL_OUT(req, buf, (size_t)(n < 0 ? 0 : n) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, icetmr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_icetmr, "A", "timer slop counters");
++
++/*
++ * kern.icetmr_procs (read only): for the first thread of WindowServer, Dock, sshd-session, Finder and SystemUIServer, the
++ * effective latency QoS tier the timers use (proc_get_effective_thread_policy), and where it comes from: the thread's own
++ * request, the task (base / over-ride / role / suppression) or the thread's QoS class table. Tier 0 = none, 1..6.
++ */
++extern int icetmr_task_line(task_t task, const char *name, int pid, char *buf, size_t size);
++struct icetmr_procs_ctx {
++	char *buf;
++	size_t size;
++	size_t len;
++};
++
++static int
++icetmr_procs_cb(proc_t p, void *arg)
++{
++	struct icetmr_procs_ctx *c = arg;
++	static const char *const names[] = { "WindowServer", "Dock", "sshd-session", "Finder", "SystemUIServer" };
++	char name[MAXCOMLEN + 1];
++	bool hit = false;
++
++	proc_name(proc_getpid(p), name, sizeof(name));
++	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		if (strncmp(name, names[i], MAXCOMLEN) == 0) {
++			hit = true;
++		}
++	}
++	if (!hit || c->len + 200 >= c->size) {
++		return PROC_RETURNED;
++	}
++	c->len += icetmr_task_line(proc_task(p), name, proc_getpid(p), c->buf + c->len, c->size - c->len);
++	return PROC_RETURNED;
++}
++
++static int
++sysctl_icetmr_procs SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	struct icetmr_procs_ctx c;
++
++	c.size = 2048;
++	c.len = 0;
++	c.buf = kalloc_data(c.size, Z_WAITOK | Z_ZERO);
++	if (c.buf == NULL) {
++		return ENOMEM;
++	}
++	proc_iterate(PROC_ALLPROCLIST, icetmr_procs_cb, &c, NULL, NULL);
++	int error = SYSCTL_OUT(req, c.buf, c.len + 1);
++	kfree_data(c.buf, c.size);
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, icetmr_procs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_icetmr_procs, "A",
++    "latency QoS tier of key processes");
++
+ SYSCTL_INT(_kern, OID_AUTO, timer_coalesce_bg_scale,
+     CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
+     &tcoal_prio_params.timer_coalesce_bg_shift, 0, "");
+@@ -5431,6 +5508,14 @@ timer_user_idle_level(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
+ 	if (error == 0 && changed) {
+ 		if (timer_set_user_idle_level(new_value) != KERN_SUCCESS) {
+ 			error = ERANGE;
++		} else {
++			/* S10G-K1 icetmr: who set the idle level, and when (kern.icetmr, "idle level history") */
++			extern void icetmr_idle_note(int oldv, int newv, int pid, const char *name);
++			proc_t cp = current_proc();
++			char cn[MAXCOMLEN + 1];
++
++			proc_name(proc_getpid(cp), cn, sizeof(cn));
++			icetmr_idle_note(old_value, new_value, proc_getpid(cp), cn);
+ 		}
+ 	}
+ 
+@@ -7150,3 +7235,32 @@ SCALABLE_COUNTER_DEFINE(mach_eventlink_handoff_success_count);
  SYSCTL_SCALABLE_COUNTER(_kern, mach_eventlink_handoff_success_count,
      mach_eventlink_handoff_success_count, "Number of successful handoffs");
  #endif /* DEBUG || DEVELOPMENT*/
@@ -4939,10 +6501,70 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..e188a63937c8c72f12eed33f86e31207
 +    0, 0, sysctl_boot_payload_memory, "A", "memory of the loader's image by piece, and what was given back");
 +#endif /* defined(__arm64__) */
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
-index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..259bff1178f48ec1cc6201ea8966389053ee061a 100644
+index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..65f50ca69d285704eab191196f77b525bcdfa98d 100644
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
-@@ -800,8 +800,12 @@ load_machfile(
+@@ -588,6 +588,26 @@ const int fourk_binary_compatibility_unsafe = TRUE;
+ 
+ #if XNU_TARGET_OS_OSX
+ 
++/*
++ * S16-K5 EL-12 (SURV14 EL), boot-arg icepac_quiet (code default 1, =0 every line as before): "running binary X in keys-off mode" is
++ * logged for every exec of a shell (zsh, bash, sh: HardeningExceptions.plist) -- 382 lines on the console, 116-127 in kmsg per run,
++ * all from the harness's own ssh commands. The first 5 are said, then one at each power of two with the count. Method: ours.
++ */
++static bool
++keysoff_say(void)
++{
++	static uint32_t keysoff_n;
++	static int keysoff_quiet = -1;
++
++	if (keysoff_quiet < 0) {
++		uint32_t v = 1;
++		(void)PE_parse_boot_argn("icepac_quiet", &v, sizeof(v));
++		keysoff_quiet = v != 0;
++	}
++	keysoff_n++;
++	return !keysoff_quiet || keysoff_n <= 5 || (keysoff_n & (keysoff_n - 1)) == 0;
++}
++
+ /* Determines whether this process may host/run third party plugins. */
+ static inline bool
+ process_is_plugin_host(struct image_params *imgp, load_result_t *result)
+@@ -612,7 +632,9 @@ process_is_plugin_host(struct image_params *imgp, load_result_t *result)
+ 		if (ret) {
+ 			proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+ 			set_proc_name(imgp, p);
+-			os_log(OS_LOG_DEFAULT, "%s: running binary \"%s\" in keys-off mode due to posix_spawnattr_disable_ptr_auth_a_keys_np", __func__, p->p_name);
++			if (keysoff_say()) {
++				os_log(OS_LOG_DEFAULT, "%s: running binary \"%s\" in keys-off mode due to posix_spawnattr_disable_ptr_auth_a_keys_np", __func__, p->p_name);
++			}
+ 		}
+ 		return ret;
+ 	}
+@@ -628,7 +650,9 @@ process_is_plugin_host(struct image_params *imgp, load_result_t *result)
+ 		if (IOVnodeHasEntitlement(imgp->ip_vp, (int64_t)imgp->ip_arch_offset, entitlement)) {
+ 			proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+ 			set_proc_name(imgp, p);
+-			os_log(OS_LOG_DEFAULT, "%s: running binary \"%s\" in keys-off mode due to entitlement: %s", __func__, p->p_name, entitlement);
++			if (keysoff_say()) {
++				os_log(OS_LOG_DEFAULT, "%s: running binary \"%s\" in keys-off mode due to entitlement: %s", __func__, p->p_name, entitlement);
++			}
+ 			return true;
+ 		}
+ 	}
+@@ -651,7 +675,9 @@ process_is_plugin_host(struct image_params *imgp, load_result_t *result)
+ 		if (strncmp(hardening_exceptions[i], identity, strlen(hardening_exceptions[i])) == 0) {
+ 			proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+ 			set_proc_name(imgp, p);
+-			os_log(OS_LOG_DEFAULT, "%s: running binary \"%s\" in keys-off mode due to identity: %s", __func__, p->p_name, identity);
++			if (keysoff_say()) {
++				os_log(OS_LOG_DEFAULT, "%s: running binary \"%s\" in keys-off mode due to identity: %s", __func__, p->p_name, identity);
++			}
+ 			return true;
+ 		}
+ 	}
+@@ -800,8 +826,12 @@ load_machfile(
  	int vm_map_pageshift = PAGE_SHIFT;
  #if defined(__arm64__)
  	if (result->is_64bit_addr) {
@@ -4955,7 +6577,7 @@ index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..259bff1178f48ec1cc6201ea89663890
  	} else {
  		vm_map_pageshift = (int)page_shift_user32;
  	}
-@@ -844,14 +848,23 @@ load_machfile(
+@@ -844,14 +874,23 @@ load_machfile(
  		vm_map_get_max_aslr_slide_section(map, &aslr_section_offset, &aslr_section_size);
  		aslr_section_offset = (random() % aslr_section_offset) * aslr_section_size;
  
@@ -4983,7 +6605,7 @@ index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..259bff1178f48ec1cc6201ea89663890
  
  		aslr_page_offset += aslr_section_offset;
  	}
-@@ -1480,7 +1493,9 @@ parse_machfile(
+@@ -1480,7 +1519,9 @@ parse_machfile(
  				 * directly to the given slide.
  				 */
  				mach_vm_address_t max_vm_addr = binresult->max_vm_addr;
@@ -4994,7 +6616,7 @@ index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..259bff1178f48ec1cc6201ea89663890
  			}
  		}
  
-@@ -1791,6 +1806,15 @@ parse_machfile(
+@@ -1791,6 +1832,15 @@ parse_machfile(
  						printf("validating initial pages of %s\n", vp->v_name);
  					}
  
@@ -5010,6 +6632,31 @@ index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..259bff1178f48ec1cc6201ea89663890
  					while (off < alloc_size && ret == LOAD_SUCCESS) {
  						tainted = CS_VALIDATE_TAINTED;
  
+@@ -3650,9 +3700,14 @@ load_rosetta(
+ 	}
+ 
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		/* iceland M16 (KERN-P2 item 4, yzddmr6 local/0107 load_rosetta): the slide in 16 KiB steps for a 64-bit
++		 * user map (icevm16=1), over the same window; with icevm16=0 the map's page step, as before */
++		const int slide_shift = vm_map_ice16_slide_shift(map);
++		const int slide_scale = slide_shift - vm_map_page_shift(map);
++
+ 		slide = random();
+-		slide = (slide % (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		slide <<= vm_map_page_shift(map);
++		slide = (slide % ((vm_map_get_max_loader_aslr_slide_pages(map) >> slide_scale) - 1)) + 1;
++		slide <<= slide_shift;
+ 	}
+ 
+ 	if (imgp->ip_origcputype == CPU_TYPE_X86_64) {
+@@ -3660,6 +3715,7 @@ load_rosetta(
+ 	}
+ 
+ 	rosetta_size = round_page(myresult->max_vm_addr - myresult->min_vm_addr);
++	rosetta_size = vm_map_round_page(rosetta_size, vm_map_ice16_mask(map));   /* 16 KiB with icevm16=1; identity (0 mask) with it off */
+ 	rosetta_load_addr = shared_cache_base - rosetta_size - slide;
+ 
+ 	*myresult = load_result_null;
 diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
 index 23bb9d616ded31edb69ac61f40c76a1a322303a9..d2482e76ee8cf987135a369e4c6825d9cf0a668e 100644
 --- a/bsd/kern/proc_info.c
@@ -5044,6 +6691,119 @@ index 53aba1c5f1539e118ce9c46de7e3cefcfeeae04c..c2b9a5c4c0fc7b1fe7f154a3a011dccc
  	}
  }
  STARTUP(OSLOG, STARTUP_RANK_SECOND, oslog_init_msgbuf);
+diff --git a/bsd/kern/subr_xxx.c b/bsd/kern/subr_xxx.c
+index e62c6a4f1816fcc9c585eec8e4f150b740037f0c..3a785f62c48ee573939129cf567af9f5c7fde50d 100644
+--- a/bsd/kern/subr_xxx.c
++++ b/bsd/kern/subr_xxx.c
+@@ -61,6 +61,8 @@
+  *	@(#)subr_xxx.c	8.1 (Berkeley) 6/10/93
+  */
+ 
++#include <pexpert/pexpert.h>
++#include <os/atomic_private.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+@@ -185,3 +187,99 @@ nosys(__unused struct proc *p, __unused struct nosys_args *args, __unused int32_
+ 	}
+ 	return ENOSYS;
+ }
++
++/*
++ * S15 Y2 (14 Dec 2026), boot-arg iceabi_cnt (built in 1; iceabi_cnt=0 = no counting): the counter row of the Darwin 26 system calls and
++ * of the calls that still answer ENOSYS. Method: yzddmr6 f356630b (k273 0001-darwin26-syscalls, APSL-2.0) and d46d254b (pipe2 / CLOFORK / at-syscalls)
++ * are already in this tree (GAIN8: pipe2 dup3 fchflagsat getumask aio_readv aio_writev fsctlat guarded_ftruncate_np, words iceabi27 and
++ * iceabi_pipe2); what a run could not say was whether macOS 27.3 userland calls any other number that falls on nosys(), or calls the eight at all
++ * (no "Bad system call" or ENOSYS line is in any of the 334 result folders read). Row: "iceabi: " once a minute while anything changed: calls
++ * of each of the eight, and the first 16 distinct nosys numbers with their process name and count. Ours: counts only, no behaviour change.
++ */
++static uint32_t abi_cnt_on = 1, abi_cnt_read;
++static uint32_t abi_hits[8];
++static const char *const abi_names[8] = { "pipe2", "dup3", "fchflagsat", "getumask", "aio_readv", "aio_writev", "fsctlat", "guarded_ftruncate_np" };
++static struct { uint32_t code, n; char comm[17]; } abi_nosys[16];
++static uint32_t abi_nosys_used, abi_nosys_other, abi_last_sum;
++
++static void
++abi_cnt_init(void)
++{
++	if (!abi_cnt_read) {
++		(void)PE_parse_boot_argn("iceabi_cnt", &abi_cnt_on, sizeof(abi_cnt_on));
++		if (abi_cnt_on) {
++			printf("iceabi: iceabi_cnt=1: the Darwin 26 system calls and the numbers that answer ENOSYS are counted, row every 10 s when it changed (iceabi_cnt=0 off)\n");
++		}
++		abi_cnt_read = 1;
++	}
++}
++
++void hakios_abi_hit(unsigned idx);
++void
++hakios_abi_hit(unsigned idx)
++{
++	if (idx < 8 && abi_cnt_on) {
++		os_atomic_inc(&abi_hits[idx], relaxed);
++	}
++}
++
++void hakios_abi_nosys(unsigned code, proc_t p);
++void
++hakios_abi_nosys(unsigned code, proc_t p)
++{
++	if (!abi_cnt_on) {
++		return;
++	}
++	for (uint32_t i = 0; i < 16; i++) {
++		uint32_t used = os_atomic_load(&abi_nosys_used, relaxed);
++		if (i < used) {
++			if (abi_nosys[i].code == code) {
++				os_atomic_inc(&abi_nosys[i].n, relaxed);
++				return;
++			}
++			continue;
++		}
++		/* a new number: take a slot (a rare race may take two for one number: counted twice, harmless) */
++		uint32_t at = os_atomic_inc_orig(&abi_nosys_used, relaxed);
++		if (at < 16) {
++			abi_nosys[at].code = code;
++			strlcpy(abi_nosys[at].comm, p ? proc_best_name(p) : "?", sizeof(abi_nosys[at].comm));
++			os_atomic_inc(&abi_nosys[at].n, relaxed);
++		} else {
++			os_atomic_inc(&abi_nosys_other, relaxed);
++		}
++		return;
++	}
++	os_atomic_inc(&abi_nosys_other, relaxed);
++}
++
++void hakios_abi_report(void);
++void
++hakios_abi_report(void)
++{
++	abi_cnt_init();
++	if (!abi_cnt_on) {
++		return;
++	}
++	uint32_t sum = abi_nosys_other;
++	for (int i = 0; i < 8; i++) {
++		sum += abi_hits[i];
++	}
++	uint32_t used = abi_nosys_used > 16 ? 16 : abi_nosys_used;
++	for (uint32_t i = 0; i < used; i++) {
++		sum += abi_nosys[i].n;
++	}
++	if (sum == abi_last_sum) {
++		return;
++	}
++	abi_last_sum = sum;
++	printf("iceabi: darwin26 calls: %s %u, %s %u, %s %u, %s %u, %s %u, %s %u, %s %u, %s %u\n", abi_names[0], abi_hits[0], abi_names[1], abi_hits[1],
++	    abi_names[2], abi_hits[2], abi_names[3], abi_hits[3], abi_names[4], abi_hits[4], abi_names[5], abi_hits[5], abi_names[6], abi_hits[6],
++	    abi_names[7], abi_hits[7]);
++	for (uint32_t i = 0; i < used; i++) {
++		printf("iceabi: nosys: syscall %u by %s: %u calls\n", abi_nosys[i].code, abi_nosys[i].comm, abi_nosys[i].n);
++	}
++	if (abi_nosys_other) {
++		printf("iceabi: nosys: %u more calls of numbers beyond the first 16\n", abi_nosys_other);
++	}
++}
 diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
 index edac75bcde1765bbd7a500064956b2166473e363..3b7e8bd93dacb0d652411b64879cb9f04a4569e5 100644
 --- a/bsd/kern/sys_generic.c
@@ -5280,10 +7040,10 @@ index edac75bcde1765bbd7a500064956b2166473e363..3b7e8bd93dacb0d652411b64879cb9f0
  write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
      off_t offset, int flags, guardid_t *puguard, user_ssize_t *retval)
 diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
-index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..312a1b73ca62fe4151a84f7056582b77e4d83849 100644
+index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..522106c83393dfbc1151d02f898e82c2453632a7 100644
 --- a/bsd/kern/sys_pipe.c
 +++ b/bsd/kern/sys_pipe.c
-@@ -388,13 +388,56 @@ expand_pipespace(struct pipe *p, int target_size)
+@@ -388,13 +388,72 @@ expand_pipespace(struct pipe *p, int target_size)
   */
  
  /* ARGSUSED */
@@ -5296,17 +7056,33 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..312a1b73ca62fe4151a84f7056582b77
 +}
 +
 +/*
++ * GAIN8 item 6d (8 Dec), iceabi_pipe2 (code default 0, NOT built in: UNPROVEN): pipe2 answers both descriptors in
++ * retval[0..1] as pipe(2) does, with nothing stored at fildes, for a libsystem_kernel whose pipe2 stores the two return
++ * registers itself (as libsyscall's custom __pipe.s does for pipe). Claim of lenzhang UniXNU-xiaomipad8pro e6b67916 k273
++ * 0002 (APSL-2.0 patch, carried by yzddmr6 d46d254: "macOS 27.3 libsystem_kernel expects pipe2(2) to return both
++ * descriptors in retval[0..1]"); re-implemented, nothing copied. NOT proven from Apple's sources: this tree's
++ * xnu-12377.121.6 libsyscall has no pipe2 wrapper (a generated plain stub, which returns x0 = retval[0] and needs the
++ * copyout below). With the wrong convention every pipe2 caller breaks, hence off unless the staged probe's pipe2 check
++ * fails with it off and passes with iceabi_pipe2=1 on a line. Sheng: nothing.
++ */
++static TUNABLE(uint32_t, iceabi_pipe2, "iceabi_pipe2", 0);
++
++/*
 + * pipe2(int fildes[2], int flags): pipe(2) that stores both descriptors at
 + * fildes and applies O_CLOEXEC, O_CLOFORK and O_NONBLOCK to them.
 + */
 +int
-+pipe2(proc_t p, struct pipe2_args *uap, __unused int32_t *retval)
++pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
 +{
++	{ extern void hakios_abi_hit(unsigned); hakios_abi_hit(0); }   /* S15 Y2 */
 +	int32_t fds[2];
 +	int error;
 +
 +	if (uap->flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
 +		return EINVAL;
++	}
++	if (iceabi_pipe2 == 1) {
++		return pipe_common(p, uap->flags, retval);      /* GAIN8 item 6d: both in the return slots */
 +	}
 +	error = pipe_common(p, uap->flags, fds);
 +	if (error) {
@@ -5340,7 +7116,7 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..312a1b73ca62fe4151a84f7056582b77
  	error = pipepair_alloc(&rpipe, &wpipe);
  	if (error) {
  		return error;
-@@ -409,7 +452,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+@@ -409,7 +468,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
  	if (error) {
  		goto freepipes;
  	}
@@ -5350,7 +7126,7 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..312a1b73ca62fe4151a84f7056582b77
  	rf->f_ops = &pipeops;
  	fp_set_data(rf, rpipe);
  
-@@ -418,7 +462,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+@@ -418,7 +478,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
  		fp_free(p, retval[0], rf);
  		goto freepipes;
  	}
@@ -7071,6 +8847,19 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  		    pager,
  		    page_offset + offset_in_page,
  		    (const void *)((const char *)data + offset_in_page),
+diff --git a/bsd/sys/event_private.h b/bsd/sys/event_private.h
+index 31dc0a48f1455bdfab63a3641f8688324d888931..a813c5ed7b229cb9fe0c31c627b68a0123ad75a5 100644
+--- a/bsd/sys/event_private.h
++++ b/bsd/sys/event_private.h
+@@ -269,6 +269,8 @@ typedef uint64_t kqueue_id_t;
+ #define NOTE_WL_END_OWNERSHIP    0x00000020
+ #define NOTE_WL_DISCOVER_OWNER   0x00000080
+ #define NOTE_WL_IGNORE_ESTALE    0x00000100
++/* INST17R5 F4: Darwin 27's libdispatch, with NOTE_WL_SYNC_WAKE: learn the owner from the loaded value, wake nobody (icekq_wl200) */
++#define NOTE_WL_DISCOVER_OWNER_ONLY 0x00000200
+ #define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
+ 
+ #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
 diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
 index c5028e4bc6379df85ddf24d7d491c22ae0307937..79a9649e761f055a83508548ab58da744b755bd1 100644
 --- a/bsd/sys/imgact.h
@@ -7332,10 +9121,18 @@ index c936022992f9f9f08f795f26df1978db6c429c4f..6a875659dca64cb8d1d287e0bc74312c
  
  void
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..2e3a4ccda956ce11a386340e9e1d6237677a6a4e 100644
+index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..8d2ef4578e3a0796737d7ec96c85f9a500df41be 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -139,6 +139,92 @@
+@@ -42,6 +42,7 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/debug.h>
++#include <kern/backtrace.h>
+ #include <kern/extmod_statistics.h>
+ #include <mach/mach_traps.h>
+ #include <mach/port.h>
+@@ -139,6 +140,92 @@
  #include <libkern/amfi/amfi.h>
  #include <IOKit/IOBSD.h>
  
@@ -7428,7 +9225,7 @@ index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..2e3a4ccda956ce11a386340e9e1d6237
  #if VM_MAP_DEBUG_APPLE_PROTECT
  SYSCTL_INT(_vm, OID_AUTO, map_debug_apple_protect, CTLFLAG_RW | CTLFLAG_LOCKED, &vm_map_debug_apple_protect, 0, "");
  #endif /* VM_MAP_DEBUG_APPLE_PROTECT */
-@@ -695,6 +781,13 @@ SYSCTL_SCALABLE_COUNTER(_vm, page_worker_inheritor_sleeps, page_worker_inheritor
+@@ -695,6 +782,13 @@ SYSCTL_SCALABLE_COUNTER(_vm, page_worker_inheritor_sleeps, page_worker_inheritor
  extern uint32_t vm_cheads;
  extern vm_chead_select_t vm_chead_select;
  extern boolean_t vm_chead_rehint;
@@ -7442,7 +9239,44 @@ index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..2e3a4ccda956ce11a386340e9e1d6237
  #if DEVELOPMENT || DEBUG
  SYSCTL_UINT(_vm, OID_AUTO, compressor_heads, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_cheads, 0, "");
  SYSCTL_UINT(_vm, OID_AUTO, compressor_head_select, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_chead_select, 0, "");
-@@ -2288,6 +2381,25 @@ shared_region_map_and_slide_2_np(
+@@ -738,11 +832,11 @@ log_stack_execution_failure(addr64_t vaddr, vm_prot_t prot)
+ /*
+  * shared_region_unnest_logging: level of logging of unnesting events
+  * 0	- no logging
+- * 1	- throttled logging of unexpected unnesting events (default)
++ * 1	- throttled logging of unexpected unnesting events (Apple default; S12-CLN CL-07: ours is 0)
+  * 2	- unthrottled logging of unexpected unnesting events
+  * 3+	- unthrottled logging of all unnesting events
+  */
+-int shared_region_unnest_logging = 1;
++int shared_region_unnest_logging = 0;     /* S12-CLN CL-07: 0 (was 1); `sysctl vm.shared_region_unnest_logging=1` brings the line back on a live system */
+ 
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");
+@@ -847,6 +941,22 @@ log_unnest_badness(
+ 		}
+ 	}
+ 
++	/*
++	 * S14 item 6: yzddmr6/onepluspad-2pro-macos 5c7882b4 local/vm-bound-opt-in-shared-region-unnest-backtraces.patch (APSL-2.0): with the existing
++	 * sysctl vm.shared_region_unnest_logging=4 (default 0 since CL-07, so this is off unless asked for; no word and no line bytes) at most
++	 * four suspect unnest call stacks are printed; the mapping behaviour is unchanged. It does not repeat CL-07 (CL-07 only moved the default).
++	 */
++	if (shared_region_unnest_logging == 4 && s < lowest_unnestable_addr) {
++		static unsigned int samples;
++		if (__sync_fetch_and_add(&samples, 1) < 4) {
++			uintptr_t frames[16];
++			unsigned int count = backtrace(frames, 16, NULL, NULL);
++			for (unsigned int i = 0; i < count; ++i) {
++				printf("unnest caller[%u] = %p\n", i, (void *)frames[i]);
++			}
++		}
++	}
++
+ 	DTRACE_VM4(log_unnest_badness,
+ 	    vm_map_t, m,
+ 	    vm_map_offset_t, s,
+@@ -2288,6 +2398,25 @@ shared_region_map_and_slide_2_np(
  	uint32_t random_val;
  	uint32_t slide_amount;
  
@@ -7468,7 +9302,7 @@ index 1c3ff6ff16ff531f81a2206353c7bf2f088e6175..2e3a4ccda956ce11a386340e9e1d6237
  	if (max_slide != 0) {
  		read_random(&random_val, sizeof random_val);
  		slide_amount = ((random_val % max_slide) & SLIDE_AMOUNT_MASK);
-@@ -3376,6 +3488,10 @@ SYSCTL_ULONG(_vm, OID_AUTO, vm_max_kernel_address, CTLFLAG_RD, (unsigned long *)
+@@ -3376,6 +3505,10 @@ SYSCTL_ULONG(_vm, OID_AUTO, vm_max_kernel_address, CTLFLAG_RD, (unsigned long *)
  extern uint32_t vm_page_pages;
  SYSCTL_UINT(_vm, OID_AUTO, pages, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_pages, 0, "");
  

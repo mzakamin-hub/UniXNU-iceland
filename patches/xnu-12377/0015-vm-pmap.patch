@@ -1,5 +1,5 @@
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea950024e95 100644
+index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..4317ec859b07a128f213139efde9b231fd3f5f26 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -134,6 +134,19 @@ extern u_int32_t random(void); /* from <libkern/libkern.h> */
@@ -101,7 +101,26 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
  
  	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
-@@ -2272,6 +2341,8 @@ pmap_bootstrap(
+@@ -2256,6 +2325,18 @@ pmap_bootstrap(
+ 	lck_attr_setdefault(&pmap_lck_rw_attr);
+ 	pmap_lck_rw_attr.lck_attr_val |= LCK_ATTR_RW_NO_SLEEP;
+ 
++#if defined(__arm64__)
++	{
++		/* GAIN9 item 5 (9 Dec): UniXNU 06e5e42's CTR_EL0 line (their stored arm64_icache_pipt_state is not
++		 * ported -- see caches_asm.s; the by-VA path reads CTR_EL0 per call). Evidence for the PIPT call. */
++		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++
++		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%llu\n",
++		    ctr, (ctr & CTR_EL0_L1Ip_MASK) >> CTR_EL0_L1Ip_OFFSET,
++		    4ull << (ctr & 0xf));
++	}
++#endif
++
+ #if XNU_MONITOR
+ #if (DEVELOPMENT || DEBUG) || CONFIG_CSR_FROM_DT
+ 	pmap_ppl_disable = ml_unsafe_kernel_text();
+@@ -2272,6 +2353,8 @@ pmap_bootstrap(
  	/*
  	 *	Initialize the kernel pmap.
  	 */
@@ -110,7 +129,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  #if ARM_PARAMETERIZED_PMAP
  	kernel_pmap->pmap_pt_attr = native_pt_attr;
  #endif /* ARM_PARAMETERIZED_PMAP */
-@@ -2710,7 +2781,9 @@ pmap_virtual_region(
+@@ -2710,7 +2793,9 @@ pmap_virtual_region(
  /*
   * Routines to track and allocate physical pages during early boot.
   * On most systems that memory runs from first_avail through to avail_end
@@ -121,7 +140,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
   */
  
  static unsigned int avail_page_count = 0;
-@@ -2729,9 +2802,30 @@ initialize_ram_ranges(void)
+@@ -2729,9 +2814,30 @@ initialize_ram_ranges(void)
  	assert(first <= end);
  	assert(first == (first & ~PAGE_MASK));
  	assert(end == (end & ~PAGE_MASK));
@@ -153,7 +172,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  }
  
  unsigned int
-@@ -2760,6 +2854,16 @@ pmap_next_page_hi(
+@@ -2760,6 +2866,16 @@ pmap_next_page_hi(
  	ppnum_t            * pnum,
  	__unused boolean_t might_free)
  {
@@ -170,7 +189,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  	return pmap_next_page(pnum);
  }
  
-@@ -2775,8 +2879,14 @@ pmap_next_page(
+@@ -2775,8 +2891,14 @@ pmap_next_page(
  	if (first_avail != avail_end) {
  		*pnum = (ppnum_t)atop(first_avail);
  		first_avail += PAGE_SIZE;
@@ -187,7 +206,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  		return TRUE;
  	}
  	assert(avail_page_count == 0);
-@@ -2826,7 +2936,8 @@ pmap_init(
+@@ -2826,7 +2948,8 @@ pmap_init(
  	 *	structures for pages we allocate to be page tables in
  	 *	pmap_expand().
  	 */
@@ -197,7 +216,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
  
  	/*
-@@ -2947,9 +3058,9 @@ pmap_assert_free(ppnum_t ppnum)
+@@ -2947,9 +3070,9 @@ pmap_assert_free(ppnum_t ppnum)
  		pmap_t pmap = ptep_get_pmap(first_ptep);
  		const char *type = (pmap == kernel_pmap) ? "Kernel" : "User";
  
@@ -210,7 +229,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  	}
  }
  #endif /* MACH_ASSERT */
-@@ -4127,7 +4238,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+@@ -4127,7 +4250,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
  {
  #if __ARM_PTE_PHYSMAP__
  	pvh_assert_locked(pai);
@@ -219,7 +238,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
  
  	pt_entry_t tmplate = *pte_p;
-@@ -4186,6 +4297,11 @@ pmap_remove_range_options(
+@@ -4186,6 +4309,11 @@ pmap_remove_range_options(
  	if (__improbable((pmap == kernel_pmap) && (va >= physmap_base) && (va < physmap_end))) {
  		panic("%s: attempt to remove mappings from the physical aperture for va: %p", __func__, (const void *) va);
  	}
@@ -231,7 +250,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  
  	num_removed = 0;
  	num_unwired = 0;
-@@ -4481,6 +4597,39 @@ done:
+@@ -4481,6 +4609,39 @@ done:
  	return eva;
  }
  
@@ -271,7 +290,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  __mockable void
  pmap_remove_options(
  	pmap_t pmap,
-@@ -4514,8 +4663,11 @@ pmap_remove_options(
+@@ -4514,8 +4675,11 @@ pmap_remove_options(
  	 *      Invalidate the translation buffer first
  	 */
  	va = start;
@@ -283,7 +302,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  
  #if XNU_TARGET_OS_XR
  		/* rdar://84856940 */
-@@ -4531,17 +4683,32 @@ pmap_remove_options(
+@@ -4531,17 +4695,32 @@ pmap_remove_options(
  		}
  #else /* XNU_TARGET_OS_XR */
  		l = ((va + pt_attr_twig_size(pt_attr)) & ~pt_attr_twig_offmask(pt_attr));
@@ -316,7 +335,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  	}
  
  	PMAP_TRACE(2, PMAP_CODE(PMAP__REMOVE) | DBG_FUNC_END);
-@@ -6039,7 +6206,20 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6039,7 +6218,20 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		 * the loader's lowdma=) is RAM all the same, and must be Normal non-cacheable rather than
  		 * Device: the driver bzero()s and memcpy()s it, and DC ZVA or an unaligned access to Device
  		 * memory is an alignment fault (panic "Unaligned kernel data abort" in bzero). */
@@ -338,7 +357,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7816,14 +7996,121 @@ pmap_disconnect(
+@@ -7816,14 +8008,121 @@ pmap_disconnect(
  boolean_t
  pmap_has_managed_page(ppnum_t first, ppnum_t last)
  {
@@ -465,7 +484,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  }
  
  /*
-@@ -7958,6 +8245,12 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
+@@ -7958,6 +8257,12 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
  
  
  	if (pmap != kernel_pmap) {
@@ -478,7 +497,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  		set_mmu_ttb((pmap->ttep & TTBR_BADDR_MASK) | (((uint64_t)pmap->hw_asid) << TTBR_ASID_SHIFT));
  	} else if (!pmap_user_ttb_is_clear()) {
  		pmap_clear_user_ttb_internal();
-@@ -7968,6 +8261,9 @@ MARK_AS_PMAP_TEXT void
+@@ -7968,6 +8273,9 @@ MARK_AS_PMAP_TEXT void
  pmap_clear_user_ttb_internal(void)
  {
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
@@ -488,7 +507,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  }
  
  void
-@@ -11502,7 +11798,8 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+@@ -11502,7 +11810,8 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
  	vm_map_address_t commpage_text_va = 0;
  
  	do {
@@ -498,7 +517,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  
  		// Generate a VA for the commpage text within the same nesting block as
  		// the data comm page, with a new leaf index we've just generated.
-@@ -11598,12 +11895,19 @@ static_assert((_COMM_PAGE32_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK) >= VM_MAX_ADDRESS
+@@ -11598,12 +11907,19 @@ static_assert((_COMM_PAGE32_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK) >= VM_MAX_ADDRESS
   */
  
  #elif (ARM_PGSHIFT == 12)
@@ -518,7 +537,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  #error Nested shared page mapping is unsupported on this config
  #endif
  
-@@ -11811,14 +12115,15 @@ pmap_is_exotic(
+@@ -11811,14 +12127,15 @@ pmap_is_exotic(
  }
  
  
@@ -537,7 +556,7 @@ index a9dcdfaedacba97ab1b3ad35bdd6a607ff1caf25..91161fc90f29abeff3a30418ae502ea9
  }
  
  boolean_t
-@@ -12958,7 +13263,7 @@ pmap_user_va_bits(pmap_t pmap __unused)
+@@ -12958,7 +13275,7 @@ pmap_user_va_bits(pmap_t pmap __unused)
  	uint64_t tcr_value = pmap_get_pt_attr(pmap)->pta_tcr_value;
  	return 64 - ((tcr_value >> TCR_T0SZ_SHIFT) & TCR_TSZ_MASK);
  #else
@@ -1112,6 +1131,21 @@ index 96f36cc8444976d3c2bad3277553754619271a4a..bf3a217695e28dd5afb9797b40aee7b1
  
  	while (size >= MIN_SWAP_FILE_SIZE) {
  		swap_file_pin = VM_SWAP_SHOULD_PIN(size);
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+index 7afe53d00dd2965acd938b6e2799486b37311dfb..3bfae105ac78fbefb8760aa43b0157b71250e645 100644
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -443,7 +443,9 @@ extern void vm_compressor_kdp_teardown(void);
+ #if !XNU_TARGET_OS_OSX
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          28
+ #else /* !XNU_TARGET_OS_OSX */
+-#define COMPRESSOR_FREE_RESERVED_LIMIT          128
++/* INST17R5 F2 / F-018: 512 (was 128) on this macOS port's 4 KiB pages (opp vm_compressor_xnu.h:446, APSL): 128 pages is 512 KiB, a reserve
++ * the compressor's own page needs ran through in one burst; 512 pages is 2 MiB, the same 128 x 16 KiB the stock value was sized for. */
++#define COMPRESSOR_FREE_RESERVED_LIMIT          512
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
+ #define COMPRESSOR_SCRATCH_BUF_SIZE vm_compressor_get_encode_scratch_size()
 diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 index c166c9b7ad754b52b53eca6678f31f5e6ae3ff5e..068f74ae6da468a682f4e0bd7657b981d9b873c7 100644
 --- a/osfmk/vm/vm_dyld_pager.c
@@ -1798,7 +1832,7 @@ index 34de1af716dae316baa5883e0108222b6b27ad96..e1b098196994b7e4dab3bb2afad1c58b
  
  #define KMEM_MAX_CLAIMS 50
 diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
-index fd9e108e2ba1450969d55fb00f9e2c69ba7c0b3e..c9c44c5811b596916bc31e0d0e12087f8841f97e 100644
+index fd9e108e2ba1450969d55fb00f9e2c69ba7c0b3e..2e7bbbfa8d39f4c30dca37c4bae80e8257e64e25 100644
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
 @@ -2660,6 +2660,12 @@ vm_map_locate_space_anywhere(
@@ -1899,7 +1933,7 @@ index fd9e108e2ba1450969d55fb00f9e2c69ba7c0b3e..c9c44c5811b596916bc31e0d0e12087f
  /*
   * Get status of this maps TPRO flag
   */
-@@ -19607,6 +19684,67 @@ vm_map_get_max_aslr_slide_section(
+@@ -19607,6 +19684,68 @@ vm_map_get_max_aslr_slide_section(
  #endif
  }
  
@@ -1932,6 +1966,7 @@ index fd9e108e2ba1450969d55fb00f9e2c69ba7c0b3e..c9c44c5811b596916bc31e0d0e12087f
 +	if (icevm16 != 0 &&
 +	    map->pmap != PMAP_NULL &&
 +	    map->pmap != kernel_pmap &&
++	    !pmap_is_nested(map->pmap) &&   /* KERN-P2 item 4: yzddmr6 local/0107 leaves nested pmaps alone too */
 +	    vm_map_is_64bit(map) &&
 +	    !map->is_nested_map &&
 +	    !vm_map_is_sealed_or_will_be_sealed(map) &&
@@ -2117,7 +2152,7 @@ index 08f5e0cd848b588b3d7fd33614c1bd2b3156294b..501e886a685b2e3029965019fa747e73
  extern void             vm_page_create_retired(ppnum_t pn);
  
 diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
-index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6aef63c67b 100644
+index c082d1afcaa835006fafc08b785c78d8843125ed..23e8e8a81368c902983e612f7b41d0c31ae30387 100644
 --- a/osfmk/vm/vm_pageout.c
 +++ b/osfmk/vm/vm_pageout.c
 @@ -272,6 +272,23 @@ TUNABLE_DEV_WRITEABLE(unsigned int, vm_page_max_speculative_age_q, "vm_page_max_
@@ -2138,7 +2173,7 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
 +#if XNU_TARGET_OS_OSX
 +/* kit2 APP2 #5: the 4 KiB free-page ceilings (vm_page_free_reserve) and VM_idle_compress (after vm_pageout()) */
-+TUNABLE(bool, vm_icevm_idlec, "icevm_idlec", false);
++TUNABLE(uint32_t, vm_icevm_idlec, "icevm_idlec", 0);   /* S10G K-G5: 1 = the fixed set, 2 = scaled to max_mem */
 +#endif /* XNU_TARGET_OS_OSX */
 +
  /*
@@ -2223,7 +2258,7 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
  #else
  	vm_pageout_state.vm_page_filecache_min_divisor = 27;
  	vm_pageout_state.vm_page_xpmapped_min_divisor = 36;
-@@ -6003,6 +6044,154 @@ vm_pageout(void)
+@@ -6003,6 +6044,185 @@ vm_pageout(void)
  }
  
  
@@ -2250,6 +2285,23 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +#define VM_IDLE_COMPRESS_INTERVAL_S     3u
 +#define VM_IDLE_COMPRESS_DELAY_S        30u
 +#define VM_IDLE_COMPRESS_BACKOFF        12u
++/*
++ * S10G K-G5, icevm_idlec=2 (built in; UniXNU 4a4dbb03 "cap idle compressor at 50 % pool occupancy and scale defaults for
++ * > 8 GiB RAM", BSD-2-Clause-Patent; way-port of the APSL hunk, constants only): with max_mem above 8 GiB the 3200 MiB target of
++ * the fixed set is crossed on any desktop, so the thread compressed all the time while UI apps ran and made decompress
++ * faults later. Scaled set: target 70 % of max_mem, first pass after 180 s (past session restore), every 10 s, 8192 pages a
++ * pass, and no pass once the compressor holds 50 % of c_segment_pages_compressed_limit (the 1024 MiB cap stays). icevm_idlec=1
++ * keeps the fixed set; below 8 GiB =2 behaves as =1.
++ */
++#define VM_IDLE_COMPRESS2_BATCH         8192u
++#define VM_IDLE_COMPRESS2_INTERVAL_S    10u
++#define VM_IDLE_COMPRESS2_DELAY_S       180u
++
++static inline bool
++vm_pageout_idle_compress_scaled(void)
++{
++	return vm_icevm_idlec >= 2 && max_mem > (8ULL << 30);
++}
 +
 +static void
 +vm_pageout_idle_compress_sleep(void *event, uint32_t secs)
@@ -2273,6 +2325,10 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +	const uint64_t comp_pg = (uint64_t)VM_PAGE_COMPRESSOR_COUNT;
 +	const uint64_t used_mb = (app_pg + (uint64_t)vm_page_wire_count + comp_pg) >> (20 - PAGE_SHIFT);
 +
++	if (vm_pageout_idle_compress_scaled()) {
++		return used_mb > ((max_mem >> 20) * 7u) / 10u && (comp_pg >> (20 - PAGE_SHIFT)) < VM_IDLE_COMPRESS_MAX_COMP_MB &&
++		       comp_pg < (uint64_t)c_segment_pages_compressed_limit / 2u;
++	}
 +	return used_mb > VM_IDLE_COMPRESS_TARGET_MB && (comp_pg >> (20 - PAGE_SHIFT)) < VM_IDLE_COMPRESS_MAX_COMP_MB;
 +}
 +
@@ -2281,8 +2337,10 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +{
 +	size_t q_scanned = 0, moved = 0;
 +
-+	while (q_scanned < q_budget && *scanned < VM_IDLE_COMPRESS_BATCH && vm_pageout_idle_compress_should_run()) {
-+		size_t chunk = MIN(q_budget - q_scanned, VM_IDLE_COMPRESS_BATCH - *scanned);
++	const size_t batch = vm_pageout_idle_compress_scaled() ? VM_IDLE_COMPRESS2_BATCH : VM_IDLE_COMPRESS_BATCH;
++
++	while (q_scanned < q_budget && *scanned < batch && vm_pageout_idle_compress_should_run()) {
++		size_t chunk = MIN(q_budget - q_scanned, batch - *scanned);
 +
 +		chunk = MIN(chunk, (size_t)VM_IDLE_COMPRESS_SLICE);
 +		moved += vm_pageout_page_queue(q, chunk, false);
@@ -2300,9 +2358,16 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +	uint64_t runs = 0, total = 0;
 +
 +	thread_set_thread_name(current_thread(), "VM_idle_compress");
++	/* max_mem is final by the time the delay is over (the loader hands the memory over later), so the set is chosen here */
 +	vm_pageout_idle_compress_sleep(&event, VM_IDLE_COMPRESS_DELAY_S);
++	if (vm_pageout_idle_compress_scaled()) {
++		vm_pageout_idle_compress_sleep(&event, VM_IDLE_COMPRESS2_DELAY_S - VM_IDLE_COMPRESS_DELAY_S);
++	}
 +	for (;;) {
-+		uint32_t secs = VM_IDLE_COMPRESS_INTERVAL_S;
++		const bool scaled = vm_pageout_idle_compress_scaled();
++		const uint32_t base_secs = scaled ? VM_IDLE_COMPRESS2_INTERVAL_S : VM_IDLE_COMPRESS_INTERVAL_S;
++		const size_t batch = scaled ? VM_IDLE_COMPRESS2_BATCH : VM_IDLE_COMPRESS_BATCH;
++		uint32_t secs = base_secs;
 +
 +		if (!vm_pageout_idle_compress_should_run()) {
 +			streak = 0;
@@ -2326,10 +2391,10 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +		if (throttled_cnt > 0) {
 +			moved += vm_pageout_idle_compress_queue(&vm_page_queue_throttled, throttled_cnt, &scanned);
 +		}
-+		if (anon_cnt > 0 && scanned < VM_IDLE_COMPRESS_BATCH) {
++		if (anon_cnt > 0 && scanned < batch) {
 +			moved += vm_pageout_idle_compress_queue(&vm_page_queue_anonymous, anon_cnt, &scanned);
 +		}
-+		if (moved < VM_IDLE_COMPRESS_BATCH / 4 && active_cnt > 0 && scanned < VM_IDLE_COMPRESS_BATCH) {
++		if (moved < batch / 4 && active_cnt > 0 && scanned < batch) {
 +			moved += vm_pageout_idle_compress_queue(&vm_page_queue_active, active_cnt, &scanned);
 +		}
 +
@@ -2351,7 +2416,7 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +			streak = 0;
 +		} else if (++streak >= VM_IDLE_COMPRESS_BACKOFF) {
 +			streak = VM_IDLE_COMPRESS_BACKOFF;
-+			secs = VM_IDLE_COMPRESS_INTERVAL_S * 4u;
++			secs = base_secs * 4u;
 +		}
 +		vm_pageout_idle_compress_sleep(&event, secs);
 +	}
@@ -2369,16 +2434,17 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
 +	if (kernel_thread_start_priority((thread_continue_t)vm_pageout_idle_compress_thread, NULL, MAXPRI_THROTTLE, &t) ==
 +	    KERN_SUCCESS && t != THREAD_NULL) {
 +		thread_deallocate(t);
-+		printf("VM_idle_compress: started (icevm_idlec=1): above %u MiB used with max_mem > 4 GiB (now %llu MiB), "
-+		    "free min %u target %u\n", VM_IDLE_COMPRESS_TARGET_MB, (unsigned long long)(max_mem >> 20),
-+		    vm_page_free_min, vm_page_free_target);
++		printf("VM_idle_compress: started (icevm_idlec=%u): above %u MiB used with max_mem > 4 GiB (now %llu MiB), "
++		    "free min %u target %u; =2 above 8 GiB: target 70 %% of max_mem = %llu MiB, first pass 180 s, every 10 s, 8192 pages\n",
++		    vm_icevm_idlec, VM_IDLE_COMPRESS_TARGET_MB, (unsigned long long)(max_mem >> 20),
++		    vm_page_free_min, vm_page_free_target, (unsigned long long)(((max_mem >> 20) * 7u) / 10u));
 +	}
 +}
 +#endif /* XNU_TARGET_OS_OSX */
  
  kern_return_t
  vm_pageout_internal_start(void)
-@@ -6087,6 +6276,9 @@ vm_pageout_internal_start(void)
+@@ -6087,6 +6307,9 @@ vm_pageout_internal_start(void)
  			panic("vm_pageout: Unable to create compressor thread no. %d (%d)\n", i, result);
  		}
  	}
@@ -2388,6 +2454,57 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..ac7cf395ab35ed76ecb901dfe3253e6a
  	return result;
  }
  
+@@ -11038,3 +11261,50 @@ out:
+ 	return err;
+ }
+ #endif /* DEVELOPMENT || DEBUG */
++
++/*
++ * S13-014 / S14 item 4 (14 Dec 2026), boot-arg icevm_row (built in 1; icevm_row=0 off): the page-out measure row. S13-014's set is, on our
++ * tree, ALREADY in except one value: the stock macOS pageout balance is icevm_pobal=1 (kit2 APP2 #4), the 4 KiB free-page ceilings x4
++ * with the idle compressor are icevm_idlec=2 (#5, the same patch as yzddmr6 ea05de26 "scale 4 KiB macOS free-page reserve limits to 16 KiB
++ * parity", APSL-2.0 patch text, read for this item), the memorystatus clean-warn is icemem_iwarn=1 (#8). The fourth, vm_compression_limit
++ * 6 GiB, is NOT taken: our compressor pool is max_mem (arm64 without ARM_LARGE_MEMORY, vm_compressor.c, about 10.2 GiB on this tablet:
++ * hw.memsize 10987831296 in every result folder), so a 6 GiB limit would LOWER the pool and bring the premature compressor jetsam it was
++ * meant to avoid on their smaller-RAM device; the tunable stays 0. What was missing is the measure: this row, every 10 s while anything was
++ * paged out, says the pages the pageout scan considered, those it compressed, the compressor's failures, and the free / pageable
++ * counts, so R1 can see whether the set holds on a drag (a surface pageout shows as compressions in the drag window). Counters are
++ * the scan's own (vm_pageout_vminfo, no new bookkeeping). Called from the HM03 reporter thread (osfmk/arm64/hakios_memtel.c).
++ */
++void hakios_vm_pressure_report(void);
++void
++hakios_vm_pressure_report(void)
++{
++	static int on = -1;
++	static uint64_t pc, pk, pf;
++	static uint32_t lines;
++
++	if (on < 0) {
++		uint32_t v = 1;
++
++		(void)PE_parse_boot_argn("icevm_row", &v, sizeof(v));
++		on = v != 0;
++		if (on) {
++			printf("icevm_row=1: the page-out measure row every 10 s while pages are paged out (icevm_row=0 off); the set itself is icevm_pobal icevm_idlec icemem_iwarn\n");
++		}
++	}
++	if (!on) {
++		return;
++	}
++	const uint64_t c = vm_pageout_vminfo.vm_pageout_compressions;
++	const uint64_t k = vm_pageout_vminfo.vm_pageout_considered_page;
++	const uint64_t f = vm_pageout_vminfo.vm_compressor_failed;
++
++	if (c == pc && f == pf && (lines >= 3 || k == pk)) {
++		return;
++	}
++	lines++;
++	printf("icevm: 10 s: pageout scan considered %llu pages, compressed %llu, compressor failed %llu; free %u pageable internal %u external %u (totals: compressed %llu)\n",
++	    k - pk, c - pc, f - pf, vm_page_free_count, vm_page_pageable_internal_count, vm_page_pageable_external_count, c);
++	pc = c;
++	pk = k;
++	pf = f;
++}
 diff --git a/osfmk/vm/vm_protos.h b/osfmk/vm/vm_protos.h
 index b8b9efab39a29ae84d273882a3eb785d310aafe3..3d7c45e8afebe3e8a6db273dcde05e7d67826179 100644
 --- a/osfmk/vm/vm_protos.h
@@ -2432,6 +2549,41 @@ index b8b9efab39a29ae84d273882a3eb785d310aafe3..3d7c45e8afebe3e8a6db273dcde05e7d
  extern void cs_validate_page(
  	struct vnode *vp,
  	memory_object_t pager,
+diff --git a/osfmk/vm/vm_reclaim.c b/osfmk/vm/vm_reclaim.c
+index 498af213203d0984b549f59fa910c448cb297f10..f6939ae7ef6e148a7f5268a7c3aebbf531377463 100644
+--- a/osfmk/vm/vm_reclaim.c
++++ b/osfmk/vm/vm_reclaim.c
+@@ -1192,9 +1192,27 @@ reclaim_chunk(vm_deferred_reclamation_metadata_t metadata,
+ 				kr = vm_map_behavior_set(map, start,
+ 				    end, VM_BEHAVIOR_REUSABLE);
+ 				if (kr != KERN_SUCCESS) {
+-					vmdr_log_error(
+-						"[%d] Failed to free(reusable) (0x%llx, 0x%llx) err=%d\n",
+-						metadata->vdrm_pid, start, end, kr);
++					/*
++					 * S16-K5 EL-03 (SURV14 EL), boot-arg icevmrc_quiet (code default 1, =0 every line as before): WallpaperAgent's deferred
++					 * reclaim failed 555 times in 17 s on cinst16 (289 / 178 on con12 / cs15on), ~2000 lines a minute, right before it crossed its
++					 * memory high watermark (EXC_RESOURCE corpse). The first 5 are said, then one at each power of two with the count. The cause
++					 * (err=1 is KERN_INVALID_ADDRESS: a range not backed in this map, 16K pages here) is the second step; the counter is its
++					 * census. Method: UniXNU 4c85c584 (print N, then count; APSL), ours.
++					 */
++					static uint32_t reclaim_free_fails;
++					static int reclaim_quiet = -1;
++
++					if (reclaim_quiet < 0) {
++						uint32_t v = 1;
++						(void)PE_parse_boot_argn("icevmrc_quiet", &v, sizeof(v));
++						reclaim_quiet = v != 0;
++					}
++					reclaim_free_fails++;
++					if (!reclaim_quiet || reclaim_free_fails <= 5 || (reclaim_free_fails & (reclaim_free_fails - 1)) == 0) {
++						vmdr_log_error(
++							"[%d] Failed to free(reusable) (0x%llx, 0x%llx) err=%d (%u so far)\n",
++							metadata->vdrm_pid, start, end, kr, reclaim_free_fails);
++					}
+ 				}
+ 				break;
+ 			default:
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 index 8bebebb4043c105c98741ea8f5f91092abaa8f08..fa7f6baf33d78b7f1465304e6f8f2ae621b20205 100644
 --- a/osfmk/vm/vm_resident.c

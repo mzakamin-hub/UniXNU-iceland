@@ -96,10 +96,33 @@ index 937ce42df60f44eccb8885281d8e8ee621b2910f..bd55aa1986efaa19f97fbbd8724745a7
  
  		/* Find the bus frequency next. */
 diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
-index 92a61810bdb2e45718d9b1a3200bfbc094ae34f7..1c867822b56dbb0c2a6a576f84af1fe021bb7c5d 100644
+index 92a61810bdb2e45718d9b1a3200bfbc094ae34f7..a94c0220cbe48634b4ad08abeaafdf2e363698f5 100644
 --- a/pexpert/arm/pe_init.c
 +++ b/pexpert/arm/pe_init.c
-@@ -243,6 +243,19 @@ PE_initialize_console(PE_Video * info, int op)
+@@ -230,6 +230,22 @@ check_for_panic_log(void)
+ 	loader_checkpoint(64);   /* hakios: panic region zeroed */
+ }
+ 
++/*
++ * S16-K5 EL-06 (SURV14 EL), for debug_log_init (osfmk/kern/debug.c, boot-arg icepram): the panic region is a buffer of kernel memory
++ * instead of iBoot's /pram (this board has none: "debug_log_init: Error!! gPanicBase is still not initialized" at every boot, so
++ * panic text had nowhere to go but the console). The header is cleared and the region's size set as check_for_panic_log does for
++ * the device tree's. Method: lenzhang 77d86765 (ADT /pram + embedded-panic-log-size, GPL: the idea only); the memory is ours.
++ */
++void PE_panic_region_set(vm_offset_t base, unsigned int size);
++void
++PE_panic_region_set(vm_offset_t base, unsigned int size)
++{
++	gPanicBase = base;
++	gPanicSize = size;
++	panic_text_len = size - sizeof(struct embedded_panic_header);
++	panic_info = (struct embedded_panic_header *)gPanicBase;
++}
++
+ int
+ PE_initialize_console(PE_Video * info, int op)
+ {
+@@ -243,6 +259,19 @@ PE_initialize_console(PE_Video * info, int op)
  	case kPEDisableScreen:
  		initialize_screen(info, op);
  		last_console = switch_to_serial_console();
@@ -119,7 +142,7 @@ index 92a61810bdb2e45718d9b1a3200bfbc094ae34f7..1c867822b56dbb0c2a6a576f84af1fe0
  		kprintf("kPEDisableScreen %d\n", last_console);
  		break;
  
-@@ -362,22 +375,36 @@ PE_init_iokit(void)
+@@ -362,22 +391,36 @@ PE_init_iokit(void)
  			image_size = default_progress.width;
  			delta = &default_progress.dx;
  		}
@@ -169,7 +192,7 @@ index 92a61810bdb2e45718d9b1a3200bfbc094ae34f7..1c867822b56dbb0c2a6a576f84af1fe0
  	}
  
  	if (kdebug_enable && kdebug_debugid_enabled(IOKDBG_CODE(DBG_BOOTER, 0))) {
-@@ -567,10 +594,20 @@ PE_create_console(void)
+@@ -567,10 +610,20 @@ PE_create_console(void)
  	 */
  	check_for_panic_log();
  
@@ -191,7 +214,7 @@ index 92a61810bdb2e45718d9b1a3200bfbc094ae34f7..1c867822b56dbb0c2a6a576f84af1fe0
  	}
  }
  
-@@ -706,7 +743,14 @@ PE_init_panicheader()
+@@ -706,7 +759,14 @@ PE_init_panicheader()
  		return;
  	}
  
@@ -493,6 +516,62 @@ index 1ef8caa7ecbcfae4c8783110d44ad3c0d7744013..e80664e761f7c53d3b0150427659bc31
  		}
  
  		/*
+diff --git a/pexpert/gen/pe_gen.c b/pexpert/gen/pe_gen.c
+index 6740cb08af92d49ed064634c74d32cdda2c4a6fd..044a7656ea1bf7d05447503c567d695b4c61d618 100644
+--- a/pexpert/gen/pe_gen.c
++++ b/pexpert/gen/pe_gen.c
+@@ -141,6 +141,29 @@ PE_init_printf(boolean_t vm_initialized)
+ 	}
+ }
+ 
++/*
++ * S10G A-G3 (survey syscall-abi G3), iceseedfp (built in on, iceseedfp=0 off), log only: an 8-byte fingerprint of the first seed
++ * the bootloader hands over (FNV-1a 64 over the bytes, one more mixing round; never the seed itself), kept here and said once
++ * later by pe_seed_fingerprint_say() (hakios_iceland_idle_init) as "iceseedfp: ...". Two boots of one payload show the same
++ * value if /chosen/random-seed is fixed in the payload and DarwinBoot mixed in nothing (EFI_RNG absent): the survey's open
++ * question. 12 bytes of bss, in the room the idle statistics left.
++ */
++static uint64_t pe_seed_fp;
++static uint32_t pe_seed_len;
++
++void pe_seed_fingerprint_say(void);
++void
++pe_seed_fingerprint_say(void)
++{
++	uint32_t word = 1;
++
++	(void)PE_parse_boot_argn("iceseedfp", &word, sizeof(word));
++	if (word != 0) {
++		printf("iceseedfp: bootloader seed fingerprint %016llx over %u bytes (FNV-1a 64; compare two boots of one payload: equal = fixed seed)\n",
++		    pe_seed_fp, pe_seed_len);
++	}
++}
++
+ __mockable uint32_t
+ PE_get_random_seed(unsigned char *dst_random_seed, uint32_t request_size)
+ {
+@@ -202,11 +225,21 @@ PE_get_random_seed(unsigned char *dst_random_seed, uint32_t request_size)
+ 	 * Copy from the device tree into the destination buffer,
+ 	 * count the number of null bytes and null out the device tree.
+ 	 */
++	uint64_t fp = 0xcbf29ce484222325ULL;
++
+ 	for (i = 0; i < size; i++, src_random_seed++, dst_random_seed++) {
+ 		*dst_random_seed = *src_random_seed;
+ 		null_count += *src_random_seed == (unsigned char)0;
++		fp = (fp ^ *src_random_seed) * 0x100000001b3ULL;
+ 		*src_random_seed = (unsigned char)0;
+ 	}
++	if (pe_seed_len == 0 && size != 0) {
++		fp ^= fp >> 31;
++		fp *= 0x7fb5d329728ea185ULL;
++		fp ^= fp >> 27;
++		pe_seed_fp = fp;
++		pe_seed_len = size;
++	}
+ 	if (null_count == size) {
+ 		/* All nulls is no seed - return 0 */
+ 		size = 0;
 diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
 index 70fd0899da878d0432fabe325c5f53f921f4157d..51d19735a5f553998336d75083f62b2755bf6db0 100644
 --- a/pexpert/pexpert/arm64/board_config.h

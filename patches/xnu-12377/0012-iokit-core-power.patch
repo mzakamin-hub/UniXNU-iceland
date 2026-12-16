@@ -45,6 +45,27 @@ index cb6b015eb63e9d64fa0e122d21472739deb8fbe6..a2789a0172f4e6222dbb599c13ba4f3c
  #define REMOTE					IIG_REMOTE
  #define LOCALHOST				IIG_LOCALHOST
  #define INVOKEREPLY				IIG_INVOKEREPLY
+diff --git a/iokit/IOKit/pwr_mgt/RootDomain.h b/iokit/IOKit/pwr_mgt/RootDomain.h
+index cd582738fc521f7fa4d4f9921529c7fd55c271f9..924d89cd8f478d3d5a071cd64d87e4fb45a60c5a 100644
+--- a/iokit/IOKit/pwr_mgt/RootDomain.h
++++ b/iokit/IOKit/pwr_mgt/RootDomain.h
+@@ -160,6 +160,8 @@ __END_DECLS
+ 
+ #define IOPM_ROOTDOMAIN_REV        2
+ 
++extern "C" IOReturn hakios_iceland_lpm_inject(bool on);   /* icepm_lpm_test=1: friend of IOPMrootDomain below */
++
+ class IOPMrootDomain : public IOService
+ {
+ 	OSDeclareFinalStructors(IOPMrootDomain);
+@@ -950,6 +952,7 @@ private:
+ 	void        handlePowerNotification( UInt32 msg );
+ 
+ 	IOReturn    setPMSetting(const OSSymbol *, OSObject *);
++	friend IOReturn hakios_iceland_lpm_inject(bool on);   /* icepm_lpm_test=1 (IOPMrootDomain.cpp): the kernel relays LowPowerMode itself */
+ 
+ 	void        startIdleSleepTimer( uint32_t inMilliSeconds );
+ 	void        cancelIdleSleepTimer( void );
 diff --git a/iokit/Kernel/GenericARMPE.cpp b/iokit/Kernel/GenericARMPE.cpp
 index da265697b599ccabcfabdffd9f39d262bffc4306..c0494cb03ba9f6bf56d8819ae0823dacfc25e919 100644
 --- a/iokit/Kernel/GenericARMPE.cpp
@@ -632,6 +653,32 @@ index ee5edb3a44691bdbd6bca5f536aa0bb9075d03d5..c9043ceac20c65af7776340420408bdc
  	return parent;
  }
  #endif
+diff --git a/iokit/Kernel/IOKitDebug.cpp b/iokit/Kernel/IOKitDebug.cpp
+index 8698ba15c8e50bdc2c99895c09af6dab67fd16f7..780b6e6bd5d87d2e28020c5040d0397b792d07e5 100644
+--- a/iokit/Kernel/IOKitDebug.cpp
++++ b/iokit/Kernel/IOKitDebug.cpp
+@@ -1228,6 +1228,21 @@ SkipName(uint32_t options, const char * name, size_t namesLen, const char * name
+ 
+ #endif /* IOTRACKING */
+ 
++#if !IOTRACKING
++/*
++ * S10G-K1 HM-01: without IOTracking (DEVELOPMENT now) osfmk/kern/zalloc.c zone_leaks() still calls this; there is nothing to scan
++ * with, so every instance is marked referenced (nothing is reported as a leak) and none found.
++ */
++extern "C" void
++zone_leaks_scan(uintptr_t * instances, uint32_t count, __unused uint32_t zoneSize, uint32_t * found)
++{
++	for (uint32_t idx = 0; idx < count; idx++) {
++		instances[idx] |= kInstanceFlagReferenced;
++	}
++	*found = 0;
++}
++#endif /* !IOTRACKING */
++
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ static kern_return_t
 diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
 index 779de89b45c93d7a3bed2b82ea978b0ad856a1b6..cc2c1afef34f7d6a0884907b0a20e2822d0b9544 100644
 --- a/iokit/Kernel/IOMemoryDescriptor.cpp
@@ -657,7 +704,7 @@ index 779de89b45c93d7a3bed2b82ea978b0ad856a1b6..cc2c1afef34f7d6a0884907b0a20e282
  		    && pmap_has_managed_page((ppnum_t) atop_64(physAddr), (ppnum_t) atop_64(physAddr + segLen - 1))) {
  			OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx",
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..782a76ec42e7b04f5820aac3b73adda81a77e5ae 100644
+index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..716898e7b7c402818d56888e52463b4ce475af16 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -574,6 +574,27 @@ static uint32_t         gNoIdleFlag = 0;
@@ -688,7 +735,46 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..782a76ec42e7b04f5820aac3b73adda8
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -7825,6 +7846,9 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+@@ -1695,7 +1716,7 @@ static OSSharedPtr<const OSSymbol> gIOPMSettingLowLatencyAudioModeKey;
+ //
+ //******************************************************************************
+ 
+-#define kRootDomainSettingsCount           21
++#define kRootDomainSettingsCount           22
+ #define kRootDomainNoPublishSettingsCount  4
+ 
+ bool
+@@ -1753,6 +1774,7 @@ IOPMrootDomain::start( IOService * nub )
+ 		OSSymbol::withCString(kIOPMSettingProModeDefer),
+ 		gIOPMSettingSilentRunningKey,
+ 		gIOPMSettingLowLatencyAudioModeKey,
++		OSSymbol::withCString("LowPowerMode"),	/* G3 icepm_lpm: relayed to registerPMSettingController clients (HakiosIcelandThermalLevel.cpp) */
+ 	};
+ 
+ 	OSSharedPtr<const OSSymbol> noPublishSettingsArr[kRootDomainNoPublishSettingsCount] =
+@@ -5181,6 +5203,21 @@ unlock_exit:
+ 	return kIOReturnSuccess;
+ }
+ 
++// icepm_lpm_test=1 (HakiosIcelandThermalLevel.cpp): the kernel sets the "LowPowerMode" PM setting itself, through this
++// function's own relay (setPMSetting), as powerd's value would arrive after setProperties' entitlement check (a kernel
++// thread has no entitlement, so setProperties cannot be used; sudo is not on the tablet).
++extern "C" IOReturn hakios_iceland_lpm_inject(bool on);
++IOReturn
++hakios_iceland_lpm_inject(bool on)
++{
++	OSSharedPtr<const OSSymbol> key = OSSymbol::withCString("LowPowerMode");
++
++	if (gRootDomain == NULL || !key) {
++		return kIOReturnNotReady;
++	}
++	return gRootDomain->setPMSetting(key.get(), on ? kOSBooleanTrue : kOSBooleanFalse);
++}
++
+ //******************************************************************************
+ // copyPMSetting (public)
+ //
+@@ -7825,6 +7862,9 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
  	// Conditions that prevent idle and demand system sleep.
  
  	do {
@@ -698,7 +784,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..782a76ec42e7b04f5820aac3b73adda8
  		if (gSleepDisabledFlag) {
  			err = kPMConfigPreventSystemSleep;
  			break;
-@@ -7835,7 +7859,22 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+@@ -7835,7 +7875,22 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
  			break;
  		}
  
@@ -722,7 +808,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..782a76ec42e7b04f5820aac3b73adda8
  			err = kPMSystemRestartBootingInProgress; // 2. restart or shutdown in progress
  			break;
  		}
-@@ -8522,6 +8561,10 @@ IOPMrootDomain::dispatchPowerEvent(
+@@ -8522,6 +8577,10 @@ IOPMrootDomain::dispatchPowerEvent(
  					gSleepDisabledFlag = 0;
  				}
  			}
@@ -733,7 +819,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..782a76ec42e7b04f5820aac3b73adda8
  
  			if (lowBatteryCondition || thermalEmergencyState) {
  				if (lowBatteryCondition) {
-@@ -13540,3 +13583,47 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
+@@ -13540,3 +13599,47 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
  
  #endif /* defined(__i386__) || defined(__x86_64__) */
  
@@ -782,7 +868,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..782a76ec42e7b04f5820aac3b73adda8
 +}
 +
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
-index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..630eeaebce38299da43fce49f67b9152b187ea3d 100644
+index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..73ed7759a202475992d21b4214ea8f4a820fb305 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
 @@ -871,6 +871,8 @@ getCStringForObject(OSObject *inObj, char *outStr, size_t outStrLen)
@@ -812,6 +898,89 @@ index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..630eeaebce38299da43fce49f67b9152
  	/* 30 seconds has elapsed - panic */
  	panic("Halt/Restart Timed Out");
  
+@@ -2083,6 +2096,74 @@ IOPlatformExpertDevice::compareName( OSString * name,
+ 	return IODTCompareNubName( this, name, matched );
+ }
+ 
++/*
++ * S10G ID-1 (lane ID's SPEC build/runs/surv10g/id/SPEC.md, APPROVED 13 Dec): iceid_mock, built in on, iceid_mock=0 off. The
++ * ADT stays Mac17,11 (model, board-id, chip-id, compatible untouched); only the /product keys that claim hardware we do not
++ * have are brought to the MacBook Neo (J700AP) shape, from Apple's own J700 DeviceTree values and our panel / RAM / EL2:
++ * no OLED, burn-in, notch or round corners, sRGB, memory class 8, no virtualization, name "MacBook Neo", SoC "Apple M3".
++ * Word: 1 = every group (0x3f); 0x80 | mask = only those groups (bisect: 0x01 display, 0x02 colour, 0x04 brand, 0x08 virt,
++ * 0x10 memory, 0x20 name). Runs before any matching, so every reader sees it. Method: Snapintosh t6041_12c.py (MIT),
++ * caihong pad_adt_identity.py (BSD); written here.
++ */
++struct iceid_key {
++	uint8_t     group;
++	uint8_t     op;                 /* 0 remove, 1 string, 2 u32 */
++	const char *key;
++	const char *str;
++	uint32_t    val;
++};
++
++static void
++iceid_mock_apply(IORegistryEntry * dt)
++{
++	static const struct iceid_key keys[] = {
++		{ 0x01, 0, "oled-display", NULL, 0 },
++		{ 0x01, 0, "supports-burnin-mitigation", NULL, 0 },
++		{ 0x01, 0, "partially-occluded-display", NULL, 0 },
++		{ 0x01, 0, "has-round-cornered-mac-display", NULL, 0 },
++		{ 0x02, 1, "artwork-display-gamut", "sRGB", 0 },
++		{ 0x02, 0, "ideal-screen-colorspace", NULL, 0 },
++		{ 0x04, 1, "product-soc-name", "Apple M3", 0 },
++		{ 0x08, 2, "has-virtualization", NULL, 0 },
++		{ 0x10, 2, "device-perf-memory-class", NULL, 8 },
++		{ 0x20, 1, "product-name", "MacBook Neo", 0 },
++		{ 0x20, 1, "product-description", "MacBook Neo", 0 },
++	};
++	uint32_t word = 1;
++
++	(void)PE_parse_boot_argn("iceid_mock", &word, sizeof(word));
++	const uint32_t mask = (word & 0x80) ? (word & 0x3f) : (word ? 0x3f : 0);
++	unsigned nset = 0, nremoved = 0;
++	IORegistryEntry * product = (mask && dt) ? dt->childFromPath("product", gIODTPlane) : NULL;
++
++	if (!product) {
++		printf("iceid_mock: off\n");
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		const struct iceid_key * k = &keys[i];
++
++		if (!(k->group & mask)) {
++			continue;
++		}
++		if (k->op == 0) {
++			if (product->getProperty(k->key)) {
++				product->removeProperty(k->key);
++				nremoved++;
++			}
++		} else if (k->op == 1) {
++			product->setProperty(k->key, (void *)(uintptr_t)k->str, (unsigned int)strlen(k->str) + 1);
++			nset++;
++		} else {
++			uint32_t v = k->val;
++			product->setProperty(k->key, &v, sizeof(v));
++			nset++;
++		}
++	}
++	product->release();
++	printf("iceid_mock: /product: mask %#x, set %u, removed %u (MacBook Neo shape; model kept); brand %s\n", mask, nset, nremoved, (mask & 0x04) ? "Apple M3" : "off");
++}
++
+ bool
+ IOPlatformExpertDevice::init(void *dtRoot)
+ {
+@@ -2090,6 +2171,7 @@ IOPlatformExpertDevice::init(void *dtRoot)
+ 	bool                ok;
+ 
+ 	if ((dtRoot != NULL) && (dt = IODeviceTreeAlloc(dtRoot))) {
++		iceid_mock_apply(dt);
+ 		ok = super::init( dt, gIODTPlane );
+ 	} else {
+ 		ok = super::init();
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
 index 53f7ca366bf51b3f97684167b3cf050b74072443..cef2303f839f8fda5ae7c096fc2db73a762a9e26 100644
 --- a/iokit/Kernel/IOService.cpp
@@ -876,10 +1045,10 @@ index 53f7ca366bf51b3f97684167b3cf050b74072443..cef2303f839f8fda5ae7c096fc2db73a
  		dopanic = (dopanic && (loops >= (timeoutExtensions - 1)));
  #endif
 diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
-index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567cef0e6c93c 100644
+index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..5d341c0a6635f27f39821579e0eb4653fd9a3ca4 100644
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp
-@@ -61,6 +61,111 @@
+@@ -61,6 +61,141 @@
  #include "IOServicePrivate.h"
  #include "IOServicePMPrivate.h"
  #include "IOKitKernelInternal.h"
@@ -903,6 +1072,15 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567ce
 + * AppleUSB20XHCIPort / AppleUSB30XHCIPort, IOUSBMassStorageDriverNub), the check reads the service's OWN vtable entry
 + * of the method (its slot found once in IOService's vtable, PAC bits stripped), as iceiowl_slot_says() does for
 + * checkForWork(). Every other class, and every line without the word, keeps the check as it was.
++ *
++ * PEER1 item 3.1 (8 Dec), icepm_all=1 (built in; icepm_all=0 on a line = the USB-only check above, as before): the
++ * same own-vtable read for EVERY class, not only the USB host stack (method: UniXNU #350 b920e3a
++ * linux-iokit-vtable-compare.patch, BSD-2-Clause-Patent; under upstream clang without the builtin the three
++ * OSMemberFunctionCast checks fold to "not overridden" for all classes, so every non-USB Apple driver that
++ * overrides powerChangeDone / powerStateDidChangeTo / powerStateWillChangeTo is never told of its own power
++ * changes, where Apple's kernel tells them). The slot search and the entry compare are the code above, unchanged;
++ * only the gate widens. The USB gate's own state (iceusbh PMLOOK / PORTON) is still read first, so those words
++ * behave as before. Log: "icepm_all: <class> overrides <method>..." (the first 64, as the USB lines were capped).
 + */
 +extern "C" const uintptr_t iceland_pm_iosvt[] __asm__("__ZTV9IOService");
 +extern "C" void iceland_pm_pcd(void) __asm__("__ZN9IOService15powerChangeDoneEm");
@@ -911,6 +1089,7 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567ce
 +
 +enum { kIcelandPMPcd, kIcelandPMDid, kIcelandPMWill, kIcelandPMCount };
 +static int gIcelandPMOn = -1;
++static int gIcelandPMAll = -1;	/* PEER1 3.1: icepm_all (built in 1): the own-vtable check for every class */
 +static int gIcelandPMSlot[kIcelandPMCount] = { -1, -1, -1 };
 +static uint32_t gIcelandPMSaid;
 +/* UH10 (29 Nov 2026): iceusbh 0x2000000 PMLOOK (with 0x84; bsd/dev/hakios_iceland_usbh.h), read only: each power change of a
@@ -948,8 +1127,21 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567ce
 +	return false;
 +}
 +
-+/* 1: the service's class overrides IOService's method `which'; 0: it does not, or no USB host stack class, or the slot is
-+ * unknown (then the caller keeps its own answer) */
++/* PEER1 3.1: icepm_all, read once (PE_parse_boot_argn(); built in =1, =0 on a line is the USB-only gate above) */
++static bool
++iceland_pm_all(void)
++{
++	if (gIcelandPMAll < 0) {
++		uint32_t w = 0;
++
++		(void)PE_parse_boot_argn("icepm_all", &w, sizeof(w));
++		gIcelandPMAll = (w == 1);
++	}
++	return gIcelandPMAll != 0;
++}
++
++/* 1: the service's class overrides IOService's method `which'; 0: it does not, or no USB host stack class (and
++ * icepm_all off), or the slot is unknown (then the caller keeps its own answer) */
 +static bool
 +iceland_pm_overrides(const IOService *service, int which)
 +{
@@ -957,8 +1149,14 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567ce
 +	const uintptr_t target = (uintptr_t)ptrauth_strip((void *)kTarget[which], ptrauth_key_function_pointer);
 +	const uintptr_t *vt;
 +	uintptr_t entry;
++	bool usb, all;
 +
-+	if (!iceland_pm_usb(service)) {
++	if (!service) {
++		return false;
++	}
++	usb = iceland_pm_usb(service);	/* still read first: it latches the iceusbh PMLOOK / PORTON state */
++	all = iceland_pm_all();
++	if (!usb && !all) {
 +		return false;
 +	}
 +	if (gIcelandPMSlot[which] == -1) {
@@ -982,7 +1180,8 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567ce
 +	entry = (uintptr_t)ptrauth_strip((void *)vt[gIcelandPMSlot[which] - 2], ptrauth_key_function_pointer);
 +	if (entry != target && gIcelandPMSaid < 64) {
 +		gIcelandPMSaid++;
-+		IOLog("iceusbh: pm: %s overrides %s: told of its own power changes, as in Apple's kernel\n",
++		IOLog("%s: %s overrides %s: told of its own power changes, as in Apple's kernel\n",
++		    usb ? "iceusbh: pm" : "icepm_all",	/* PEER1 3.1: the widened gate says which way it was told */
 +		    service->getMetaClass()->getClassName(),
 +		    which == kIcelandPMPcd ? "powerChangeDone" : which == kIcelandPMDid ? "powerStateDidChangeTo" : "powerStateWillChangeTo");
 +	}
@@ -991,27 +1190,27 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567ce
  
  #if USE_SETTLE_TIMER
  static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
-@@ -512,6 +617,8 @@ IOService::PMinit( void )
+@@ -512,6 +647,8 @@ IOService::PMinit( void )
  		    OSMemberFunctionCast(void (*)(void),
  		    this, &IOService::powerChangeDone)) {
  			fPCDFunctionOverride = true;
 +		} else if (iceland_pm_overrides(this, kIcelandPMPcd)) {
-+			fPCDFunctionOverride = true;    /* USBH-C: D8 (above), the USB host stack only, iceusbh 0x80 */
++			fPCDFunctionOverride = true;    /* USBH-C: D8 (above); PEER1 3.1: every class with icepm_all=1 */
  		}
  
  #if PM_VARS_SUPPORT
-@@ -1346,7 +1453,9 @@ IOService::handleRegisterPowerDriver( IOPMRequest * request )
+@@ -1346,7 +1483,9 @@ IOService::handleRegisterPowerDriver( IOPMRequest * request )
  		    ((OSMemberFunctionCast(void (*)(void),
  		    root, &IOService::powerStateWillChangeTo)) !=
  		    ((OSMemberFunctionCast(void (*)(void),
 -		    this, &IOService::powerStateWillChangeTo))))) {
 +		    this, &IOService::powerStateWillChangeTo)))) ||
-+		    iceland_pm_overrides(this, kIcelandPMDid) ||       /* USBH-C: D8 (above), the USB host stack only, iceusbh 0x80 */
++		    iceland_pm_overrides(this, kIcelandPMDid) ||       /* USBH-C: D8 (above); PEER1 3.1: every class with icepm_all=1 */
 +		    iceland_pm_overrides(this, kIcelandPMWill)) {
  			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
  				PM_LOCK();
  				fInterestedDrivers->appendNewInformee(powerDriver);
-@@ -2914,6 +3023,16 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
+@@ -2914,6 +3053,16 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
  	newPowerState = StateMax(newPowerState, localClamp);
  	newPowerState = StateMax(newPowerState, fTempClampPowerState);
  
@@ -1028,7 +1227,7 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..392f71a99bcbf3b1b7cf06ba8a4567ce
  	// Limit check against max power override.
  
  	newPowerState = StateMin(newPowerState, fOverrideMaxPowerState);
-@@ -3755,6 +3874,16 @@ IOService::startPowerChange(
+@@ -3755,6 +3904,16 @@ IOService::startPowerChange(
  		return IOPMAckImplied;
  	}
  
@@ -1587,7 +1786,7 @@ index 49b97956c79a688e47502bc091bda36bc88a73c7..7d0367add31244ce86b35bdfd59ae8c5
  #endif
      ")";
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..694b93529c0c95426f113442fbc890aaad7e2713 100644
+index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..8dbc8deeaaa9c0561fb3edfd8815700b707c5990 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
 @@ -113,10 +113,43 @@ thread_call_t corefile_open_call = NULL;
@@ -1744,3 +1943,111 @@ index dbb3f05d5f22445dc656e4bc1f5e512e08bdad09..694b93529c0c95426f113442fbc890aa
  	}
  	matching->release();
  	matching = NULL;
+@@ -1898,3 +2027,107 @@ IOVnodeGetEntitlement(vnode_t vnode, int64_t off, const char *entitlement)
+ 	}
+ 	return value;
+ }
++
++#if XNU_TARGET_OS_OSX
++/*
++ * APPS1 item 2 (8 Dec 2026), icevolgrp=1 built in: the AppleAPFSVolume properties of the paired boot volume group. From yzddmr6
++ * PR #135 (wuyi-levard, APSL-2.0: IOKitBSDInit.cpp native_set_apfs_volgroup_props / native_pair_boot_apfs_volgroup and
++ * k27_apfs_volgroup_policy.h), the logic unchanged. The SystemOS volume over "/" and the owner Data volume are separate devices,
++ * so APFS gives them no volume group: APFSVolumeRole and APFSContainerVolumeGroupGet answer 0 / the nil UUID, mds leaves "/" at
++ * "Indexing disabled" and LaunchServices records /Applications apps under /System/Volumes/Data, so the Dock's Apps grid lacks
++ * them. Each volume gets RoleValue (System 0x0001 / Data 0x0040) and Role when it has none or 0, and the Data volume's UUID as
++ * VolGroupUUID when it has none, an empty one or the nil UUID; a volume that carries its own is left as it is. Called once from
++ * bsd/kern/kern_exec.c native_owner_macos_volgroup, both volumes mounted, before launchd.
++ */
++#define NATIVE_VOLGRP_ROLE_SYSTEM 0x0001u
++#define NATIVE_VOLGRP_ROLE_DATA   0x0040u
++#define NATIVE_VOLGRP_ROLE_BITS   16u
++#define NATIVE_VOLGRP_NIL_UUID    "00000000-0000-0000-0000-000000000000"
++
++static inline int
++native_volgrp_can_pair_uuids(const char *sys_uuid, const char *data_uuid)
++{
++	return sys_uuid != NULL && data_uuid != NULL && sys_uuid[0] != '\0' && data_uuid[0] != '\0' &&
++	       strcmp(sys_uuid, NATIVE_VOLGRP_NIL_UUID) != 0 && strcmp(data_uuid, NATIVE_VOLGRP_NIL_UUID) != 0 &&
++	       strcmp(sys_uuid, data_uuid) != 0;
++}
++
++static inline int
++native_volgrp_should_set_role(int has_role, uint32_t role_value)
++{
++	return !has_role || role_value == 0;
++}
++
++static inline int
++native_volgrp_should_set_group(const char *cur_uuid)
++{
++	return cur_uuid == NULL || cur_uuid[0] == '\0' || strcmp(cur_uuid, NATIVE_VOLGRP_NIL_UUID) == 0;
++}
++
++/* 1 = found (and each property set or kept), 0 = not found / no memory */
++static int
++native_set_apfs_volgroup_props(const char *vol_uuid, const char *group_uuid, uint32_t role_value, const char *role_name)
++{
++	int found = 0;
++	OSDictionary *match = IOService::serviceMatching("AppleAPFSVolume");
++	OSDictionary *properties = OSDictionary::withCapacity(1);
++	OSString *value = OSString::withCString(vol_uuid);
++
++	if (match == NULL || properties == NULL || value == NULL ||
++	    !properties->setObject("UUID", value) ||
++	    !match->setObject(gIOPropertyMatchKey, properties)) {
++		IOLog("native_pair_boot_apfs_volgroup: failed to build match dict for %s\n", vol_uuid);
++		goto done;
++	}
++	{
++		/* Both boot volumes are mounted before this runs: one synchronous look. */
++		IOService *vol = IOService::copyMatchingService(match);
++		if (vol == NULL) {
++			IOLog("native_pair_boot_apfs_volgroup: AppleAPFSVolume %s not found\n", vol_uuid);
++			goto done;
++		}
++		found = 1;
++		OSObject *role_obj = vol->copyProperty("RoleValue");
++		OSNumber *role_num = OSDynamicCast(OSNumber, role_obj);
++		if (native_volgrp_should_set_role(role_num != NULL, role_num != NULL ? role_num->unsigned32BitValue() : 0)) {
++			vol->setProperty("RoleValue", role_value, NATIVE_VOLGRP_ROLE_BITS);
++			OSString *rstr = OSString::withCString(role_name);
++			if (rstr != NULL) {
++				const OSObject *items[1] = { rstr };
++				OSArray *rarr = OSArray::withObjects(items, 1);
++				if (rarr != NULL) {
++					vol->setProperty("Role", rarr);
++					rarr->release();
++				}
++				rstr->release();
++			}
++		}
++		OSSafeReleaseNULL(role_obj);
++
++		OSObject *vg_obj = vol->copyProperty("VolGroupUUID");
++		OSString *vg_str = OSDynamicCast(OSString, vg_obj);
++		if (native_volgrp_should_set_group(vg_str != NULL ? vg_str->getCStringNoCopy() : NULL)) {
++			vol->setProperty("VolGroupUUID", group_uuid);
++		}
++		OSSafeReleaseNULL(vg_obj);
++		vol->release();
++	}
++done:
++	OSSafeReleaseNULL(value);
++	OSSafeReleaseNULL(properties);
++	OSSafeReleaseNULL(match);
++	return found;
++}
++
++/* The number of the two volumes found (2 = both paired), or -1 for UUIDs that cannot be paired. */
++extern "C" int native_pair_boot_apfs_volgroup(const char *sys_uuid, const char *data_uuid);
++extern "C" int
++native_pair_boot_apfs_volgroup(const char *sys_uuid, const char *data_uuid)
++{
++	if (!native_volgrp_can_pair_uuids(sys_uuid, data_uuid)) {
++		return -1;
++	}
++	return native_set_apfs_volgroup_props(sys_uuid, data_uuid, NATIVE_VOLGRP_ROLE_SYSTEM, "System") +
++	       native_set_apfs_volgroup_props(data_uuid, data_uuid, NATIVE_VOLGRP_ROLE_DATA, "Data");
++}
++#endif /* XNU_TARGET_OS_OSX */

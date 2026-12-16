@@ -11692,10 +11692,41 @@ index bc7da6f5d4771e00bd31f324f4f2cade6ed5ce56..86b268311a8003ec297a9ca7f044cdf4
  ifnet_flags(ifnet_t interface)
  {
 diff --git a/bsd/net/necp.c b/bsd/net/necp.c
-index 13e9296a093cd3a93a8eadf1eca4a8c08219f073..72c936a22e1e438dc909a76d678c765f2b96b011 100644
+index 13e9296a093cd3a93a8eadf1eca4a8c08219f073..b9ffc0974d5786cd1a0bef1360d91d62f2287c0b 100644
 --- a/bsd/net/necp.c
 +++ b/bsd/net/necp.c
-@@ -7940,6 +7940,25 @@ extern char *proc_name_address(void *p);
+@@ -80,6 +80,10 @@
+ 
+ #include <net/sockaddr_utils.h>
+ #include <net/trie_utility.h>
++#include <kern/startup.h>
++
++/* S13-039 (S14 item 5): 1 = the signing identifier is a condition of its own (icenecp_sigid=0: as before) */
++TUNABLE(uint32_t, necp_sigid_indep, "icenecp_sigid", 1);
+ 
+ /*
+  * NECP - Network Extension Control Policy database
+@@ -2035,6 +2039,7 @@ necp_validate_application_id(uuid_t client_id, u_int32_t sign_type,
+ void
+ necp_init(void)
+ {
++	printf("necp: icenecp_sigid=%u: the signing identifier is a policy condition of its own%s\n", necp_sigid_indep, necp_sigid_indep ? "" : " (off: only inside an APP_ID match, as before)");
+ 	necp_log_handle = os_log_create("com.apple.xnu.net.necp", "necp");
+ 	necp_data_trace_log_handle = os_log_create("com.apple.xnu.net.necp", "necp-data-trace");
+ 
+@@ -5524,6 +5529,11 @@ necp_kernel_socket_policy_is_unnecessary(struct necp_kernel_socket_policy *polic
+ 			continue;
+ 		}
+ 
++		if (necp_sigid_indep && compared_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER &&
++		    strcmp(compared_policy->cond_signing_identifier, policy->cond_signing_identifier) != 0) {
++			continue;   /* S13-039: two policies that differ in their signing identifier are not duplicates */
++		}
++
+ 		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID &&
+ 		    compared_policy->cond_real_app_id != policy->cond_real_app_id) {
+ 			continue;
+@@ -7940,6 +7950,25 @@ extern char *proc_name_address(void *p);
  	        break; \
  	}
  
@@ -11721,7 +11752,7 @@ index 13e9296a093cd3a93a8eadf1eca4a8c08219f073..72c936a22e1e438dc909a76d678c765f
  int
  necp_application_find_policy_match_internal(proc_t proc,
      u_int8_t * __sized_by(parameters_size)parameters,
-@@ -8541,6 +8560,11 @@ necp_application_find_policy_match_internal(proc_t proc,
+@@ -8541,6 +8570,11 @@ necp_application_find_policy_match_internal(proc_t proc,
  		}
  	}
  
@@ -11733,7 +11764,68 @@ index 13e9296a093cd3a93a8eadf1eca4a8c08219f073..72c936a22e1e438dc909a76d678c765f
  	if (returned_result->routing_result == NECP_KERNEL_POLICY_RESULT_DROP &&
  	    returned_result->routing_result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK) {
  		if (!(matched_policy->result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_SUPPRESS_ALERTS)) {
-@@ -10867,6 +10891,10 @@ necp_socket_find_policy_match(struct inpcb *inp, struct sockaddr *override_local
+@@ -9204,29 +9238,38 @@ necp_socket_check_policy(struct necp_kernel_socket_policy *kernel_policy,
+ 			}
+ 		}
+ 
+-		// Check signing identifier only after APP ID matched
+-		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
+-		    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-			u_int8_t matched = necp_boolean_state_false;
+-			const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
+-			NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
+-			    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
+-			    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
+-			    signing_id ? signing_id : "<n/a>");
+-			if (signing_id != NULL) {
+-				if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
+-					matched = necp_boolean_state_true;
+-				}
+-			}
++	}
+ 
+-			if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-				if (matched == necp_boolean_state_true) {
+-					return FALSE;
+-				}
+-			} else {
+-				if (matched != necp_boolean_state_true) {
+-					return FALSE;
+-				}
++	/*
++	 * S13-039 (S14 item 5), boot-arg icenecp_sigid (built in 1; icenecp_sigid=0 = checked only inside an APP_ID match, as before): the signing
++	 * identifier is checked on its own, not only after an APP_ID matched. Method: yzddmr6/onepluspad-2pro-macos 5c7882b4
++	 * local/necp-evaluate-SIGNING_IDENTIFIER-independently-of-APP_ID.patch (APSL-2.0, author bigshezhang): macOS 27.3's nesessionmanager installs
++	 * [ALL_INTERFACES, SIGNING_IDENTIFIER] with no APP_ID at order 0x4696, which without this degrades to match-all and sends every process (the platform
++	 * binary rapportd too) past the platform-binary bypass at 0x4698 into the local-network block (our net.necp.allow_local_network owner decision).
++	 * The negated mask is kept in the test as the code had it (the patch's test reads only the mask).
++	 */
++	if ((kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
++	    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) &&
++	    (necp_sigid_indep || (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_APP_ID))) {
++		u_int8_t matched = necp_boolean_state_false;
++		const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
++		NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
++		    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
++		    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
++		    signing_id ? signing_id : "<n/a>");
++		if (signing_id != NULL) {
++			if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
++				matched = necp_boolean_state_true;
++			}
++		}
++
++		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++			if (matched == necp_boolean_state_true) {
++				return FALSE;
++			}
++		} else {
++			if (matched != necp_boolean_state_true) {
++				return FALSE;
+ 			}
+ 		}
+ 	}
+@@ -10867,6 +10910,10 @@ necp_socket_find_policy_match(struct inpcb *inp, struct sockaddr *override_local
  			NECPLOG(LOG_DEBUG, "DATA-TRACE: Socket Policy: <so %llx> (BoundInterface %d Proto %d) Policy %d Skip %d Result %d Parameter %d Filter %d", (uint64_t)VM_KERNEL_ADDRPERM(so), info.bound_interface_index, info.protocol, matched_policy->id, skip_policy_id, matched_policy->result, matched_policy->result_parameter.tunnel_interface_index, inp->inp_policyresult.results.filter_control_unit);
  		}
  
