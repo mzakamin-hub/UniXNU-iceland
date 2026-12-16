@@ -3,7 +3,7 @@
 [adt.chosen.u64]
 "boot-epoch" = "1796689244"
 
-# install-7.2: CHK X1 (runs/chk/lines/adt-variant-chk-syscfg.toml 8c677f831a183402a9b96c8234d6805e4f0b5c0423e84cf5d8b4b22055cd027a, chkor PASS 30 Nov): an empty SysCfg v2 header
+# install-7.2: CHK X1 (runs/chk/lines/adt-variant-chk-syscfg.toml 76828ce26d2d13dbb38a518e23fd7cfcf150bf1fd547cd9f2b9c0b35f7529446, chkor PASS 30 Nov): an empty SysCfg v2 header
 [adt.chosen.bytes]
 "syscfg-v2-data" = "676643531800000018000000000002000000000000000000"
 

@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.6k (written 8 Dec 2026): this repository's kernel (kern-4 f0c52b1b), the GPU add-on addon-kit2-fast-1 (NativeMetal for the Adreno 840 with the picture-glitch fix) and the 952-byte line. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.16r5e (written 16 Dec 2026): this repository's kernel (inst17r5e 0bb87668), the GPU add-on addon-kit2-allk-25r5 (NativeMetal for the Adreno 840) and the 938-byte line. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
@@ -20,6 +20,7 @@ features = [
     { id = "leak", feature = "Kernel memory leak after desktop", status = "device-verified", estimate_pct = 100 },
     { id = "pagefix", feature = "4 KB-page table-size fix (sound/sensors panic)", status = "device-verified", estimate_pct = 100 },
     { id = "datagrow", feature = "Kernel data-space limit raised", status = "in-progress", estimate_pct = 50 },
+    { id = "abi27", feature = "macOS 27.3 syscall gaps (pipe2, close-on-fork, fchflagsat/fsctlat)", status = "Planned", estimate_pct = 0 },
     { id = "iceunion-lower", feature = "Union lookup skips lower-volume symlinks (iceunion_lower)", status = "device-verified", estimate_pct = 90 },
     { id = "iceunion-rdeof", feature = "Union readdir end-of-directory fix (iceunion_rdeof)", status = "device-verified", estimate_pct = 90 },
     { id = "iceunion-bulk", feature = "Union bulk directory reads (iceunion_bulk)", status = "device-verified", estimate_pct = 90 },
@@ -35,7 +36,7 @@ next_action = "Find the flaky ABL fastboot hang"
 [[area.evidence]]
 kind = "device"
 feature = "boot-storage"
-result = "install 7.6k written 8 Dec 2026 (owner approved): one range at the macOS boot slot, read back equal (748715ce); the rest of the storage checked unchanged (the outside-the-slot hash; the two rows the post-write comparison flags are expected: the old whole-disk hash includes the slot, and LUN 0 enumerated under another device name); storage write protection re-armed. Kernel kern-4 f0c52b1b (kernel-dc 0b3ec7ab), GPU add-on addon-kit2-fast-1 (229fa14c / 7e201ad6), line 64bdd7a3 (952 B). Before it since 2 Dec: 7.4 (+ the App cryptex volume with Safari, its own write range), 7.4d and 7.4e (Safari diagnosis slots), 7.5 (5 Dec); each written and read back, the write protection re-armed. Install 7.5 is kept as the rollback."
+result = "install 7.16r5e written 16 Dec 2026 (owner approved): one range at the macOS boot slot (macos-boot image 7b4110b4), read back equal; the rest of the storage checked unchanged; storage write protection re-armed. Kernel inst17r5e 0bb87668, GPU add-on addon-kit2-allk-25r5 (gpu.addon c333e414, trust cache 3a9bfa85), line 585d06fb (938 B). It replaced 7.16r3c-sipoff (87f48046). Earlier writes: 7.4 to 7.6k (2 - 8 Dec), 7.7 (8 Dec), 7.14, 7.15 (15 Dec), 7.16r3c-sipoff (16 Dec); each written and read back, the write protection re-armed. Install 7.15 is kept as the rollback."
 
 [[area.evidence]]
 kind = "device"
@@ -52,6 +53,7 @@ next_action = "The ~80 s kernelmanagerd wait; seed auto-login at image time"
 kind = "device"
 feature = "teardown"
 result = "The end-of-run Wi-Fi abort is gone (wifi1, allg1) and the use after free at a RAM run's end fixed (the station leaves before the driver exits; wifiend1 PASS); icepcie_stopsafe (built in since 7.6k): the run's end waits 12 s for the Wi-Fi driver and never powers PCIe0 down under it (rst1, rst2 PASS; kern-3 clean resets 5 of 5). Open: WindowServer exits with signal 11 after the GPU stops at a test run's end (test-only)."
+next_action = "SURV8-B: bounded swapfile wait at restart (xifan 0089; kern_shutdown.c:207 loops unbounded) | -"
 
 [[area.evidence]]
 kind = "device"
@@ -72,6 +74,12 @@ result = "6a834431 in macos (merge7); audio + sensors + merge7 runs no SMMU pani
 kind = "device"
 feature = "datagrow"
 result = "Prelink fix 83f060b, unit tests pass"
+
+[[area.evidence]]
+kind = "device"
+feature = "abi27"
+result = "SURV8-B: yzddmr6 d46d254 + test program 81a2e7b (APSL)."
+next_action = "Run their 9-check program first; kit iceabi27 (off word iceabi27=0)."
 
 [[area.evidence]]
 kind = "device"
@@ -201,7 +209,8 @@ features = [
     { id = "icons", feature = "Icon cache refresh after GPU updates", status = "device-verified", estimate_pct = 95 },
     { id = "video-hw", feature = "Hardware video decode (QcomIris)", status = "in-progress", estimate_pct = 60 },
     { id = "transparency", feature = "Reduce Transparency (fewer blur waits)", status = "device-verified", estimate_pct = 95 },
-    { id = "dp-out", feature = "External display over USB-C DisplayPort (dock / TV)", status = "device-verified", estimate_pct = 90 },
+    { id = "dp-out", feature = "External display over USB-C DisplayPort (dock / TV)", status = "in-progress", estimate_pct = 70 },
+    { id = "dp-mirror", feature = "Mirror Displays (built-in + external show the same picture)", status = "blocked", estimate_pct = 0 },
     { id = "nm-m4", feature = "NativeMetal draws on the A840 (M4, under tablet Linux)", status = "device-verified", estimate_pct = 100 },
     { id = "nm-m5", feature = "NativeMetal Metal work inside macOS (M5 test client)", status = "device-verified", estimate_pct = 85 },
     { id = "nm-ws", feature = "WindowServer on NativeMetal", status = "device-verified", estimate_pct = 85 },
@@ -217,7 +226,7 @@ result = "Owner photos + webcam, every login run"
 kind = "device"
 feature = "metal"
 result = "Dock, menu bar, widgets on the GPU; WindowServer submit cost 5.4 to 0.87 ms (wcscan=2, 0z148). Known failure: Photo Booth's Core Image kernels still fail to compile for Metal (2 errors, 0z115, 0z119). Shader cache: system cache view + Shader Cache app + root priming job proven (shc1/shc2, 0z239/0z241: 5,744 pipelines in 22 min) | 02 Dec: GPU address spaces 64 (icegpu_spaces, g3all); agx user client without default locking (g3all); nm2 cross-process shared events."
-next_action = "NativeMetal is the primary GPU route since 4 Dec (see the NativeMetal rows); Photo Booth's 2 Core Image errors; Spotlight flashing (0z242)"
+next_action = "NativeMetal is the primary GPU route since 4 Dec (see the NativeMetal rows); Photo Booth's 2 Core Image errors; Spotlight flashing (0z242) | NMF1 (0054): A840 D24S8, ASTC, ETC2/EAC, BGR10_XR, A2D buffer copies, UBWC depth + sampled textures (NM_A840_*, =0 off); NMF2 (0055): 8x MSAA (NM_A840_MSAA8). Next: VSC binning, depth/stencil resolve plumbing, real GPU timestamps with matching CB/counter times"
 
 [[area.evidence]]
 kind = "device"
@@ -289,7 +298,13 @@ next_action = "Measure the fps effect in a gesture run"
 kind = "device"
 feature = "dp-out"
 result = "macOS desktop on the TV at 1080p60: all1dp (HBR 2.7 x2) and all1dp2 / dpa runs (HBR2 5.4 x2), first plug and flipped replug every time; Linux-style rate choice (icedp_rate_try=hbr2, fallback kept); unplug seen (seq DOWN) in the driver capture."
-next_action = "Teardown WindowServer signal 11 after the planned reset (test-only); real-name EDID / other monitors untested (converter placeholder EDID)."
+next_action = "SURV8-A extended-glitch causes: single buffer w/o vblank sync, cached copy cleaned after whole frame, blanks to visible buffer, no DP bandwidth vote. Kits icedpo_dbuf / icedpo_wc / icedpo_vsync / icedpo_bw (bw = new HW-write kind, owner) | OWNER ISSUE 08 Dec (7.7): Mirror Displays does not work (only the built-in screen shows); Extended works but glitches below 4K (sparkles/snow, black flashes, flicker on motion; DPX2 parked). Survey SURV8 (all ports) for mirroring + glitch methods. Also: teardown WS signal 11 (test-only), real EDID untested."
+
+[[area.evidence]]
+kind = "device"
+feature = "dp-mirror"
+result = "Owner, 08 Dec on install-7.7: choosing mirroring leaves only the built-in screen showing; Extended mode shows the external screen (with glitches)."
+next_action = "SURV8-A diagnosis (code read, 34e71a70): DP-out swap check takes only exact-size frames; icedisp_scaler off on 7.7 and refuses letterbox (aspect 1%); DP-out claims no scaling (NativeLegacyDisplay.cpp ~2531-2573, ~2890). Fix kits icedpo_mirror + icedisp_mirror (software mirror = Linux method). Hardware mirror (VIG scaler) = owner decision, large."
 
 [[area.evidence]]
 kind = "device"
@@ -322,6 +337,7 @@ features = [
     { id = "touch", feature = "Native touchscreen (taps, drags)", status = "device-verified", estimate_pct = 90 },
     { id = "buttons", feature = "Power and volume keys", status = "in-progress", estimate_pct = 80 },
     { id = "brightness", feature = "Brightness control and auto-brightness", status = "device-verified", estimate_pct = 85 },
+    { id = "pen", feature = "Stylus (NT36536 pressure, tilt, barrel buttons) as a HID pen", status = "in-progress", estimate_pct = 30 },
 ]
 
 [[area.evidence]]
@@ -333,7 +349,7 @@ result = "Keyboard ID fix: no Keyboard Setup Assistant"
 kind = "device"
 feature = "touch"
 result = "Owner 'Touches working fine'; firmware now loads from the Data add-on (0z103); 2982 reads, 0 resets (0z121); the gesture player drives it (0z162)"
-next_action = "Interrupt-driven QUP bus from the iPadOS work (survey A20); multi-finger gestures"
+next_action = "Interrupt-driven QUP bus from the iPadOS work (survey A20); multi-finger gestures | PEER1: icetouch_drain (stale-IRQ drain + back-off, sheng 0b165bd) in kern-peer1 8d153a4, staged peer1s"
 
 [[area.evidence]]
 kind = "device"
@@ -346,6 +362,11 @@ kind = "device"
 feature = "brightness"
 result = "install-6.5 (0z198): macOS's corebrightnessd drives IcelandBacklight natively (told hv_vmm_present 0); 72/72 and 68/68 requests set a level in i65t/i65u, idle dim ramp works"
 next_action = "Owner check of the slider and keys by eye; start level is macOS's ~150 nits; auto-brightness via corebrightnessd later"
+
+[[area.evidence]]
+kind = "device"
+feature = "pen"
+result = "S18-PEN: published as a HID pen behind icepen=1; off by default in install 7.16r5e (self-test and finger regression only: no pen to test with)."
 
 [[area]]
 id = "connectivity"
@@ -361,6 +382,8 @@ features = [
     { id = "bt-le", feature = "BLE keyboard and mouse pairing", status = "device-verified", estimate_pct = 90 },
     { id = "usb-device", feature = "USB device mode (tablet as a USB device to the PC; console)", status = "device-verified", estimate_pct = 100 },
     { id = "usb-host", feature = "USB host / OTG, Type-C roles, USB-C DP out, USB HID", status = "device-verified", estimate_pct = 85 },
+    { id = "dp-unpowered-dock", feature = "DisplayPort out with docks that do not power the tablet", status = "in-progress", estimate_pct = 60 },
+    { id = "wifi-regpwr", feature = "Wi-Fi transmit power from the firmware's regulatory domain, receive batching", status = "in-progress", estimate_pct = 60 },
 ]
 
 [[area.evidence]]
@@ -372,7 +395,7 @@ result = "Joins every boot of install-6.2e/6.3; the 'radio address refused' DHCP
 kind = "device"
 feature = "wifi-macos"
 result = "Since 2 Dec, in the kernels of install 7.5 and 7.6k: the join race fix (icewifi_race), PHY mode and rate from the station (icewifi_phy), the driver loop never busy (icewifi_spin; wifi1d: 10 s step max ~15 k instead of ~595 k), peer id 0 lookups (iceath_pid0), the rx watchdog (icewifi_rxwd: joined with nothing received for 8 s is a lost link; wifi1f), the station leaves before the driver exits (wifiend1). Known: the WCN7860 firmware hangs in 3 of 203 runs (at the run's end it sometimes never answers WLAN mode OFF; icepcie_stopsafe keeps PCIe0 powered under it). Earlier: DHCP and SSH over Wi-Fi every boot of install-6.2e/6.3 (0z134, 0z135); 2.4 GHz upload 23 Mbit/s survives queue-full (17 Nov); 27 Nov: macOS Wi-Fi menu (sheng IO80211 route) in 6.8.7, join gaps (TKIP/WPA caps, CHANNELS_INFO) in 6.8.8: owner: Wi-Fi connected normally on the 6.8.8 kernel base (uh4 RAM boot, 27 Nov) | 05 Dec: K3 app3d icewifi_ps=1 (power save on, 100 ms) PASS on the tablet (RAM boot); R33: our 4 live defaults already equal the owner's Linux -> rename only. | Known failure (intermittent): saf2a (05 Dec 08:01) Wi-Fi rejoin by airportd at 118 s left rx dead (bytes in stuck at 772, DHCP failed, self-assigned); same path fine in app4b and saf2b."
-next_action = "Confirm a fresh join from the menu; R7 peer-id-0 fix (iceath_pid0) building, case wifi1a; R12 icewifi_phy deferred; find the intermittent rejoin dead-rx fault seen in saf2a (app3w lane)"
+next_action = "SURV8-B: group-key rekey fix (GIT-LINCC 131f7de, facts only), test idle past GTK interval for reason 16 | Confirm a fresh join from the menu; R7 peer-id-0 fix (iceath_pid0) building, case wifi1a; R12 icewifi_phy deferred; find the intermittent rejoin dead-rx fault seen in saf2a (app3w lane) | PEER1: icewifi_msisl (MSI-ended runtime sleeps) + icenet_txst (en0 TX packet stats) in kern-peer1; HE MCS clamp needs a Wi-Fi object rebuild"
 
 [[area.evidence]]
 kind = "device"
@@ -413,6 +436,17 @@ kind = "device"
 feature = "usb-host"
 result = "uh11 / uh11d (29 Nov 2026, owner present): a USB 3 stick enumerated at 5 Gbps and showed on the desktop, a keyboard at 12 Mbps; USB poll tiers and the DWC3 interrupt built in (usb1 PASS). Type-C display out: see the external display row (dp-out)."
 next_action = "Optimisation only."
+
+[[area.evidence]]
+kind = "device"
+feature = "dp-unpowered-dock"
+result = "In the install-7.16r5e kernel (INST17R5 A1 / A2 / A3): icebatt_otgfast gives VBUS at once to an unpowered sink partner (never when a fresh UCSI status shows a contract the tablet sinks from), iceusb_ucsiev passes a new UCSI connector status to the USB thread and the VBUS rule at once, icedpo_nomode publishes no usable mode for an unplugged output."
+next_action = "More docks and cables."
+
+[[area.evidence]]
+kind = "device"
+feature = "wifi-regpwr"
+result = "In the install-7.16r5e kernel: icewifi_regpwr (the firmware's own domain gives the power, never 0 dBm), icewifi_smps and icewifi_vhtcap readers, icewifi_rxbatch 64 on the queue-and-flush path (each frame queued on the input queue and flushed once per driver pass; =0 is the old path)."
 
 [[area]]
 id = "audio"
@@ -505,7 +539,7 @@ result = "icebatt=6 turned charging on: +0.3-0.5 A on the PC port, +1.19 A while
 kind = "device"
 feature = "dsleep"
 result = "Display darks on idle (0z96) and woke on a key (0z121), but in owner boots the power key, touch and volume did not wake it (0z97, 0z102). icewake fix built into install-6.3, not yet seen (0z135)"
-next_action = "Prove icewake on the tablet (survey A12); add icehid_power=2"
+next_action = "Prove icewake on the tablet (survey A12); add icehid_power=2 | PEER1: icepm_all (D8 PM own-vtable check for every class) in kern-peer1; watch wake in peer1s"
 
 [[area.evidence]]
 kind = "device"
@@ -543,6 +577,7 @@ features = [
     { id = "cam-detect", feature = "Camera sensors detected", status = "device-verified", estimate_pct = 100 },
     { id = "cam-frames", feature = "Camera frames (raw + colour)", status = "device-verified", estimate_pct = 100 },
     { id = "cam-apps", feature = "Camera in macOS apps (FaceTime, Photo Booth)", status = "in-progress", estimate_pct = 88 },
+    { id = "camera-pll", feature = "Sensor re-start: PLLs reset first, anti-banding exposure", status = "in-progress", estimate_pct = 60 },
 ]
 
 [[area.evidence]]
@@ -560,4 +595,35 @@ kind = "device"
 feature = "cam-apps"
 result = "Camera driver streams on the tablet (i687f + i688t on the 6.8.8 kernel, 27 Nov: ~29 fps, photo saved) after the ldr/str SMMU fix (0z330); Photo Booth still stops on the Core Image CIKL->Metal error | i689c (28 Nov, 0z373): Photo Booth CIKL FIXED: CIKL kernels and Photo Booth's fisheye.cikernel compile and render, 0 Sampler_h errors; Photo Booth's 7 distortion effects render (were blank on the old add-on), 15 of 16 effect files OK; Photo Booth stays up 45 s with no crash, camera streams under it (~28 fps). New: ~30/s CoreImage 'destination is nil' (preview target) | INSTALLED in install-6.8.9 (0z376): i689r RAM test 16 of 16 Photo Booth effect files render, Photo Booth stable."
 next_action = "Photo Booth preview 'destination is nil' (A/B i689s agx-surface64=1, owner: later); test FaceTime/QuickTime on 6.8.9"
+
+[[area.evidence]]
+kind = "device"
+feature = "camera-pll"
+result = "icecam_pllreset puts the sensor PLLs back into reset before a re-start and icecam_band picks an exposure that avoids banding under mains light (S18-CAM); in the install-7.16r5e kernel."
+
+[[area]]
+id = "apps"
+title = "Apps"
+status = "in-progress"
+features = [
+    { id = "app-install", feature = "Install third-party apps (.app/.dmg/.zip, .pkg, Homebrew, App Store)", status = "Not started", estimate_pct = 20 },
+]
+
+[[area.evidence]]
+kind = "device"
+feature = "app-install"
+result = "SURV8-B code read: kernel has code signing, disk images, Gatekeeper/quarantine on; no install daemon denied. Nothing tried on the tablet."
+
+[[area]]
+id = "sensors-and-power"
+title = "Sensors and power"
+status = "in-progress"
+features = [
+    { id = "deep-sleep", feature = "Deeper system sleep (PSCI system state, PMIC RTC alarm wake)", status = "in-progress", estimate_pct = 30 },
+]
+
+[[area.evidence]]
+kind = "device"
+feature = "deep-sleep"
+result = "icesleep_deep behind one master word (icesleep_deep_depth: 1 core, 2 cluster, 3 system), with RPMh counters and a wake log; off by default in install 7.16r5e after the 16 Dec RAM results."
 
