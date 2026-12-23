@@ -7,8 +7,8 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | --- | --- | --- |
 | `configs/gpu-addon.pins` | (ours) |  |
 | `configs/gpu-firmware.pins` | (ours) |  |
-| `configs/install-7.16r5e-adt-variant.toml` | (ours) |  |
-| `configs/install-7.16r5e-kernel-args.toml` | (ours) |  |
+| `configs/install-7.20-sipoff-adt-variant.toml` | (ours) |  |
+| `configs/install-7.20-sipoff-kernel-args.toml` | (ours) |  |
 | `configs/macos-qemu.config` | (ours) |  |
 | `configs/sm8850-README.md` | (ours) |  |
 | `configs/sm8850-soc.toml` | (ours) |  |
@@ -115,6 +115,7 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/iokit/Native/SoftwareAES/gen_bindings.py` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/libkern/image4/image4_v2.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_frametime.c` | (ours) |  |
+| `drivers/xnu/osfmk/arm64/hakios_icegap.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_iceland_stall.c` | BSD-2-Clause-Patent | Copyright (c) Pudding authors; licence BSD-2-Clause-Patent (SPDX-License-Identifier: BSD-2-Cla |
 | `drivers/xnu/osfmk/arm64/hakios_memtel.c` | (ours) |  |
 | `drivers/xnu/osfmk/arm64/hakios_memtel.h` | (ours) |  |
@@ -342,6 +343,14 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `scripts/install/7.2/ip72-payload.sh` | (ours) |  |
 | `scripts/install/7.2/s4-slot-i711back-local.sh` | (ours) |  |
 | `scripts/install/7.2/s4-slot-i720-local.sh` | (ours) |  |
+| `scripts/install/7.20-sipoff/c720-sipoff-copy.sh` | (ours) |  |
+| `scripts/install/7.20-sipoff/check-addon-noclients2.py` | (ours) |  |
+| `scripts/install/7.20-sipoff/img.sh` | (ours) |  |
+| `scripts/install/7.20-sipoff/ip720-payload.sh` | (ours) |  |
+| `scripts/install/7.20-sipoff/s4-slot-i791-local.sh` | (ours) |  |
+| `scripts/install/7.20-sipoff/s4-slot-i791back-local.sh` | (ours) |  |
+| `scripts/install/7.20-sipoff/s4-slot-i791back718-local.sh` | (ours) |  |
+| `scripts/install/7.20-sipoff/step1-macos-boot-local683-batt.sh` | MIT |  |
 | `scripts/install/7.3/b73.sh` | (ours) |  |
 | `scripts/install/7.3/e01-mk-line73.py` | (ours) |  |
 | `scripts/install/7.3/e02-mk-ip73.sh` | (ours) |  |

@@ -8,14 +8,24 @@ an ordered xnu patch series, tools, scripts and documentation.
 The port runs from the tablet's own storage beside Linux (dual boot). It boots Apple's unmodified macOS 27.3 user
 space with an xnu kernel built from Apple's open source release plus the changes in this repository.
 
-## Status (16 December 2026)
+## Status (23 December 2026)
 
-Installed system on the test tablet: **install 7.16r5e** (written 16 Dec 2026 with the owner's approval and read back):
-the kernel of `patches/xnu-12377/` (source commit 0bb87668, branch `inst17r5e`), the GPU user-space add-on
-`addon-kit2-allk-25r5` (NativeMetal built by [iceland-gpu-userland](https://github.com/mzakamin-hub/iceland-gpu-userland),
-CI run [49509494146](https://github.com/mzakamin-hub/iceland-gpu-userland/actions/runs/49509494146); hashes in
-`configs/gpu-addon.pins`), the storage drivers of `drivers/storage/` and the boot line in
-`configs/install-7.16r5e-kernel-args.toml` (64 words, 938 bytes). Install 7.15 is kept as the rollback.
+Current staged release candidate: **install-7.20-sipoff** (rebuilt 23 Dec 2026 with microphone capture enabled):
+the kernel of `patches/xnu-12377/` (source commit `65d9e954`, branch `kernel-c5-d1-micfix`), the GPU user-space
+add-on `INSTALLCAND-720b` (hashes in `configs/gpu-addon.pins`), the storage drivers of `drivers/storage/` and the
+boot line in `configs/install-7.20-sipoff-kernel-args.toml` (63 words, 904 bytes). Install 7.16r5e remains in git
+history at commit `a059578f`.
+
+Highlights since install 7.16r5e (`0bb87668`..`65d9e954`, 178 commits):
+
+- **Audio (P123-96 / P123-95 / P123-97)**: 56-byte SPF V2 `DATA_RSP_RD_DONE_V2` capture response parsing in
+  `bsd/dev/hakios_iceland_adsp.c` (older 60-byte ABI still handled by payload length), mic capture gated to
+  macOS audio server, quieter audio logging, and `icemic_od=1` enabled via kernel built-in defaults.
+- **Storage (P123-90-D1)**: late-unit UFS recovery (`iceufs_late=1` built in) and `iceufs_trimskip=30`.
+- **Display (P123-64)**: `icevrr` DSI-host watchdog and clean 120 Hz restore at run end.
+- **Diagnostics**: `osfmk/arm64/hakios_icegap.c` read-only WindowServer frame-gap census (default off).
+- **Helpers (`INSTALLCAND-720b`)**: updated `SoftwareUpdate`, `noupdate` v4, `guiquiet` v3, and `sysquiet` v4 plists
+  for `launchd-disable=1`.
 
 What the kernel brings since the last publication (install 7.6k, 8 Dec 2026; installs 7.7 to 7.16r5e):
 

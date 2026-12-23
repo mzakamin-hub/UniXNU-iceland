@@ -1,5 +1,19 @@
 # Changelog
 
+## install-7.20-sipoff (23 December 2026) — kernel `65d9e954` (`kernel-c5-d1-micfix`)
+
+- **Audio capture (`P123-96`)**: `bsd/dev/hakios_iceland_adsp.c` dispatches `DATA_RSP_RD_DONE_V2` on payload length
+  so SM8750/SM8850 56-byte SPF V2 responses (no offset field) decode timestamp, flags, and frames accurately while
+  preserving 60-byte ABI support. Boot line drops `icemic_od=0` so built-in `icemic_od=1` is active.
+- **Audio robustness (`P123-95`, `P123-97`)**: quieter logging on normal audio, DSP-crash restart guard, limiter
+  bypass with `kern.icesnd_tone=0`.
+- **Storage (`P123-90-D1`)**: `iceufs_late=1` built in (5 s first-command wait and READ CAPACITY(16) retries),
+  `iceufs_trimskip=30` on the boot line.
+- **Display (`P123-64`)**: `icevrr` checks DSI hosts and restores 120 Hz cleanly at run end.
+- **Diagnostics**: `osfmk/arm64/hakios_icegap.c` read-only frame-gap census (default off, test word `icegap=1`).
+- **Config & add-on**: `configs/install-7.20-sipoff-kernel-args.toml` (63 words, 904 B, private hash `96feb8d0`),
+  `configs/gpu-addon.pins` updated to `INSTALLCAND-720b` (`gpu.addon` `c4ff8a37`, `trustcache.bin` `65b56563`).
+
 ## 16 December 2026: install 7.16r5e
 
 The published kernel moves from install 7.6k's (`kern-4` f0c52b1b) to install 7.16r5e's (`inst17r5e` 0bb87668): 272
