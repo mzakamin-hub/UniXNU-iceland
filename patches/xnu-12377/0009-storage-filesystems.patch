@@ -5299,52 +5299,82 @@ index 404448fbf252e5974c92c188887935c4ade6d015..00000000000000000000000000000000
 -
 -#endif
 diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
-index 4c4b204045452095de443da7f2f9409cf1f59275..5602380a5ef9c734bc742cc7c694ab760ba8ec16 100644
+index 4c4b204045452095de443da7f2f9409cf1f59275..a1ebf0af91a6a4b25a58dcbcaa5e4ec8cbe4151b 100644
 --- a/bsd/kern/decmpfs.c
 +++ b/bsd/kern/decmpfs.c
-@@ -77,6 +77,10 @@ UNUSED_SYMBOL(decmpfs_validate_compressed_file)
+@@ -77,6 +77,13 @@ UNUSED_SYMBOL(decmpfs_validate_compressed_file)
  
  #include <ptrauth.h>
  
 +/* bsd/kern/ubc_subr.c: boot-argument fixups of signed text, and the blocks a file system verifies */
 +extern bool cs_text_fixup_in_range(struct vnode *vp, off_t offset, size_t size);
 +extern uint32_t cs_text_fixup_restore(struct vnode *vp, off_t offset, uint8_t *copy, size_t size);
++extern uint32_t icecs_rehash_unpatch(struct vnode *vp, off_t file_offset, uint8_t *copy, size_t size);
++extern void icecs_rehash_verified(struct vnode *vp, off_t file_offset, size_t size, int passed);
++extern void icecs_rehash_block_skipped(struct vnode *vp, off_t file_offset, size_t size, size_t block);
 +
  #pragma mark --- debugging ---
  
  #define COMPRESSION_DEBUG 0
-@@ -1595,11 +1599,30 @@ decompress:
- 
+@@ -1596,7 +1603,57 @@ decompress:
  	if (!err && verify_block_size) {
  		size_t cur_verify_block_size = verify_block_size;
-+		uint8_t *verify_buf = (uint8_t *)vec.buf;
-+		uint8_t *unfixed = NULL;
  
 -		if ((err = VNOP_VERIFY(vp, uplPos, vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
 +		/*
-+		 * hakios: a page of this block that was already resident may carry a boot-argument text fixup (cs_text_fixup_page);
-+		 * the block's hash is the file's, so it is taken over a copy with the original bytes back. Without this, the first
-+		 * later pagein of a neighbour page failed with EBADMSG every time (run login-1: WindowServer, SIGBUS in a loop).
++		 * hakios: a page of this range that was already resident may carry a boot-argument text fixup (cs_text_fixup_page)
++		 * or our scaled timebase words (ml_timebase_user_fixup; icecs_rehash, ubc_subr.c). The block's hash is the file's:
++		 * without this, the first later pagein of a neighbour page failed with EBADMSG every time (run login-1:
++		 * WindowServer, SIGBUS in a loop; run sva1: DriverKit). With resident pages the range is verified block by block
++		 * (verify_block_size; the last piece may be shorter, rounded_uplSize is page-rounded at the end of the file): each
++		 * block is copied into one private buffer of one verify block (Z_NOFAIL: no ENOSPC / EAGAIN out of here, which the
++		 * file system turns into a panic / a restart), the fixups and our words are put back in the copy, and the COPY is
++		 * verified first, so a block that is the file's raises no mismatch in the file system. The live bytes are
++		 * verified only after EBADMSG on the copy; any other error ends the pagein. Without resident pages: as before.
++		 * Kernel C d: the copy is made only for a verify block of at most 16 KiB (Z_NOFAIL panics above kalloc's small
++		 * sizes); a larger one is verified live as a whole, as without resident pages, and counted
++		 * (icecs_rehash_block_skipped, kern.icecs_rehash_block_skip): never a panic. Nothing is put back on this path,
++		 * neither a text fixup nor our words, so a resident page that carries either fails the check and the pagein ends
++		 * with the error. (Corrected in kernel C2 e: this is not "as before item 11" for a text fixup. Before item 11,
++		 * commit 9639a636 copied a range with a text fixup into a failable kalloc_data buffer, put the original bytes back
++		 * there and verified that copy, so such a pagein passed; for our words it is as before item 11.) APFS reports
++		 * 16 KiB on this tablet (every block line of boot p1 is 0x4000), so the branch is not reached here.
 +		 */
-+		if (num_valid_pages != 0 && cs_text_fixup_in_range(vp, uplPos, (size_t)rounded_uplSize)) {
-+			unfixed = kalloc_data((size_t)rounded_uplSize, Z_WAITOK);
-+			if (unfixed != NULL) {
-+				memcpy(unfixed, vec.buf, (size_t)rounded_uplSize);
-+				if (cs_text_fixup_restore(vp, uplPos, unfixed, (size_t)rounded_uplSize) != 0) {
-+					verify_buf = unfixed;
++		if (num_valid_pages == 0) {
++			err = VNOP_VERIFY(vp, uplPos, (uint8_t *)vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL);
++		} else if (verify_block_size > 16 * 1024) {
++			icecs_rehash_block_skipped(vp, uplPos, (size_t)rounded_uplSize, verify_block_size);
++			err = VNOP_VERIFY(vp, uplPos, (uint8_t *)vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL);
++		} else {
++			uint8_t *copy = kalloc_data(verify_block_size, Z_WAITOK | Z_NOFAIL);
++
++			for (user_ssize_t at = 0; at < rounded_uplSize && err == 0; at += (user_ssize_t)verify_block_size) {
++				const size_t part = (size_t)MIN((user_ssize_t)verify_block_size, rounded_uplSize - at);
++				uint8_t *live = (uint8_t *)vec.buf + at;
++
++				memcpy(copy, live, part);
++				const uint32_t fixed = cs_text_fixup_restore(vp, uplPos + at, copy, part);
++				const uint32_t ours = icecs_rehash_unpatch(vp, uplPos + at, copy, part);
++				cur_verify_block_size = verify_block_size;
++				if (fixed + ours == 0) {
++					err = VNOP_VERIFY(vp, uplPos + at, live, part, &cur_verify_block_size, NULL, 0, NULL, NULL);
++					continue;
++				}
++				err = VNOP_VERIFY(vp, uplPos + at, copy, part, &cur_verify_block_size, NULL, 0, NULL, NULL);
++				if (ours != 0) {
++					icecs_rehash_verified(vp, uplPos + at, part, err == 0);
++				}
++				if (err == EBADMSG) {
++					cur_verify_block_size = verify_block_size;
++					err = VNOP_VERIFY(vp, uplPos + at, live, part, &cur_verify_block_size, NULL, 0, NULL, NULL);
 +				}
 +			}
++			kfree_data(copy, verify_block_size);
 +		}
-+		if ((err = VNOP_VERIFY(vp, uplPos, verify_buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
++		if (err) {
  			ErrorLogWithPath("Verification failed with error %d, uplPos = %lld, uplSize = %d, did_read = %d, valid_pages = %d, invalid_pages = %d, tail_page_valid = %d\n",
  			    err, (long long)uplPos, (int)rounded_uplSize, (int)did_read, num_valid_pages, num_invalid_pages, file_tail_page_valid);
  		}
-+		if (unfixed != NULL) {
-+			kfree_data(unfixed, (size_t)rounded_uplSize);
-+		}
- 		/* XXX : If the verify block size changes, redo the read */
- 	}
- 
 diff --git a/bsd/miscfs/apfs/apfs_vfsops.c b/bsd/miscfs/apfs/apfs_vfsops.c
 index 8f0ed38c080db466ae2b228a035561b849e7da3b..4c70ed9f031cb5290997ba56623ee5b4537f2984 100644
 --- a/bsd/miscfs/apfs/apfs_vfsops.c
@@ -6572,8 +6602,34 @@ index 7ae2f39bbc4bf60c3f4f26625f1156ebf9a12217..12f9d35839163b11f4893460571c2f15
  
  static void
  cluster_update_state_internal(vnode_t vp, struct cl_extent *cl, int flags, boolean_t defer_writes,
+diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+index 4c5e0fcf494365d29a8060928320fe731972506d..55efb6692570d170896972bfed92b7de74048141 100644
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -118,9 +118,18 @@ enum fs_type_num {
+ 	FT_ROUTEFS = 21,
+ 	FT_NULLFS = 22,
+ 	FT_BINDFS = 23,
+-	FT_MOCKFS  = 0x6D6F636B,
+-	FT_RAMFS   = 0x72616D66,
+-	FT_APFS    = 0x61706673
++	/*
++	 * P123-99: the three built-in file systems of this port had four-letter codes as type numbers (0x6D6F636B, 0x72616D66,
++	 * 0x61706673). vfs.generic.maxtypenum is the largest built-in number + 1, and the system library (SMBClient subr.c,
++	 * getvfsbyname; lsvfs) looks a name up by trying every number from 0 up to it: for a file system that is not loaded yet
++	 * (smbfs) that was 1,918,987,623 tries and one core at 100 %. Our three take free small numbers BELOW the Apple ones, so
++	 * fstypenumstart stays FT_BINDFS + 1 and the file systems that register themselves later (hfs, apfs, lifs, smbfs ...) get
++	 * exactly the numbers they had on 7.19 (an f_fsid of a volume does not change between starts). Numbers stay unique.
++	 * Method: sqlsec/Snapdragon-Hackintosh 6ba03ade3f (issue 24), numbers chosen here.
++	 */
++	FT_RAMFS   = 3,
++	FT_MOCKFS  = 4,
++	FT_APFS    = 5
+ };
+ 
+ int fstypenumstart = FT_BINDFS + 1;
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
-index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0c6198370 100644
+index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3ddcdd3316be1ced1c79a62e880704817efa0948 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
 @@ -96,6 +96,12 @@
@@ -6653,7 +6709,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  #if CONFIG_MACF
  	if (vfs_flags(vnode_mount(dp)) & MNT_MULTILABEL) {
  		error = vnode_label(vnode_mount(dp), NULL, dp, NULL, 0, ctx);
-@@ -1423,6 +1468,86 @@ out:
+@@ -1423,6 +1468,93 @@ out:
   *		VFS_ROOT:ENOENT
   *		VFS_ROOT:???
   */
@@ -6704,6 +6760,12 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
 +TUNABLE(bool, native_union_lower, "iceunion_lower", false);
 +/* SAF2 iceunion_rdeof (UniXNU native-union-readdir-eof): read in bsd/vfs/vfs_syscalls.c getdirentries_common */
 +TUNABLE(bool, native_union_rdeof, "iceunion_rdeof", false);
++/*
++ * INST18W12 K03 iceunion_rdroot (code default 1; =0 on a line: the unscoped SAF2 hold of every union mount): iceunion_rdeof
++ * holds the end only for the root union (the mount covers a VROOT vnode of the MNT_ROOTFS mount), UniXNU PR #381's scope
++ * of native-union-readdir-eof (6f5c5e3c, BSD-2-Clause-Patent repo; re-implemented). Read in vfs_syscalls.c.
++ */
++TUNABLE(bool, native_union_rdroot, "iceunion_rdroot", true);
 +/* SAF2 iceunion_bulk (UniXNU native-union-getattrlistbulk): read in bsd/vfs/vfs_attrlist.c getattrlistbulk */
 +TUNABLE(bool, native_union_bulk, "iceunion_bulk", false);
 +
@@ -6731,6 +6793,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
 +{
 +	printf("iceunion: %s=%u\n", "iceunion_lower", (unsigned)native_union_lower);
 +	printf("iceunion: %s=%u\n", "iceunion_rdeof", (unsigned)native_union_rdeof);
++	printf("iceunion: %s=%u\n", "iceunion_rdroot", (unsigned)native_union_rdroot);
 +	printf("iceunion: %s=%u\n", "iceunion_bulk", (unsigned)native_union_bulk);
 +	printf("iceunion: %s=%u\n", "iceunion_copen", (unsigned)native_union_copen);
 +}
@@ -6740,7 +6803,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  int
  lookup(struct nameidata *ndp)
  {
-@@ -1441,6 +1566,9 @@ lookup(struct nameidata *ndp)
+@@ -1441,6 +1573,9 @@ lookup(struct nameidata *ndp)
  	vnode_t last_dp = NULLVP;
  	int keep_going;
  	int atroot;
@@ -6750,7 +6813,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  
  	/*
  	 * Setup: break out flag bits into variables.
-@@ -1577,6 +1705,27 @@ dirloop:
+@@ -1577,6 +1712,27 @@ dirloop:
  			}
  		}
  
@@ -6778,7 +6841,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  		for (;;) {
  			if (dp == ndp->ni_rootdir || dp == rootvnode) {
  				ndp->ni_dvp = dp;
-@@ -1631,6 +1780,7 @@ dirloop:
+@@ -1631,6 +1787,7 @@ dirloop:
  	 */
  #if CONFIG_UNION_MOUNTS
  unionlookup:
@@ -6786,7 +6849,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  #endif /* CONFIG_UNION_MOUNTS */
  	ndp->ni_vp = NULLVP;
  
-@@ -1693,18 +1843,50 @@ unionlookup:
+@@ -1693,18 +1850,50 @@ unionlookup:
  	 * not fix whether or not you should or should not get /tmp/a vs. /foo/b.
  	 */
  
@@ -6838,7 +6901,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  			if (error) {
  				dp = NULLVP;
  				goto bad;
-@@ -1839,6 +2021,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1839,6 +2028,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  	*new_dvp = NULL;
  
  	if (vp && vp->v_flag & VROOT) {
@@ -6846,7 +6909,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  		*new_dvp = vp->v_mount->mnt_vnodecovered;
  		if (vnode_getwithref(*new_dvp)) {
  			return ENOENT;
-@@ -1846,6 +2029,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1846,6 +2036,7 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  		return 0;
  	}
  
@@ -6854,7 +6917,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  	path = namei_alloc(MAXPATHLEN);
  
  	/*
-@@ -1856,6 +2040,41 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1856,6 +2047,41 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  	pp = path + (MAXPATHLEN - 1);
  	*pp = '\0';
  
@@ -6896,7 +6959,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  	while (1) {
  		name = vnode_getname(vp);
  		if (name == NULL) {
-@@ -1880,15 +2099,32 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+@@ -1880,15 +2106,32 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
  		*--pp = '/';
  	}
  
@@ -6930,7 +6993,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  	if (path) {
  		namei_free(path, MAXPATHLEN);
  	}
-@@ -2511,7 +2747,11 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+@@ -2511,7 +2754,11 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
  	if (id > INT_MAX) {
  		return ENOENT;
  	}
@@ -6943,7 +7006,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  	if (mp == NULL) {
  		return EINVAL;  /* unexpected failure */
  	}
-@@ -2524,6 +2764,28 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+@@ -2524,6 +2771,28 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
  		ino = strtouq(str, &str, 10);
  	}
  
@@ -6972,7 +7035,7 @@ index b897c9ca4f0024a28445f2d67d3f545f4f4230e9..3b725fa04c121ced9f1f0eaffdefa0f0
  	/* Get the target vnode. */
  	if (ino == 2) {
  		struct vfs_attr vfsattr;
-@@ -2547,7 +2809,39 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+@@ -2547,7 +2816,39 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
  	} else {
  		error = VFS_VGET(mp, ino, &vp, ctx);
  	}
@@ -7208,7 +7271,7 @@ index 5b038ca9cf7e1fa15c487e377ac74a4813f84ca6..87336b970fe88adeaf6068a1922ff56a
 +	           native_volgrp_packed_data(ids)) : 0;
 +}
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed59d4e88b 100644
+index 942dc249f5249585514875d21aa2fa045c5d2961..f3b7602ae563e681fa6a2ff3704f0333da099b67 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -2712,6 +2712,25 @@ checkdirs_callback(proc_t p, void * arg)
@@ -7383,7 +7446,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  	if (!error) {
  		*vpp = vp;
  	}
-@@ -5363,6 +5434,52 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
+@@ -5363,6 +5434,76 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
  	return error;
  }
  
@@ -7397,6 +7460,15 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
 + * path changing between two lookups cannot pass a file from elsewhere.
 + */
 +volatile int native_owner_root_authenticated_opens = 0;
++/*
++ * iceauth_owndev (default 0 = as before; UniXNU PR #387, BSD-2-Clause-Patent, written here): the fallback accepts a file only
++ * when ITS mount has a device vnode of its own (mnt_devvp). vfs_devvp() answers the covered root volume's device for the
++ * gpu-bundle-system bindfs union (kpi_vfs.c, K2 D1), so a file of that view passed the device compare below although the union
++ * is not the owner-verified root. Counted: native_owner_root_auth_refused_own (files refused for that), said once at the first
++ * word-on open and at each refusal up to 4.
++ */
++volatile int native_owner_root_auth_refused_own = 0;
++static int ice_auth_owndev = -1;        /* -1 unread, 0 off, 1 on */
 +static int
 +native_owner_root_authenticated_open(struct openat_dprotected_np_args *uap, int32_t *retval)
 +{
@@ -7417,6 +7489,21 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
 +		mount_t mp = vnode_mount(vp);
 +		vnode_t devvp = mp ? vfs_devvp(mp) : NULLVP;
 +		owner = devvp && (vfs_flags(mp) & MNT_RDONLY) && vnode_specrdev(devvp) == native_owner_root_mount_device;
++		if (ice_auth_owndev < 0) {
++			int v = 0;
++
++			(void)PE_parse_boot_argn("iceauth_owndev", &v, sizeof(v));
++			ice_auth_owndev = v != 0;
++			printf("iceauth_owndev: %d: the authenticated-open fallback %s\n", ice_auth_owndev,
++			    ice_auth_owndev ? "needs the file's own mount to have its own device vnode (no bindfs view)" : "takes the device vfs_devvp reports (old rule)");
++		}
++		if (owner && ice_auth_owndev == 1 && mp->mnt_devvp == NULLVP) {
++			owner = false;      /* a mount without a device of its own (the bindfs view reports the covered root's) */
++			if (native_owner_root_auth_refused_own++ < 4) {
++				printf("iceauth_owndev: 1 refused a file of a mount with no device vnode of its own (%s), %d refused\n",
++				    mp->mnt_vfsstat.f_fstypename, native_owner_root_auth_refused_own);
++			}
++		}
 +		if (devvp) {
 +			vnode_put(devvp);
 +		}
@@ -7436,7 +7523,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  int
  openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, int32_t *retval)
  {
-@@ -5370,8 +5487,14 @@ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, i
+@@ -5370,8 +5511,14 @@ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, i
  		return EINVAL;
  	}
  
@@ -7453,7 +7540,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  }
  
  int
-@@ -5423,6 +5546,8 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+@@ -5423,6 +5570,8 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
  	    segflg, path, ctx);
  
  	error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, fd, AUTH_OPEN_NOAUTHFD);
@@ -7462,7 +7549,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  
  out:
  	kfree_type(typeof(*__open_data), __open_data);
-@@ -8007,6 +8132,70 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
+@@ -8007,6 +8156,70 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
  	return error;
  }
  
@@ -7533,7 +7620,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  /*
   * Serialize chmod/chown operations to prevent race conditions.
   * Returns 0 on success, or error from msleep if interrupted.
-@@ -8837,27 +9026,60 @@ truncate(proc_t p, struct truncate_args *uap, __unused int32_t *retval)
+@@ -8837,27 +9050,60 @@ truncate(proc_t p, struct truncate_args *uap, __unused int32_t *retval)
   * Truncate a file given a file descriptor.
   */
  /* ARGSUSED */
@@ -7598,7 +7685,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  		goto out;
  	case DTYPE_VNODE:
  		break;
-@@ -8893,7 +9115,7 @@ ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
+@@ -8893,7 +9139,7 @@ ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
  
  	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
  
@@ -7607,7 +7694,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  	    vfs_context_current(), false);
  	if (!error) {
  		fp->fp_glob->fg_flag |= FWASWRITTEN;
-@@ -8904,7 +9126,7 @@ out:
+@@ -8904,7 +9150,7 @@ out:
  		vnode_put(vp);
  	}
  
@@ -7616,7 +7703,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  	return error;
  }
  
-@@ -10026,6 +10248,12 @@ skipped_lookup:
+@@ -10026,6 +10272,12 @@ skipped_lookup:
  	    tdvp, &tvp, &tond->ni_cnd, tvap,
  	    flags, ctx);
  
@@ -7629,7 +7716,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  	if (locked_vp) {
  		vnode_link_unlock(fvp);
  		locked_vp = NULLVP;
-@@ -10898,6 +11126,18 @@ rmdir(__unused proc_t p, struct rmdir_args *uap, __unused int32_t *retval)
+@@ -10898,6 +11150,18 @@ rmdir(__unused proc_t p, struct rmdir_args *uap, __unused int32_t *retval)
  	           CAST_USER_ADDR_T(uap->path), UIO_USERSPACE, 0);
  }
  
@@ -7648,7 +7735,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  /* Get direntry length padded to 8 byte alignment */
  #define DIRENT64_LEN(namlen) \
  	((sizeof(struct direntry) + (namlen) - (MAXPATHLEN-1) + 7) & ~7)
-@@ -11008,6 +11248,36 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
+@@ -11008,6 +11272,37 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
  
  #define GETDIRENTRIES_MAXBUFSIZE        (128 * 1024 * 1024U)
  
@@ -7664,6 +7751,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
 + * switch that happened. Built in (pexpert/arm/pe_builtin_args.c); iceunion_rdeof=0 on a line: 41d62b17's path, no lines.
 + */
 +extern bool native_union_rdeof;
++extern bool native_union_rdroot;
 +extern void native_union_note(const char *word, _Atomic uint32_t *count, vnode_t vp, const char *what);
 +
 +static void
@@ -7685,7 +7773,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  /*
   * Read a block of directory entries in a file system independent format.
   */
-@@ -11096,18 +11366,24 @@ unionread:
+@@ -11096,18 +11391,24 @@ unionread:
  	if ((user_ssize_t)bufsize == uio_resid(auio) &&
  	    (vp->v_mount->mnt_flag & MNT_UNION)) {
  		vnode_t uvp;
@@ -7712,7 +7800,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  					fp_set_data(fp, uvp);
  					/* Close the old vnode to maintain proper lifecycle */
  					VNOP_CLOSE(vp, fp->fp_glob->fg_flag, &context);
-@@ -11117,15 +11393,30 @@ unionread:
+@@ -11117,13 +11418,41 @@ unionread:
  					vp = uvp;
  					goto unionread;
  				} else {
@@ -7727,23 +7815,34 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  			}
 +		} else {
 +			native_union_readdir_report(vp, union_lookup, 0, 0);
- 		}
- 	}
++		}
++	}
 +	/*
 +	 * SAF2 iceunion_rdeof: a read of a union directory that returned entries does not report the end; the next call, which
 +	 * finds none, continues in the directory below (above) and reports the end once that is read, or when there is none.
++	 * INST18W12 K03 iceunion_rdroot (default 1): only on the root union (the covered vnode is VROOT of the MNT_ROOTFS
++	 * mount: our SystemOS-over-OS), UniXNU #381's scope, so other union overlays keep the single-load end; each end kept
++	 * that way is counted on its own iceunion_rdroot line. iceunion_rdroot=0: every union mount, as SAF2.
 +	 */
 +	if (native_union_rdeof && *eofflag && (vp->v_mount->mnt_flag & MNT_UNION) &&
 +	    (user_ssize_t)bufsize != uio_resid(auio)) {
-+		static _Atomic uint32_t held;
++		vnode_t covered = vp->v_mount->mnt_vnodecovered;
 +
-+		*eofflag = 0;
-+		native_union_note("iceunion_rdeof", &held, vp, NULL);
-+	}
++		if (!native_union_rdroot ||
++		    (covered != NULLVP && (covered->v_flag & VROOT) && covered->v_mount != NULL &&
++		    (covered->v_mount->mnt_flag & MNT_ROOTFS))) {
++			static _Atomic uint32_t held;
++
++			*eofflag = 0;
++			native_union_note("iceunion_rdeof", &held, vp, NULL);
++		} else {
++			static _Atomic uint32_t kept;
++
++			native_union_note("iceunion_rdroot", &kept, vp, "end kept: not the root union");
+ 		}
+ 	}
  #endif /* CONFIG_UNION_MOUNTS */
- 
- 	vnode_put(vp);
-@@ -11248,6 +11539,19 @@ umask(proc_t p, struct umask_args *uap, int32_t *retval)
+@@ -11248,6 +11577,19 @@ umask(proc_t p, struct umask_args *uap, int32_t *retval)
  	return umask1(p, uap->newmask, UMASK_NOXSECURITY, retval);
  }
  
@@ -7763,7 +7862,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  #define REVOKE_MOUNTED_DEVICE_ENTITLEMENT                               \
  	"com.apple.private.vfs.revoke-mounted-device"
  
-@@ -13696,9 +14000,37 @@ outdrop:
+@@ -13696,9 +14038,37 @@ outdrop:
  	return error;
  }
  
@@ -7801,7 +7900,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  {
  	int error;
  	struct nameidata nd;
-@@ -13706,8 +14038,8 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+@@ -13706,8 +14076,8 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
  	vnode_t vp = NULL;
  	vfs_context_t ctx = vfs_context_current();
  
@@ -7812,7 +7911,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  	/* Get the vnode for the file we are getting info on:  */
  	nameiflags = 0;
  	//
-@@ -13716,38 +14048,41 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+@@ -13716,38 +14086,41 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
  	// lest the caller mistakenly thinks the only open is their own (but in
  	// reality it's someone elses).
  	//
@@ -7863,7 +7962,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  
  done:
  	if (vp) {
-@@ -14493,7 +14828,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14493,7 +14866,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		struct user64_statfs sfs;
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
@@ -7872,7 +7971,7 @@ index 942dc249f5249585514875d21aa2fa045c5d2961..ef6d664e33679cc52e72581735af65ed
  		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
-@@ -14519,7 +14854,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14519,7 +14892,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
  

@@ -3126,7 +3126,7 @@ index bfa7c4c457934e6870a08c1886d0d3045350b399..57f6728e398a55c8b978fc9bc5047f83
  #endif /* MACH_KERNEL_PRIVATE */
  
 diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
-index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb29ec1faf 100644
+index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..2c76708d833358ff73c7059a55d30c3beea0c55d 100644
 --- a/osfmk/vm/vm_shared_region_pager.c
 +++ b/osfmk/vm/vm_shared_region_pager.c
 @@ -320,6 +320,10 @@ typedef struct shared_region_pager {
@@ -3140,7 +3140,7 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
  } *shared_region_pager_t;
  #define SHARED_REGION_PAGER_NULL        ((shared_region_pager_t) NULL)
  
-@@ -474,6 +478,196 @@ shared_region_pager_data_initialize(
+@@ -474,6 +478,219 @@ shared_region_pager_data_initialize(
  	return KERN_FAILURE;
  }
  
@@ -3160,30 +3160,46 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
 +	vm_prot_t prot;
 +	kern_return_t error_code;
 +	vm_fault_return_t vmfr;
++	struct vm_object_fault_info local_fault;
 +
 +retry:
++	/*
++	 * P123-110: a copy of the caller's fault info for each try, limited to this one page: vm_fault_page() moves the offsets
++	 * when it walks the shadow chain, and the caller's own fault must not see that. top_page is reset for the same reason.
++	 */
++	local_fault = *fault_info;
++	local_fault.lo_offset = backing_offset;
++	local_fault.hi_offset = backing_offset + PAGE_SIZE;
 +	vm_page_grab_prime();
 +	vm_object_lock(object);
 +	vm_object_paging_begin(object);
 +	error_code = 0;
 +	prot = VM_PROT_READ;
 +	page = VM_PAGE_NULL;
++	top_page = VM_PAGE_NULL;
 +	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
-+	    &error_code, FALSE, fault_info, NULL);
++	    &error_code, FALSE, &local_fault, NULL);
++	/* the codes as shared_region_pager_data_request() answers them: a signal is no memory error (no SIGBUS) */
 +	switch (vmfr) {
 +	case VM_FAULT_SUCCESS:
 +		break;
 +	case VM_FAULT_RETRY:
 +		goto retry;
 +	case VM_FAULT_MEMORY_SHORTAGE:
-+		if (vm_page_wait(fault_info->interruptible)) {
++		if (vm_page_wait(local_fault.interruptible)) {
 +			goto retry;
 +		}
-+		return KERN_RESOURCE_SHORTAGE;
++		OS_FALLTHROUGH;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;
 +	case VM_FAULT_SUCCESS_NO_VM_PAGE:
 +		vm_object_paging_end(object);
 +		vm_object_unlock(object);
-+		return KERN_MEMORY_ERROR;
++		OS_FALLTHROUGH;
++	case VM_FAULT_MEMORY_ERROR:
++		return error_code ? error_code : KERN_MEMORY_ERROR;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
 +	default:
 +		return KERN_MEMORY_ERROR;
 +	}
@@ -3263,13 +3279,17 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
 +	}
 +	uint16_t *mine = starts + (vm_size_t)page_index * parts;
 +
-+	/* Every walk resolves the parts from its own up to the one that holds the next rebase (or to the end of the page). */
++	/*
++	 * Every walk resolves the parts from its own up to the one that holds the next rebase (or to the end of the page). The
++	 * entries are filled from the last one down, with release, and read with acquire: another CPU that scans from the top
++	 * down then never sees "no rebase" in a low entry before the later entries are there (P123-110-fix).
++	 */
 +#define SRP_RESOLVE(from, next_start) do { \
 +	const uint32_t __next = (next_start); \
-+	const uint32_t __to = __next == VM_SR_PART_NONE ? parts : __next / PAGE_SIZE; \
-+	for (uint32_t __p = (from); __p < parts && __p <= __to; ++__p) { \
++	const uint32_t __to = __next == VM_SR_PART_NONE ? parts - 1 : __next / PAGE_SIZE; \
++	for (uint32_t __p = __to + 1; __p-- > (from);) { \
 +	        uint16_t __v = (__p == __to && __next != VM_SR_PART_NONE) ? (uint16_t)__next : VM_SR_PART_NONE; \
-+	        os_atomic_store(&mine[__p], __v, relaxed); \
++	        os_atomic_store(&mine[__p], __v, release); \
 +	} \
 +} while (0)
 +
@@ -3289,11 +3309,14 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
 +		while (kr == KERN_SUCCESS && os_atomic_load(&mine[part], relaxed) == SRP_PART_UNKNOWN) {
 +			/* The last resolved part before this one holds a rebase whose chain leads further. */
 +			uint32_t known = part;
-+			while (known > 0 && os_atomic_load(&mine[known], relaxed) == SRP_PART_UNKNOWN) {
++			while (known > 0 && os_atomic_load(&mine[known], acquire) == SRP_PART_UNKNOWN) {
 +				--known;
 +			}
-+			const uint16_t start = os_atomic_load(&mine[known], relaxed);
-+			if (start == VM_SR_PART_NONE || start == SRP_PART_UNKNOWN) {
++			const uint16_t start = os_atomic_load(&mine[known], acquire);
++			if (start == VM_SR_PART_NONE) {
++				continue;       /* another CPU is filling the table in: look again, the later entries are there by now */
++			}
++			if (start == SRP_PART_UNKNOWN) {
 +				kr = KERN_FAILURE;
 +				break;
 +			}
@@ -3337,7 +3360,7 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
  /*
   * shared_region_pager_data_request()
   *
-@@ -707,6 +901,49 @@ retry_src_fault:
+@@ -707,6 +924,54 @@ retry_src_fault:
  		 * Process the original contents of the source page
  		 * into the destination page.
  		 */
@@ -3370,6 +3393,11 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
 +					top_page = VM_PAGE_NULL;
 +				}
 +				kr = shared_region_pager_slide_part(pager, dst_vaddr, offset_in_backing_object, slide_start_address, &fault_info);
++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++					/* P123-110: the read of an earlier part was interrupted: not a slide error, the fault is tried again */
++					retval = kr;
++					goto done;
++				}
 +				if (kr != KERN_SUCCESS) {
 +					if (panic_on_dyld_issue) {
 +						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);
@@ -3387,7 +3415,7 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
  		for (offset_in_page = 0;
  		    offset_in_page < PAGE_SIZE;
  		    offset_in_page += slide_info_page_size) {
-@@ -789,6 +1026,9 @@ retry_src_fault:
+@@ -789,6 +1054,9 @@ retry_src_fault:
  			shared_region_pager_slid++;
  		}
  
@@ -3397,7 +3425,7 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
  		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
  		assert(src_page->vmp_busy);
  		assert(src_page_object->paging_in_progress > 0);
-@@ -989,6 +1229,12 @@ shared_region_pager_deallocate_internal(
+@@ -989,6 +1257,12 @@ shared_region_pager_deallocate_internal(
  			pager->srp_slide_info = NULL;
  		}
  
@@ -3410,7 +3438,7 @@ index 4236ee33d9f9d93e1e2c7b7664ee4f63dba3f99b..5371c32fb1c9d4fa0cddbcd42b5400eb
  		if (pager->srp_header.mo_control != MEMORY_OBJECT_CONTROL_NULL) {
  			memory_object_control_deallocate(pager->srp_header.mo_control);
  			pager->srp_header.mo_control = MEMORY_OBJECT_CONTROL_NULL;
-@@ -1180,6 +1426,10 @@ shared_region_pager_create(
+@@ -1180,6 +1454,10 @@ shared_region_pager_create(
  	pager->srp_header.mo_control = MEMORY_OBJECT_CONTROL_NULL;
  	pager->srp_header.mo_last_unmap_ctid = 0;
  

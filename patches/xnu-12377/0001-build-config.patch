@@ -310,6 +310,63 @@ index 9c32b7960e28b9af86a55f51640b985d7eba8dc1..b67174c02242751234cecb5993b29bd5
  _vnode_getfromfd
  _vnode_parent
  _vnode_getparent_and_name
+diff --git a/config/newvers.pl b/config/newvers.pl
+index 443e76d8451fdb47a042cba2d3f217f90d48cbd7..3dd969ca1560500de50623881a50c17c082b73d8 100755
+--- a/config/newvers.pl
++++ b/config/newvers.pl
+@@ -18,6 +18,7 @@
+ #   ###KERNEL_BUILDER###                    root
+ #   ###KERNEL_BUILD_OBJROOT###              xnu/xnu-690.obj~2/RELEASE_PPC
+ #   ###KERNEL_BUILD_DATE###                 Sun Oct 24 05:33:28 PDT 2004
++#   ###KERNEL_BUILD_EPOCH###                1098621208  (iceland: the same moment in seconds since 1970)
+ 
+ use File::Basename;
+ 
+@@ -57,6 +58,7 @@ my $BUILD_OBJPATH=$ENV{'TARGET'} || $ENV{'OBJROOT'};
+ $BUILD_OBJPATH =~ s,/+$,,;
+ my $BUILD_DATE = `date`;
+ $BUILD_DATE =~ s/[\n\t]//g;
++my $BUILD_EPOCH = time();       # iceland (survey item 13): icertc's lowest date (bsd/dev/hakios_iceland_buttons.c)
+ my $BUILD_CONFIG = "unknown";
+ $BUILD_CONFIG = $ENV{'CURRENT_KERNEL_CONFIG_LC'} if defined($ENV{'CURRENT_KERNEL_CONFIG_LC'});
+ my $BUILDER=`whoami`;
+@@ -160,6 +162,9 @@ $VERSION_LONG .= "$stage$VERSION_PRERELEASE_LEVEL" if (($stage ne "r") || ($VERS
+ # reproducible builds or building with changes that shouldn't affect the
+ # build artifacts).
+ $BUILD_DATE    = $ENV{'KERNEL_BUILD_DATE'}    ? $ENV{'KERNEL_BUILD_DATE'}    : $BUILD_DATE;
++$BUILD_EPOCH   = $ENV{'KERNEL_BUILD_EPOCH'}   ? $ENV{'KERNEL_BUILD_EPOCH'}   :
++                 $ENV{'SOURCE_DATE_EPOCH'}    ? $ENV{'SOURCE_DATE_EPOCH'}    : $BUILD_EPOCH;
++die "newvers: KERNEL_BUILD_EPOCH \"$BUILD_EPOCH\" is not a number\n" unless ($BUILD_EPOCH =~ /^\d+$/);
+ $BUILD_OBJROOT = $ENV{'KERNEL_BUILD_OBJROOT'} ? $ENV{'KERNEL_BUILD_OBJROOT'} : $BUILD_OBJROOT;
+ 
+ my $file;
+@@ -179,6 +184,7 @@ foreach $file (@ARGV) {
+   $count += $data =~ s/###KERNEL_BUILDER###/$BUILDER/g;
+   $count += $data =~ s/###KERNEL_BUILD_OBJROOT###/$BUILD_OBJROOT/g;
+   $count += $data =~ s/###KERNEL_BUILD_DATE###/$BUILD_DATE/g;
++  $count += $data =~ s/###KERNEL_BUILD_EPOCH###/$BUILD_EPOCH/g;
+   print " $count replacements\n";
+   &WriteFile($file, $data);
+ }
+@@ -197,4 +203,5 @@ if (0==scalar @ARGV) {
+   print "newvers.pl: ###KERNEL_BUILDER### = $BUILDER\n";
+   print "newvers.pl: ###KERNEL_BUILD_OBJROOT### = $BUILD_OBJROOT\n";
+   print "newvers.pl: ###KERNEL_BUILD_DATE### = $BUILD_DATE\n";
++  print "newvers.pl: ###KERNEL_BUILD_EPOCH### = $BUILD_EPOCH\n";
+ }
+diff --git a/config/version.c.template b/config/version.c.template
+index 50a1df0eda9c378c6e2d3c361fc43696cd614354..7d02c1e4b989dda06e7910f575b8e2b376b7cd44 100644
+--- a/config/version.c.template
++++ b/config/version.c.template
+@@ -50,4 +50,8 @@ const char osrelease[] = OSRELEASE;
+ const char ostype[] = OSTYPE;
+ char osversion[OSVERSIZE];
+ 
++/* iceland (survey item 13): the build's moment in seconds since 1970 (newvers.pl), icertc's lowest date */
++extern const unsigned long long iceland_build_epoch;
++const unsigned long long iceland_build_epoch = ###KERNEL_BUILD_EPOCH###ULL;
++
+ __private_extern__ const char compiler_version[] = __VERSION__;
 diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
 index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e0c6531da 100644
 --- a/iokit/conf/Makefile.template
@@ -601,10 +658,10 @@ index d34009a69d0eee26115768c62f48c6b529a97cbb..718b435482c1563f3add5873cf44bc4e
  	$(_v)$(NEWVERS) $@ > /dev/null;
  
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
-index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..c47e3ced0e2b530d93ceeaff45253c8aaff4dbc2 100644
+index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..cff6190ecd02bd21406b69eacb7880ea98e6442d 100644
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
-@@ -126,11 +126,20 @@ osfmk/arm/counter.c	standard
+@@ -126,11 +126,21 @@ osfmk/arm/counter.c	standard
  osfmk/arm64/redwood_kernelsupport.c	standard
  osfmk/arm64/generic_arm64_support.c	optional nos_arm_asm
  osfmk/arm64/loader_return.c	optional nos_arm_asm
@@ -624,6 +681,7 @@ index 49f7f11866bf433f3afdb21f6e10ccc8b39f6649..c47e3ced0e2b530d93ceeaff45253c8a
 +osfmk/arm64/hakios_touchlat.c	standard
 +osfmk/arm64/hakios_wsmt.c	standard
 +osfmk/arm64/hakios_iceland_stall.c	standard
++osfmk/arm64/hakios_icegap.c	standard
  
  # ECC Support
  osfmk/kern/ecc_init.c		standard

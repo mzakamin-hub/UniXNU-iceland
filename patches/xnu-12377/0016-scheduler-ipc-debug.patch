@@ -114,7 +114,7 @@ index 6a00f0e957000463bea6ff24f68542ab38807228..90a49ba97bcf43928dd04eb94b701ea0
  			rv = mach_copyout(&addr, args->addr, sizeof(addr));
  		}
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..a1957574b652fa1429d9173cd020d2f303e3657c 100644
+index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..c43f29d7052018958d70ebcc8e66a3c3ac4f3389 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -515,6 +515,25 @@ void
@@ -276,12 +276,16 @@ index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..a1957574b652fa1429d9173cd020d2f3
  	loader_return();
  	for (;;) {
  #if defined(__arm__) || defined(__arm64__)
-@@ -1426,6 +1548,10 @@ panic_stackshot_release_lock(void)
+@@ -1426,6 +1548,14 @@ panic_stackshot_release_lock(void)
  static void
  kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
  {
 +	/* K2: with psci-panic-reset=<s>, a panic ends here in a PSCI reset after <s>, not in the loader */
 +	if (panic_active()) {
++#if defined(__arm64__)
++		/* P123-109-fix2 (CP-6): the owner is at the end: a loser (icepanic_owner=1) waits for it instead of closing the storage log first */
++		panic_owner_at_end = 1;
++#endif
 +		psci_panic_reset_wait();
 +	}
  	loader_return();
@@ -374,6 +378,127 @@ index 891abed706850ac3d1e5a3eb42f64d9401255fea..7fdbacb2e80e4c66e1ff2aafd59971fc
  		DTRACE_VM2(vm_stats_bad_count,
  		    uint, *count,
  		    uint, HOST_VM_INFO64_COUNT);
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+index ea2e2c015e3dec5f9a82772cbacce4f50dcf6b4e..626383b07a17512cc63f7035d502a1aa26023725 100644
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -50,6 +50,14 @@
+ 
+ #define PRECISE_USER_KERNEL_PMCS PRECISE_USER_KERNEL_TIME
+ 
++#if RECOUNT_PRECISE_RUNTIME
++// icetime_precise (INST21T1, UniXNU PR #393): 0 (default) = system time booked as user, as the MACH_DEV kernel always did and
++// without the two timebase reads per kernel entry / exit (locore.s tests this word); 1 = precise user / kernel time.
++// Set once at EARLY_BOOT, before the first user thread exists.
++int recount_precise_on;
++static uint32_t recount_precise_said;
++#endif // RECOUNT_PRECISE_RUNTIME
++
+ // On non-release kernels, allow precise PMC (instructions, cycles) updates to
+ // be disabled for performance characterization.
+ #if PRECISE_USER_KERNEL_PMCS && (DEVELOPMENT || DEBUG)
+@@ -186,6 +194,21 @@ recount_startup(void)
+ 
+ STARTUP(PERCPU, STARTUP_RANK_LAST, recount_startup);
+ 
++#if RECOUNT_PRECISE_RUNTIME
++__startup_func
++static void
++recount_precise_startup(void)
++{
++	uint32_t v = 0;
++
++	(void)PE_parse_boot_argn("icetime_precise", &v, sizeof(v));
++	recount_precise_on = v != 0;
++	printf("icetime_precise: %u: user and kernel time are %s\n", recount_precise_on,
++	    recount_precise_on ? "booked apart (a timebase read at every kernel entry and exit)" : "not (system time booked as user, the old rule)");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, recount_precise_startup);
++#endif // RECOUNT_PRECISE_RUNTIME
++
+ #pragma mark - tracks
+ 
+ RECOUNT_PLAN_DEFINE(recount_thread_plan, RCT_TOPO_CPU_KIND);
+@@ -589,15 +612,20 @@ recount_snap_diff(struct recount_snap *result,
+ static void
+ _fix_time_precision(struct recount_usage *usage)
+ {
+-#if PRECISE_USER_KERNEL_TIME
++#if PRECISE_USER_KERNEL_TIME && !RECOUNT_PRECISE_RUNTIME
+ #pragma unused(usage)
+-#else // PRECISE_USER_KERNEL_TIME
++#else // PRECISE_USER_KERNEL_TIME && !RECOUNT_PRECISE_RUNTIME
++#if RECOUNT_PRECISE_RUNTIME
++	if (recount_precise_on) {
++		return;
++	}
++#endif // RECOUNT_PRECISE_RUNTIME
+ 	// Attribute all time to user, as the system is only acting "on behalf
+ 	// of" user processes -- a bit sketchy.
+ 	usage->ru_metrics[RCT_LVL_USER].rm_time_mach +=
+ 	    recount_usage_system_time_mach(usage);
+ 	usage->ru_metrics[RCT_LVL_KERNEL].rm_time_mach = 0;
+-#endif // !PRECISE_USER_KERNEL_TIME
++#endif // !(PRECISE_USER_KERNEL_TIME && !RECOUNT_PRECISE_RUNTIME)
+ }
+ 
+ void
+@@ -714,7 +742,13 @@ static void
+ _times_add_usage(struct recount_times_mach *times, struct recount_usage *usage)
+ {
+ 	times->rtm_user += usage->ru_metrics[RCT_LVL_USER].rm_time_mach;
+-#if PRECISE_USER_KERNEL_TIME
++#if RECOUNT_PRECISE_RUNTIME
++	if (recount_precise_on) {
++		times->rtm_system += recount_usage_system_time_mach(usage);
++	} else {
++		times->rtm_user += recount_usage_system_time_mach(usage);
++	}
++#elif PRECISE_USER_KERNEL_TIME
+ 	times->rtm_system += recount_usage_system_time_mach(usage);
+ #else // PRECISE_USER_KERNEL_TIME
+ 	times->rtm_user += recount_usage_system_time_mach(usage);
+@@ -761,7 +795,13 @@ recount_current_thread_times(void)
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	struct recount_times_mach times = recount_thread_times(
+ 		current_thread());
+-#if PRECISE_USER_KERNEL_TIME
++#if RECOUNT_PRECISE_RUNTIME
++	if (recount_precise_on) {
++		times.rtm_system += _time_since_last_snapshot();
++	} else {
++		times.rtm_user += _time_since_last_snapshot();
++	}
++#elif PRECISE_USER_KERNEL_TIME
+ 	// This code is executing in the kernel, so the time since the last snapshot
+ 	// (with precise user/kernel time) is since entering the kernel.
+ 	times.rtm_system += _time_since_last_snapshot();
+@@ -1236,6 +1276,11 @@ static uint64_t
+ recount_transition(recount_level_t from, recount_level_t to)
+ {
+ #if PRECISE_USER_KERNEL_TIME
++#if RECOUNT_PRECISE_RUNTIME
++	if (!recount_precise_on) {
++		return 0;
++	}
++#endif // RECOUNT_PRECISE_RUNTIME
+ 	// Omit interrupts-disabled assertion for performance reasons.
+ 	processor_t processor = current_processor();
+ 	thread_t thread = processor->active_thread;
+@@ -1276,6 +1321,13 @@ PRECISE_TIME_FATAL_FUNC
+ void
+ recount_enter_user(void)
+ {
++#if RECOUNT_PRECISE_RUNTIME
++	// icetime_precise proof: the first return to user mode that was accounted
++	if (__improbable(!os_atomic_load(&recount_precise_said, relaxed)) &&
++	    os_atomic_cmpxchg(&recount_precise_said, 0, 1, relaxed)) {
++		printf("icetime_precise: first precise return to user mode on cpu %d (user and kernel time are kept apart)\n", cpu_number());
++	}
++#endif // RECOUNT_PRECISE_RUNTIME
+ 	recount_transition(RCT_LVL_KERNEL, RCT_LVL_USER);
+ }
+ 
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 index 768efa7f27332a3e95e42d13cecdcdd3771ec27c..4d667d6e1f358fb01fbb1dc5f03988e93aad1957 100644
 --- a/osfmk/kern/sched_clutch.c
@@ -2021,6 +2146,18 @@ index 9edf8c5c0c01702423f99ce25e64de1804079520..fe567602314ebbb96c1a4802c21842ba
  void
  zone_get_stats(
  	zone_t                  zone,
+diff --git a/osfmk/machine/config.h b/osfmk/machine/config.h
+index 6fc2e8c079859f7f1afbd37c3c8b6a4a92cdfa65..aeccb0af6590d78afb7b3ef4d8e83d2bd99d28e9 100644
+--- a/osfmk/machine/config.h
++++ b/osfmk/machine/config.h
+@@ -31,6 +31,7 @@
+ #if defined (__i386__) || defined (__x86_64__)
+ 
+ #define PRECISE_USER_KERNEL_TIME 1
++#define RECOUNT_PRECISE_RUNTIME 0
+ 
+ #elif defined (__arm__)
+ #include <pexpert/arm/board_config.h>
 diff --git a/osfmk/minicrypto/mc_provider.c b/osfmk/minicrypto/mc_provider.c
 index 8a272c086471b88b346d0a7cc8284fd143c2f688..abc11d8ff21dc3589453fde4f52048d9c9556f44 100644
 --- a/osfmk/minicrypto/mc_provider.c

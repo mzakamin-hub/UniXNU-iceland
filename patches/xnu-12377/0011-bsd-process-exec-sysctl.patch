@@ -14,10 +14,19 @@ index 3bf7979fc2b6ab285019cdf5c2437a07afb49737..413b239932bbff2afb6fc4915a417e51
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index f380ae5880cccbd3ac23f97b602b40b08e03aa76..febaf12dac41d9d453eecf2fc1682041d1cb4f0e 100644
+index f380ae5880cccbd3ac23f97b602b40b08e03aa76..3f5b94da38821bf6bb02c40ce6348ba7bbfac9b2 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -234,15 +234,22 @@ sysctl_load_brand_string(void)
+@@ -222,6 +222,8 @@ SYSCTL_PROC(_machdep_cpu, OID_AUTO, thread_count,
+ static SECURITY_READ_ONLY_LATE(char*) brand_string = NULL;
+ static SECURITY_READ_ONLY_LATE(size_t) brand_string_len = 0;
+ 
++extern uint32_t iceid_set_mask(void);   /* INST17R8 N-28: iokit/Kernel/IOPlatformExpert.cpp */
++
+ /*
+  * SecureDTLookupEntry() is only guaranteed to work before PE_init_iokit(),
+  * so we load the brand string (if available) in a startup handler.
+@@ -234,15 +236,26 @@ sysctl_load_brand_string(void)
  	void const *value = NULL;
  	unsigned int size = 0;
  
@@ -42,7 +51,11 @@ index f380ae5880cccbd3ac23f97b602b40b08e03aa76..febaf12dac41d9d453eecf2fc1682041
 +
 +	if (kSuccess != SecureDTLookupEntry(0, "/product", &node) ||
 +	    kSuccess != SecureDTGetProperty(node, "product-soc-name", (void const **) &value, &size) || size == 0) {
-+		if (brand_mock) {
++		/* INST17R8 N-28 (iceid_set group 0x01, built in; IOPlatformExpert.cpp): the identity's chip, MacBook Neo's */
++		if (iceid_set_mask() & 0x01) {
++			brand_string = (char *)(uintptr_t)"Apple A18 Pro";
++			brand_string_len = sizeof("Apple A18 Pro");
++		} else if (brand_mock) {
 +			brand_string = (char *)(uintptr_t)"Apple M3";
 +			brand_string_len = sizeof("Apple M3");
 +		}
@@ -6351,7 +6364,7 @@ index 7f7a00ed5d0b51e1f93beaec0627c7c1155a5462..109c7e7460ea3aa9caaf8d165d204bc8
  
  	target_act = (thread_t)port_name_to_thread(uap->thread_port,
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d4cb12290218214ec4df26576d7d5b63b6fff2d 100644
+index 94a949b572cc652d4dbc66e8987d3dad7e816564..d0a6647b90eb89a41327c5c11fa174d9dcdd1d93 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
 @@ -2361,6 +2361,8 @@ sysctl_sysctl_bootargs
@@ -6379,7 +6392,19 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d4cb12290218214ec4df26576d7d5b6
  #if DEVELOPMENT || DEBUG
  /* These sysctls are used to test the wired limit. */
  SYSCTL_INT(_vm, OID_AUTO, page_wire_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_wire_count, 0,
-@@ -5300,6 +5311,72 @@ sysctl_timer_user_us_kernel_abstime SYSCTL_HANDLER_ARGS
+@@ -5240,7 +5251,10 @@ SYSCTL_PROC(_kern, OID_AUTO, cpu_checkin_interval,
+ static int
+ sysctl_precise_user_kernel_time SYSCTL_HANDLER_ARGS
+ {
+-#if PRECISE_USER_KERNEL_TIME
++#if RECOUNT_PRECISE_RUNTIME
++	extern int recount_precise_on;
++	int dummy_set = recount_precise_on != 0;
++#elif PRECISE_USER_KERNEL_TIME
+ 	int dummy_set = 1;
+ #else /* PRECISE_USER_KERNEL_TIME */
+ 	int dummy_set = 0;
+@@ -5300,6 +5314,72 @@ sysctl_timer_user_us_kernel_abstime SYSCTL_HANDLER_ARGS
  	return error;
  }
  
@@ -6452,7 +6477,7 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d4cb12290218214ec4df26576d7d5b6
  SYSCTL_INT(_kern, OID_AUTO, timer_coalesce_bg_scale,
      CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
      &tcoal_prio_params.timer_coalesce_bg_shift, 0, "");
-@@ -5431,6 +5508,14 @@ timer_user_idle_level(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
+@@ -5431,6 +5511,14 @@ timer_user_idle_level(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
  	if (error == 0 && changed) {
  		if (timer_set_user_idle_level(new_value) != KERN_SUCCESS) {
  			error = ERANGE;
@@ -6467,7 +6492,7 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..5d4cb12290218214ec4df26576d7d5b6
  		}
  	}
  
-@@ -7150,3 +7235,32 @@ SCALABLE_COUNTER_DEFINE(mach_eventlink_handoff_success_count);
+@@ -7150,3 +7238,32 @@ SCALABLE_COUNTER_DEFINE(mach_eventlink_handoff_success_count);
  SYSCTL_SCALABLE_COUNTER(_kern, mach_eventlink_handoff_success_count,
      mach_eventlink_handoff_success_count, "Number of successful handoffs");
  #endif /* DEBUG || DEVELOPMENT*/
@@ -7040,10 +7065,10 @@ index edac75bcde1765bbd7a500064956b2166473e363..3b7e8bd93dacb0d652411b64879cb9f0
  write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
      off_t offset, int flags, guardid_t *puguard, user_ssize_t *retval)
 diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
-index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..522106c83393dfbc1151d02f898e82c2453632a7 100644
+index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..5f18eacfe50e8be3501ea2cc8371ae046152ae42 100644
 --- a/bsd/kern/sys_pipe.c
 +++ b/bsd/kern/sys_pipe.c
-@@ -388,13 +388,72 @@ expand_pipespace(struct pipe *p, int target_size)
+@@ -388,13 +388,82 @@ expand_pipespace(struct pipe *p, int target_size)
   */
  
  /* ARGSUSED */
@@ -7064,12 +7089,20 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..522106c83393dfbc1151d02f898e82c2
 + * xnu-12377.121.6 libsyscall has no pipe2 wrapper (a generated plain stub, which returns x0 = retval[0] and needs the
 + * copyout below). With the wrong convention every pipe2 caller breaks, hence off unless the staged probe's pipe2 check
 + * fails with it off and passes with iceabi_pipe2=1 on a line. Sheng: nothing.
++ *
++ * INST18W12 K01 (18 Dec, port plan pr-port-2026-12-18): code default 1 now, iceabi_pipe2=0 on a line = the plain
++ * copyout only (retval[0] = 0). Mode 1 follows UniXNU PR #381's final darwin26-syscalls method (UniXNU 6f5c5e3c,
++ * BSD-2-Clause-Patent repo, APSL-2.0 derived patch; re-implemented, nothing copied): the descriptors are stored at
++ * fildes AND returned in retval[0..1], so both stub conventions see them (libsystem_kernel's __pipe2 overwrites
++ * fildes[0..1] from x0/x1 on return; a plain stub reads fildes). A failed copyout still closes both and fails.
++ * Values: none (an ABI shape). Sheng: nothing (no pipe2 there). Test: RAM case w12a's pipe2 probe.
 + */
-+static TUNABLE(uint32_t, iceabi_pipe2, "iceabi_pipe2", 0);
++static TUNABLE(uint32_t, iceabi_pipe2, "iceabi_pipe2", 1);
 +
 +/*
 + * pipe2(int fildes[2], int flags): pipe(2) that stores both descriptors at
-+ * fildes and applies O_CLOEXEC, O_CLOFORK and O_NONBLOCK to them.
++ * fildes (and, iceabi_pipe2=1, in retval[0..1]) and applies O_CLOEXEC,
++ * O_CLOFORK and O_NONBLOCK to them.
 + */
 +int
 +pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
@@ -7081,9 +7114,6 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..522106c83393dfbc1151d02f898e82c2
 +	if (uap->flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
 +		return EINVAL;
 +	}
-+	if (iceabi_pipe2 == 1) {
-+		return pipe_common(p, uap->flags, retval);      /* GAIN8 item 6d: both in the return slots */
-+	}
 +	error = pipe_common(p, uap->flags, fds);
 +	if (error) {
 +		return error;
@@ -7094,8 +7124,13 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..522106c83393dfbc1151d02f898e82c2
 +
 +		(void)close_nocancel(p, p_cred, fds[0]);
 +		(void)close_nocancel(p, p_cred, fds[1]);
++		return error;
 +	}
-+	return error;
++	if (iceabi_pipe2 == 1) {
++		retval[0] = fds[0];     /* K01: both in the return slots too */
++		retval[1] = fds[1];
++	}
++	return 0;
 +}
 +
 +static int
@@ -7116,7 +7151,7 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..522106c83393dfbc1151d02f898e82c2
  	error = pipepair_alloc(&rpipe, &wpipe);
  	if (error) {
  		return error;
-@@ -409,7 +468,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+@@ -409,7 +478,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
  	if (error) {
  		goto freepipes;
  	}
@@ -7126,7 +7161,7 @@ index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..522106c83393dfbc1151d02f898e82c2
  	rf->f_ops = &pipeops;
  	fp_set_data(rf, rpipe);
  
-@@ -418,7 +478,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+@@ -418,7 +488,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
  		fp_free(p, retval[0], rf);
  		goto freepipes;
  	}
@@ -7393,7 +7428,7 @@ index c08a74c6db77561e0c6f37b82f3efea71c87b673..50c319433c0aa6b04e71f325dae72b69
  #else
  435     AUE_NULL        ALL     { int nosys(void); }
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8b4d97aa5 100644
+index baefe958d775315c9745c7174fa1fcb787681c97..b1985ba85b7cd9b0e26812ab4655cef4ea5e833e 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
 @@ -67,6 +67,9 @@
@@ -7420,7 +7455,393 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  
  ZONE_DEFINE_TYPE(ubc_info_zone, "ubc_info zone", struct ubc_info,
      ZC_ZFREE_CLEARMEM);
-@@ -366,7 +376,11 @@ cs_validate_codedirectory(const CS_CodeDirectory *cd, size_t length)
+@@ -218,6 +228,385 @@ union cs_hash_union {
+ 	SHA384_CTX              sha384ctx;
+ };
+ 
++/*
++ * icecs_rehash (survey 2026-12-22 item 11): a second hash try for pages that carry our scaled user timebase routine.
++ *
++ * ml_timebase_user_fixup (osfmk/arm64/machine_routines.c, word timebase-user) rewrites three words of one routine in a
++ * page that passed signature validation. When that page is hashed again (its validation was reset, or a 16 KiB block
++ * that holds it is read back through the page cache), the hash includes our three words and the page or block fails.
++ * After such a mismatch only, and only where all ten words of the routine as we leave it are found, 4-byte aligned and
++ * inside one page of the file (the patcher works one page at a time), the hash is taken once more with the three
++ * signed words in their place (and, in the same pass, the original bytes of any boot-argument text fixup applied in the
++ * page). The range passes only if that gives the signed hash; the live page stays patched.
++ * decmpfs_pagein_compressed does not wait for a mismatch: with resident pages it verifies a private copy with the
++ * signed words put back first, block by block, so a block that is the file's raises no mismatch in the file system.
++ * Word icecs_rehash (default 1; 0 = no second try, as before). Counters (only second tries that found our words):
++ * kern.icecs_rehash_page_ok / _page_fail (cs_validate_hash), kern.icecs_rehash_block_ok / _block_fail (decmpfs and the
++ * block readers), kern.icecs_rehash_ok / _fail (both together); kern.icecs_rehash_block_skip (decmpfs: verify block
++ * over 16 KiB, no private copy; kernel C d).
++ * Method: UniXNU PR 398 / OPPO-Pad-Mini-macOS 0023 (BSD-2-Clause-Patent), written fresh for our routine.
++ *
++ * The part between the two "pure part" lines is compiled as it is by the host test
++ * (runs/surv10g/fix1143/hosttest/test_icecs_rehash.py): it uses only struct cs_hash, union cs_hash_union, MIN,
++ * CS_HASH_MAX_SIZE and memcmp / memcpy.
++ */
++/* icecs_tb: pure part BEGIN */
++#define ICECS_TB_WORDS          10
++#define ICECS_TB_FIRST_CHANGED  6       /* words 6..8 are ours */
++#define ICECS_TB_MAX            32      /* routines looked at in one range; more = no second try */
++#define ICECS_TB_EXTRA          8       /* other substitutions (text fixups) in one page; more = no second try */
++/* isb; 1: ldr x1,[x3]; mrs x0,cntvct_el0; ldr x2,[x3]; cmp x1,x2; b.ne 1b; add x0,x0,x0,lsr #2; add x0,x0,x1; ret; mrs x0,cntvctss_el0 */
++static const uint32_t icecs_tb_patched[ICECS_TB_WORDS] = {
++	0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b400800, 0x8b010000, 0xd65f03c0, 0xd53be0c0
++};
++/* the signed words 6..8: add x0,x0,x1; ret; ldr x1,[x3] */
++static const uint32_t icecs_tb_signed[3] = { 0x8b010000, 0xd65f03c0, 0xf9400061 };
++
++/* Another substitution in the same pass (a text fixup's original bytes): at = byte offset in the range, ascending. */
++struct icecs_tb_sub {
++	uint32_t        at;
++	uint32_t        len;
++	const uint8_t   *bytes;
++};
++
++/*
++ * The byte offsets in data[0, size) (the bytes of the file at file_offset) where our patched routine starts: all ten
++ * words, 4-byte aligned in the file and inside one unit (the patcher's page) of the file. Ascending. Returns the
++ * count, 0 when there is none, ICECS_TB_MAX + 1 when there are more than at[] holds.
++ */
++static uint32_t
++icecs_tb_find(const uint8_t *data, size_t size, uint64_t file_offset, size_t unit, uint32_t *at)
++{
++	uint32_t n = 0;
++
++	if (data == NULL || unit == 0 || (unit & (unit - 1)) != 0 || unit < sizeof(icecs_tb_patched)) {
++		return 0;
++	}
++	for (size_t i = (size_t)((4 - (file_offset & 3)) & 3); i + sizeof(icecs_tb_patched) <= size; i += 4) {
++		uint32_t word;
++
++		memcpy(&word, data + i, sizeof(word));
++		if (word != icecs_tb_patched[0] ||
++		    ((file_offset + i) & (unit - 1)) + sizeof(icecs_tb_patched) > unit ||
++		    memcmp(data + i, icecs_tb_patched, sizeof(icecs_tb_patched)) != 0) {
++			continue;
++		}
++		if (n == ICECS_TB_MAX) {
++			return ICECS_TB_MAX + 1;
++		}
++		at[n++] = (uint32_t)i;
++		i += sizeof(icecs_tb_patched) - 4;
++	}
++	return n;
++}
++
++/*
++ * The substitutions of one pass in file order: our routines at[0, n) (the signed words at +24) merged with extra[0, ne).
++ * Returns 1 and the next one in *s / *len / *bytes, 0 at the end. *r and *x walk the two lists.
++ */
++static int
++icecs_tb_next(const uint32_t *at, uint32_t n, const struct icecs_tb_sub *extra, uint32_t ne, uint32_t *r, uint32_t *x,
++    size_t *s, size_t *len, const uint8_t **bytes)
++{
++	if (*r < n && (*x >= ne || (size_t)at[*r] + ICECS_TB_FIRST_CHANGED * 4 <= extra[*x].at)) {
++		*s = (size_t)at[*r] + ICECS_TB_FIRST_CHANGED * 4;
++		*len = sizeof(icecs_tb_signed);
++		*bytes = (const uint8_t *)icecs_tb_signed;
++		(*r)++;
++		return 1;
++	}
++	if (*x < ne) {
++		*s = extra[*x].at;
++		*len = extra[*x].len;
++		*bytes = extra[*x].bytes;
++		(*x)++;
++		return 1;
++	}
++	return 0;
++}
++
++/* 1 when no two substitutions overlap (then the pass is well defined), else 0. */
++static int
++icecs_tb_disjoint(const uint32_t *at, uint32_t n, const struct icecs_tb_sub *extra, uint32_t ne)
++{
++	uint32_t r = 0, x = 0;
++	size_t s, len, end = 0;
++	const uint8_t *bytes;
++
++	while (icecs_tb_next(at, n, extra, ne, &r, &x, &s, &len, &bytes)) {
++		if (s < end) {
++			return 0;
++		}
++		end = s + len;
++	}
++	return 1;
++}
++
++/* Feeds data[lo, hi) to the hash, with each substitution's bytes in place of the data under it. */
++static void
++icecs_tb_update(const struct cs_hash *md, void *ctx, const uint8_t *data, size_t lo, size_t hi, const uint32_t *at, uint32_t n,
++    const struct icecs_tb_sub *extra, uint32_t ne)
++{
++	uint32_t r = 0, x = 0;
++	size_t done = lo, s, len;
++	const uint8_t *bytes;
++
++	while (icecs_tb_next(at, n, extra, ne, &r, &x, &s, &len, &bytes)) {
++		const size_t e = s + len;
++		if (e <= done || s >= hi) {
++			continue;
++		}
++		const size_t a = s > done ? s : done, b = MIN(e, hi);
++		if (a > done) {
++			md->cs_update(ctx, data + done, a - done);
++		}
++		md->cs_update(ctx, bytes + (a - s), b - a);
++		done = b;
++	}
++	if (hi > done) {
++		md->cs_update(ctx, data + done, hi - done);
++	}
++}
++
++/*
++ * The digest of data[0, size) as cs_validate_hash takes it (firstlevel != 0: the hash of the hashes of firstlevel-byte
++ * parts), with the signed words in place of ours at each routine of at[0, n) and extra[0, ne) substituted.
++ */
++static void
++icecs_tb_digest(const struct cs_hash *md, const uint8_t *data, size_t size, size_t firstlevel, const uint32_t *at, uint32_t n,
++    const struct icecs_tb_sub *extra, uint32_t ne, uint8_t *out)
++{
++	union cs_hash_union ctx;
++
++	md->cs_init(&ctx);
++	if (firstlevel != 0) {
++		for (size_t i = 0; i < size;) {
++			union cs_hash_union part;
++			uint8_t digest[CS_HASH_MAX_SIZE];
++			const size_t length = MIN(size - i, firstlevel);
++
++			md->cs_init(&part);
++			icecs_tb_update(md, &part, data, i, i + length, at, n, extra, ne);
++			md->cs_final(digest, &part);
++			md->cs_update(&ctx, digest, md->cs_size);
++			i += length;
++		}
++	} else {
++		icecs_tb_update(md, &ctx, data, 0, size, at, n, extra, ne);
++	}
++	md->cs_final(out, &ctx);
++}
++
++/*
++ * Second try for a range that must not be written (a live page): 1 = with the signed words put back (and extra[0, ne),
++ * the text fixups' original bytes, in the same pass) it has the expected hash, 0 = it has not, -1 = none of our routines
++ * in it (nothing tried). extra must be ascending, inside [0, size); ne > ICECS_TB_EXTRA or overlaps: 0.
++ */
++static int
++icecs_tb_page_try(const struct cs_hash *md, const uint8_t *data, size_t size, uint64_t file_offset, size_t unit, size_t firstlevel,
++    const struct icecs_tb_sub *extra, uint32_t ne, const uint8_t *expected)
++{
++	uint32_t at[ICECS_TB_MAX];
++	uint8_t actual[CS_HASH_MAX_SIZE];
++	const uint32_t n = icecs_tb_find(data, size, file_offset, unit, at);
++
++	if (n == 0 || n > ICECS_TB_MAX) {
++		return -1;
++	}
++	if (ne > ICECS_TB_EXTRA || !icecs_tb_disjoint(at, n, extra, ne)) {
++		return 0;
++	}
++	icecs_tb_digest(md, data, size, firstlevel, at, n, extra, ne, actual);
++	return memcmp(actual, expected, md->cs_size) == 0;
++}
++
++/* Puts the signed words back in buf[0, size), a private copy of the file at file_offset. Returns the routines put back. */
++static uint32_t
++icecs_tb_unpatch(uint8_t *buf, size_t size, uint64_t file_offset, size_t unit)
++{
++	uint32_t at[ICECS_TB_MAX];
++	const uint32_t n = icecs_tb_find(buf, size, file_offset, unit, at);
++
++	if (n == 0 || n > ICECS_TB_MAX) {
++		return 0;
++	}
++	for (uint32_t r = 0; r < n; r++) {
++		memcpy(buf + at[r] + ICECS_TB_FIRST_CHANGED * 4, icecs_tb_signed, sizeof(icecs_tb_signed));
++	}
++	return n;
++}
++
++/*
++ * Second try for a private copy (a block reader's buffer): the signed words are put back in buf, then it is hashed
++ * plainly. 1 / 0 / -1 as icecs_tb_page_try. On 1 buf holds the signed bytes, so hashes derived from it are the file's.
++ */
++static int
++icecs_tb_block_try(const struct cs_hash *md, uint8_t *buf, size_t size, uint64_t file_offset, size_t unit, const uint8_t *expected)
++{
++	uint8_t actual[CS_HASH_MAX_SIZE];
++
++	if (icecs_tb_unpatch(buf, size, file_offset, unit) == 0) {
++		return -1;
++	}
++	icecs_tb_digest(md, buf, size, 0, NULL, 0, NULL, 0, actual);
++	return memcmp(actual, expected, md->cs_size) == 0;
++}
++/* icecs_tb: pure part END */
++
++
++#if __arm64__
++extern bool ml_timebase_user_scaled(void);
++#endif
++
++/* Second tries that found our routine (text fixups alone are not counted): by check, and both together. */
++static uint32_t icecs_rehash_ok;
++static uint32_t icecs_rehash_fail;
++static uint32_t icecs_rehash_page_ok;
++static uint32_t icecs_rehash_page_fail;
++static uint32_t icecs_rehash_block_ok;
++static uint32_t icecs_rehash_block_fail;
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &icecs_rehash_ok, 0,
++    "icecs_rehash: second tries with our timebase words put back that passed (page and block checks)");
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &icecs_rehash_fail, 0,
++    "icecs_rehash: second tries with our timebase words put back that still failed (page and block checks)");
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash_page_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &icecs_rehash_page_ok, 0,
++    "icecs_rehash: page check (cs_validate_hash) passed with our timebase words put back");
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash_page_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &icecs_rehash_page_fail, 0,
++    "icecs_rehash: page check (cs_validate_hash) still failed with our timebase words put back");
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash_block_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &icecs_rehash_block_ok, 0,
++    "icecs_rehash: block check (decmpfs, block readers) passed with our timebase words put back");
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash_block_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &icecs_rehash_block_fail, 0,
++    "icecs_rehash: block check (decmpfs, block readers) still failed with our timebase words put back");
++
++/*
++ * Word icecs_rehash (default 1), also kern.icecs_rehash (read-write, starts at the word's value; root writes 0 or 1 at
++ * run time). The second try runs only while it is not 0 and the timebase patch is on. Read once per try.
++ */
++static uint32_t icecs_rehash = 1;
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash, CTLFLAG_RW | CTLFLAG_LOCKED, &icecs_rehash, 0,
++    "icecs_rehash: second hash try for pages with our timebase words (0 off, 1 on)");
++
++static void
++icecs_rehash_init(void)
++{
++	uint32_t value = 1;
++
++	(void)PE_parse_boot_argn("icecs_rehash", &value, sizeof(value));
++	icecs_rehash = value;
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, icecs_rehash_init);
++
++static bool
++icecs_rehash_on(void)
++{
++#if __arm64__
++	return os_atomic_load(&icecs_rehash, relaxed) != 0 && ml_timebase_user_scaled();
++#else
++	return false;
++#endif
++}
++
++/* Counts a second try that found our words, by check, and says so: the first 8 of each check and result, then every 256th. */
++static void
++icecs_rehash_note(int result, bool block, struct vnode *vp, uint64_t file_offset, size_t size, const char *where)
++{
++	if (result < 0) {
++		return;
++	}
++	uint32_t *const counter = block ? (result ? &icecs_rehash_block_ok : &icecs_rehash_block_fail) :
++	    (result ? &icecs_rehash_page_ok : &icecs_rehash_page_fail);
++	const uint32_t count = os_atomic_inc(counter, relaxed);
++	os_atomic_inc(result ? &icecs_rehash_ok : &icecs_rehash_fail, relaxed);
++	if (count <= 8 || (count & 255) == 0) {
++		printf("icecs_rehash: %s %s+0x%llx (0x%lx bytes) %s with the signed timebase words put back (%u %s)\n", where,
++		    (vp != NULLVP && vp->v_name != NULL) ? vp->v_name : "?", file_offset, (unsigned long)size,
++		    result ? "passes" : "still fails", count, result ? "passed" : "failed");
++	}
++}
++
++/* ubc_subr.c, below cs_text_fixup_hash: the text fixups applied in a range, as substitutions for icecs_tb_page_try. */
++static uint32_t cs_text_fixup_subs(struct vnode *vp, off_t offset, const uint8_t *data, size_t size, struct icecs_tb_sub *sub,
++    uint32_t max);
++
++/* cs_validate_hash: the live page, not written; a text fixup in the same page is undone in the same pass. */
++static int
++icecs_rehash_page(struct vnode *vp, const struct cs_hash *md, const void *data, size_t size, uint64_t file_offset,
++    unsigned int firstlevel_shift, const unsigned char *expected)
++{
++	struct icecs_tb_sub fix[ICECS_TB_EXTRA + 1];
++
++	if (!icecs_rehash_on()) {
++		return -1;
++	}
++	const uint32_t nfix = cs_text_fixup_subs(vp, (off_t)file_offset, data, size, fix, ICECS_TB_EXTRA + 1);
++	const int result = icecs_tb_page_try(md, data, size, file_offset, PAGE_SIZE, firstlevel_shift ? (1U << firstlevel_shift) : 0,
++	    fix, nfix, expected);
++	icecs_rehash_note(result, false, vp, file_offset, size, "page");
++	return result;
++}
++
++/* The block readers (cs_native4k_pass_run, cs_native4k_lazy_block): their private buffer. */
++static int __unused
++icecs_rehash_block(struct vnode *vp, const struct cs_hash *md, uint8_t *buf, size_t size, uint64_t file_offset, const uint8_t *expected)
++{
++	if (!icecs_rehash_on()) {
++		return -1;
++	}
++	const int result = icecs_tb_block_try(md, buf, size, file_offset, PAGE_SIZE, expected);
++	icecs_rehash_note(result, true, vp, file_offset, size, "block");
++	return result;
++}
++
++/*
++ * decmpfs_pagein_compressed: copy is a private copy of one verify block at file_offset; the signed words are put back
++ * in it. Returns the routines put back (0: none, or icecs_rehash off); the caller verifies the copy and reports.
++ */
++uint32_t icecs_rehash_unpatch(struct vnode *vp, off_t file_offset, uint8_t *copy, size_t size);
++void icecs_rehash_verified(struct vnode *vp, off_t file_offset, size_t size, int passed);
++
++uint32_t
++icecs_rehash_unpatch(__unused struct vnode *vp, off_t file_offset, uint8_t *copy, size_t size)
++{
++	if (!icecs_rehash_on() || file_offset < 0) {
++		return 0;
++	}
++	return icecs_tb_unpatch(copy, size, (uint64_t)file_offset, PAGE_SIZE);
++}
++
++void
++icecs_rehash_verified(struct vnode *vp, off_t file_offset, size_t size, int passed)
++{
++	icecs_rehash_note(passed != 0, true, vp, (uint64_t)file_offset, size, "decmpfs block");
++}
++
++/*
++ * Kernel C d (item 11 hardening; ITEM11-READY.txt TODO): decmpfs_pagein_compressed takes its private copy of one verify
++ * block with Z_WAITOK | Z_NOFAIL, and kalloc panics for Z_NOFAIL above its small sizes ("trying to kalloc(Z_NOFAIL) with
++ * a large size", osfmk/kern/kalloc.c:2351). A verify block above 16 KiB (APFS reports 16 KiB) therefore never reaches
++ * that allocation: decmpfs verifies the range live as a whole, as it does without resident pages, with nothing put back,
++ * and the skip is counted here (kern.icecs_rehash_block_skip, read-only) and said: the first 8, then every 256th.
++ * A resident page of the range that carries our words or a text fixup then fails the check: an error for that pagein,
++ * never a panic. Corrected in kernel C2 e: for a text fixup this is NOT as before item 11; then commit 9639a636 copied
++ * such a range into a failable kalloc_data buffer, put the original bytes back and verified the copy, so the pagein
++ * passed. For our words alone it is as before item 11.
++ */
++static uint32_t icecs_rehash_block_skip;
++SYSCTL_UINT(_kern, OID_AUTO, icecs_rehash_block_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &icecs_rehash_block_skip, 0,
++    "icecs_rehash: decmpfs ranges with resident pages whose verify block was over 16 KiB: no private copy, verified live");
++void icecs_rehash_block_skipped(struct vnode *vp, off_t file_offset, size_t size, size_t block);
++
++void
++icecs_rehash_block_skipped(struct vnode *vp, off_t file_offset, size_t size, size_t block)
++{
++	const uint32_t count = os_atomic_inc(&icecs_rehash_block_skip, relaxed);
++
++	if (count <= 8 || (count & 255) == 0) {
++		printf("icecs_rehash: decmpfs block %s+0x%llx (0x%lx bytes): verify block 0x%lx is over 16 KiB: no private copy, "
++		    "verified live, nothing put back (%u skipped)\n", (vp != NULLVP && vp->v_name != NULL) ? vp->v_name : "?",
++		    (unsigned long long)file_offset, (unsigned long)size, (unsigned long)block, count);
++	}
++}
++
+ 
+ /*
+  * Choose among different hash algorithms.
+@@ -366,7 +755,11 @@ cs_validate_codedirectory(const CS_CodeDirectory *cd, size_t length)
  	if (ntohl(cd->magic) != CSMAGIC_CODEDIRECTORY) {
  		return EBADEXEC;
  	}
@@ -7433,7 +7854,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  		printf("disallowing unsupported code signature page shift: %u\n", cd->pageSize);
  		return EBADEXEC;
  	}
-@@ -3157,8 +3171,11 @@ ubc_cs_blob_allocate(
+@@ -3157,8 +3550,11 @@ ubc_cs_blob_allocate(
  			Z_WAITOK | Z_ZERO,
  			VM_KERN_MEMORY_SECURITY);
  
@@ -7447,7 +7868,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  	}
  
  	if (kr == KERN_SUCCESS) {
-@@ -3954,6 +3971,21 @@ ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob)
+@@ -3954,6 +4350,21 @@ ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob)
  static void
  cs_blob_cleanup(struct cs_blob *blob)
  {
@@ -7469,7 +7890,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  	/*
  	 * hakios: an entitlements object that is no kernel address (seen with the whole iOS 26 system
  	 * read from the phone's storage: 0x0031e7c000000000, 0x0014980000000000 -- the vnode laundry
-@@ -4989,6 +5021,14 @@ ubc_cs_blob_add(
+@@ -4989,6 +5400,14 @@ ubc_cs_blob_add(
  		goto out;
  	}
  
@@ -7484,10 +7905,18 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  	/*
  	 * The vnode_lock, linked list traversal, and marking of the memory object as
  	 * signed can all be blocking operations. Compute a PAC over the tmp_blob.
-@@ -5856,8 +5896,933 @@ ubc_get_cs_mtime(
+@@ -5856,85 +6275,1059 @@ ubc_get_cs_mtime(
  
  unsigned long cs_validate_page_no_hash = 0;
  unsigned long cs_validate_page_bad_hash = 0;
+-static boolean_t
+-cs_validate_hash(
+-	struct cs_blob          *blobs,
+-	memory_object_t         pager,
+-	memory_object_offset_t  page_offset,
+-	const void              *data,
+-	vm_size_t               *bytes_processed,
+-	unsigned                *tainted)
 +#if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
 +__attribute__((used)) const uint32_t cs_native4k_hash_cache_version = 1;
 +unsigned long cs_native4k_full_blocks = 0;
@@ -7519,7 +7948,12 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +/* recount reads the running thread's time with interrupts off. */
 +static void
 +cs_native4k_clock_start(struct cs_native4k_clock *clock)
-+{
+ {
+-	union cs_hash_union     mdctx;
+-	struct cs_hash const    *hashtype = NULL;
+-	unsigned char           actual_hash[CS_HASH_MAX_SIZE];
+-	unsigned char           expected_hash[CS_HASH_MAX_SIZE];
+-	boolean_t               found_hash;
 +	const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
 +	clock->wall = mach_absolute_time();
 +	clock->cpu = recount_current_thread_time_mach();
@@ -7562,8 +7996,15 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 + */
 +struct cs_native4k_pass {
 +	vnode_t                 vp;
-+	struct cs_blob          *blob;
-+	const CS_CodeDirectory  *cd;
+ 	struct cs_blob          *blob;
+ 	const CS_CodeDirectory  *cd;
+-	const unsigned char     *hash;
+-	boolean_t               validated;
+-	off_t                   offset; /* page offset in the file */
+-	size_t                  size;
+-	off_t                   codeLimit = 0;
+-	const char              *lower_bound, *upper_bound;
+-	vm_offset_t             kaddr, blob_addr;
 +	const struct cs_hash    *md;
 +	vm_offset_t             storage;
 +	uint64_t                limit;
@@ -7575,7 +8016,9 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +	unsigned int            helpers;        /* helper threads still running, under the lock */
 +};
 +static LCK_GRP_DECLARE(cs_native4k_pass_grp, "cs_native4k_pass");
-+
+ 
+-	/* retrieve the expected hash */
+-	found_hash = FALSE;
 +static void
 +cs_native4k_pass_run(struct cs_native4k_pass *pass)
 +{
@@ -7584,7 +8027,15 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +	const struct cs_blob *blob = pass->blob;
 +	uint8_t *buffer = kalloc_data(CS_NATIVE4K_CHUNK, Z_WAITOK);
 +	int error = 0;
-+
+ 
+-	for (blob = blobs;
+-	    blob != NULL;
+-	    blob = blob->csb_next) {
+-		offset = page_offset - blob->csb_base_offset;
+-		if (offset < blob->csb_start_offset ||
+-		    offset >= blob->csb_end_offset) {
+-			/* our page is not covered by this blob */
+-			continue;
 +	if (buffer == NULL) {
 +		error = ENOMEM;
 +	}
@@ -7592,14 +8043,31 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +		const uint64_t chunk = os_atomic_add_orig(&pass->next, (uint64_t)CS_NATIVE4K_CHUNK, relaxed);
 +		if (chunk >= pass->limit) {
 +			break;
-+		}
+ 		}
+-
+-		/* blob data has been released */
+-		kaddr = (vm_offset_t)blob->csb_mem_kaddr;
+-		if (kaddr == 0) {
+-			continue;
 +		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, pass->limit - chunk);
 +		int resid = 0;
 +		off_t position;
 +		if (os_add_overflow(blob->csb_base_offset, (off_t)chunk, &position)) {
 +			error = EOVERFLOW;
 +			break;
-+		}
+ 		}
+-
+-		blob_addr = kaddr + blob->csb_mem_offset;
+-		lower_bound = CAST_DOWN(char *, blob_addr);
+-		upper_bound = lower_bound + blob->csb_mem_size;
+-
+-		cd = blob->csb_cd;
+-		if (cd != NULL) {
+-			/* all CD's that have been injected is already validated */
+-
+-			hashtype = blob->csb_hashtype;
+-			if (hashtype == NULL) {
+-				panic("unknown hash type ?");
 +		const uint64_t read_start = mach_absolute_time();
 +		error = vn_rdwr(UIO_READ, pass->vp, (caddr_t)buffer, (int)chunk_length, position,
 +		    UIO_SYSSPACE, pass->ioflags, pass->cred, &resid, current_proc());
@@ -7623,18 +8091,24 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +			if (expected == NULL) {
 +				error = EBADEXEC;
 +				break;
-+			}
+ 			}
+-			if (hashtype->cs_digest_size > sizeof(actual_hash)) {
+-				panic("hash size too large");
 +			struct cs_native4k_clock clock;
 +			cs_native4k_clock_start(&clock);
 +			md->cs_init(&ctx);
 +			md->cs_update(&ctx, data, length);
 +			md->cs_final(digest, &ctx);
-+			if (bcmp(expected, digest, md->cs_size)) {
++			/* icecs_rehash: a resident page read back through the page cache may carry our timebase words */
++			if (bcmp(expected, digest, md->cs_size) &&
++			    icecs_rehash_block(pass->vp, md, buffer + block, length, (uint64_t)position + block, expected) != 1) {
 +				cs_native4k_clock_stop(&clock, (uint64_t)length);
 +				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
 +				error = EBADEXEC;
 +				break;
-+			}
+ 			}
+-			if (offset & ((1U << blob->csb_hash_pageshift) - 1)) {
+-				panic("offset not aligned to cshash boundary");
 +			os_atomic_inc(&cs_native4k_full_blocks, relaxed);
 +			for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
 +				size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
@@ -7643,7 +8117,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +				md->cs_update(&ctx, data + sub, bytes);
 +				md->cs_final(digest, &ctx);
 +				memcpy((void *)(pass->storage + index * md->cs_size), digest, md->cs_size);
-+			}
+ 			}
 +			cs_native4k_clock_stop(&clock, 2 * (uint64_t)length);
 +		}
 +		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
@@ -7656,12 +8130,20 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +		kfree_data(buffer, CS_NATIVE4K_CHUNK);
 +	}
 +}
-+
+ 
+-			codeLimit = ntohl(cd->codeLimit);
 +static void
 +cs_native4k_pass_helper(void *parameter, __unused wait_result_t result)
 +{
 +	struct cs_native4k_pass *pass = parameter;
-+
+ 
+-			hash = hashes(cd, (uint32_t)(offset >> blob->csb_hash_pageshift),
+-			    hashtype->cs_size,
+-			    lower_bound, upper_bound);
+-			if (hash != NULL) {
+-				bcopy(hash, expected_hash, hashtype->cs_size);
+-				found_hash = TRUE;
+-			}
 +	cs_native4k_pass_run(pass);
 +	lck_mtx_lock(&pass->lock);
 +	if (--pass->helpers == 0) {
@@ -7670,7 +8152,9 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +	lck_mtx_unlock(&pass->lock);
 +	thread_terminate(current_thread());
 +}
-+
+ 
+-			break;
+-		}
 +__attribute__((noinline))
 +static int
 +cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
@@ -7708,8 +8192,11 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +	    KMA_KOBJECT | KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_SECURITY);
 +	if (kr != KERN_SUCCESS) {
 +		return ENOMEM;
-+	}
-+
+ 	}
+ 
+-	if (found_hash == FALSE) {
+-		/*
+-		 * We can't verify this page because there is no signature
 +	struct cs_native4k_pass pass = {
 +		.vp = vp, .blob = blob, .cd = cd, .md = md, .storage = storage, .limit = limit,
 +		/* Executables are faulted in right after their signature is added and stay cached. */
@@ -8211,6 +8698,13 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +			md->cs_update(&ctx, buffer, length);
 +			md->cs_final(digest, &ctx);
 +			matches = bcmp(expected, digest, md->cs_size) == 0;
++			/*
++			 * icecs_rehash: pages come from the page cache and may carry our timebase words; on a pass the buffer holds
++			 * the signed bytes, so the derived hashes below are the file's.
++			 */
++			if (!matches) {
++				matches = icecs_rehash_block(vp, md, buffer, length, (uint64_t)position, expected) == 1;
++			}
 +			if (matches) {
 +				bzero(derived, sizeof(derived));
 +				for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
@@ -8412,33 +8906,67 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +static bool cs_text_fixup_hash(struct vnode *vp, off_t offset, const uint8_t *data, size_t size, const struct cs_hash *md,
 +    void *ctx);
 +
- static boolean_t
- cs_validate_hash(
++static boolean_t
++cs_validate_hash(
 +	struct vnode            *vp,
- 	struct cs_blob          *blobs,
- 	memory_object_t         pager,
- 	memory_object_offset_t  page_offset,
-@@ -5878,6 +6843,7 @@ cs_validate_hash(
- 	size_t                  size;
- 	off_t                   codeLimit = 0;
- 	const char              *lower_bound, *upper_bound;
++	struct cs_blob          *blobs,
++	memory_object_t         pager,
++	memory_object_offset_t  page_offset,
++	const void              *data,
++	vm_size_t               *bytes_processed,
++	unsigned                *tainted)
++{
++	union cs_hash_union     mdctx;
++	struct cs_hash const    *hashtype = NULL;
++	unsigned char           actual_hash[CS_HASH_MAX_SIZE];
++	unsigned char           expected_hash[CS_HASH_MAX_SIZE];
++	boolean_t               found_hash;
++	struct cs_blob          *blob;
++	const CS_CodeDirectory  *cd;
++	const unsigned char     *hash;
++	boolean_t               validated;
++	off_t                   offset; /* page offset in the file */
++	size_t                  size;
++	off_t                   codeLimit = 0;
++	const char              *lower_bound, *upper_bound;
 +	boolean_t               native4k_cached = FALSE;
- 	vm_offset_t             kaddr, blob_addr;
- 
- 	/* retrieve the expected hash */
-@@ -5914,15 +6880,54 @@ cs_validate_hash(
- 			if (hashtype->cs_digest_size > sizeof(actual_hash)) {
- 				panic("hash size too large");
- 			}
--			if (offset & ((1U << blob->csb_hash_pageshift) - 1)) {
--				panic("offset not aligned to cshash boundary");
--			}
--
- 			codeLimit = ntohl(cd->codeLimit);
--
--			hash = hashes(cd, (uint32_t)(offset >> blob->csb_hash_pageshift),
--			    hashtype->cs_size,
--			    lower_bound, upper_bound);
++	vm_offset_t             kaddr, blob_addr;
++
++	/* retrieve the expected hash */
++	found_hash = FALSE;
++
++	for (blob = blobs;
++	    blob != NULL;
++	    blob = blob->csb_next) {
++		offset = page_offset - blob->csb_base_offset;
++		if (offset < blob->csb_start_offset ||
++		    offset >= blob->csb_end_offset) {
++			/* our page is not covered by this blob */
++			continue;
++		}
++
++		/* blob data has been released */
++		kaddr = (vm_offset_t)blob->csb_mem_kaddr;
++		if (kaddr == 0) {
++			continue;
++		}
++
++		blob_addr = kaddr + blob->csb_mem_offset;
++		lower_bound = CAST_DOWN(char *, blob_addr);
++		upper_bound = lower_bound + blob->csb_mem_size;
++
++		cd = blob->csb_cd;
++		if (cd != NULL) {
++			/* all CD's that have been injected is already validated */
++
++			hashtype = blob->csb_hashtype;
++			if (hashtype == NULL) {
++				panic("unknown hash type ?");
++			}
++			if (hashtype->cs_digest_size > sizeof(actual_hash)) {
++				panic("hash size too large");
++			}
++			codeLimit = ntohl(cd->codeLimit);
 +#if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
 +			if (PAGE_SHIFT == 12 && blob->csb_hash_pageshift == 14) {
 +				vm_size_t index = (vm_size_t)offset >> PAGE_SHIFT;
@@ -8486,10 +9014,22 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +				hash = hashes(cd, (uint32_t)(offset >> blob->csb_hash_pageshift),
 +				    hashtype->cs_size, lower_bound, upper_bound);
 +			}
- 			if (hash != NULL) {
- 				bcopy(hash, expected_hash, hashtype->cs_size);
- 				found_hash = TRUE;
-@@ -5952,7 +6957,7 @@ cs_validate_hash(
++			if (hash != NULL) {
++				bcopy(hash, expected_hash, hashtype->cs_size);
++				found_hash = TRUE;
++			}
++
++			break;
++		}
++	}
++
++	if (found_hash == FALSE) {
++		/*
++		 * We can't verify this page because there is no signature
+ 		 * for it (yet).  It's possible that this part of the object
+ 		 * is not signed, or that signatures for that part have not
+ 		 * been loaded yet.
+@@ -5952,7 +7345,7 @@ cs_validate_hash(
  	} else {
  		*tainted = 0;
  
@@ -8498,7 +9038,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  		*bytes_processed = size;
  
  		const uint32_t *asha1, *esha1;
-@@ -5982,7 +6987,7 @@ cs_validate_hash(
+@@ -5982,7 +7375,7 @@ cs_validate_hash(
  				partial_data = partial_data + partial_size;
  				i += partial_size;
  			}
@@ -8507,7 +9047,19 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  			hashtype->cs_update(&mdctx, data, size);
  		}
  		hashtype->cs_final(actual_hash, &mdctx);
-@@ -6018,6 +7023,308 @@ cs_validate_hash(
+@@ -5990,7 +7383,10 @@ cs_validate_hash(
+ 		asha1 = (const uint32_t *) actual_hash;
+ 		esha1 = (const uint32_t *) expected_hash;
+ 
+-		if (bcmp(expected_hash, actual_hash, hashtype->cs_size) != 0) {
++		/* icecs_rehash: after a mismatch only, once more with the signed timebase words in place of ours (top of file) */
++		if (bcmp(expected_hash, actual_hash, hashtype->cs_size) != 0 &&
++		    icecs_rehash_page(vp, hashtype, data, size, (uint64_t)page_offset, blob->csb_hash_firstlevel_pageshift,
++		    expected_hash) != 1) {
+ 			if (cs_debug) {
+ 				printf("CODE SIGNING: cs_validate_page: "
+ 				    "mobj %p off 0x%llx size 0x%lx: "
+@@ -6018,6 +7414,344 @@ cs_validate_hash(
  	return validated;
  }
  
@@ -8813,10 +9365,46 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
 +	return true;
 +}
 +
++/*
++ * icecs_rehash: the text fixups applied in data[0, size) (the bytes of vp at offset), ascending, as substitutions with
++ * their original bytes, for the second try of a page that also holds our timebase routine: one pass undoes both. At most
++ * max are given back; max means there may be more (the caller then refuses the second try).
++ */
++static uint32_t
++cs_text_fixup_subs(struct vnode *vp, off_t offset, const uint8_t *data, size_t size, struct icecs_tb_sub *sub, uint32_t max)
++{
++	const uint64_t start = (uint64_t)offset;
++	uint32_t n = 0;
++
++	if (__probable(cs_text_fixup_count == 0) || vp == NULLVP || vp->v_name == NULL || offset < 0 || max == 0) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
++		const struct cs_text_fixup *f = &cs_text_fixups[i];
++		if (f->offset < start || f->offset + f->length > start + size || strcmp(vp->v_name, f->name) != 0 ||
++		    memcmp(data + (f->offset - start), f->replacement, f->length) != 0) {
++			continue;
++		}
++		if (n == max) {
++			return max;
++		}
++		const uint32_t at = (uint32_t)(f->offset - start);
++		uint32_t k = n++;
++		while (k > 0 && sub[k - 1].at > at) {
++			sub[k] = sub[k - 1];
++			k--;
++		}
++		sub[k].at = at;
++		sub[k].len = (uint32_t)f->length;
++		sub[k].bytes = f->original;
++	}
++	return n;
++}
++
  boolean_t
  cs_validate_range(
  	struct vnode    *vp,
-@@ -6070,13 +7377,20 @@ cs_validate_range(
+@@ -6070,13 +7804,20 @@ cs_validate_range(
  		boolean_t subrange_validated;
  		vm_size_t bytes_processed = 0;
  
@@ -8838,7 +9426,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..c09234c6c0dad63703ce492b526731e8
  		*tainted |= subrange_tainted;
  
  		if (bytes_processed == 0) {
-@@ -6150,7 +7464,7 @@ cs_validate_page(
+@@ -6150,7 +7891,7 @@ cs_validate_page(
  		vm_size_t bytes_processed = 0;
  		int sub_bit;
  

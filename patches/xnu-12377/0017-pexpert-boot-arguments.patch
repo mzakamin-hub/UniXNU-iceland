@@ -573,7 +573,7 @@ index 6740cb08af92d49ed064634c74d32cdda2c4a6fd..044a7656ea1bf7d05447503c567d695b
  		/* All nulls is no seed - return 0 */
  		size = 0;
 diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
-index 70fd0899da878d0432fabe325c5f53f921f4157d..51d19735a5f553998336d75083f62b2755bf6db0 100644
+index 70fd0899da878d0432fabe325c5f53f921f4157d..f6888b87bda16d0628a85ed450d479a2fc28a6c2 100644
 --- a/pexpert/pexpert/arm64/board_config.h
 +++ b/pexpert/pexpert/arm64/board_config.h
 @@ -309,7 +309,12 @@
@@ -590,6 +590,29 @@ index 70fd0899da878d0432fabe325c5f53f921f4157d..51d19735a5f553998336d75083f62b27
  
  #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
  #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+@@ -359,10 +364,21 @@
+  * userspace.
+  */
+ 
+-#if CONFIG_SKIP_PRECISE_USER_KERNEL_TIME
++/*
++ * ICELAND (INST21T1, UniXNU PR #393): this board has no HAS_FAST_CNTVCT, so a CONFIG_SKIP_PRECISE_USER_KERNEL_TIME kernel
++ * (MACH_DEV) books system time as user time (ru_stime 0, top / Activity Monitor 0 % sys). The precise code is compiled in
++ * and switched by the boot word icetime_precise (osfmk/kern/recount.c recount_precise_on, default 0 = the old accounting:
++ * locore.s skips the two calls, the sums attribute system time to user as before).
++ */
++#if CONFIG_SKIP_PRECISE_USER_KERNEL_TIME && defined(ARM64_BOARD_CONFIG_BCM2837)
++#define PRECISE_USER_KERNEL_TIME 1
++#define RECOUNT_PRECISE_RUNTIME 1
++#elif CONFIG_SKIP_PRECISE_USER_KERNEL_TIME
+ #define PRECISE_USER_KERNEL_TIME HAS_FAST_CNTVCT
++#define RECOUNT_PRECISE_RUNTIME 0
+ #else /* CONFIG_SKIP_PRECISE_USER_KERNEL_TIME */
+ #define PRECISE_USER_KERNEL_TIME 1
++#define RECOUNT_PRECISE_RUNTIME 0
+ #endif /* !CONFIG_SKIP_PRECISE_USER_KERNEL_TIME */
+ 
+ /**
 diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
 index 7a83427e13ba1d924e942bb889eba46f75d8871f..b5f139f060c12b04b4baa1accf9c7141b9740ab4 100644
 --- a/pexpert/pexpert/pexpert.h
