@@ -695,6 +695,48 @@ static const struct {
 	{ 1050, 416, 16500000, 0x0f }, { 1100, 432, 20832031, 0x07 }, { 1200, 448, 20832031, 0x07 },
 	{ 1300, 452, 20832031, 0x03 },
 };
+/*
+ * INST21P3 P3-9, boot-arg icegpu_acd=1 (code default 0, not built in): the GPU's adaptive clock distribution handshake, the
+ * hang check that follows an IB that still moves, and the GMU / hub RCGs parked on XO at power-off. The ACD word per OPP is
+ * kaanapali.dtsi's qcom,opp-acd-level (gpu_opp_table; 1100 MHz from kaanapali-oneplus-iceland.dts), read only from the
+ * mainline reference at build/wf/up6/wt; the three lowest OPPs have none (ACD off there). Method: yzddmr6 1ce9fd8 (a failed
+ * handshake caps the GPU at the fastest OPP with no ACD word) and 2b03ccd (park the RCGs on XO), Adreno740 a7219e6 (a stall
+ * sample that finds the CP moving restarts the stall clock); Linux's a6xx_gmu_acd_probe / a6xx_hfi_enable_acd for the message.
+ */
+static const struct {
+	uint32_t mhz, acd;
+} gpu_acd[] = {
+	{ 282, 0xca2e5ffd }, { 342, 0xe22a5ffd }, { 382, 0xa22c5ffd }, { 422, 0xa22c5ffd }, { 461, 0xe82e5ffd },
+	{ 500, 0xe82c5ffd }, { 578, 0xc02c5ffd }, { 646, 0xc02c5ffd }, { 726, 0x882f5ffd }, { 826, 0xa82c5ffd },
+	{ 902, 0xa82b5ffd }, { 1000, 0x882a5ffd }, { 1050, 0x88295ffd }, { 1100, 0x88295ffd }, { 1200, 0xa02e5ffd },
+	{ 1300, 0x802d5ffd },
+};
+static unsigned acd_state;              /* 0 not read, 1 off, 2 on */
+static unsigned acd_cap;                /* perf index the GPU is capped at after a failed handshake (0: none) */
+static unsigned acd_parks, acd_hc_ext;
+static bool
+acd_on(void)
+{
+	if (acd_state == 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icegpu_acd", &v, sizeof(v));
+		acd_state = v == 1 ? 2 : 1;
+	}
+	return acd_state == 2;
+}
+static uint32_t
+acd_of(uint32_t mhz)
+{
+	for (unsigned i = 0; i < sizeof(gpu_acd) / sizeof(gpu_acd[0]); i++) {
+		if (gpu_acd[i].mhz == mhz) {
+			return gpu_acd[i].acd;
+		}
+	}
+	return 0;
+}
+extern bool hakios_iceland_adsp_qmp(const char *text);
+
 static const struct {
 	uint32_t mhz, level;
 } gmu_opps[] = { { 475, 56 }, { 575, 64 }, { 700, 128 }, { 725, 192 }, { 750, 256 } };
@@ -1470,18 +1512,15 @@ smmu_context_off(void)
 
 /* every SiP call of our kernel under one lock (defined in hakios_iceland_adsp.c; Linux: qcom_scm_lock) */
 #include <kern/locks.h>
+#include <kern/debug.h>                 /* panic_active, kernel_debugger_entry_count (item 7's panic bound) */
+#include <machine/machine_routines.h>   /* ml_get_interrupts_enabled */
 extern lck_mtx_t hakios_iceland_scm_lock;
-static int32_t scm3_unlocked(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *answer);
+static int32_t scm4(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *answer);
 
 static int32_t
 scm3(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *answer)
 {
-	int32_t r;
-
-	lck_mtx_lock(&hakios_iceland_scm_lock);
-	r = scm3_unlocked(fn, arginfo, a, b, c, answer);
-	lck_mtx_unlock(&hakios_iceland_scm_lock);
-	return r;
+	return scm4(fn, arginfo, a, b, c, 0, answer);
 }
 
 /*
@@ -1491,35 +1530,69 @@ scm3(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t
  */
 static uint32_t scm_waitq;
 
-static int32_t scm4_unlocked(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
-    uint64_t *answer);
-
-static int32_t
-scm3_unlocked(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *answer)
+/* one SMC, the session register (x6) carried in and out (the QCOM_A6 quirk) */
+static uint64_t
+scm_smc(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *session, uint64_t *r1,
+    uint64_t *r2)
 {
-	return scm4_unlocked(fn, arginfo, a, b, c, 0, answer);
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = arginfo;
+	register uint64_t x2 __asm__("x2") = a;
+	register uint64_t x3 __asm__("x3") = b;
+	register uint64_t x4 __asm__("x4") = c;
+	register uint64_t x5 __asm__("x5") = d;
+	register uint64_t x6 __asm__("x6") = *session;
+	register uint64_t x7 __asm__("x7") = 0;
+
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
+	    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	*session = x6;
+	*r1 = x1;
+	*r2 = x2;
+	return x0;
+}
+
+/*
+ * Survey item 7 (pure fix, no word): "interrupted" is resumed until TrustZone finishes the call, bounded by time, not by
+ * a count. 100 resumes lasted 9.6 ms in run p3w (storage interrupts all on core 0): the zap init image failed. Bound
+ * 60 s (telegdyd hakios-xnu-kernel ef28e12e0e, method only; Linux qcom_scm-smc.c resumes without a limit): only a call
+ * TrustZone never finishes reaches it. In a panic or the debugger (or with interrupts off) 2 s: TrustZone still makes
+ * progress there (run gain12-glmh-1: a panic's "TZ shutdown (quiesce)" returned 0), a normal call needs about 0.23 s and
+ * loaded ones up to 0.97 s, and a panic must not stand still for a minute. The resumes and time of the
+ * last call: scm_resumed / scm_us (every "TZ ..." line prints them). A call that ends unfinished (1, 2 or 3: still in
+ * TrustZone, with what it points at) counts in scm_unfinished; zap_load keeps its metadata page then (never freed).
+ */
+#define SCM_RESUME_NS           (60ull * NSEC_PER_SEC)
+#define SCM_RESUME_PANIC_NS     (2ull * NSEC_PER_SEC)
+static uint32_t scm_resumed, scm_unfinished, scm_busy;       /* (scm_busy: the last call's "busy" answers, scm4) */
+static uint64_t scm_us;
+#define SCM_STAT_FMT            "; %u times resumed, %llu.%llu ms, busy %u times"
+#define SCM_STAT_ARGS           scm_resumed, scm_us / 1000, scm_us / 100 % 10, scm_busy
+
+static bool
+scm_in_panic(void)
+{
+	return panic_active() || kernel_debugger_entry_count != 0 || !ml_get_interrupts_enabled();
 }
 
 /* (stage 6: a fourth argument in x5, for qcom_scm_set_gpu_smmu_aperture; 0 everywhere else, as before) */
 static int32_t
 scm4_unlocked(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *answer)
 {
-	uint64_t session = 0, f = fn, ai = arginfo, xa = a, xb = b, xc = c, xd = d;
+	uint64_t session = 0, f = fn, ai = arginfo, xa = a, xb = b, xc = c, xd = d, x0, x1 = 0, x2 = 0, bound, ns;
+	const uint64_t t0 = mach_absolute_time();
+	const bool short_bound = scm_in_panic();
+	uint32_t resumed = 0;
+	bool resume = false;
 	int waits = 0;
 
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = i == 0 || f != fn ? f : 1;
-		register uint64_t x1 __asm__("x1") = ai;
-		register uint64_t x2 __asm__("x2") = xa;
-		register uint64_t x3 __asm__("x3") = xb;
-		register uint64_t x4 __asm__("x4") = xc;
-		register uint64_t x5 __asm__("x5") = xd;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
-		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
+	nanoseconds_to_absolutetime(short_bound ? SCM_RESUME_PANIC_NS : SCM_RESUME_NS, &bound);
+	for (;;) {
+		x0 = scm_smc(resume ? 1 : f, ai, xa, xb, xc, xd, &session, &x1, &x2);
+		resume = false;
+		if (mach_absolute_time() - t0 >= bound) {
+			break;
+		}
 		if (x0 == 2 && scm_waitq && waits < 300) {
 			if (waits++ == 0) {
 				say("TZ call %#llx put in TZ's wait queue (wq %#llx, call %#llx): resumed every 10 ms\n", fn, x1, x2);
@@ -1530,11 +1603,12 @@ scm4_unlocked(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c,
 			xa = x2;
 			xb = xc = xd = 0;
 			session = 0;
-			i = 0;
 			continue;
 		}
 		if (x0 == 1) {
 			f = fn;                         /* "interrupted": the next round passes 1 (SCM_INTERRUPTED) */
+			resume = true;
+			resumed++;
 			continue;
 		}
 		if (x0 == 3 && waits < 300) {   /* CHK V1 (pure fix): WAITQ_WAKE acknowledged (caihong PadQualcommScm.h:32-37) */
@@ -1546,13 +1620,50 @@ scm4_unlocked(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c,
 			xa = x2 & 0xffffffffull;
 			xb = xc = xd = 0;
 			session = 0;
-			i = 0;
 			continue;
 		}
-		*answer = x1;
-		return (int32_t)x0;
+		break;
 	}
-	return -1;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	scm_resumed = resumed;
+	scm_us = ns / 1000;
+	if (x0 == 1 || x0 == 2 || x0 == 3) {
+		scm_unfinished++;
+		say("TZ call %#llx: not finished (answer %llu) after %u times resumed, %llu ms (%s bound): left in TrustZone, "
+		    "its pages kept (%u so far)\n", fn, x0, resumed, scm_us / 1000, short_bound ? "panic 2 s" : "60 s",
+		    scm_unfinished);
+	}
+	if (x0 == 1) {
+		return -1;                      /* (as before: still "interrupted" at the bound) */
+	}
+	*answer = x1;
+	return (int32_t)x0;
+}
+
+/*
+ * Item 7 (review fix 4): every GPU kit call under the lock, and "busy" (-12, SCM_V2_EBUSY) asked again as a new call
+ * every 30 ms, up to 20 times, the lock released in between -- as the ADSP kit's scm_do and Linux's __scm_smc_do do.
+ * Before, one -12 at the zap init image ended the zap load (CORE FAILED). Each attempt is a new call (x6 = 0).
+ */
+#define SCM_BUSY                (-12)
+
+static int32_t
+scm4(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *answer)
+{
+	int32_t r;
+	int busy = 0;
+
+	for (;;) {
+		lck_mtx_lock(&hakios_iceland_scm_lock);
+		r = scm4_unlocked(fn, arginfo, a, b, c, d, answer);
+		lck_mtx_unlock(&hakios_iceland_scm_lock);
+		if (r != SCM_BUSY || busy >= 20) {
+			scm_busy = (uint32_t)busy + (r == SCM_BUSY);
+			return r;
+		}
+		busy++;
+		delay_for_interval(30, NSEC_PER_MSEC);
+	}
 }
 
 static int32_t
@@ -1835,17 +1946,32 @@ power_back(void)
 	branch_back(CBCR_CXO, "CBCR_CXO", &took.cxo);
 	branch_back(CBCR_CX_GMU, "CBCR_CX_GMU", &took.cx_gmu);
 	branch_back(CBCR_AHB, "CBCR_AHB", &took.ahb);
-	if (took.hub_rcg) {
-		if ((CC(HUB_RCGR + 4) & (0x71fu | 3u << 12 | 1u << 20)) != (took.hub_cfg & (0x71fu | 3u << 12 | 1u << 20))) {
-			(void)rcg_set(HUB_RCGR, took.hub_cfg & (0x71fu | 3u << 12 | 1u << 20), "HUB_RCGR");
+	/*
+	 * P3-9 icegpu_acd=1 (yz 2b03ccd's method): the two RCGs are parked on XO (CFG source 0, no divider: the register's
+	 * reset value, where the gpucc driver's tables put bi_tcxo) instead of the configuration found at power-up; nothing in
+	 * between write the old one back. Word 0: the found configuration, as before.
+	 */
+	{
+		const uint32_t cfg_mask = 0x71fu | 3u << 12 | 1u << 20;
+		const bool park = acd_on();
+		const uint32_t hub_to = park ? 0 : took.hub_cfg & cfg_mask, gmu_to = park ? 0 : took.gmu_cfg & cfg_mask;
+
+		if (took.hub_rcg) {
+			if ((CC(HUB_RCGR + 4) & cfg_mask) != hub_to) {
+				(void)rcg_set(HUB_RCGR, hub_to, "HUB_RCGR");
+			}
+			took.hub_rcg = false;
 		}
-		took.hub_rcg = false;
-	}
-	if (took.gmu_rcg) {
-		if ((CC(GMU_RCGR + 4) & (0x71fu | 3u << 12 | 1u << 20)) != (took.gmu_cfg & (0x71fu | 3u << 12 | 1u << 20))) {
-			(void)rcg_set(GMU_RCGR, took.gmu_cfg & (0x71fu | 3u << 12 | 1u << 20), "GMU_RCGR");
+		if (took.gmu_rcg) {
+			if ((CC(GMU_RCGR + 4) & cfg_mask) != gmu_to) {
+				(void)rcg_set(GMU_RCGR, gmu_to, "GMU_RCGR");
+			}
+			took.gmu_rcg = false;
 		}
-		took.gmu_rcg = false;
+		if (park && ++acd_parks <= 4) {
+			say("icegpu_acd: power-off %u: GMU / hub RCGs parked on XO (found cfg %#x / %#x, now %#x / %#x)\n", acd_parks,
+			    took.gmu_cfg & cfg_mask, took.hub_cfg & cfg_mask, CC(GMU_RCGR + 4) & cfg_mask, CC(HUB_RCGR + 4) & cfg_mask);
+		}
 	}
 	pll0_back();
 	if (took.gpll0_div) {
@@ -2051,6 +2177,57 @@ hfi_send(const char *what, uint32_t id, uint32_t *msg, uint32_t words)
 
 static uint32_t chip_id;
 
+/*
+ * P3-9: Linux's a6xx_gmu_acd_probe + a6xx_hfi_enable_acd on our table. QMP "{class: gpu, res: acd, val: 1}" to the AOSS (it
+ * must be there before the GMU applies a level's word), HFI FEATURE_CTRL (id 11) {ACD = 12, on, 0}, then message 7
+ * {version 1, enable_by_level (one bit per perf index with a word), stride 1, num_levels = n_gpu, data[perf index]}. Any
+ * step failing caps the GPU at the fastest perf index without an ACD word (acd_cap, 3 = 222 MHz in this bin); the GMU is
+ * left up (a refused HFI message leaves it as it was). Said: "icegpu_acd: ...".
+ */
+static void
+acd_handshake(void)
+{
+	uint32_t msg[5 + GX_MAX] = { 0 }, feature[4] = { 0, 12, 1, 0 }, enable = 0;
+	unsigned free_to = 1;
+	bool ok = true;
+
+	for (unsigned i = 1; i < n_gpu; i++) {
+		const uint32_t v = acd_of(gpu_mhz[i]);
+
+		if (v != 0) {
+			enable |= 1u << i;
+			msg[5 + i] = v;
+		}
+	}
+	while (free_to < n_gpu && acd_of(gpu_mhz[free_to]) == 0) {
+		free_to++;
+	}
+	acd_cap = free_to > 1 ? free_to - 1 : 1;
+	if (enable == 0) {
+		say("icegpu_acd: this bin has no ACD level: nothing to enable\n");
+		acd_cap = 0;
+		return;
+	}
+	msg[1] = 1;
+	msg[2] = enable;
+	msg[3] = 1;
+	msg[4] = n_gpu;
+	if (!hakios_iceland_adsp_qmp("{class: gpu, res: acd, val: 1}")) {
+		say("icegpu_acd: the AOSS does not take the ACD request\n");
+		ok = false;
+	} else if (!hfi_send("ACD feature", 11, feature, 4) || !hfi_send("ACD", 7, msg, 5 + n_gpu)) {
+		ok = false;
+	}
+	if (ok) {
+		say("icegpu_acd: handshake done: levels %#x of %u (data words: %#x at %u MHz .. %#x at %u MHz)\n", enable, n_gpu - 1,
+		    msg[5 + free_to], gpu_mhz[free_to], msg[5 + n_gpu - 1], gpu_mhz[n_gpu - 1]);
+		acd_cap = 0;
+	} else {
+		say("icegpu_acd: handshake FAILED: capped at perf %u = %u MHz, the fastest level with no ACD word\n", acd_cap,
+		    gpu_mhz[acd_cap]);
+	}
+}
+
 static bool
 gmu_up(uint32_t speed)
 {
@@ -2064,7 +2241,7 @@ gmu_up(uint32_t speed)
 	}
 	/* a6xx_gmu_secure_init (a8xx): TrustZone sets the GPU's software fuses */
 	r = scm(1ull << 30 | 2ull << 24 | 0x28u << 8 | 1, 1, 1u << 0 | 1u << 3, &answer);
-	say("TZ gpu_init_regs (ALWAYS_EN | TSENSE_EN): returns %d (%#llx); sw fuse %#x\n", r, answer,
+	say("TZ gpu_init_regs (ALWAYS_EN | TSENSE_EN): returns %d (%#llx)" SCM_STAT_FMT "; sw fuse %#x\n", r, answer, SCM_STAT_ARGS,
 	    CXM(G8_CX_MISC_CX_MISC_SW_FUSE_VALUE));
 	if (r != 0) {
 		say("TrustZone refuses gpu_init_regs: stopping (Linux stops here too)\n");
@@ -2225,6 +2402,14 @@ gmu_up(uint32_t speed)
 	/* a6xx_hfi_start (non-legacy): perf table, bw table, [ACD / BCL / CLX / IFPC / thinmem left out], core fw start, start */
 	if (!hfi_send("perf table", 15, perf_msg, perf_words) || !hfi_send("bw table", 3, bw_msg, BW_WORDS)) {
 		return false;
+	}
+	if (acd_on()) {
+		acd_handshake();                /* P3-9 icegpu_acd=1: Linux sends ACD here, after the bw table */
+		if (acd_cap != 0 && speed > acd_cap) {
+			say("icegpu_acd: the first level %u (%u MHz) is capped to %u (%u MHz)\n", speed, gpu_mhz[speed], acd_cap,
+			    gpu_mhz[acd_cap]);
+			speed = acd_cap;
+		}
 	}
 	/* ELD1 icegpu_ifpc 0x1 (the block above eld_dcvs8): FEATURE_CTRL (11) {IFPC 9, on, 0x1680} where KGSL sends it; a
 	 * refusal is said by hfi_send and the GPU comes up without IFPC (and no power-up list) */
@@ -2621,6 +2806,10 @@ core_smmu_on(void)
 	return true;
 }
 
+/* Q4 (icesmmu_faultend), defined after the spaces below */
+static void smmu_fault_end(const char *when, uint32_t fsr);
+static void smmu_fault_end_idle(void);
+
 static bool
 core_faulted(const char *when)
 {
@@ -2631,10 +2820,12 @@ core_faulted(const char *when)
 	}
 	fsr = rd(smmu + SMMU_CB(0) + CB_FSR);
 	if (!(fsr & FSR_ALL)) {
+		smmu_fault_end_idle();
 		return false;
 	}
 	say("core SMMU FAULT (%s): fsr %#x far %#x%08x fsynr0 %#x\n", when, fsr, rd(smmu + SMMU_CB(0) + CB_FAR + 4),
 	    rd(smmu + SMMU_CB(0) + CB_FAR), rd(smmu + SMMU_CB(0) + CB_FSYNR0));
+	smmu_fault_end(when, fsr);
 	return true;
 }
 
@@ -2890,10 +3081,29 @@ ring_run(const char *what)
 	return false;
 }
 
+/*
+ * Item 7: the metadata page is TrustZone's from the init image on. A TZ call left unfinished since then (scm_unfinished
+ * moved) may still read it: the page is kept for good (counted and printed), never freed.
+ */
+static uint32_t zap_meta_kept;
+
+static void
+zap_meta_free(vm_offset_t meta, vm_size_t bytes, uint32_t unfinished0)
+{
+	if (scm_unfinished != unfinished0) {
+		zap_meta_kept++;
+		say("zap: metadata page %#llx (%lu bytes) kept: a TZ call was left unfinished and may still read it (%u kept)\n",
+		    (uint64_t)kvtophys(meta), (unsigned long)bytes, zap_meta_kept);
+		return;
+	}
+	kmem_free(kernel_map, meta, bytes);
+}
+
 /* adreno_zap_shader_load -> qcom_mdt_load + qcom_scm_pas_auth_and_reset (PAS 13), into gpu_microcode_mem */
 static bool
 zap_load(void)
 {
+	const uint32_t unfinished0 = scm_unfinished;
 	const uint8_t *img;
 	uint64_t size = 0, answer = ~0ull;
 	uint32_t phoff = 0, phnum, hash = ~0u, min_addr = ~0u, max_addr = 0, meta_size;
@@ -2953,21 +3163,23 @@ zap_load(void)
 	memcpy((void *)(meta + 52 + 32 * phnum), img + ph[hash][1], ph[hash][4]);
 	to_memory(meta, meta_bytes);
 	r = scm3(1ull << 30 | 2ull << 24 | 2u << 8 | 1, 2 | 2 << 6, PAS_GPU, kvtophys(meta), 0, &answer);
-	say("zap: TZ init image (13, metadata %#llx): returns %d, answer %#llx\n", kvtophys(meta), r, answer);
+	say("zap: TZ init image (13, metadata %#llx): returns %d, answer %#llx" SCM_STAT_FMT "\n", kvtophys(meta), r, answer,
+	    SCM_STAT_ARGS);
 	if (r != 0 || answer != 0) {
-		kmem_free(kernel_map, meta, meta_bytes);
+		zap_meta_free(meta, meta_bytes, unfinished0);
 		return false;
 	}
 	r = scm3(1ull << 30 | 2ull << 24 | 2u << 8 | 2, 3, PAS_GPU, ZAP_PHYS, max_addr - min_addr, &answer);
-	say("zap: TZ mem setup (%#llx, %#x): returns %d, answer %#llx\n", ZAP_PHYS, max_addr - min_addr, r, answer);
+	say("zap: TZ mem setup (%#llx, %#x): returns %d, answer %#llx" SCM_STAT_FMT "\n", ZAP_PHYS, max_addr - min_addr, r,
+	    answer, SCM_STAT_ARGS);
 	if (r != 0 || answer != 0) {
-		kmem_free(kernel_map, meta, meta_bytes);
+		zap_meta_free(meta, meta_bytes, unfinished0);
 		return false;
 	}
 	window = ml_io_map_unmappable((vm_offset_t)win_pa, win_size, VM_WIMG_IO);  /* device type: no speculative reads of the neighbours */
 	region = window + (vm_offset_t)(ZAP_PHYS - win_pa);
 	if (window == 0) {
-		kmem_free(kernel_map, meta, meta_bytes);
+		zap_meta_free(meta, meta_bytes, unfinished0);
 		return false;
 	}
 	for (uint32_t at = 0; at < ZAP_SIZE; at++) {
@@ -2984,8 +3196,8 @@ zap_load(void)
 	settle();
 	ml_io_unmap(window, win_size);
 	r = scm(1ull << 30 | 2ull << 24 | 2u << 8 | 5, 1, PAS_GPU, &answer);
-	say("zap: TZ auth and reset: returns %d, answer %#llx\n", r, answer);
-	kmem_free(kernel_map, meta, meta_bytes);
+	say("zap: TZ auth and reset: returns %d, answer %#llx" SCM_STAT_FMT "\n", r, answer, SCM_STAT_ARGS);
+	zap_meta_free(meta, meta_bytes, unfinished0);
 	if (r != 0 || answer != 0) {
 		return false;
 	}
@@ -3154,15 +3366,20 @@ static volatile bool hang_masked;       /* ... and masked by it until the watch 
 static int persist_event;               /* (defined with the persistent service below; its thread runs the watch) */
 /* IRQA (icegpu_dcvs_park=1, the DCVS block below): DCVS's 16 ms tick parked while the GPU is idle; a submission kicks it */
 static volatile uint32_t dcvs_parked;
+/* P123-108: a kick the persistent thread has not answered: it finds this before it sleeps, so one that comes while it votes is not lost */
+static volatile uint32_t dcvs_pend;
 static uint64_t dcvs_kick_at;
 static uint32_t dcvs_kicks;
 
 static void
 dcvs_kick(void)
 {
+	/* (P123-108: the caller's fence number is out before the flag is read; dcvs_park_check sets the flag, then reads the number) */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&dcvs_parked, __ATOMIC_RELAXED) != 0 && __atomic_exchange_n(&dcvs_parked, 0, __ATOMIC_ACQ_REL) != 0) {
 		dcvs_kick_at = mach_absolute_time();
 		dcvs_kicks++;
+		__atomic_store_n(&dcvs_pend, 1, __ATOMIC_RELEASE);
 		thread_wakeup((event_t)&persist_event);
 	}
 }
@@ -3233,6 +3450,116 @@ static void stat_write(void);           /* with gt_lock held, interrupts off (de
 static void stat_publish(void);         /* thread context: takes gt_lock */
 static void stat_touch(void);           /* thread context: publishes only when the line is behind the fence word */
 
+/*
+ * INST21P3 P3-1, boot-arg iceagx_aots (code default 0, not built in): the CP's always-on counter stamps every submission, so
+ * a job's GPU time is measured by the GPU's own clock and not estimated from the CPU's side (gt_account below keeps its
+ * estimate; the two are printed side by side). Method: UniXNU/Adreno740 90ba1e3 / 68fcf46 (+ 88b83dd, e8bee0e; MIT, credit;
+ * written here, nothing copied): CP_REG_TO_MEM of CP_ALWAYS_ON_COUNTER (64 bit) into a 16-byte slot of the fence page,
+ * the start half before the job's IBs, the end half after them, the slot chosen by fence % GT_SLOTS; the job timeline
+ * (16384 jobs, allocated at api_open) keeps the stamps with the fence and the space, read when the fence is accounted.
+ * Values from our own sources: CP_REG_TO_MEM opcode 0x3e, its REG / CNT / 64B fields (REG 0..17, CNT 18..29, 64B bit 30) from
+ * the owner's Linux tree (registers/adreno/adreno_pm4.xml CP_REG_TO_MEM) and CNT 2 + 64B as a6xx_gpu.c get_stats_counter
+ * sends it; the A8XX counter register G8_CP_ALWAYS_ON_COUNTER 0x08e7 (hakios_gen8_regs.h, a6xx.xml A8XX-); the counter runs
+ * at the GMU's always-on rate, 19.2 MHz (measured by gmu_up's "power: up" line). The slots stand at scratch +0x800..+0xbff
+ * (free: the page uses +0, +0x40, +0x100, +0x108, +0x1000, +0x1010 and +0x2000).
+ * iceagx_aots=1: the two stamps (the end stamp is the CP's, taken when it reaches it after the IBs). =2: a CP_WAIT_FOR_IDLE
+ * before the end stamp, so the end is the GPU's idle and not the CP's read (one more dword; the CP waits for the pipe before
+ * it takes the next packet). The ring room grows by 8 (9) dwords a submission. Lines: "iceagx_aots: <0|1|2>: ..." once at
+ * api_open; with the word on, every 10 s in which jobs ran "iceagx_aots: 10 s: ..." (jobs, per-job mean / max ms, the stamped
+ * total against the CPU estimate for the same jobs; iceft's "gpu busy" is the CPU estimate over all jobs, so its ratio is the
+ * comparison). The per-job time is NOT fed into hakios_ft_gpu / DCVS: iceft keeps its estimate so the two can be compared.
+ */
+#define CP_REG_TO_MEM_OP        0x3eu
+#define AOTS_SLOT_OFF           0x800u
+#define AOTS_RING               16384u
+struct aots_job {
+	uint64_t start, end;            /* always-on counter ticks (19.2 MHz); 0: no stamp */
+	uint32_t fence, space;
+	uint32_t cpu_us;                /* gt_account's estimate of the same job (0: none) */
+	uint32_t flags;                 /* bit 0: both stamps read and end >= start */
+};
+static int aots_state;                  /* 0 off, 1 stamps, 2 stamps + idle wait (set once, in api_open) */
+static struct aots_job *aots_ring;
+static uint32_t aots_head, aots_space[GT_SLOTS];
+static uint64_t aots_next, aots_w_ticks, aots_w_max, aots_w_cpu_ns;
+static uint32_t aots_w_n, aots_w_missing, aots_w_bad;
+
+static inline uint32_t
+aots_dwords(void)
+{
+	return aots_state > 0 ? (aots_state == 2 ? 9u : 8u) : 0u;
+}
+
+/* submit_ex (icegpu_submit_lock held): the slot cleared, its space kept */
+static void
+aots_arm(uint32_t fence, uint32_t id)
+{
+	volatile uint32_t *v = fence_view + (AOTS_SLOT_OFF + (fence % GT_SLOTS) * 16) / 4;
+
+	v[0] = v[1] = v[2] = v[3] = 0;
+	aots_space[fence % GT_SLOTS] = id;
+}
+
+/* submit_ex: CP_REG_TO_MEM of the always-on counter into this fence's slot, the start half or the end half */
+static void
+aots_stamp(uint32_t fence, bool end)
+{
+	uint64_t to = SCRATCH_IOVA + AOTS_SLOT_OFF + (fence % GT_SLOTS) * 16 + (end ? 8 : 0);
+
+	ring_pkt7(CP_REG_TO_MEM_OP, 3);
+	ring(G8_CP_ALWAYS_ON_COUNTER | 2u << 18 | 1u << 30);
+	ring((uint32_t)to);
+	ring((uint32_t)(to >> 32));
+}
+
+/* gt_account (gt_lock held, interrupts off): FENCE is back; read its stamps, record the job, count it in the window */
+static void
+aots_note(uint32_t fence, uint64_t cpu_ns)
+{
+	volatile uint32_t *v = fence_view + (AOTS_SLOT_OFF + (fence % GT_SLOTS) * 16) / 4;
+	uint64_t s = (uint64_t)v[1] << 32 | v[0], e = (uint64_t)v[3] << 32 | v[2];
+	bool good = s != 0 && e != 0 && e >= s;
+
+	if (aots_ring != NULL) {
+		struct aots_job *j = &aots_ring[aots_head % AOTS_RING];
+
+		j->start = s;
+		j->end = e;
+		j->fence = fence;
+		j->space = aots_space[fence % GT_SLOTS];
+		j->cpu_us = (uint32_t)(cpu_ns / 1000);
+		j->flags = good ? 1u : 0u;
+		aots_head++;
+	}
+	if (good) {
+		aots_w_n++;
+		aots_w_ticks += e - s;
+		aots_w_max = e - s > aots_w_max ? e - s : aots_w_max;
+		aots_w_cpu_ns += cpu_ns;
+	} else if (s == 0 || e == 0) {
+		aots_w_missing++;
+	} else {
+		aots_w_bad++;
+	}
+}
+
+/* api_open (thread context, before the API is up) */
+static void
+aots_init(void)
+{
+	uint32_t v = 0;
+
+	(void)PE_parse_boot_argn("iceagx_aots", &v, sizeof(v));
+	aots_state = v == 1 || v == 2 ? (int)v : 0;
+	if (aots_state > 0 && aots_ring == NULL) {
+		aots_ring = kalloc_data(AOTS_RING * sizeof(*aots_ring), Z_WAITOK | Z_ZERO);
+	}
+	printf("iceagx_aots: %d: %s (job timeline %s)\n", aots_state, aots_state == 0 ? "no CP always-on counter stamps, GPU time is "
+	    "the CPU-side estimate" : aots_state == 1 ? "CP always-on counter stamped before and after every submission's IBs" :
+	    "CP always-on counter stamped before the IBs and after a CP_WAIT_FOR_IDLE following them",
+	    aots_state == 0 ? "off" : aots_ring != NULL ? "16384 jobs" : "NOT allocated: counts only");
+}
+
 /* with gt_lock held */
 static void
 gt_account(uint64_t now)
@@ -3260,10 +3587,16 @@ gt_account(uint64_t now)
 		}
 		start = start > gt_last_end ? start : gt_last_end;
 		if (start == 0 || start > now) {
+			if (aots_state > 0) {
+				aots_note(gt_done, 0);  /* P3-1 */
+			}
 			continue;
 		}
 		hakios_ft_gpu(gt_done, gt_sub[gt_done % GT_SLOTS], start, now);       /* FT1 */
 		absolutetime_to_nanoseconds(now - start, &ns);
+		if (aots_state > 0) {
+			aots_note(gt_done, ns); /* P3-1 */
+		}
 		while (by < 6 && ns / 1000 >= under_us[by]) {
 			by++;
 		}
@@ -3397,6 +3730,109 @@ agx_surface_fence(uint64_t first_pa, uint32_t *fence)
 	}
 	lck_spin_unlock(&p2_surf_lock);
 	return found;
+}
+
+/*
+ * INST18W4 K18, iceagx_scansync (code default 1, =0 off): a GPU job that writes a surface the panel is scanning waits for the
+ * display to let go of it. Sheng's way first: UniXNU Adreno740 29ae9924 (MIT) NativeAdrenoUserClient submitManifest marks a
+ * manifest write entry on an imported buffer whose first physical page the DPU reports busy (native_adreno_scanout_writer),
+ * and NativeAdrenoPublish dispatchWithScanoutWait sleeps on the wake lock until native_adreno_scanout_released (the DPU's latch)
+ * or 250 ms, then submits again; b3244e08's dual-ring fences and the preempt fix are NOT taken (one ring here: FLAG_PREEMPTION
+ * stays clear). Adapted: the busy pages are the display's (NativeLegacyDisplay publishes the shown and the flipped slot's
+ * first page with agx_scanout_set, K19 icefb_latch; the key is the first-page PA, as the P2 table above and sheng's
+ * scanoutBusy key); the wait is at most SCAN_WAIT_US = two refreshes of our 120 Hz panel (8.33 ms each, vsync=120), not 250 ms,
+ * and when it runs out the job is submitted anyway (never failed: sheng returns kIOReturnTimeout to the client). Our GL4 census
+ * (icedtr_scanw) saw shown buffers written in 0.6-1 % of move frames: this is the GPU half that keeps such a write off the
+ * screen. Counts: [0] checks, [1] waits, [2] ended by the release, [3] ran out, [4] longest us; one line at the first wait
+ * and at every 256th, "icegpu: iceagx_scansync: ...". No register is touched.
+ */
+#define SCAN_WAIT_US            16667u
+static uint64_t scan_pa[2];             /* the display's shown / flipped slot, first page (0: none) */
+static uint32_t scan_waiters, scan_stat[5], scan_word = 2;     /* scan_word: 2 = not read yet */
+
+static bool
+scan_on(void)
+{
+	if (scan_word == 2) {
+		uint32_t w = 1;
+
+		(void)PE_parse_boot_argn("iceagx_scansync", &w, sizeof(w));
+		scan_word = w != 0;
+		say("iceagx_scansync=%u: manifest writes to an on-screen surface %s\n", scan_word, scan_word ?
+		    "wait for its release (at most 16667 us)" : "are not held");
+	}
+	return scan_word != 0;
+}
+
+/* the display (its work loop): the surfaces on the screen now; a surface that left wakes the writers waiting for it */
+void agx_scanout_set(uint64_t shown_pa, uint64_t pending_pa);
+void
+agx_scanout_set(uint64_t shown_pa, uint64_t pending_pa)
+{
+	const uint64_t os = __atomic_exchange_n(&scan_pa[0], shown_pa, __ATOMIC_SEQ_CST);
+	const uint64_t op = __atomic_exchange_n(&scan_pa[1], pending_pa, __ATOMIC_SEQ_CST);
+
+	if (((os != 0 && os != shown_pa && os != pending_pa) || (op != 0 && op != shown_pa && op != pending_pa)) &&
+	    __atomic_load_n(&scan_waiters, __ATOMIC_SEQ_CST) != 0) {
+		thread_wakeup((event_t)&scan_waiters);
+	}
+}
+
+/* a submitter (thread context): is the surface whose first page is FIRST_PA on the screen? */
+bool agx_scanout_busy(uint64_t first_pa);
+bool
+agx_scanout_busy(uint64_t first_pa)
+{
+	if (first_pa == 0 || !scan_on()) {
+		return false;
+	}
+	__atomic_add_fetch(&scan_stat[0], 1, __ATOMIC_RELAXED);
+	return __atomic_load_n(&scan_pa[0], __ATOMIC_SEQ_CST) == first_pa || __atomic_load_n(&scan_pa[1], __ATOMIC_SEQ_CST) == first_pa;
+}
+
+/* a submitter (thread context, no lock held): wait until FIRST_PA leaves the screen or SCAN_WAIT_US ran out (true: it left) */
+bool agx_scanout_wait(uint64_t first_pa);
+bool
+agx_scanout_wait(uint64_t first_pa)
+{
+	const uint64_t start = mach_absolute_time();
+	uint64_t deadline = 0, ns = 0;
+	bool busy = true;
+	uint32_t n, us, prev;
+
+	if (!agx_scanout_busy(first_pa)) {
+		return true;
+	}
+	clock_interval_to_deadline(SCAN_WAIT_US, NSEC_PER_USEC, &deadline);
+	__atomic_add_fetch(&scan_waiters, 1, __ATOMIC_SEQ_CST);
+	for (;;) {
+		(void)assert_wait_deadline((event_t)&scan_waiters, THREAD_UNINT, deadline);
+		busy = __atomic_load_n(&scan_pa[0], __ATOMIC_SEQ_CST) == first_pa ||
+		    __atomic_load_n(&scan_pa[1], __ATOMIC_SEQ_CST) == first_pa;
+		if (!busy) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			break;
+		}
+		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+			busy = __atomic_load_n(&scan_pa[0], __ATOMIC_SEQ_CST) == first_pa ||
+			    __atomic_load_n(&scan_pa[1], __ATOMIC_SEQ_CST) == first_pa;
+			break;
+		}
+	}
+	__atomic_sub_fetch(&scan_waiters, 1, __ATOMIC_SEQ_CST);
+	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+	us = ns / 1000 > 0xffffffffull ? 0xffffffffu : (uint32_t)(ns / 1000);
+	prev = __atomic_load_n(&scan_stat[4], __ATOMIC_RELAXED);
+	while (us > prev && !__atomic_compare_exchange_n(&scan_stat[4], &prev, us, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+	__atomic_add_fetch(&scan_stat[busy ? 3 : 2], 1, __ATOMIC_RELAXED);
+	n = __atomic_add_fetch(&scan_stat[1], 1, __ATOMIC_RELAXED);
+	if (n == 1 || (n & 255) == 0) {
+		say("iceagx_scansync: %u writes to an on-screen surface waited (of %u checks): %u ended by its release, %u ran out "
+		    "(%u us), longest %u us (iceagx_scansync=0 off)\n", n, scan_stat[0], scan_stat[2], scan_stat[3], SCAN_WAIT_US,
+		    scan_stat[4]);
+	}
+	return !busy;
 }
 
 /* interrupt context: O(1), no lock, no print */
@@ -4006,7 +4442,7 @@ core_down(void)
 	if (zap_loaded) {
 		int32_t r = scm(1ull << 30 | 2ull << 24 | 2u << 8 | 6, 1, PAS_GPU, &answer);
 
-		say("zap: TZ shutdown (13): returns %d, answer %#llx\n", r, answer);
+		say("zap: TZ shutdown (13): returns %d, answer %#llx" SCM_STAT_FMT "\n", r, answer, SCM_STAT_ARGS);
 		zap_loaded = false;
 	}
 	if (core_oob && gmu_readable()) {
@@ -4092,6 +4528,8 @@ struct gspace {
 	int16_t l3_at[SPACE_L3];                /* by (iova - WINDOW_BASE) >> 21: table index + 1, 0 none */
 	uint32_t lost, faults;                  /* PEER1 1.3 (icegpu_restart=3): faults = hangs blamed on this space;
 	                                         * lost: contained (queue fence-only, new submits fence-only) */
+	uint8_t blk[SPACE_L3 / 8];              /* K07 (icesmmu_blk=1): by (iova - WINDOW_BASE) >> 21: an L2 block, no level-3 table */
+	uint32_t nblk;                          /* K07: how many */
 };
 #if defined(XNU_TARGET_OS_OSX)
 /* (macOS: allocated in hakios_iceland_gpu_init; the collection's __DATA has no room) */
@@ -4111,6 +4549,80 @@ int hakios_iceland_gpu_unmap(uint32_t space, uint64_t gpuva, uint64_t size);
 void hakios_iceland_gpu_space_destroy(uint32_t space);
 int hakios_iceland_gpu_submit(uint32_t space, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence);
 int hakios_iceland_gpu_wait(uint32_t fence, uint32_t ms);
+
+/*
+ * K07 (INST18W5, PORT-PLAN K07), boot-arg icesmmu_blk=1 (default 0: every space mapped with 4 KiB pages only, as before):
+ * a client buffer's physically contiguous run (hakios_iceland_gpu_agx_map_cc's one call per run) is entered with
+ *   - a level-2 BLOCK (2 MiB, descriptor bits[1:0] = 01, the page's attributes) for each 2 MiB chunk of the window that the
+ *     run covers whole, whose GPU address and physical address are both 2 MiB-aligned, and that has no level-3 table yet;
+ *   - the CONTIGUOUS hint (bit 52) on the 16 level-3 entries of each 64 KiB-aligned group the run covers whole, whose GPU
+ *     address and physical address agree modulo 64 KiB (then all 16 entries map one aligned 64 KiB physical span).
+ * One TLB entry then covers 2 MiB / 64 KiB of a framebuffer or texture instead of 4 KiB (the window-move stutter's misses).
+ * sheng first: its GPU and storage SMMU paths are ArmSmmu4K's (the component's README before c5781541); the method is
+ * UniXNU/ArmSmmu4K c5781541 (MIT; ArmSmmu4KLive.c can_l2_block / can_l3_contig / the split in update()), no code copied:
+ * our tables are this file's gspace (one root, 4 x L2, L3 by chunk), our bank is the apps SMMU's (MMU-500) context bank 0
+ * that core_smmu_on programs from our DT (TCR 4 KiB granule, the CP's ASID switch), and our TLB writes are this file's
+ * (CB0_TLBIVA per page + one CB0_TLBSYNC; CB0_TLBIASID at a space's end), unchanged.
+ * Adaptation note (what would fault, and why it cannot):
+ *   - a block over a range that is not 2 MiB-aligned on BOTH sides, or not covered whole by one run, would translate GPU
+ *     addresses of the chunk that belong to other buffers (or none) onto this buffer's neighbours in physical memory: the
+ *     GPU would read / write pages the kernel gave to someone else (silent corruption; or, past the end of RAM, an SMMU
+ *     fault = a GPU hang). So a block is written only when va, pa and the run's remaining length all allow the full 2 MiB,
+ *     and only into an L2 slot that never had a level-3 table (a slot with one may hold other buffers' pages; it stays 4 KiB).
+ *     A run that cannot take a block falls back to 4 KiB pages, page for page as before.
+ *   - a contiguous group whose 16 entries are not all valid, alike and one aligned physical span is "misprogrammed"
+ *     (ARM ARM: CONSTRAINED UNPREDICTABLE: a TLB conflict abort, or any entry's output for the whole group): the bit is set
+ *     only on groups inside one run (same attributes, consecutive pages) with va == pa modulo 64 KiB; and an unmap first
+ *     takes the bit off all 16 entries of every group it touches, before it clears any of them.
+ *   - a PARTIAL unmap of a block (hakios_iceland_gpu_unmap of a range that does not cover the chunk) cannot clear "some of
+ *     a block": the SPLIT path makes a level-3 table holding the block's 512 pages (same output, same attributes, groups
+ *     contiguous), pushes it to memory, then points the L2 slot at it (Linux io-pgtable-arm's arm_lpae_split_blk_unmap way:
+ *     the table replaces the block, the translations unchanged), after which the ordinary page loop clears just the pages
+ *     asked for and invalidates each (CB0_TLBIVA invalidates every TLB / walk-cache entry holding that address: the old
+ *     block's too). The surviving pages stay mapped; nothing in the chunk faults. No table to be had (kmem_alloc): the
+ *     block stays, the unmap answers -1 and says so (never a half-cleared block).
+ *   - a whole block unmapped: the L2 entry cleared and pushed, then every page of the range invalidated (the existing loop).
+ * Single-pass publish: already ours (ipad14p's pend_add / pend_flush: each touched table pushed out of the cache once).
+ * Who: AGXAccelerator's BoMap only (agx_map_cc); the probe, the rotation space and the stage-6 self-test map 4 KiB, as before.
+ * Line "icesmmu_blk: gpu blocks2m N contig64k N splits N unmapped2m N" at 1, 2, 4, ... events and on the word's first read.
+ */
+#define BLK_2M                  0x200000ull
+#define CONTIG_64K              0x10000ull
+#define PTE_CONTIG              (1ull << 52)
+static int smmu_blk = -1;
+static uint32_t blk_maps, blk_contig, blk_splits, blk_unmaps, blk_next = 1;
+
+static bool
+smmu_blk_on(void)
+{
+	if (smmu_blk < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icesmmu_blk", &v, sizeof(v));
+		smmu_blk = v == 1;
+		printf("icesmmu_blk: %s\n", smmu_blk ? "1: client buffers take 2 MiB blocks / 64 KiB contiguous groups where aligned (K07)" :
+		    "0: 4 KiB pages only");
+	}
+	return smmu_blk != 0;
+}
+
+static inline bool
+blk_is(const struct gspace *s, unsigned k3)
+{
+	return (s->blk[k3 >> 3] >> (k3 & 7)) & 1;
+}
+
+static void
+blk_say(void)
+{
+	const uint32_t n = blk_maps + blk_contig + blk_splits + blk_unmaps;
+
+	if (n >= blk_next) {
+		blk_next = n * 2;
+		printf("icesmmu_blk: gpu blocks2m %u contig64k %u splits %u unmapped2m %u\n", blk_maps, blk_contig, blk_splits,
+		    blk_unmaps);
+	}
+}
 
 static int
 space_table(struct gspace *s)
@@ -4139,6 +4651,9 @@ space_l3(struct gspace *s, uint64_t iova, bool make)
 
 	if (iova < WINDOW_BASE || iova >= WINDOW_BASE + WINDOW_SIZE) {
 		return -1;
+	}
+	if (s->nblk != 0 && blk_is(s, k3)) {
+		return -1;                      /* K07: a 2 MiB block there: no level-3 table (never one made over it) */
 	}
 	if (s->l2_at[k2] == 0) {
 		if (!make || (t2 = space_table(s)) < 0) {
@@ -4169,6 +4684,148 @@ space_get(uint32_t id)
 	}
 #endif
 	return id < SPACES_MAX && spaces[id].used ? &spaces[id] : NULL;
+}
+
+/*
+ * INST18WA Q4, boot-arg icesmmu_faultend=1 (code default 0: a core context fault is only logged, as before). Methods (facts
+ * only, written here): Linux arm-smmu (this tablet's tree, drivers/iommu/arm/arm-smmu/arm-smmu.c arm_smmu_context_fault :478-480,
+ * arm_smmu_global_fault :486-) and UniXNU 88241fa / 4afa955 (the global fault status cleared with the context's), 3713f8a (a stalled
+ * SMMU fault ended before the GPU restart), 8f219e5 / 8e90985 / 36f2b61 / db69c36 / 98af6bf / 94bd044 (a fault report naming the mapping
+ * the address hit or lay beside). What a core-bank (bank 0) fault now does, once per distinct fault (FSR + FAR; the key is
+ * dropped when the FSR reads clean again, i.e. after the restart's reinit cleared it):
+ *   1. sGFSR (0x48) is read and, if non-zero, written back (the register is write-one-clear; Linux's global fault handler
+ *      does the same) so no later register look sees a stale global fault.
+ *   2. when FSR.SS (bit 30: the transaction is stalled, only with SCTLR.CFCFG) is set, CB_RESUME (0x08) = TERMINATE (bit 0)
+ *      ends it, as arm_smmu_context_fault does for a fault it does not retry. This bank runs CFCFG off (SCTLR_ON has no bit 7),
+ *      so SS is not expected: the write is made only when the hardware says it is stalled, and counted.
+ *   3. a line names where FAR lies in the tables of the space the CP last switched to (cur_space; the kernel's own tables
+ *      have no per-page list): the mapped page it hit (with its physical address), the 2 MiB block, or the nearest mapped page
+ *      below and above, outside the window if so. The FSR itself is NOT cleared here (core_faulted's other callers and the
+ *      restart's replay decision still read it; the bank's reinit writes FSR_ALL as before).
+ * Values: sGFSR 0x048 (SMMU_sGFSR, the driver's), CB_RESUME 0x008 (arm-smmu.h:160), TERMINATE bit 0 (arm-smmu.h:161), FSR.SS bit 30
+ * (arm-smmu.h:202), page 4 KiB / L2 block 2 MiB / window 4 GiB at 0x1_0000_0000 (the driver's own). Line "icesmmu_faultend: <0|1>
+ * faults N gfsr_cleared N resume_term N hit N near N outside N" on the first read and after every fault report.
+ */
+static int fe_word = -1;
+static uint32_t fe_faults, fe_gfsr, fe_term, fe_hit, fe_near, fe_outside;
+static bool fe_key_valid;
+static uint32_t fe_key_fsr;
+static uint64_t fe_key_far;
+
+static bool
+fe_on(void)
+{
+	if (fe_word < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icesmmu_faultend", &v, sizeof(v));
+		fe_word = v == 1;
+		printf("icesmmu_faultend: %d faults 0 gfsr_cleared 0 resume_term 0 hit 0 near 0 outside 0 (%s)\n", fe_word,
+		    fe_word ? "core fault: sGFSR cleared, a stalled transaction terminated, the mapping at FAR named (Q4)" :
+		    "core fault only logged");
+	}
+	return fe_word != 0;
+}
+
+static void
+smmu_fault_end_idle(void)
+{
+	if (fe_on()) {                          /* (the word's state line is said at the first clean look, not only at a fault) */
+		fe_key_valid = false;
+	}
+}
+
+/* the nearest mapped page from the page of `far` (not it) in direction dir (-1 / +1) in this space's window; 0: none */
+static uint64_t
+fe_near_page(const struct gspace *s, uint64_t far, int dir)
+{
+	int64_t k3 = (int64_t)((far - WINDOW_BASE) >> 21);
+	int64_t pg = (int64_t)((far >> 12) & 0x1ff) + dir;
+
+	for (; k3 >= 0 && k3 < SPACE_L3; k3 += dir, pg = dir > 0 ? 0 : 511) {
+		uint64_t base = WINDOW_BASE + ((uint64_t)k3 << 21);
+
+		if (s->nblk != 0 && blk_is(s, (unsigned)k3)) {
+			return dir > 0 ? base : base + BLK_2M - 4096;
+		}
+		if (s->l3_at[k3] == 0) {
+			continue;
+		}
+		for (; pg >= 0 && pg < 512; pg += dir) {
+			if (s->t[s->l3_at[k3] - 1][pg] & 1) {
+				return base + ((uint64_t)pg << 12);
+			}
+		}
+	}
+	return 0;
+}
+
+static void
+smmu_fault_end(const char *when, uint32_t fsr)
+{
+	uint64_t far;
+	uint32_t g;
+	const struct gspace *s;
+
+	if (!fe_on() || !smmu_readable()) {
+		return;
+	}
+	far = (uint64_t)rd(smmu + SMMU_CB(0) + CB_FAR + 4) << 32 | rd(smmu + SMMU_CB(0) + CB_FAR);
+	if (fe_key_valid && fe_key_fsr == fsr && fe_key_far == far) {
+		return;                         /* the same fault, seen again by another caller */
+	}
+	fe_key_valid = true;
+	fe_key_fsr = fsr;
+	fe_key_far = far;
+	fe_faults++;
+	g = rd(smmu + SMMU_sGFSR);
+	if (g != 0) {
+		wr(smmu + SMMU_sGFSR, g);       /* write-one-clear */
+		writes++;
+		fe_gfsr++;
+	}
+	if (fsr & (1u << 30)) {
+		wr(smmu + SMMU_CB(0) + 0x8, 1); /* CB_RESUME: TERMINATE */
+		writes++;
+		fe_term++;
+	}
+	s = cur_space == SPACE_KERNEL ? NULL : space_get(cur_space);
+	if (s == NULL) {
+		fe_outside++;
+		say("smmu fault (%s): FAR %#llx: the CP stands on %s tables: no per-page list to name a mapping in (sGFSR was %#x%s)\n",
+		    when, far, cur_space == SPACE_KERNEL ? "the kernel's" : "a space no longer here", g,
+		    (fsr & (1u << 30)) ? ", stalled transaction terminated" : "");
+	} else if (far < WINDOW_BASE || far >= WINDOW_BASE + WINDOW_SIZE) {
+		fe_outside++;
+		say("smmu fault (%s): space %u FAR %#llx lies outside the client window %#llx..%#llx (sGFSR was %#x%s)\n", when,
+		    (unsigned)(s - spaces), far, (uint64_t)WINDOW_BASE, (uint64_t)(WINDOW_BASE + WINDOW_SIZE), g,
+		    (fsr & (1u << 30)) ? ", stalled transaction terminated" : "");
+	} else {
+		unsigned k3 = (unsigned)((far - WINDOW_BASE) >> 21);
+		int t = space_l3((struct gspace *)(uintptr_t)s, far, false);
+
+		if (s->nblk != 0 && blk_is(s, k3)) {
+			fe_hit++;
+			say("smmu fault (%s): space %u FAR %#llx is inside the 2 MiB block mapping at %#llx (a permission / access fault, "
+			    "not a hole; sGFSR was %#x%s)\n", when, (unsigned)(s - spaces), far, WINDOW_BASE + ((uint64_t)k3 << 21), g,
+			    (fsr & (1u << 30)) ? ", stalled transaction terminated" : "");
+		} else if (t >= 0 && (s->t[t][far >> 12 & 0x1ff] & 1)) {
+			fe_hit++;
+			say("smmu fault (%s): space %u FAR %#llx hit a MAPPED page (pte %#llx, pa %#llx): a permission / access fault, not a "
+			    "hole (sGFSR was %#x%s)\n", when, (unsigned)(s - spaces), far, s->t[t][far >> 12 & 0x1ff],
+			    s->t[t][far >> 12 & 0x1ff] & PTE_ADDR, g, (fsr & (1u << 30)) ? ", stalled transaction terminated" : "");
+		} else {
+			uint64_t lo = fe_near_page(s, far, -1), hi = fe_near_page(s, far, 1);
+
+			fe_near++;
+			say("smmu fault (%s): space %u FAR %#llx is unmapped; nearest mapped page below %#llx (%s%llu KiB away), above %#llx "
+			    "(%s%llu KiB away) (sGFSR was %#x%s)\n", when, (unsigned)(s - spaces), far, lo, lo ? "" : "none: ",
+			    lo ? (far - lo) >> 10 : 0, hi, hi ? "" : "none: ", hi ? (hi - far) >> 10 : 0, g,
+			    (fsr & (1u << 30)) ? ", stalled transaction terminated" : "");
+		}
+	}
+	printf("icesmmu_faultend: 1 faults %u gfsr_cleared %u resume_term %u hit %u near %u outside %u\n", fe_faults, fe_gfsr, fe_term,
+	    fe_hit, fe_near, fe_outside);
 }
 
 int
@@ -4251,6 +4908,7 @@ pend_add(struct gspace *s, int t)
 
 /* CHX (G2): wb = PTE_CORE_WB (write-back inner-shareable) instead of PTE_CORE; every caller before CHX maps PTE_CORE */
 static int space_map_attr(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_only, bool defer, bool wb);
+static int space_map_big(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_only, bool defer, bool wb, bool big);
 
 static int
 space_map(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_only, bool defer)
@@ -4260,6 +4918,46 @@ space_map(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_only, 
 
 static int
 space_map_attr(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_only, bool defer, bool wb)
+{
+	return space_map_big(id, va, pa, size, read_only, defer, wb, false);
+}
+
+/*
+ * K07: the 2 MiB chunk at iova (2 MiB-aligned, as pa: the caller) entered as one L2 block, its L2 table made if need be;
+ * false (nothing written): the chunk has (or had) a level-3 table, or no table to be had: the caller maps it 4 KiB-wise
+ */
+static bool
+space_blk_map(struct gspace *s, uint64_t iova, uint64_t pa, bool read_only, bool wb, bool defer)
+{
+	unsigned k2 = (unsigned)(iova >> 30) & 7, k3 = (unsigned)((iova - WINDOW_BASE) >> 21);
+	int t2;
+
+	if (s->l3_at[k3] != 0 || blk_is(s, k3)) {
+		return false;
+	}
+	if (s->l2_at[k2] == 0) {
+		if ((t2 = space_table(s)) < 0) {
+			return false;
+		}
+		s->t[0][iova >> 30 & 0x1ff] = s->pa[t2] | PTE_VALID;
+		to_memory((vm_offset_t)&s->t[0][iova >> 30 & 0x1ff], 8);
+		s->l2_at[k2] = (int16_t)(t2 + 1);
+	}
+	t2 = s->l2_at[k2] - 1;
+	s->t[t2][iova >> 21 & 0x1ff] = (pa & PTE_ADDR) | (wb ? PTE_CORE_WB : PTE_CORE) | (read_only ? PTE_READ_ONLY : 0) | 1ull;
+	if (defer) {
+		pend_add(s, t2);
+	} else {
+		to_memory((vm_offset_t)&s->t[t2][iova >> 21 & 0x1ff], 8);
+	}
+	s->blk[k3 >> 3] |= (uint8_t)(1u << (k3 & 7));
+	s->nblk++;
+	blk_maps++;
+	return true;
+}
+
+static int
+space_map_big(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_only, bool defer, bool wb, bool big)
 {
 	struct gspace *s = space_get(id);
 	int rc = 0;
@@ -4279,15 +4977,27 @@ space_map_attr(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_o
 	}
 	for (uint64_t off = 0; off < size && rc == 0; off += 4096) {
 		uint64_t iova = va + off;
-		int t = space_l3(s, iova, true);
+		int t;
+		uint64_t contig = 0;
 
+		if (big && ((iova | (pa + off)) & (BLK_2M - 1)) == 0 && size - off >= BLK_2M &&
+		    space_blk_map(s, iova, pa + off, read_only, wb, defer)) {
+			off += BLK_2M - 4096;   /* K07: the chunk is one block */
+			continue;
+		}
+		t = space_l3(s, iova, true);
 		if (t < 0) {
 			rc = -1;
 			say("api: space %u: no table for %#llx (%u of %u tables in use)\n", id, iova, s->n, SPACE_TABLES);
 		}
+		if (big && ((iova ^ (pa + off)) & (CONTIG_64K - 1)) == 0 && (iova & ~(CONTIG_64K - 1)) >= va &&
+		    (iova & ~(CONTIG_64K - 1)) + CONTIG_64K <= va + size) {
+			contig = PTE_CONTIG;    /* K07: its whole 64 KiB group is in this run (one aligned physical span) */
+			blk_contig += (iova & (CONTIG_64K - 1)) == 0;
+		}
 		if (rc == 0) {
 			s->t[t][iova >> 12 & 0x1ff] = ((pa + off) & PTE_ADDR) | (wb ? PTE_CORE_WB : PTE_CORE) |
-			    (read_only ? PTE_READ_ONLY : 0) | PTE_VALID;
+			    (read_only ? PTE_READ_ONLY : 0) | contig | PTE_VALID;
 			if (defer) {
 				pend_add(s, t);
 			} else {
@@ -4295,8 +5005,73 @@ space_map_attr(uint32_t id, uint64_t va, uint64_t pa, uint64_t size, bool read_o
 			}
 		}
 	}
+	if (big) {
+		blk_say();
+	}
 	lck_mtx_unlock(&icegpu_submit_lock);
 	return rc;
+}
+
+/*
+ * K07, an unmap of [va, va + size) in a space with blocks (icesmmu_submit_lock held, pend flushed): each block chunk the
+ * range covers whole is cleared at L2 (*cleared += 512: the caller then invalidates every page of the range); each block it
+ * covers in part is SPLIT: a level-3 table of the block's 512 pages (same output and attributes, every group contiguous)
+ * pushed to memory, then linked in the block's place. False: a split found no table; that block stays (all its pages mapped).
+ */
+static bool
+blk_unmap(struct gspace *s, uint64_t va, uint64_t size, uint32_t *cleared)
+{
+	bool ok = true;
+
+	for (uint64_t c = va & ~(BLK_2M - 1); c < va + size; c += BLK_2M) {
+		unsigned k3 = (unsigned)((c - WINDOW_BASE) >> 21);
+		int t2 = s->l2_at[(c >> 30) & 7] - 1, t3;
+		uint64_t blk;
+
+		if (!blk_is(s, k3) || t2 < 0) {
+			continue;
+		}
+		blk = s->t[t2][c >> 21 & 0x1ff];
+		if (c >= va && c + BLK_2M <= va + size) {
+			s->t[t2][c >> 21 & 0x1ff] = 0;
+			pend_add(s, t2);
+			*cleared += 512;
+			blk_unmaps++;
+		} else if ((t3 = space_table(s)) < 0) {
+			say("api: space %u: K07: no table to split the 2 MiB block at %#llx: it stays mapped\n",
+			    (unsigned)(s - spaces), c);
+			ok = false;
+			continue;
+		} else {
+			for (unsigned k = 0; k < 512; k++) {
+				s->t[t3][k] = ((blk & PTE_ADDR) + 4096ull * k) | (blk & ~(PTE_ADDR | 3ull)) | PTE_CONTIG | PTE_VALID;
+			}
+			to_memory((vm_offset_t)s->t[t3], 4096);         /* (the table in memory before the slot points at it) */
+			s->t[t2][c >> 21 & 0x1ff] = s->pa[t3] | PTE_VALID;
+			to_memory((vm_offset_t)&s->t[t2][c >> 21 & 0x1ff], 8);
+			s->l3_at[k3] = (int16_t)(t3 + 1);
+			blk_splits++;
+		}
+		s->blk[k3 >> 3] &= (uint8_t)~(1u << (k3 & 7));
+		s->nblk--;
+	}
+	pend_flush();
+	blk_say();
+	return ok;
+}
+
+/* K07: the contiguous hint off the whole 64 KiB group of t's entry e (before any entry of it is cleared) */
+static void
+contig_off(struct gspace *s, int t, unsigned e, bool now)
+{
+	if (s->t[t][e] & PTE_CONTIG) {
+		for (unsigned g = e & ~15u; g < (e & ~15u) + 16; g++) {
+			s->t[t][g] &= ~PTE_CONTIG;
+		}
+		if (now) {
+			to_memory((vm_offset_t)&s->t[t][e & ~15u], 128);
+		}
+	}
 }
 
 int
@@ -4388,6 +5163,9 @@ hakios_iceland_gpu_unmap(uint32_t id, uint64_t va, uint64_t size)
 		return -1;
 	}
 	pend_flush();
+	if (s->nblk != 0 && !blk_unmap(s, va, size, &pages)) {
+		slow++;                         /* K07: a block that could not be split stays: the unmap answers -1 */
+	}
 	if (size > 16 * 4096) {
 		/*
 		 * a big buffer: every PTE cleared, each touched table pushed out of the cache once, then every page's TLBIVA
@@ -4400,6 +5178,7 @@ hakios_iceland_gpu_unmap(uint32_t id, uint64_t va, uint64_t size)
 			if (t < 0 || !(s->t[t][iova >> 12 & 0x1ff] & 1)) {
 				continue;
 			}
+			contig_off(s, t, iova >> 12 & 0x1ff, false);    /* K07 (pushed with the table) */
 			s->t[t][iova >> 12 & 0x1ff] = 0;
 			pend_add(s, t);
 			pages++;
@@ -4420,6 +5199,7 @@ hakios_iceland_gpu_unmap(uint32_t id, uint64_t va, uint64_t size)
 		if (t < 0 || !(s->t[t][iova >> 12 & 0x1ff] & 1)) {
 			continue;
 		}
+		contig_off(s, t, iova >> 12 & 0x1ff, true);     /* K07 */
 		s->t[t][iova >> 12 & 0x1ff] = 0;
 		to_memory((vm_offset_t)&s->t[t][iova >> 12 & 0x1ff], 8);
 		slow += !tlb_inv_page_asid(iova, s->asid);
@@ -4453,10 +5233,92 @@ ring_room(uint32_t words)
 	return false;
 }
 
+/*
+ * INST18WA Q1, boot-arg icegpu_ctxreset=1 (code default 0: the table switch is the packets it always was). Method: Linux
+ * a6xx_set_pagetable (a7xx/a8xx part, drivers/gpu/drm/msm/adreno/a6xx_gpu.c; GPL, facts only, written here): before the
+ * CP_SMMU_TABLE_UPDATE of an address-space switch the CP's per-context state is cleared, so the next client's work does not
+ * inherit the BV/BR counters, the on-chip timestamps, the resource table or the LRZ of the last one. In Linux's order:
+ *   CP_THREAD_CONTROL  SYNC_THREADS | BOTH
+ *   CP_RESET_CONTEXT_STATE  CLEAR_ON_CHIP_TS | CLEAR_RESOURCE_TABLE | CLEAR_BV_BR_COUNTER | RESET_GLOBAL_LOCAL_TS
+ *   CP_THREAD_CONTROL  SYNC_THREADS | BOTH
+ *   CP_EVENT_WRITE  LRZ_FLUSH_INVALIDATE (a7xx+ name LRZ_CACHE_FLUSH, same value)
+ *   CP_THREAD_CONTROL  SYNC_THREADS | BR
+ *   RBBM_PERFCTR_SRAM_INIT_CMD = 1, RBBM_SLICE_PERFCTR_SRAM_INIT_CMD = 1   (two PKT4 writes: the a8xx branch)
+ * Values, all from the Linux tree of this tablet (drivers/gpu/drm/msm/registers/adreno): CP_RESET_CONTEXT_STATE opcode 0x1f
+ * (adreno_pm4.xml:662), its bits 0..3 (adreno_pm4.xml:2326-2333); CP_THREAD_CONTROL 0x17 with SYNC_THREADS bit 31, THREAD BR 1 /
+ * BOTH 3 (adreno_pm4.xml:2301-2312, the driver's THREAD_*); LRZ_FLUSH_INVALIDATE event 0x26 (adreno_pm4.xml:119-120);
+ * RBBM_PERFCTR_SRAM_INIT_CMD 0x0449 and RBBM_SLICE_PERFCTR_SRAM_INIT_CMD 0x05e8 for A8XX (a6xx.xml:722, :737; the driver's
+ * hakios_gen8_regs.h G8_*). Linux's sysprof exemption (no perfctr zap while profiling) has no counterpart here: nothing
+ * here samples counters across clients.
+ * Linux's first packet, the wait for the previous submit, is CP_WAIT_TIMESTAMP on the ring's fence memptr for a7xx+; this ring
+ * keeps its CP_WAIT_FOR_IDLE (the switch's first packet, unchanged): the fence memptr exists (FENCE_OFF) but a restart replays
+ * switches with fence numbers rewritten, and an idle wait is the stronger one. Ring room: 14 dwords more per switch
+ * (ctxreset_dwords), added to submit_ex's reservation and to restart_replay's estimate. Line "icegpu_ctxreset: <0|1> switches N reset
+ * N" on the first switch and at 1, 2, 4... resets.
+ */
+#define CP_RESET_CONTEXT_STATE_OP       0x1fu
+#define CRS_CLEAR_ON_CHIP_TS            (1u << 0)
+#define CRS_CLEAR_RESOURCE_TABLE        (1u << 1)
+#define CRS_CLEAR_BV_BR_COUNTER         (1u << 2)
+#define CRS_RESET_GLOBAL_LOCAL_TS       (1u << 3)
+#define EV_LRZ_FLUSH_INVALIDATE         0x26u
+static int ctxreset = -1;
+static uint32_t ctxreset_switches, ctxreset_done, ctxreset_next = 1;
+
+static bool
+ctxreset_on(void)
+{
+	if (ctxreset < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icegpu_ctxreset", &v, sizeof(v));
+		ctxreset = v == 1;
+		printf("icegpu_ctxreset: %d switches 0 reset 0 (%s)\n", ctxreset,
+		    ctxreset ? "CP context state reset before every address-space switch (Q1)" : "plain table switch");
+	}
+	return ctxreset != 0;
+}
+
+/* dwords one switch adds with the word on: 3 x CP_THREAD_CONTROL (2), CP_RESET_CONTEXT_STATE (2), CP_EVENT_WRITE (2), 2 x PKT4 (2) */
+#define CTXRESET_DWORDS 14u
+
+static inline uint32_t
+ctxreset_dwords(void)
+{
+	return ctxreset_on() ? CTXRESET_DWORDS : 0;
+}
+
+static inline uint32_t
+ring_pkt4_word(uint32_t reg)
+{
+	return 4u << 28 | 1u | odd_parity(1) << 7 | (reg & 0x3ffff) << 8 | odd_parity(reg) << 27;
+}
+
 static void
 ring_table_switch(uint64_t ttbr, uint32_t asid)
 {
+	ctxreset_switches++;
 	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
+	if (ctxreset_on()) {
+		ring_pkt7(CP_THREAD_CONTROL, 1);
+		ring(THREAD_SYNC | THREAD_BOTH);
+		ring_pkt7(CP_RESET_CONTEXT_STATE_OP, 1);
+		ring(CRS_CLEAR_ON_CHIP_TS | CRS_CLEAR_RESOURCE_TABLE | CRS_CLEAR_BV_BR_COUNTER | CRS_RESET_GLOBAL_LOCAL_TS);
+		ring_pkt7(CP_THREAD_CONTROL, 1);
+		ring(THREAD_SYNC | THREAD_BOTH);
+		ring_pkt7(CP_EVENT_WRITE, 1);
+		ring(EV_LRZ_FLUSH_INVALIDATE);
+		ring_pkt7(CP_THREAD_CONTROL, 1);
+		ring(THREAD_SYNC | THREAD_BR);
+		ring(ring_pkt4_word(G8_RBBM_PERFCTR_SRAM_INIT_CMD));
+		ring(1);
+		ring(ring_pkt4_word(G8_RBBM_SLICE_PERFCTR_SRAM_INIT_CMD));
+		ring(1);
+		if (++ctxreset_done >= ctxreset_next) {
+			ctxreset_next = ctxreset_done * 2;
+			printf("icegpu_ctxreset: 1 switches %u reset %u\n", ctxreset_switches, ctxreset_done);
+		}
+	}
 	ring_pkt7(CP_THREAD_CONTROL, 1);
 	ring(THREAD_SYNC | THREAD_BOTH);
 	ring_pkt7(CP_SMMU_TABLE_UPDATE, 4);
@@ -4555,7 +5417,7 @@ static int
 submit_ex(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence, bool full)
 {
 	struct gspace *s = id == SPACE_KERNEL ? NULL : space_get(id);
-	uint32_t need = 16 + 4 * n + 5 + (full ? 40 : 0), rp_start;
+	uint32_t need = 16 + 4 * n + 5 + (full ? 40 : 0) + ctxreset_dwords() + aots_dwords(), rp_start;     /* (Q1: the switch grows with icegpu_ctxreset; P3-1: the stamps) */
 
 	if (!api_up || n > 128 || (id != SPACE_KERNEL && s == NULL) || (id != SPACE_KERNEL && !aperture_ok)) {
 		return -1;
@@ -4638,6 +5500,10 @@ submit_ex(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, u
 			last_ib_space = id;
 		}
 	}
+	if (aots_state > 0) {
+		aots_arm(last_fence + 1, id);           /* P3-1: the start stamp, this submission's fence is the next one */
+		aots_stamp(last_fence + 1, false);
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		ring_pkt7(CP_INDIRECT_BUFFER_OP, 3);
 		ring((uint32_t)ib[i]);
@@ -4668,6 +5534,12 @@ submit_ex(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, u
 		ring(SCRATCH_IOVA + BV_FENCE_OFF);
 		ring(0);
 		ring(*fence);
+	}
+	if (aots_state > 0) {
+		if (aots_state == 2) {
+			ring_pkt7(CP_WAIT_FOR_IDLE, 0);         /* P3-1 =2: the end stamp is the pipe's idle */
+		}
+		aots_stamp(*fence, true);               /* P3-1: the end stamp, before the fence write */
 	}
 	ring_pkt7(CP_EVENT_WRITE7, 4);
 	ring(EV_CACHE_CLEAN | EV7_WRITE_ENABLED | EV7_IRQ);
@@ -5050,13 +5922,8 @@ cyc_verdict(bool flag)
 static int32_t
 tz_aperture(uint64_t *answer)
 {
-	int32_t r;
-
-	lck_mtx_lock(&hakios_iceland_scm_lock);
-	r = scm4_unlocked(1ull << 30 | 2ull << 24 | 0xcu << 8 | 0x1b, 4, 0xffff0000u | 0, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+	return scm4(1ull << 30 | 2ull << 24 | 0xcu << 8 | 0x1b, 4, 0xffff0000u | 0, 0xffffffffu, 0xffffffffu, 0xffffffffu,
 	    answer);
-	lck_mtx_unlock(&hakios_iceland_scm_lock);
-	return r;
 }
 
 /* 0x8: CX_MISC AHB timeouts and the AO counter seed (single 32-bit stores; the timeouts read back) */
@@ -5228,7 +6095,8 @@ restart_cycle(uint32_t completed, uint32_t *status, bool *collapsed)
 		uint64_t answer = ~0ull;
 		int32_t r = tz_aperture(&answer);
 
-		say("restart: cycle: cyc 0x1: TZ set_gpu_smmu_aperture(bank 0) again: returns %d, answer %#llx\n", r, answer);
+		say("restart: cycle: cyc 0x1: TZ set_gpu_smmu_aperture(bank 0) again: returns %d, answer %#llx" SCM_STAT_FMT "\n", r,
+		    answer, SCM_STAT_ARGS);
 	}
 	core_sqe_on = true;
 	if ((t = core_again(completed)) != 0) {
@@ -5269,7 +6137,8 @@ core_again(uint32_t completed)
 			uint64_t answer = ~0ull;
 			int32_t r = scm3(1ull << 30 | 2ull << 24 | 0x1u << 8 | 0x0a, 2, 0, 13, 0, &answer);
 
-			say("restart: cycle: cyc 0x2: TZ set_remote_state(0, 13): returns %d, answer %#llx\n", r, answer);
+			say("restart: cycle: cyc 0x2: TZ set_remote_state(0, 13): returns %d, answer %#llx" SCM_STAT_FMT "\n", r,
+			    answer, SCM_STAT_ARGS);
 		}
 		ring_pkt7(CP_SET_SECURE_MODE, 1);
 		ring(0);
@@ -5300,7 +6169,7 @@ core_again(uint32_t completed)
 static void
 restart_replay(uint32_t from, uint32_t last, uint32_t *ran, uint32_t *bare, uint32_t *held)
 {
-	uint32_t cur = SPACE_KERNEL, need = 64;
+	uint32_t cur = SPACE_KERNEL, need = 64 + ctxreset_dwords();
 	bool words;
 
 	for (uint32_t f = from; (int32_t)(last - f) >= 0; f++) {
@@ -5308,7 +6177,7 @@ restart_replay(uint32_t from, uint32_t last, uint32_t *ran, uint32_t *bare, uint
 		const struct gspace *s = r->fence == f && r->id != SPACE_KERNEL ? space_get(r->id) : NULL;
 
 		need += r->fence == f && !(restart_arg >= 3 && s != NULL && s->lost) ?
-		    (r->end - r->start + RING_WORDS) % RING_WORDS + 13 : 5;
+		    (r->end - r->start + RING_WORDS) % RING_WORDS + 13 + ctxreset_dwords() : 5;
 	}
 	words = need < RING_WORDS - 64;         /* (more than the ring holds: every one by its fence only) */
 	for (uint32_t f = from; (int32_t)(last - f) >= 0; f++) {
@@ -5567,6 +6436,45 @@ gpu_restart(const char *why)
 	return true;
 }
 
+/* P3-1 (thread context: the service's watch): the 10 s line of iceagx_aots, the stamped time against the CPU estimate */
+static void
+aots_report(void)
+{
+	uint64_t now = mach_absolute_time(), period, ticks, mx, cpu_ns, mean_us, max_us, stamped_us, cpu_us;
+	uint32_t n, missing, bad;
+	boolean_t on;
+
+	if (aots_state <= 0 || !api_up || now < aots_next) {
+		return;
+	}
+	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &period);
+	aots_next = now + period;
+	on = ml_set_interrupts_enabled(FALSE);
+	lck_spin_lock(&gt_lock);
+	gt_account(now);
+	n = aots_w_n;
+	missing = aots_w_missing;
+	bad = aots_w_bad;
+	ticks = aots_w_ticks;
+	mx = aots_w_max;
+	cpu_ns = aots_w_cpu_ns;
+	aots_w_n = aots_w_missing = aots_w_bad = 0;
+	aots_w_ticks = aots_w_max = aots_w_cpu_ns = 0;
+	lck_spin_unlock(&gt_lock);
+	ml_set_interrupts_enabled(on);
+	if (n + missing + bad == 0) {
+		return;
+	}
+	stamped_us = ticks * 5 / 96;            /* 19.2 MHz: 96 ticks = 5 us */
+	mean_us = n != 0 ? stamped_us / n : 0;
+	max_us = mx * 5 / 96;
+	cpu_us = cpu_ns / 1000;
+	printf("iceagx_aots: 10 s: %u jobs stamped (%u without a stamp, %u unreadable), GPU time per job mean %llu.%03llu ms max "
+	    "%llu.%03llu ms; stamped %llu us against the CPU estimate %llu us for the same jobs (%llu %%); timeline holds %u jobs\n",
+	    n, missing, bad, mean_us / 1000, mean_us % 1000, max_us / 1000, max_us % 1000, stamped_us, cpu_us,
+	    stamped_us != 0 ? cpu_us * 100 / stamped_us : 0, aots_head < AOTS_RING ? aots_head : AOTS_RING);
+}
+
 /* the service thread's watch (persist_wait, every wake): the interrupt's hang at once, a stall after 500 ms rounds */
 static uint64_t hc_next;
 static uint32_t hc_irqs, hc_fence, hc_retries, hc_state[4];
@@ -5580,6 +6488,7 @@ hang_check(void)
 	bool irq;
 
 	stat_touch();                           /* KFP: the status line follows the fence word even with no interrupt */
+	aots_report();                          /* P3-1 (iceagx_aots; returns at once without it) */
 	if (!restart_arg || rp == NULL || view == NULL || !api_up) {
 		return;
 	}
@@ -5628,7 +6537,16 @@ hang_check(void)
 			gate_out();
 			return;
 		}
-		if (memcmp(st, hc_state, sizeof(st)) != 0 && hc_retries < 3) {
+		/*
+		 * P3-9 icegpu_acd=1 (Adreno740 a7219e6's method: a sample that finds the CP moving restarts the stall clock): while the ring
+		 * / IB progress words keep moving between two 500 ms looks the watch keeps looking, not for three looks only; at most 120
+		 * (60 s) as the safety net. Word 0: three, as before.
+		 */
+		if (memcmp(st, hc_state, sizeof(st)) != 0 && hc_retries < (acd_on() ? 120u : 3u)) {
+			if (acd_on() && hc_retries == 3 && ++acd_hc_ext <= 4) {
+				say("icegpu_acd: hang check: the IB words still move after 3 looks: looking on (extension %u, at most 120 looks)\n",
+				    acd_hc_ext);
+			}
 			hc_retries++;
 			memcpy(hc_state, st, sizeof(st));
 			gate_out();
@@ -5780,6 +6698,7 @@ hakios_iceland_gpu_agx_map_cc(uint32_t id, uint64_t va, const uint64_t *pa, uint
 {
 	int rc = 0;
 	uint32_t i = 0;
+	const bool big = smmu_blk_on();         /* K07 */
 
 	if (!hakios_iceland_gpu_agx_up() || space_get(id) == NULL || pages == 0) {
 		return -1;
@@ -5790,7 +6709,7 @@ hakios_iceland_gpu_agx_map_cc(uint32_t id, uint64_t va, const uint64_t *pa, uint
 		while (i + n < pages && pa[i + n] == pa[i] + 4096ull * n) {
 			n++;                    /* (a physically contiguous run: one call) */
 		}
-		rc = space_map_attr(id, va + 4096ull * i, pa[i], 4096ull * n, read_only, true, cached);
+		rc = space_map_big(id, va + 4096ull * i, pa[i], 4096ull * n, read_only, true, cached, big);
 		i += n;
 	}
 	lck_mtx_lock(&icegpu_submit_lock);
@@ -6113,7 +7032,8 @@ api_open(void)
 	/* adreno_hw_init: TrustZone opens the CP's SMMU aperture for context bank 0 (STAB3: tz_aperture, as before) */
 	r = tz_aperture(&answer);
 	aperture_ok = r == 0;
-	say("api: TZ set_gpu_smmu_aperture(bank 0): returns %d, answer %#llx%s\n", r, answer, aperture_ok ? "" :
+	say("api: TZ set_gpu_smmu_aperture(bank 0): returns %d, answer %#llx" SCM_STAT_FMT "%s\n", r, answer, SCM_STAT_ARGS,
+	    aperture_ok ? "" :
 	    ": per-space submissions refused");
 	fence_view = (volatile uint32_t *)ml_io_map_unmappable((vm_offset_t)kvtophys(core_scratch.va), SCRATCH_SIZE,
 	    VM_WIMG_WCOMB);
@@ -6145,6 +7065,7 @@ api_open(void)
 		    "ON as a CX power cycle (icegpu_restart=2)" : "ON",
 		    hangtest_arg ? "; icegpu_hangtest set: the restart's proof runs in the service" : "");
 	}
+	aots_init();                            /* P3-1 (iceagx_aots) */
 	api_up = 1;
 	stat_publish();                         /* KFP */
 	return true;
@@ -6976,6 +7897,39 @@ static uint32_t fb_arg, fb_boosts, fb_held, fb_back, fb_timeouts;
 static volatile uint32_t fb_target, fb_armed;
 static uint64_t fb_until, fb_50ms;
 void hakios_iceland_gpu_fence_late(uint32_t target);
+/*
+ * P123-108 (22 Dec 2026), icesw_run (built in =1; the rule, its reasons and its sources: the block at hakios_ui_slow in
+ * bsd/dev/hakios_iceland_cpu.c), the GPU's half: while a slow animation is all the screen shows, the clock rests as soon as the
+ * work it was raised for is back, not 200 ms after the picture. kc1: 0.6 ms of work a picture, then about 95 ms at 1000 / 1200 MHz.
+ * Only the waiting goes. While anything the GPU was given is not back, the tick decides as before: the ui floor, the wake boost,
+ * the load, icegpu_dwb and icegpu_fboost; so a picture's work runs at the clock it always had. At rest the tick parks at once and
+ * the next submission wakes it (icegpu_dcvs_park, without which this half stays out), as after 200 ms without work today: what a
+ * picture can lose is that wake and one vote, two if the clock is just being let go (kern.icesw_run counts and times the votes), and
+ * only one that comes less than 200 ms after the last, which found the clock still up.
+ * The work of others is not the animation's: how long the clock waits for more once everything is back depends on the last burst
+ * (what the GPU was given until a tick found it all back):
+ *    0 ms  a picture's own, alone: a SwapEnd came since it began, nothing ran in the 20 ms before it and it took less than 20 ms;
+ *   20 ms  a picture's with other work shortly before it (what a page draws for it), or a long one;
+ *   80 ms  one without a SwapEnd (a program that computes, an external display: its pictures are no SwapEnd here), and a picture's
+ *          that began 20 to 50 ms after the burst before it did, so in the middle of such work. The idle rule waits as long.
+ * So a program or an external display whose work comes less than 80 ms apart keeps its clock as before; only its first job after a
+ * picture of the animation can find it at rest. (The SwapEnd follows a picture's last job, in kc1 by 0.14 ms: in the iceft records of
+ * 155 old boots more work came between it and the take-up for 13 of 62896 slow pictures.)
+ * A swap that waited 8 ms on its fence (icegpu_dwb) keeps its 200 ms. A burst's first look comes after 3 ms, not 8: a small picture
+ * is done by then. When a finger or a run of pictures ends the animation, the next 50 ms get the clock it used to hold, the wake
+ * boost on top of the ui floor (1200 MHz), not the floor alone.
+ * Line "dcvs: run: 10 s ..." with the statistics; kern.icesw_run has the counts since boot.
+ */
+extern bool hakios_ui_slow(uint64_t now);
+extern volatile uint32_t hakios_ui_slow_stat[3];
+static uint32_t rest_fence, rest_lets, rest_win, rest_seen;    /* the last fence issued at the last tick; clocks let go: all, this window; pictures at the last line */
+/* a slow animation, and work outstanding, at the last tick; that burst of work was alone, or in a row with the one before; the clock is
+ * at rest; look again in 3 ms */
+static bool rest_slow, rest_open, rest_alone, rest_dense, rest_now, rest_soon;
+/* the last tick with work; the one that found the burst, the last one before it, and the burst from whose begin a row is measured */
+static uint64_t rest_work_at, rest_began, rest_from, rest_chain, rest_20ms, rest_3ms;
+static uint32_t vote_n, vote_max_us;                           /* DCVS's votes: how many, the longest and all their time (what a picture can lose) */
+static uint64_t vote_us;
 
 /* WS1: hakios_ui_kick (any thread context): the persistent thread's 16 ms wait ends now, so dcvs_tick runs at once */
 void
@@ -6988,6 +7942,7 @@ hakios_iceland_gpu_kick(void)
 		 * Without the park word dcvs_kick does nothing.
 		 */
 		dcvs_kick();
+		__atomic_store_n(&dcvs_pend, 1, __ATOMIC_RELEASE);
 		thread_wakeup((event_t)&persist_event);
 	}
 }
@@ -7024,6 +7979,49 @@ dcvs_busy_ticks(void)
 	return (uint64_t)hi2 << 32 | lo;
 }
 
+#if defined(XNU_TARGET_OS_OSX)
+/*
+ * P123-118 (iceagx_stats, iokit/Kernel/AGXAccelerator.cpp agx_perf_stats): how much of the time since the last look the GPU worked, in
+ * percent: DCVS's busy counter, read only when somebody asks. Looks less than 250 ms apart get the same answer, so that two readers
+ * do not take each other's time. -1: no answer (without DCVS the counter does not run; a power cycle of the GPU).
+ */
+static LCK_MTX_DECLARE(load_lock, &icegpu_group);
+static uint64_t load_busy, load_at;             /* the counter and the mach time at the last look */
+static int load_pct;
+
+int hakios_iceland_gpu_agx_load(void);
+int
+hakios_iceland_gpu_agx_load(void)
+{
+	uint64_t busy, t, ns = 0;
+	int pct;
+
+	if (!dcvs_on || !api_up || !gate_in()) {
+		return -1;
+	}
+	if (!gmu_readable()) {
+		gate_out();
+		return -1;
+	}
+	lck_mtx_lock(&load_lock);
+	busy = dcvs_busy_ticks();
+	t = mach_absolute_time();
+	absolutetime_to_nanoseconds(t - load_at, &ns);
+	if (ns >= 250 * NSEC_PER_MSEC) {
+		/* (after a power cycle the counter begins at 0 again: what it has since then) */
+		const uint64_t work = (busy >= load_busy ? busy - load_busy : busy) * 625 / 12;        /* 52.083 ns an XO tick */
+
+		load_pct = work < ns ? (int)(work * 100 / ns) : 100;
+		load_busy = busy;
+		load_at = t;
+	}
+	pct = load_pct;
+	lck_mtx_unlock(&load_lock);
+	gate_out();
+	return pct;
+}
+#endif
+
 static bool
 dcvs_vote(uint32_t level)
 {
@@ -7037,9 +8035,16 @@ dcvs_vote(uint32_t level)
 			vote[3] = i;
 		}
 	}
+	const uint64_t began = mach_absolute_time();
+	uint64_t ns = 0;
+
 	hfi_quiet = true;
 	bool ok = hfi_send("GX_BW_PERF_VOTE", 30, vote, 4);
 	hfi_quiet = false;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);        /* P123-108: the time a level change takes */
+	vote_n++;
+	vote_us += ns / 1000;
+	vote_max_us = ns / 1000 > vote_max_us ? (uint32_t)(ns / 1000) : vote_max_us;
 	return ok;
 }
 
@@ -7148,6 +8153,10 @@ dcvs_start(void)
 	dcvs_max = n_gpu - 1;
 	PE_parse_boot_argn("icegpu_dcvs_max", &dcvs_max, sizeof(dcvs_max));
 	dcvs_max = dcvs_max < 1 ? 1 : dcvs_max > n_gpu - 1 ? n_gpu - 1 : dcvs_max;
+	if (acd_cap != 0 && dcvs_max > acd_cap) {       /* P3-9 icegpu_acd=1: the handshake failed, no level above the fastest ACD-free one */
+		say("icegpu_acd: dcvs max %u capped to %u\n", dcvs_max, acd_cap);
+		dcvs_max = acd_cap;
+	}
 	dcvs_full = dcvs_arg >= 2;      /* S15-G: icegpu_dcvs=2 (=1 stays our governor) */
 	if (dcvs_full) {
 		dcvs_sust = dcvs_level_for(826);
@@ -7275,12 +8284,22 @@ dcvs_start(void)
 		say("dcvs: park: icegpu_dcvs_park=1: the tick sleeps 1 s after 200 ms without work, back at the fixed level; a "
 		    "submission wakes it\n");
 	}
+	nanoseconds_to_absolutetime(20 * NSEC_PER_MSEC, &rest_20ms);    /* P123-108 (the block above rest_fence) */
+	nanoseconds_to_absolutetime(3 * NSEC_PER_MSEC, &rest_3ms);
+	rest_fence = last_fence;
+	rest_work_at = dcvs_last_t;
 	dcvs_on = true;
 	sleep_ms(20);
 	say("dcvs: ON: levels 1..%u (%u..%u MHz), every 16 ms, from %u MHz; counter %llu -> %llu in 20 ms\n", dcvs_max,
 	    gpu_mhz[1], gpu_mhz[dcvs_max], gpu_mhz[dcvs_cur], dcvs_last_busy, dcvs_busy_ticks());
 	dcvs_last_busy = dcvs_busy_ticks();
 	dcvs_last_t = mach_absolute_time();
+#if defined(XNU_TARGET_OS_OSX)
+	lck_mtx_lock(&load_lock);
+	load_busy = dcvs_last_busy;             /* P123-118: the first look counts from here */
+	load_at = dcvs_last_t;
+	lck_mtx_unlock(&load_lock);
+#endif
 }
 
 /*
@@ -7357,6 +8376,8 @@ dcvs_tick(void)
 	absolutetime_to_nanoseconds(t - dcvs_last_t, &ns);
 	busy_ns = (busy - dcvs_last_busy) * 625 / 12;   /* 52.083 ns an XO tick */
 	busy_ns = busy_ns > ns ? ns : busy_ns;
+	const uint64_t looked = dcvs_last_t;            /* (P123-108: the tick before this one) */
+
 	dcvs_last_busy = busy;
 	dcvs_last_t = t;
 	if (ns == 0) {
@@ -7378,6 +8399,34 @@ dcvs_tick(void)
 		dcvs_faint += busy_ns > 0 && busy_ns * 100 < ns * dcvs_pct;
 	}
 	dcvs_last_fence = last_fence;
+	/* P123-108 (the block above rest_fence): is everything the GPU was given back, and what kind of burst was it? */
+	volatile uint32_t *word = fence_view;
+	const uint32_t done = word != NULL ? word[FENCE_OFF / 4] : 0;
+
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);        /* (the fence word first: a submission in between leaves the two apart) */
+	const uint32_t issued = __atomic_load_n(&last_fence, __ATOMIC_RELAXED);
+	const bool back = word != NULL && done == issued;
+
+	if (issued != rest_fence && !rest_open) {
+		rest_alone = t - rest_work_at >= rest_20ms;
+		if (t - rest_chain >= rest_20ms) {      /* (nearer ones belong together: a picture of two jobs, many small jobs) */
+			rest_dense = t - rest_chain <= eld_50ms;
+			rest_chain = t;
+		}
+		rest_began = t;
+		rest_from = looked;
+	} else if (rest_open && t - rest_began >= rest_20ms) {
+		rest_alone = false;
+	}
+	if (issued != rest_fence || rest_open) {
+		rest_work_at = t;
+	}
+	rest_fence = issued;
+	rest_open = !back;
+	const bool slow = dcvs_park_arg != 0 && fixed_speed <= dcvs_max && hakios_ui_slow(t);
+	const bool slow_over = rest_slow && !slow;
+
+	rest_slow = slow;
 	need = busy_ns * gpu_mhz[dcvs_cur] * 2 / ns;    /* MHz that would have kept the window 50 % busy */
 	dcvs_run_ns = busy_ns * 100 >= ns * 95 ? dcvs_run_ns + ns : 0;
 	want = dcvs_cur;
@@ -7469,12 +8518,18 @@ dcvs_tick(void)
 	const bool ramp_ui = (hakios_ui_ramp & 1) != 0 &&
 	    ((hakios_ui_hid_at != 0 && t - hakios_ui_hid_at < dcvs_ui_window) ||
 	    (hakios_ui_htouch_at != 0 && t - hakios_ui_htouch_at < dcvs_ui_window));
+	const bool ui_now = (hakios_ui_swap_at != 0 && t - hakios_ui_swap_at < dcvs_ui_window) ||
+	    (hakios_ui_touch_at != 0 && t - hakios_ui_touch_at < dcvs_ui_window) || ramp_ui;
 
-	if (dcvs_floor_level != 0 && !floor_yields && want < dcvs_floor_level &&
-	    ((hakios_ui_swap_at != 0 && t - hakios_ui_swap_at < dcvs_ui_window) ||
-	    (hakios_ui_touch_at != 0 && t - hakios_ui_touch_at < dcvs_ui_window) || ramp_ui)) {
+	if (dcvs_floor_level != 0 && !floor_yields && want < dcvs_floor_level && ui_now) {
 		want = dcvs_floor_level;
 		dcvs_floor_held++;
+	}
+	/* P123-108: a finger or a run of pictures ended a slow animation (not 1.5 s without a picture): what begins finds the clock that
+	 * animation used to hold, the wake boost on top of the ui floor */
+	if (slow_over && ui_now && !floor_yields && eld_wake != 0 && eld_wake_low == 0 && eld_wake_nd == 0 && dcvs_floor_level != 0) {
+		eld_wake_until = t + eld_50ms;
+		eld_wake_lv = dcvs_level_for(2u * gpu_mhz[dcvs_floor_level]);
 	}
 	/* APP3 R5 icegpu_dwb=1 (the block above dwb_arg): a swap that missed a flip waiting on its GPU fence since the last tick */
 	if (dwb_arg != 0) {
@@ -7531,6 +8586,17 @@ dcvs_tick(void)
 	}
 	if (eld_wake != 0 && t < eld_wake_until && want < eld_wake_lv) {
 		want = eld_wake_lv;
+	}
+	/* P123-108 (the block above rest_fence): a slow animation and nothing left to do: all of the above was waiting for a next picture */
+	const uint64_t pause = hakios_ui_swap_at < rest_from || rest_dense ? eld_50ms * 8 / 5 : rest_alone ? 0 : rest_20ms;    /* (80 / 0 / 20 ms) */
+
+	rest_now = slow && back && t >= dwb_until && t - rest_work_at >= pause;
+	rest_soon = slow && !back && rest_alone && t - rest_began < rest_3ms;
+	if (rest_now) {
+		rest_lets += dcvs_cur != fixed_speed;
+		rest_win += dcvs_cur != fixed_speed;
+		want = fixed_speed;
+		eld_wake_until = 0;
 	}
 	/* PERF1 icegpu_fixtest=1 (test only, the block above sysctl_icegpu_fixmhz): the level kern.icegpu_fixmhz holds */
 	if (fixtest_level != 0) {
@@ -7710,6 +8776,14 @@ dcvs_tick(void)
 			icequiet_stat(say, "gpu ifpc: en=1 active=%u off=%u on=%u fr=%u ffail=%u irqto=%u pauses=%u resumes=%u\n",
 			    ifpc_paused ? 0 : 1, ifpc_off, ifpc_on, ifpc_fr, ifpc_ffail, (uint32_t)ifpc_irqto, ifpc_pauses, ifpc_resumes);
 		}
+		if (rest_win != 0 || hakios_ui_slow_stat[0] != rest_seen) {     /* P123-108: only a window that had such pictures */
+			icequiet_stat(say, "dcvs: run: 10 s: %u pictures 50 ms to 1.5 s after the last, the clock let go %u times when their work was "
+			    "back; slow animations so far %u, ended %u times by a picture within 50 ms; %s now; a vote takes %llu us (longest %u)\n",
+			    hakios_ui_slow_stat[0] - rest_seen, rest_win, hakios_ui_slow_stat[1], hakios_ui_slow_stat[2], slow ? "slow" : "not slow",
+			    vote_n != 0 ? vote_us / vote_n : 0, vote_max_us);
+			rest_seen = hakios_ui_slow_stat[0];
+			rest_win = 0;
+		}
 		dcvs_win_busy = dcvs_win_ns = 0;
 		dcvs_changes = 0;
 		dcvs_floor_held = 0;
@@ -7754,20 +8828,30 @@ dcvs_park_check(void)
 	t = mach_absolute_time();
 	absolutetime_to_nanoseconds(t - dcvs_idle_since, &idle_ns);
 	absolutetime_to_nanoseconds(t - dcvs_kick_at, &kick_ns);
-	if (idle_ns < 200 * NSEC_PER_MSEC || kick_ns < 200 * NSEC_PER_MSEC || last_fence != dcvs_last_fence) {
+	/* (P123-108: at rest between the pictures of a slow animation the 200 ms and MINBW's 80 ms are left out: until the tick is parked
+	 * a submission does not wake it. The level below is not left out) */
+	if (!rest_now && (idle_ns < 200 * NSEC_PER_MSEC || kick_ns < 200 * NSEC_PER_MSEC || last_fence != dcvs_last_fence)) {
 		return;                 /* work in the last 200 ms, or a submission this tick has not seen */
 	}
 	if (dcvs_cur != fixed_speed && fixed_speed <= dcvs_max && (dcvs_thermal == 0 || fixed_speed <= dcvs_tcap)) {
 		return;                 /* not back at the fixed level yet (the idle rule takes it there) */
 	}
-	if ((eld_ifpc & 2) != 0 && !eld_minbw_on) {
+	if (!rest_now && (eld_ifpc & 2) != 0 && !eld_minbw_on) {
 		return;                 /* MINBW not voted yet */
 	}
 	if (eld_wake != 0 && t < eld_wake_until) {
 		return;
 	}
-	__atomic_store_n(&dcvs_parked, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&dcvs_parked, 1, __ATOMIC_SEQ_CST);
 	dcvs_parks++;
+	/*
+	 * P123-108: a submission after this tick's look at the fences but before the flag found nothing parked to wake, and its work would
+	 * have had the fixed level until the next kick or the 1 s backstop: taken back here (either it sees the flag or this its fence).
+	 */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&last_fence, __ATOMIC_RELAXED) != rest_fence) {
+		dcvs_kick();
+	}
 }
 
 /* the way down: the fixed level again, the counter's three registers as they were found */
@@ -7797,14 +8881,16 @@ persist_wait(void)
 	while (!persist_stop && !redwood_stop_asked) {
 		/* IRQA icegpu_dcvs_park=1: parked, the tick sleeps 1 s; a submission clears the flag and wakes this thread */
 		const bool parked = dcvs_on && __atomic_load_n(&dcvs_parked, __ATOMIC_ACQUIRE) != 0;
+		const uint32_t tick_ms = rest_soon ? 3 : eld_dcvs8 ? 8 : 16;    /* (P123-108 rest_soon: a slow animation's picture, just begun) */
 
 		/* (a wakeup between the check and the sleep costs at most this second; with icegpu_dcvs a tick of 16 ms) */
-		assert_wait_timeout((event_t)&persist_event, THREAD_UNINT, dcvs_on && !parked ? (eld_dcvs8 ? 8 : 16) : 1000,
-		    NSEC_PER_MSEC);
-		if (parked && __atomic_load_n(&dcvs_parked, __ATOMIC_ACQUIRE) == 0) {
-			clear_wait(current_thread(), THREAD_AWAKENED);  /* (IRQA: kicked between the check and the wait) */
+		assert_wait_timeout((event_t)&persist_event, THREAD_UNINT, dcvs_on && !parked ? tick_ms : 1000, NSEC_PER_MSEC);
+		if (__atomic_exchange_n(&dcvs_pend, 0, __ATOMIC_ACQ_REL) != 0 ||
+		    (parked && __atomic_load_n(&dcvs_parked, __ATOMIC_ACQUIRE) == 0)) {
+			clear_wait(current_thread(), THREAD_AWAKENED);  /* (IRQA: kicked between the check and the wait; P123-108: or before it) */
 		} else {
 			(void)thread_block(THREAD_CONTINUE_NULL);
+			(void)__atomic_exchange_n(&dcvs_pend, 0, __ATOMIC_ACQ_REL);    /* (the kick that woke it: the tick below answers it) */
 		}
 		hang_check();                   /* kit2 g-gpu D1 (the hang interrupt wakes this thread too) */
 		if (__atomic_exchange_n(&dcvs_recover_req, 0, __ATOMIC_ACQ_REL) != 0 && restart_arg != 0) {
@@ -8320,6 +9406,11 @@ space_pa(struct gspace *s, uint64_t iova)
 {
 	int t = space_l3(s, iova, false);
 
+	if (t < 0 && s->nblk != 0 && iova >= WINDOW_BASE && iova < WINDOW_BASE + WINDOW_SIZE &&
+	    blk_is(s, (unsigned)((iova - WINDOW_BASE) >> 21)) && s->l2_at[(iova >> 30) & 7] > 0) {
+		/* K07: inside a 2 MiB block */
+		return (s->t[s->l2_at[(iova >> 30) & 7] - 1][iova >> 21 & 0x1ff] & PTE_ADDR) + (iova & (BLK_2M - 1));
+	}
 	if (t < 0 || !(s->t[t][iova >> 12 & 0x1ff] & 1)) {
 		return 0;
 	}
@@ -8984,6 +10075,26 @@ sysctl_icegpu_fixmhz SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, icegpu_fixmhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_icegpu_fixmhz, "I", "PERF1 test (icegpu_fixtest=1 only): hold the GPU at the level at or above this MHz, 0 = DCVS");
 
+/*
+ * P123-108: kern.icesw_run, read only: is a slow animation on the screen now; since boot the pictures that came 50 ms to 1.5 s after
+ * the last, the slow animations found, how often a picture at most 50 ms after the last ended one (each time at most two pictures lose
+ * one vote), the times the clock was let go; the level votes with their mean and longest time; the GPU's clock now
+ */
+static int
+sysctl_icesw_run SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[200];
+
+	snprintf(line, sizeof(line), "slow %u pictures %u found %u runs %u rests %u votes %u vote_us %llu longest_us %u mhz %u",
+	    hakios_ui_slow(mach_absolute_time()) ? 1u : 0u, hakios_ui_slow_stat[0], hakios_ui_slow_stat[1], hakios_ui_slow_stat[2], rest_lets,
+	    vote_n, vote_n != 0 ? vote_us / vote_n : 0, vote_max_us, hakios_iceland_gpu_cur_mhz());
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icesw_run, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_icesw_run, "A", "P123-108: slow animations and the GPU clock let go between their pictures (icesw_run=0 off)");
+
 /* ---- all of it ------------------------------------------------------------------------------------------------------ */
 
 /*
@@ -9427,6 +10538,7 @@ hakios_iceland_gpu_mem_row(uint32_t *spaces_used, uint64_t *table_bytes, uint64_
 		}
 		(*spaces_used)++;
 		*table_bytes += (uint64_t)((s->n + TABLES_PER_GROUP - 1) / TABLES_PER_GROUP) * TABLES_PER_GROUP * TABLE_BYTES;
+		*mapped_pages += 512ull * s->nblk;      /* K07: the 2 MiB blocks' pages */
 		for (uint32_t k3 = 0; k3 < SPACE_L3; k3++) {
 			const uint64_t *t;
 

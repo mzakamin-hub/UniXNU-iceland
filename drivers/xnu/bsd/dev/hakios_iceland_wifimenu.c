@@ -92,6 +92,20 @@ extern int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid
 extern void nw_wifi_disconnect(void) __attribute__((weak));
 extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
 /*
+ * INST17R7D native Wi-Fi D: the calls the driver object (ath12k.o, hakios inst17r7-wifi, tools/ath12k-eapol.py) exports so Apple's eapolclient can own
+ * the keys; ath12k-r5 has none of them (nm), so icewifi_eapol stays 0 there and says so. Also nw_wifi_regdomain(cc): the firmware's confirmed country.
+ *   int nw_wifi_connect_eapol(ssid, len, bssid, akm_mask): authenticate + associate to a PSK (akm bit 2) or 802.1X (bits 1, 5)
+ *       network with NO key and NO supplicant of the object's: the port stays closed, EAPOL frames pass to en0 and from it
+ *       (the 0x888e frames hakios_iceland_net.c drops from the host while our supplicant owns the association), and the object
+ *       reports the join's end as nw_wifi's connect-done event once the keys are in.
+ *   int nw_wifi_install_key(cipher, index, mac, key, key_len, rsc, rsc_len): the PTK / GTK / IGTK eapolclient hands over with
+ *       SET CIPHER_KEY (148 B), opening the port when the pairwise key is in (a generation check is the object's).
+ */
+extern int nw_wifi_connect_eapol(const uint8_t *ssid, size_t len, const uint8_t *bssid, uint32_t akm_mask) __attribute__((weak));
+extern int nw_wifi_regdomain(uint8_t cc[2]) __attribute__((weak));
+extern int nw_wifi_install_key(uint32_t cipher, uint32_t index, const uint8_t *mac, const uint8_t *key, size_t key_len,
+    const uint8_t *rsc, size_t rsc_len) __attribute__((weak));
+/*
  * WIFIRACE W1 icewifi_phy (built in =1; 0 = the fixed answers below, as sheng's WifiNet.cpp:682): the station's own
  * snapshot of its link (hakios wifirace tools/ath12k-phy.py, a new call: struct nw_wifi_status cannot grow). mode: 0 none,
  * 1 a, 2 b, 3 g, 4 n, 5 ac, 6 ax (icewifi_he), 7 be (icewifi_eht); rate_from: 1 the driver's transmit rate, 2 the last unicast data frame received.
@@ -106,8 +120,11 @@ struct nw_wifi_phy {
 };
 extern void nw_wifi_phy_get(struct nw_wifi_phy *p) __attribute__((weak));
 extern int hakios_iceland_wifi_phy(void);
+extern int hakios_iceland_b5_pick_ap(const uint8_t *ssid, size_t len, uint8_t *bssid_out, uint32_t *mhz_out, struct nw_bss_info *scratch);   /* P123-5G-air */
+extern void hakios_iceland_b5_air_failed(void);
 extern int hakios_iceland_wifi_he(void);
 extern int hakios_iceland_wifi_fj(void);
+extern int hakios_iceland_wifi_cc(uint8_t cc[2]);       /* hakios_iceland_ath12k.c: icewifi_cc, 1 = the line names the country */
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4 };
 
@@ -138,7 +155,7 @@ enum {
 	kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10,
 	kScanResult = 11, kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19,
 	kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29,
-	kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kScanReqMultiple = 86, kScanCacheClear = 90,
+	kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90,
 	kCurrentNetwork = 103, kPowerDebugInfo = 115, kChannelsInfo = 207, kHwSupportedChannels = 254, kAbortScan = 382,
 };
 enum { kEvPower = 1, kEvSsid = 2, kEvBssid = 3, kEvLink = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55 };
@@ -223,6 +240,33 @@ struct wm_state {
 	uint32_t closed_refused;        /* WIFI1: requests refused since */
 	uint32_t gaps;                  /* icewifi_menu_gaps */
 	uint8_t owner;                 /* the association's maker: 0 none, 1 W2 (private records), 2 airportd */
+	/* INST17R7A: icewifi_w2wait N s; airportd's first DRIVER_AVAILABLE and its first ASSOCIATE; which one-time lines were said */
+	uint32_t w2wait_s;
+	uint32_t scans_seen, assoc_seen_n;   /* INST17R7E: airportd's scan and associate requests so far (said once when W2 may go) */
+	uint64_t init_ms, avail_ms;
+	bool assoc_seen;
+	bool pwr_set;                   /* INST17R7E: airportd has set the radio power (its adoption is done) */
+	uint32_t avail_skipped;
+	bool avail_said;
+	bool availonce;                 /* INST17R7E: icewifi_availonce (code default 1) */
+	bool w2hold;                    /* INST17R7A: icewifi_w2show: the user left / turned the radio off; W2 stays off until airportd's next ASSOCIATE */
+	uint8_t w2_said;
+	bool w2show;                    /* INST17R7A: icewifi_w2show (code default 1; =0: W2's joins are told to airportd only by link events, as before) */
+	/* INST17R8F: icewifi_rejoin (code default 1; =0 as before): a radio off/on cycle from airportd that dropped W2's association while airportd
+	 * had never associated itself; rj_drop_ms the off (0: none pending), rj_on_ms the on that followed (0: the radio is still off), rj_n the
+	 * rejoins so far (at most 3 a boot), rj_wait a rejoin's join result is still to be said */
+	bool rejoin, rj_wait;
+	uint32_t rj_n;
+	uint64_t rj_drop_ms, rj_on_ms;
+	/* INST17R7D: icewifi_eapol (0 our supplicant as now, 1 eapolclient for 802.1X only, 2 for PSK too); eapol_eff = the word where the object can do it */
+	uint8_t eapol, eapol_eff, supp; /* supp: the association's supplicant: 0 none, 1 ours, 2 Apple's eapolclient (the interlock) */
+	bool use_eapol;                 /* the pending join goes to nw_wifi_connect_eapol */
+	bool ext_said;                  /* the association-done event of a host-supplicant join was sent at the association */
+	uint32_t keys_ignored, keys_taken, eapol_dropped;
+	bool rssi5;                     /* INST17R7A W-10: icewifi_rssi5 (code default 1; =0 off) */
+	uint64_t tick_ms;
+	int tick_class;
+	bool gets_on;                   /* INST17R7A: icewifi_gets (code default 1; =0 refuses LOCALE / COUNTRY_CODE / MCS gets as before) */
 	int result;
 	uint32_t cursor, scanning, tc_mode, shown, logged[8], refused_leaves;
 	uint32_t scan_mhz[8], scan_nmhz, fj_phase;   /* icewifi_fj bit 1: 0 none, 1 channel-first running, 2 full fallback */
@@ -230,6 +274,8 @@ struct wm_state {
 	/* the driver thread's mailbox */
 	uint32_t job;
 	uint8_t ssid[32], ssid_len, bssid[6], has_bssid, key_len, scan_ssid[32], scan_ssid_len;
+	uint8_t b5_air;                 /* P123-5G-air: the pending airportd join got a 5 GHz access point from icewifi_5g */
+	uint64_t b5_ms;                 /* when */
 	char key[65];
 	thread_call_t tc;
 };
@@ -336,6 +382,8 @@ wm_post_link(bool up, bool involuntary, int reason, int rssi)
 	wm_post(kEvBssid, NULL, 0);
 }
 
+static void wm_w2_sync(struct wm_state *w);
+
 /* DRIVER_AVAILABLE (55): airportd's device node takes "available" from +8 (icewifi_menu_gaps 0x4) */
 static void
 wm_post_available(struct wm_state *w, bool available)
@@ -348,7 +396,14 @@ wm_post_available(struct wm_state *w, bool available)
 	bzero(&a, sizeof(a));
 	a.available = available ? 1 : 0;
 	say("driver available: %u\n", a.available);
+	w->avail_said = true;
+	if (available && w->avail_ms == 0) {
+		w->avail_ms = wm_ms();          /* INST17R7A: icewifi_w2wait counts from here */
+	}
 	wm_post(kEvDriverAvailable, &a, sizeof(a));
+	if (available && w->w2show) {
+		wm_w2_sync(w);
+	}
 }
 
 /* the join's outcome to the framework (event 9; the 27.3 layout when the request was the 656-byte one) */
@@ -375,6 +430,48 @@ wm_finish(struct wm_state *w, int station_result)
 	} else {
 		wm_post(kEvAssocDone, NULL, 0);
 	}
+}
+
+/*
+ * INST17R7A native Wi-Fi A item 3, icewifi_w2show (code default 1; =0 = as before). The private-record join (W2) is a real
+ * association: airportd must see it, or the menu shows no network and "Network Service Inactive" while en0 carries traffic
+ * (16 Dec storage boot, 456 MB). So a W2 join that ends well is announced as an airportd join is: the link, SSID and BSSID events
+ * (as before) and now the association-done event with the result (27.3 layout, the first access point's address); a leave that
+ * was asked while W2's join was still running no longer hides the association once it is up; and when airportd's connection
+ * opens (DRIVER_AVAILABLE) with the link already up, the same events go out once so airportd reads the state it missed. The
+ * SSID / BSSID / STATE / CHANNEL / RSSI / CURRENT_NETWORK gets follow the station for every association (they already did unless
+ * a leave had hidden it: wm_visible). Method: yzddmr6/onepluspad-2pro-macos WifiApple80211.h:650 ("ASSOC_DONE as soon as the
+ * association is made", BSD-2-Clause-Patent) and UniXNU-sheng's WifiNet (BSD-2-Clause-Patent): the events follow the link, not
+ * who asked for it.
+ */
+static void
+wm_post_assoc_ok(struct wm_state *w)
+{
+	struct wm_assoc_event ev;
+	union wm_status u;
+
+	bzero(&ev, sizeof(ev));
+	ev.result = kAssocOk;
+	ev.has_result = 1;
+	wm_status(&u);
+	memcpy(ev.attempts[0], u.s.bssid, 6);
+	w->result = kAssocOk;
+	wm_post(kEvAssocDone, &ev, sizeof(ev));
+}
+
+static void
+wm_w2_sync(struct wm_state *w)
+{
+	union wm_status u;
+
+	wm_status(&u);
+	if (u.s.state != NW_STA_UP || w->owner != 1 || !w->power) {
+		return;     /* INST17R7E: only W2's association is re-told; one airportd made itself is not (a repeated ASSOCIATE_DONE / link-up with no request pending: cwn3's 'not associated') */
+	}
+	say("icewifi_w2show=1: airportd's connection opened with the link up (made by %s): its events go out once\n",
+	    w->owner == 1 ? "the private-record join" : "airportd");
+	wm_post_link(true, false, 0, u.s.signal_dbm);
+	wm_post_assoc_ok(w);
 }
 
 /* the delayed scan-done: 1 an answer from the held networks, 2 an on-air scan that is still running after 10 s */
@@ -605,6 +702,63 @@ wm_country(struct nw_bss_info *b, char cc[3])
 	}
 }
 
+/*
+ * INST17R7A native Wi-Fi A item 2, icewifi_gets (code default 1; =0 = as before: refused): the three gets airportd was refused at
+ * every connection (cwifi5 / t716: 28 LOCALE and 57 MCS with EOPNOTSUPP, 51 COUNTRY_CODE with EINVAL; each arrives with no buffer,
+ * the value is wanted in val, as the other value gets are answered; with a buffer, the layouts below).
+ *  - COUNTRY_CODE: the country the line names (icewifi_cc, the one the firmware is asked for and confirms), else the one the
+ *    strongest access point announces (802.11d), else "XX" as before. 3 bytes, a C string (opp WifiApple80211.h:430, :1335;
+ *    sheng's answer); with no buffer val = first letter | second letter << 8. The driver object has no call that returns the
+ *    firmware's own domain when no word names one (nm of ath12k-r5: no regdomain export): that part is owed to the driver lane.
+ *  - LOCALE: {version 1, locale}, the regulatory family of the country: 1 FCC, 2 ETSI, 3 Japan, 4 Korea, 6 rest of the world
+ *    (apple80211_var.h's APPLE80211_LOCALE_* as AirportItlwm carries them; getLOCALE there answers FCC).
+ *  - MCS: the station's MCS index of the link (nw_wifi_phy_get, icewifi_phy), 0 when no link is up (opp WifiApple80211.h:1250,
+ *    :827: the value in val, 4-byte gets raw, else {1, value}).
+ * Method: yzddmr6/onepluspad-2pro-macos WifiApple80211.h (BSD-2-Clause-Patent) and itlwm's getLOCALE / getCOUNTRY_CODE (GPL-2.0:
+ * method only, no code). Values are ours: our station's link, our line's country.
+ */
+/* the country's source: 1 the line's icewifi_cc, 2 the domain the firmware confirmed for itself (nw_wifi_regdomain), 0 the 802.11d element / XX */
+static int
+wm_country_pick(struct nw_bss_info *b, char cc[3])
+{
+	uint8_t named[2];
+
+	if (hakios_iceland_wifi_cc(named) == 1 || (nw_wifi_regdomain != NULL && nw_wifi_regdomain(named) == 1)) {
+		const int line = hakios_iceland_wifi_cc((uint8_t[2]){ 0, 0 }) == 1;
+
+		cc[0] = (char)named[0]; cc[1] = (char)named[1]; cc[2] = 0;
+		return line ? 1 : 2;
+	}
+	wm_country(b, cc);
+	return 0;
+}
+
+static uint32_t
+wm_locale_of(const char cc[3])
+{
+	static const char eu[] = "AT BE BG CH CY CZ DE DK EE ES FI FR GB GR HR HU IE IS IT LI LT LU LV MT NL NO PL PT RO SE SI SK TR UA ";
+	const char key[2] = { cc[0], cc[1] };
+
+	if (cc[0] == 'X') {
+		return 6;
+	}
+	if ((cc[0] == 'U' && cc[1] == 'S') || (cc[0] == 'C' && cc[1] == 'A')) {
+		return 1;
+	}
+	if (cc[0] == 'J' && cc[1] == 'P') {
+		return 3;
+	}
+	if (cc[0] == 'K' && cc[1] == 'R') {
+		return 4;
+	}
+	for (const char *p = eu; *p != 0; p += 3) {
+		if (p[0] == key[0] && p[1] == key[1]) {
+			return 2;
+		}
+	}
+	return 6;
+}
+
 static uint32_t
 wm_state_of(uint32_t s)
 {
@@ -688,6 +842,7 @@ wm_leave(struct wm_state *w, const char *why)
 		w->menu_ms = wm_ms();
 	}
 	w->owner = 0;
+	w->supp = 0;
 	say("leave (%s)\n", why);
 	wm_post_link(false, false, 0, 0);
 	if (w->pending) {
@@ -815,7 +970,7 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	struct wm_net *n;
 	uint32_t mask = 0;
 	int sec = 2, found = -1;
-	bool has_bssid, keyed;
+	bool has_bssid, keyed, ext;
 	int e = 0;
 
 	if (rq->len != sizeof(struct wm_assoc) && rq->len != sizeof(struct wm_assoc27)) {
@@ -826,6 +981,13 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		return EFAULT;
 	}
 	n = rq->len == sizeof(struct wm_assoc27) ? &k->o.current.net : &k->o.legacy.net;
+	if (w->rj_drop_ms != 0) {       /* INST17R8F: airportd joins itself: no rejoin of W2 */
+		say("icewifi_rejoin: airportd asked to associate %llu ms after the radio off: W2 does not join again\n",
+		    wm_ms() - w->rj_drop_ms);
+		w->rj_drop_ms = w->rj_on_ms = 0;
+	}
+	w->w2hold = false;
+	w->assoc_seen = true;           /* INST17R7A: icewifi_w2wait: airportd asks for the joins; W2 steps aside for good */
 	/* the one line the tablet looks for: airportd's ASSOCIATE arrived (its security only: no name, no address, no key) */
 	say("associate requested (security %s, auth %u/%#x)\n", n->key_length == 0 ? "open" : n->key_cipher == 10 ?
 	    "wpa2-personal passphrase" : n->key_cipher == 6 ? "wpa2-personal pmk" : "other key",
@@ -863,7 +1025,9 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 			}
 		}
 	}
-	if (sec < 0 || (sec == 0 && !keyed) || (sec == 1 && keyed)) {
+	/* INST17R7D: a join with no key to a secured network goes to the host's supplicant (eapolclient): 802.1X (AKM 1 / 5) with icewifi_eapol=1 or 2, PSK with 2 */
+	ext = w->eapol_eff != 0 && !keyed && ((sec < 0 && (mask & ((1u << 1) | (1u << 5))) != 0) || (sec == 0 && w->eapol_eff == 2));
+	if (!ext && (sec < 0 || (sec == 0 && !keyed) || (sec == 1 && keyed))) {
 		say("join refused: the network is %s (AKM mask %#x); WPA2-PSK and open networks only\n", sec < 0 ? "neither WPA2-PSK "
 		    "nor open" : sec == 0 ? "WPA2-PSK and no key was given" : "open and a key was given", mask);
 		e = ENOTSUP;
@@ -892,21 +1056,96 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	if (has_bssid) {
 		memcpy(w->bssid, n->bssid, 6);
 	}
+	w->b5_air = 0;
+	if (w->b5_ms != 0 && wm_ms() - w->b5_ms < 60000) {
+		hakios_iceland_b5_air_failed();     /* P123-5G-air: airportd joins again within 60 s of the 5 GHz join */
+		w->b5_ms = 0;
+	}
+	if (!has_bssid) {
+		uint32_t mhz = 0;
+		uint8_t pick[6];
+
+		if (hakios_iceland_b5_pick_ap(n->ssid, n->ssid_length, pick, &mhz, &k->b)) {   /* icewifi_5g=1: the band choice of W2's own join, here too */
+			memcpy(w->bssid, pick, 6);
+			w->has_bssid = 1;
+			w->b5_air = 1;
+			w->b5_ms = wm_ms();
+		}
+	}
 	w->keyed = keyed;
+	w->use_eapol = false;
+	w->ext_said = false;
+	if (ext || (w->eapol_eff != 0 && keyed && n->key_cipher == 10 && w->eapol_eff == 2)) {
+		w->use_eapol = true;            /* INST17R7D: icewifi_eapol=2: eapolclient does this PSK join's 4-way; no key goes to the station */
+		bzero(w->key, sizeof(w->key));
+		w->key_len = 0;
+	}
+	if (w->w2show) {
+		union wm_status cur;
+
+		wm_status(&cur);
+		if (cur.s.state >= NW_STA_AUTH && w->power && !w->suppress && w->owner == 1) {
+			/* INST17R7E (cwn3, 17 Dec): only for W2's association that airportd never left itself: airportd's own leave (it sends one before every ASSOCIATE; wm_leave posted the link-down for it) already ended the old one, and this second link-down, arriving after airportd had started its new join, left airportd 'not associated' (networksetup / system_profiler at 275 s) while en0 carried traffic.
+			 * INST17R7A (cwn1, 17 Dec): airportd joins another network while the station still holds W2's one: the
+			 * old association ends first, said as such (link down, SSID and BSSID changed), so the framework drops what it knew and reads
+			 * the new network when the join ends (its events follow: association done, link up, SSID, BSSID) */
+			say("icewifi_w2show=1: airportd joins another network while one is up: the old association is told ended\n");
+			wm_post_link(false, false, 0, 0);
+		}
+	}
 	w->job = (w->job & ~(uint32_t)JOB_LEAVE) | JOB_JOIN;
 	w->suppress = false;
 	w->modern = rq->len == sizeof(struct wm_assoc27);
 	w->pending = true;
 	w->result = kAssocPending;
 	w->menu_ms = wm_ms();
-	say("join (airportd's): layout %u, name %u B, access point %s, %s, %s; the private-record join steps aside\n", rq->len,
-	    n->ssid_length, has_bssid ? "named" : "any", !keyed ? "open" : n->key_cipher == 10 ? "passphrase -> PMK here" :
-	    "PMK given", found < 0 ? "not in the held networks" : "heard");
+	say("join (airportd's): layout %u, name %u B, access point %s, %s, %s; 4-way by %s; the private-record join steps aside\n", rq->len,
+	    n->ssid_length, has_bssid ? "named" : w->b5_air ? "any (5 GHz chosen by icewifi_5g)" : "any", !keyed ? "open" : n->key_cipher == 10 ? "passphrase -> PMK here" :
+	    "PMK given", found < 0 ? "not in the held networks" : "heard", w->use_eapol ? "eapolclient" : keyed ? "our driver" : "none (open)");
 out:
 	bzero(&k->o, sizeof(k->o));
 	bzero(k->pmk, sizeof(k->pmk));
 	bzero(k->pass, sizeof(k->pass));
 	return e;
+}
+
+/*
+ * INST17R7D, SET CIPHER_KEY (3): eapolclient's (or airportd's) keys. Layout read as wm_net's key part: version, key length, cipher type,
+ * flags (u16), index (u16), the key; the 148-byte request of 27.3 starts the same way (piano wifi-menu.md section 8.4 B; opp
+ * WifiApple80211.h:1158-1165 acknowledges and ignores it while its own supplicant owns the join, and takes the MSK of an
+ * 802.1X join through it, PR #305). The interlock: the keys are installed only while Apple's eapolclient owns the association
+ * (supp 2, nw_wifi_install_key present); while our supplicant owns it (every join today) the set is acknowledged and ignored,
+ * counted, one line, so eapolclient and our 4-way never both write keys. No key bytes in any line.
+ */
+static int
+wm_cipher_key(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
+{
+	const uint8_t *r = k->o.raw;
+	uint32_t klen, cipher, index;
+
+	if (wm_in(rq, k->o.raw, 0x40) && rq->data != 0) {
+		return EFAULT;
+	}
+	klen = wm_u32(r + 4);
+	cipher = wm_u32(r + 8);
+	index = (uint32_t)r[14] | (uint32_t)r[15] << 8;
+	if (w->supp == 2 && nw_wifi_install_key != NULL && klen > 0 && klen <= 48 && rq->len >= 0x10 + klen) {
+		union wm_status u;
+		const uint32_t flags = (uint32_t)r[12] | (uint32_t)r[13] << 8;   /* apple80211_key_flags: 1 unicast, 2 multicast */
+		int e;
+
+		wm_status(&u);
+		e = nw_wifi_install_key(cipher, index, (flags & 2) != 0 ? NULL : u.s.bssid, r + 0x10, klen, NULL, 0);
+		w->keys_taken++;
+		say("icewifi_eapol: key set by eapolclient: cipher %u index %u length %u -> %d (%u so far)\n", cipher, index, klen, e,
+		    w->keys_taken);
+		return e == 0 ? 0 : EIO;
+	}
+	if (w->keys_ignored++ < 4) {
+		say("icewifi_eapol: interlock: a key set (cipher %u, length %u) is ignored, %s\n", cipher, klen, w->supp == 1 ?
+		    "our supplicant owns this association" : "no association made for it");
+	}
+	return 0;
 }
 
 static int
@@ -919,10 +1158,22 @@ wm_set(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		if (wm_in(rq, in, sizeof(in))) {
 			return EFAULT;
 		}
+		w->pwr_set = true;
 		if ((in[2] != 0) != w->power) {
 			say("radio %s from the menu\n", in[2] ? "on" : "off");
 			if (!in[2]) {
+				/* INST17R8F icewifi_rejoin: an off that drops W2's association before airportd has ever associated itself */
+				if (w->rejoin && w->owner == 1 && !w->assoc_seen && w->rj_n < 3) {
+					w->rj_drop_ms = wm_ms();
+				}
+				w->rj_on_ms = 0;        /* off again (a real Wi-Fi off): no rejoin until the next on */
+				if (w->w2show) {
+					w->w2hold = true;
+					say("icewifi_w2show=1: Wi-Fi turned off by the user: the private-record join stays off until airportd asks to associate\n");
+				}
 				wm_leave(w, "radio off");
+			} else if (w->rj_drop_ms != 0) {
+				w->rj_on_ms = wm_ms();  /* INST17R8F: the on of the cycle: W2 may join again 8 s from here if airportd does not */
 			}
 			w->power = in[2] != 0;
 			wm_post(kEvPower, NULL, 0);
@@ -932,22 +1183,33 @@ wm_set(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	}
 	case kScanReq:
 	case kScanReqMultiple:
+		w->scans_seen++;
 		return wm_scan(w, rq, k);
 	case kAssociate:
 		return wm_join(w, rq, k);
 	case kDisassociate:
 	case kDeauth:
-		if (w->owner == 1) {
-			/* sheng's wifi-aj=2: the private-record join keeps its network; airportd did not make it */
+		if (w->owner == 1 && (!w->w2show || !w->assoc_seen)) {
+			/* sheng's wifi-aj=2: the private-record join keeps its network; airportd did not make it. INST17R7E (cwn1 and cwn3 of 17 Dec): airportd
+			 * sends a reflex leave about 5 s after W2's join (get 207, scan, get 11, leave; it does not take an association it did not ask for as its
+			 * own), cwn3's at 5.2 s, just past the old time grace. Not carried out while airportd has never itself associated this boot, whatever
+			 * the time: an installed boot (w2wait 0, W2 early) must never end offline. Once airportd has joined once it can join again, and then
+			 * a leave is carried out (the user's Disconnect), W2 stays off (w2hold) until airportd's next ASSOCIATE. */
 			if (w->refused_leaves++ < 8) {
 				say("airportd's leave of the private-record join's network is not carried out\n");
 			}
 			return 0;
 		}
+		if (w->owner == 1) {
+			w->w2hold = true;
+			say("icewifi_w2show=1: a leave from airportd, which has associated itself this boot, is carried out; the private-record join stays off until airportd asks to associate\n");
+		}
 		wm_leave(w, "airportd");
 		return 0;
-	case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan:
+	case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kAbortScan:
 		return 0;
+	case kCipherKey:
+		return wm_cipher_key(w, rq, k);
 	case kRsnIe:                    /* the join request carries the security itself (icewifi_menu_gaps 0x8) */
 		return (w->gaps & GAP_RSNIE) ? 0 : EOPNOTSUPP;
 	default:
@@ -1064,9 +1326,51 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		return wm_out(rq, k->o.raw, 256);
 	case kCountryCode: {
 		char cc[3];
+		static bool said;
 
-		wm_country(&k->b, cc);
+		if (!w->gets_on) {
+			wm_country(&k->b, cc);
+			return wm_bytes(rq, cc, 3);
+		}
+		const int src = wm_country_pick(&k->b, cc);
+		if (!said) {
+			said = true;
+			say("icewifi_gets=1: COUNTRY_CODE answered %c%c (%s)\n", cc[0], cc[1], cc[0] == 'X' ? "no country known: world" :
+			    src == 1 ? "the line's icewifi_cc" : src == 2 ? "the domain the firmware confirmed" : "the access points' 802.11d element");
+		}
+		if (rq->len == 0 || rq->data == 0) {
+			return wm_value(rq, (uint32_t)(uint8_t)cc[0] | (uint32_t)(uint8_t)cc[1] << 8);
+		}
 		return wm_bytes(rq, cc, 3);
+	}
+	case kLocale: {
+		char cc[3];
+		uint32_t loc;
+		static bool said;
+
+		if (!w->gets_on) {
+			return EOPNOTSUPP;
+		}
+		wm_country_pick(&k->b, cc);
+		loc = wm_locale_of(cc);
+		if (!said) {
+			said = true;
+			say("icewifi_gets=1: LOCALE answered %u (1 FCC, 2 ETSI, 3 Japan, 4 Korea, 6 rest of the world)\n", loc);
+		}
+		return wm_value(rq, loc);
+	}
+	case kMcs: {
+		struct nw_wifi_phy ph;
+		static bool said;
+
+		if (!w->gets_on) {
+			return EOPNOTSUPP;
+		}
+		if (!said) {
+			said = true;
+			say("icewifi_gets=1: MCS answered from the station's link (0 while no link)\n");
+		}
+		return wm_value(rq, st->state == NW_STA_UP && wm_phy(&ph) ? ph.mcs : 0);
 	}
 	case kAssociateResult:
 		return wm_value(rq, (uint32_t)w->result);
@@ -1176,7 +1480,16 @@ wm_request(bool set, struct wm_req *rq, const char *via)
 	if (w->announce) {
 		/* the first request on a new connection: airportd has the interface (piano: "on airportd adoption") */
 		w->announce = false;
-		wm_post_available(w, w->power);
+		if (w->availonce && w->pwr_set && w->avail_said) {
+			/* INST17R7E (cwn3): airportd opens a new connection after every join event (82.6, 86.3, 86.9, 96.3 s ...), and each got
+			 * DRIVER_AVAILABLE and W2's events again; right after the 86.3 s one airportd read the channels (207), scanned and left the
+			 * association. Its adoption is done once it has set the power: later connections are not announced. */
+			if (w->avail_skipped++ < 4) {
+				say("icewifi_availonce=1: a later connection after airportd's power set is not announced (%u so far)\n", w->avail_skipped);
+			}
+		} else {
+			wm_post_available(w, w->power);
+		}
 	}
 	lck_mtx_unlock(&wm_lock);
 	bzero(k, sizeof(*k));
@@ -1230,6 +1543,59 @@ hakios_iceland_wifimenu_kreq(unsigned long cmd, void *req, void *buffer, uint32_
 
 /* ---- the driver's thread (hakios_iceland_ath12k.c w2_poll): the mailbox. Returns 1 a join was handed to the station,
  * 2 the association was left (W2: en0's link down), 3 both ---- */
+/*
+ * INST17R7A W-10, icewifi_rssi5 (code default 1; =0 off): every 5 s, on the driver's thread, the signal of an up link goes to
+ * en0's link quality (hakios_iceland_net_signal): 100 from -75 dBm, 50 from -82, 20 below, the way macOS decides to roam. The
+ * station's own signal (nw_wifi_status_get) is what the RSSI / CURRENT_NETWORK gets answer too; whether the driver object
+ * refreshes it while associated is the object's (opp 0.9.1 had to add its 5 s counters to do that). A line at each change of
+ * stage: "icewifi_rssi5: signal N dBm: stage S". Method: yzddmr6/onepluspad-2pro-macos CHANGELOG 0.9.1 (#190 link quality, the
+ * 5 s signal) and WifiApple80211.h linkQuality() (BSD-2-Clause-Patent); thresholds as theirs, nothing else of theirs.
+ */
+/* INST17R7D: a host-supplicant join (eapolclient) is associated when the station reaches the key wait: airportd is told then (association-done), so
+ * eapolclient starts; the link comes up when its keys are in and the join ends. */
+static void
+wm_ext_assoc(struct wm_state *w)
+{
+	union wm_status u;
+
+	if (w->supp != 2 || w->ext_said || !w->inflight) {
+		return;
+	}
+	wm_status(&u);
+	if (u.s.state == NW_STA_KEYS) {
+		w->ext_said = true;
+		say("icewifi_eapol: associated, waiting for the host's keys: association-done sent so eapolclient starts\n");
+		wm_post_assoc_ok(w);
+	}
+}
+
+static void
+wm_tick5(struct wm_state *w)
+{
+	extern void hakios_iceland_net_signal(int dbm);
+	const uint64_t now = wm_ms();
+	union wm_status u;
+	int dbm = 0, cls;
+
+	if (!w->rssi5 || now - w->tick_ms < 5000) {
+		return;
+	}
+	w->tick_ms = now;
+	wm_status(&u);
+	if (u.s.state == NW_STA_UP && u.s.signal_dbm < 0) {
+		dbm = u.s.signal_dbm;
+	}
+	hakios_iceland_net_signal(dbm);
+	cls = dbm == 0 ? 0 : dbm >= -75 ? 1 : dbm >= -82 ? 2 : 3;
+	if (cls != w->tick_class) {
+		w->tick_class = cls;
+		say("icewifi_rssi5: signal %d dBm: stage %s\n", dbm, cls == 0 ? "none (link down or no reading)" : cls == 1 ? "good" :
+		    cls == 2 ? "poor" : "minimally viable");
+	}
+}
+
+static bool wm_rejoin_due(struct wm_state *w);
+
 int
 hakios_iceland_wifimenu_poll(void)
 {
@@ -1238,6 +1604,19 @@ hakios_iceland_wifimenu_poll(void)
 	uint64_t now;
 	int did = 0;
 
+	if (w != NULL && !w->closed) {
+		bool rj;
+
+		wm_tick5(w);
+		wm_ext_assoc(w);
+		lck_mtx_lock(&wm_lock);
+		rj = wm_rejoin_due(w);
+		lck_mtx_unlock(&wm_lock);
+		if (rj && nw_wifi_scan != NULL) {
+			/* INST17R8F: a fresh scan, as at boot: W2's case 0 joins once it has finished (ath12k.c w2_poll) */
+			(void)nw_wifi_scan(NULL, 0);
+		}
+	}
 	if (w == NULL || w->closed || (w->job == 0 && !w->inflight)) {
 		return 0;
 	}
@@ -1270,7 +1649,12 @@ hakios_iceland_wifimenu_poll(void)
 
 			w->draining = false;
 			w->job &= ~(uint32_t)JOB_JOIN;
-			if (nw_wifi_connect != NULL) {
+			if (w->use_eapol && nw_wifi_connect_eapol != NULL) {
+				w->supp = 2;    /* the interlock: from here our supplicant does not run on this association */
+				say("icewifi_eapol=%u: this join is eapolclient's: no key goes to the station, our 4-way stays off\n", w->eapol_eff);
+				r = nw_wifi_connect_eapol(w->ssid, w->ssid_len, w->has_bssid ? w->bssid : NULL, 1u << 2);
+			} else if (nw_wifi_connect != NULL) {
+				w->supp = 1;
 				r = nw_wifi_connect(w->ssid, w->ssid_len, w->has_bssid ? w->bssid : NULL, w->key_len ? w->key : NULL, w->key_len);
 			}
 			bzero(w->key, sizeof(w->key));
@@ -1309,14 +1693,88 @@ hakios_iceland_wifimenu_poll(void)
 	return did;
 }
 
+/*
+ * INST17R7A native Wi-Fi A, icewifi_w2wait=N (default 0 = as before; the RAM test uses 60): W2's private-record join waits N s
+ * after airportd's first DRIVER_AVAILABLE (the first request on its connection), is skipped for good once airportd has sent an
+ * ASSOCIATE, and still joins after N s when airportd never asks, so SSH stays reachable. Until airportd's first request the clock
+ * is the boot's 120 s (airportd starts late; N counts after them), so the longest wait with no airportd at all is 120 s + N.
+ * Method: yzddmr6/onepluspad-2pro-macos userland/wifi-services (BSD-2-Clause-Patent) sm8750-airportd-kick.sh:11-91 and
+ * sm8750-wifi-join.m:475-525: the boot join belongs to airportd (Known Network + its own auto-join) and the private join no longer
+ * races it; here the kernel's join steps aside for it. The clause is hakios_iceland_wifimenu_holds()'s, which ath12k.c:3577 asks
+ * before W2 joins. One line at each change of the clause: "icewifi_w2wait: ...".
+ */
+static bool
+wm_w2wait(struct wm_state *w)
+{
+	const uint64_t now = wm_ms();
+	uint64_t ref;
+
+	if (w->w2wait_s == 0) {
+		return false;
+	}
+	if (w->assoc_seen) {
+		if (!(w->w2_said & 1)) {
+			w->w2_said |= 1;
+			say("icewifi_w2wait=%u: airportd's ASSOCIATE was seen: the private-record join is skipped for good\n", w->w2wait_s);
+		}
+		return true;
+	}
+	ref = w->avail_ms != 0 ? w->avail_ms : w->init_ms + 120000ull;
+	if (now < ref + (uint64_t)w->w2wait_s * 1000ull) {
+		if (!(w->w2_said & 2)) {
+			w->w2_said |= 2;
+			say("icewifi_w2wait=%u: the private-record join waits for airportd (%s)\n", w->w2wait_s,
+			    w->avail_ms != 0 ? "its first request came" : "no request from it yet");
+		}
+		return true;
+	}
+	if (!(w->w2_said & 4)) {
+		w->w2_said |= 4;
+		say("icewifi_w2wait=%u: %u s without an ASSOCIATE from airportd: the private-record join may go (airportd's scan requests so far %u, associate requests %u)\n", w->w2wait_s,
+		    w->w2wait_s, w->scans_seen, w->assoc_seen_n);
+	}
+	return false;
+}
+
+/*
+ * INST17R8F icewifi_rejoin (code default 1; =0: as before). cr8g / cr8e of 17 Dec: about 1.5 s after W2's link came up airportd
+ * turned the radio off and on again 160 ms later, untouched by anyone ("radio off from the menu", "leave (radio off)", "radio on
+ * from the menu"); the off set w2hold, airportd then sent no ASSOCIATE, and en0 stayed down for the whole run (3 of 6 boots).
+ * When such an off dropped W2's association while airportd had never associated itself, and the radio came back on, W2 is let go
+ * once more 8 s after the on if airportd has not asked to associate by then: w2hold is cleared, a scan is started
+ * (hakios_iceland_wifimenu_poll, on the driver's thread) and ath12k.c's w2_poll joins through its boot path (case 0, w2_join). At most 3 a boot. Never while the radio is off: an off with no on after it (the user's
+ * Wi-Fi off) keeps the radio off and W2 held; an ASSOCIATE from airportd cancels it (wm_join). Method: ours (wm_w2wait's clock);
+ * opp's sm8750-airportd-kick.sh (yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent) kicks a join again when airportd leaves
+ * en0 idle - method only.
+ */
+static bool
+wm_rejoin_due(struct wm_state *w)
+{
+	/*
+	 * P123-94-fix: with Bluetooth ready early, airportd switched the radio off and on by itself in 7 of 72 starts (0 of 82 with
+	 * Bluetooth late), 0.6 to 1.2 s after the Bluetooth device was opened, and W2 then waited 8 s before it joined. Such a
+	 * cycle within the first minute after the start waits 2 s; later ones keep the 8 s.
+	 */
+	if (w->rj_on_ms == 0 || !w->power || w->assoc_seen || wm_ms() - w->rj_on_ms < (w->rj_on_ms < 60000 ? 2000u : 8000u)) {
+		return false;
+	}
+	w->rj_n++;
+	w->w2hold = false;
+	w->rj_wait = true;
+	say("icewifi_rejoin: radio off/on cycle at %llu ms dropped W2's association; no airportd join in %u s: W2 joins again (%u of 3)\n",
+	    w->rj_drop_ms, w->rj_on_ms < 60000 ? 2u : 8u, w->rj_n);
+	w->rj_drop_ms = w->rj_on_ms = 0;
+	return true;
+}
+
 /* W2's join waits: the radio is off from the menu, or airportd joins / holds / left a network less than 60 s ago */
 int
 hakios_iceland_wifimenu_holds(void)
 {
 	struct wm_state *w = wm;
 
-	return w != NULL && (!w->power || w->inflight || w->job != 0 || w->owner == 2 ||
-	       (w->menu_ms != 0 && wm_ms() - w->menu_ms < WM_GRACE_MS));
+	return w != NULL && (!w->power || w->inflight || w->job != 0 || w->owner == 2 || w->supp == 2 ||
+	       (w->menu_ms != 0 && wm_ms() - w->menu_ms < WM_GRACE_MS) || (w->w2show && w->w2hold) || wm_w2wait(w));
 }
 
 /* icewifi_fj bit 1 (gain W1): was the join network heard in the channel-first scan (under 3 s old)? The check works
@@ -1385,6 +1843,10 @@ hakios_iceland_wifimenu_event(int kind, int value)
 		bool menu = w->inflight;
 
 		w->inflight = false;
+		if (w->w2show && !menu && w->power && w->suppress && value == NW_RES_OK) {
+			w->suppress = false;    /* INST17R7A: a leave asked while W2's join ran does not hide the association that came up */
+			say("icewifi_w2show=1: a leave was asked while this join ran; the association is up and is shown\n");
+		}
 		if (!w->power || (w->suppress && !menu)) {
 			say("a join's end (%d) after a leave: not shown\n", value);
 		} else {
@@ -1393,6 +1855,15 @@ hakios_iceland_wifimenu_event(int kind, int value)
 				w->up_ms = wm_ms();
 			}
 			say("join ended: %d (%s)\n", value, menu ? "airportd's" : "the private-record join's");
+			if (!menu && w->rj_wait) {
+				w->rj_wait = value != NW_RES_OK;   /* INST17R8F: a failed rejoin retries through W2's own budget; said each time */
+				say("icewifi_rejoin: W2's join again ended: %d (%s)\n", value, value == NW_RES_OK ? "joined" : "failed");
+			}
+			if (menu && w->b5_air && value != NW_RES_OK) {
+				w->b5_air = 0;
+				w->b5_ms = 0;
+				hakios_iceland_b5_air_failed();     /* P123-5G-air */
+			}
 			if (menu) {
 				wm_finish(w, value);
 			} else {
@@ -1402,6 +1873,9 @@ hakios_iceland_wifimenu_event(int kind, int value)
 				wm_status(&u);
 				w->keyed = menu ? w->keyed : true;
 				wm_post_link(true, false, 0, u.s.signal_dbm);
+				if (!menu && w->w2show) {
+					wm_post_assoc_ok(w);   /* INST17R7A: the association-done event W2's join never sent */
+				}
 			}
 		}
 	} else if (kind == 2) {
@@ -1409,6 +1883,7 @@ hakios_iceland_wifimenu_event(int kind, int value)
 			w->menu_ms = wm_ms();
 		}
 		w->owner = 0;
+		w->supp = 0;
 		say("link lost: reason %d\n", value);
 		wm_post_link(false, true, value, 0);
 	}
@@ -1428,15 +1903,90 @@ hakios_iceland_wifimenu_init(void)
 	w->power = true;
 	w->announce = true;
 	w->gaps = GAP_ALL;
+	w->init_ms = wm_ms();
+	(void)PE_parse_boot_argn("icewifi_w2wait", &w->w2wait_s, sizeof(w->w2wait_s));
+	w->w2wait_s = w->w2wait_s > 600 ? 600 : w->w2wait_s;
+	{
+		uint32_t g = 1;
+
+		(void)PE_parse_boot_argn("icewifi_gets", &g, sizeof(g));
+		w->gets_on = g != 0;
+	}
+	{
+		uint32_t g = 1;
+
+		(void)PE_parse_boot_argn("icewifi_w2show", &g, sizeof(g));
+		w->w2show = g != 0;
+		g = 1;
+		(void)PE_parse_boot_argn("icewifi_availonce", &g, sizeof(g));
+		w->availonce = g != 0;
+		g = 1;
+		(void)PE_parse_boot_argn("icewifi_rssi5", &g, sizeof(g));
+		w->rssi5 = g != 0;
+		g = 1;
+		(void)PE_parse_boot_argn("icewifi_rejoin", &g, sizeof(g));
+		w->rejoin = g != 0;     /* INST17R8F (see wm_rejoin_due) */
+	}
+	{
+		uint32_t e = 0;
+
+		(void)PE_parse_boot_argn("icewifi_eapol", &e, sizeof(e));
+		w->eapol = e > 2 ? 0 : (uint8_t)e;
+		/* the probe: an install_key call with an invalid cipher (0xffffffff): a real object refuses it without effect; the stub of
+		 * hakios_iceland_pcie.c answers -4096 = the object has no such call */
+		w->eapol_eff = (w->eapol != 0 && nw_wifi_connect_eapol != NULL && nw_wifi_install_key != NULL &&
+		    nw_wifi_install_key(0xffffffffu, 0, NULL, NULL, 0, NULL, 0) != -4096) ? w->eapol : 0;
+	}
 	(void)PE_parse_boot_argn("icewifi_menu_gaps", &w->gaps, sizeof(w->gaps));
 	w->gaps &= GAP_ALL;
 	w->tc = thread_call_allocate(wm_tc, NULL);
 	wm = w;
 	say("en0 is a Wi-Fi interface for macOS (IO80211Controller, Apple80211, airportd's user client); joins: airportd's "
 	    "first (WPA2-PSK, PBKDF2 here), the private-record join as the fallback\n");
+	say("icewifi_w2show=%u: the private-record join's association is told to airportd (events and answers) %s\n", w->w2show,
+	    w->w2show ? "as an airportd join is" : "off: link events only, as before");
+	say("icewifi_eapol=%u: %s\n", w->eapol, w->eapol == 0 ? "our supplicant does every 4-way (as before); EAPOL frames from the host stack are dropped (interlock)" :
+	    w->eapol_eff != 0 ? "armed: a join airportd gives with NO key (802.1X; PSK too with =2) is Apple's eapolclient's 4-way; a join that carries a PMK or passphrase (what airportd gives a PSK network) is our driver's 4-way (the join line says which)" :
+	    "asked for, but the driver object has no nw_wifi_connect_eapol / nw_wifi_install_key: our supplicant does the 4-way (eapolclient never runs beside it)");
+	say("icewifi_rssi5=%u: en0's link quality follows the signal every 5 s %s\n", w->rssi5, w->rssi5 ? "(100 / 50 / 20 at -75 / -82 dBm)" :
+	    "off: 100 / -2 only, as before");
+	say("icewifi_rejoin=%u: %s\n", w->rejoin, w->rejoin ? "after airportd's radio off/on cycle drops W2's association, W2 joins again if airportd does not in 8 s (2 s for a cycle in the first minute; 3 a boot)" :
+	    "off: W2 stays off after any radio off, as before");
+	say("icewifi_gets=%u: LOCALE, COUNTRY_CODE and MCS gets are %s\n", w->gets_on, w->gets_on ? "answered" : "refused as before");
+	say("icewifi_w2wait=%u: %s\n", w->w2wait_s, w->w2wait_s != 0 ? "the private-record join waits for airportd (see the lines below)" :
+	    "off: the private-record join as before");
 	say("icewifi_menu_gaps=%#x: TKIP/WPA card bits %s, CHANNELS_INFO %s, DRIVER_AVAILABLE %s, RSN_IE set %s\n", w->gaps,
 	    (w->gaps & GAP_CAPS) ? "on" : "off", (w->gaps & GAP_CHANINFO) ? "answered" : "refused",
 	    (w->gaps & GAP_AVAILABLE) ? "posted" : "not posted", (w->gaps & GAP_RSNIE) ? "accepted" : "refused");
+}
+
+/*
+ * INST17R7D, the hard interlock (hakios_iceland_net.c, en0's output): an EAPOL frame (0x888e) from the host stack is dropped unless
+ * Apple's eapolclient owns the association (supp 2). With our supplicant (icewifi_eapol=0, or the object cannot hand the keys over)
+ * eapolclient's frames would run a second 4-way beside ours on the same association. One line at the first drop, then at 16 and 256.
+ */
+int hakios_iceland_wifimenu_eapol_owned(void);
+int hakios_iceland_wifimenu_eapol_blocked(void);
+int
+hakios_iceland_wifimenu_eapol_owned(void)
+{
+	return wm != NULL && wm->supp == 2;     /* Apple's eapolclient owns the association: its EAPOL frames pass both ways */
+}
+
+int
+hakios_iceland_wifimenu_eapol_blocked(void)
+{
+	struct wm_state *w = wm;
+
+	if (w == NULL || w->supp == 2) {
+		return 0;
+	}
+	w->eapol_dropped++;
+	if (w->eapol_dropped == 1 || w->eapol_dropped == 16 || w->eapol_dropped == 256) {
+		say("icewifi_eapol: interlock: an EAPOL frame from the host stack is dropped, our supplicant owns this association (%u so far)\n",
+		    w->eapol_dropped);
+	}
+	return 1;
 }
 
 /* iokit/Kernel/HakiosIcelandWifiMenu.cpp: the framework's connection to en0 opened (DRIVER_AVAILABLE at its first request) */

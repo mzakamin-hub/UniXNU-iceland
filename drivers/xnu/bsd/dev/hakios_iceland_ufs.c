@@ -101,6 +101,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <kern/startup.h>                /* INST18W3 K12: TUNABLE (iceufs_coh) */
 #include <libkern/libkern.h>
 #include <libkern/crc.h>
 #include <libkern/crypto/sha2.h>
@@ -477,12 +478,17 @@ static volatile bool nat_on;
  */
 #define TRIM_LIST               24u
 #define TRIM_MOST               32768u
+#define TRIM_FULL_EVERY         20u     /* P123-91: iceufs_trimskip's boots with the whole sweep: every 20th */
 static struct {
 	uint64_t lo, hi;                /* LUN 0 blocks an UNMAP may name: [lo, hi); lo 0: closed */
 	uint32_t max;                   /* blocks per command */
 	bool now;                       /* hakios_iceland_ufs_win_unmap's command is in tag 0 (iceufs_mtx) */
 	uint64_t n_failed;
+	uint64_t skip_until;            /* P123-91: iceufs_trimskip: until this time every request is answered "done" and sent nowhere */
+	uint64_t n_skipped, n_skipped_blocks;
+	bool said_skip;
 } trim;
+static uint32_t log_boot_no;            /* P123-91: this boot's number in the log window's tag ("iceland-xnu boot N"); 0 until it is open */
 
 static bool
 unmap_permitted(const uint8_t *u, uint32_t dw0, const uint8_t *list)
@@ -611,9 +617,20 @@ ufs_permitted(const uint8_t *u, uint32_t dw0)
 
 static unsigned said_fail;
 
+/*
+ * P123-90 D1 (confirm review of 22 Dec): iceufs_late=<bits>, code default 0, not built in (0 = as 4e84e4c8).
+ * Bit 1: on the root's start route (iceufs_startwait=0) a command in slot 0 may take 5 s until the unit has answered
+ * TEST UNIT READY (7.19 gave a silent unit its 3 s of wait plus 2 s), and READ CAPACITY(16) gets TEST UNIT READY's
+ * tries (it had one). Every later command has its 2 s again. Off: the bit not set, or iceufs_startwait=3000.
+ */
+static uint32_t run_us = 2000000;       /* a command's time in slot 0 (run) */
+static uint32_t ufs_late;               /* iceufs_late */
+
 static const char *nat_run0(const struct cmd *c, uint8_t *response);
 static int nat_rw(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap);
 static int nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, bool fua);
+static int nat_mq_read(uint32_t m, uint64_t off, uint8_t *dst, uint64_t len);   /* UP-ufsmq: 0 done, -1 not taken */
+static uint32_t nat_mq_chunk(void);                                            /* UP-ufsmq: bytes a /dev read takes at once */
 static bool nat_q31(void);                       /* GAIN8 item 8, iceufs_q31 (the block above nat_barrier_enter) */
 static void nat_barrier_enter(void);
 static void nat_barrier_leave(bool synced);
@@ -718,13 +735,14 @@ run(const struct cmd *c, uint8_t *response)
 	(void)ml_set_interrupts_enabled(intr);
 	n_rung++;
 	for (t0 = now_us(); rd(hc + REG_UTRLDBR) & 1;) {
-		if (now_us() - t0 > 2000000) {
+		if (now_us() - t0 > run_us) {
 			break;
 		}
 	}
 	if (rd(hc + REG_UTRLDBR) & 1) {
 		/* (U-Boot's own way out of a stuck slot is a clear; this one is left to it, and said) */
-		problem = "no completion within 2 s (slot 0 still rung)";
+		problem = run_us > 2000000 ? "no completion within 5 s (slot 0 still rung; iceufs_late)" :
+		    "no completion within 2 s (slot 0 still rung)";
 		dead = true;
 		goto restore_soft;
 	}
@@ -1171,6 +1189,9 @@ dev_read(uint32_t m, uint64_t off, uint8_t *dst, uint64_t len)
 	if (off > size || len > size - off) {
 		return EINVAL;
 	}
+	if (nat_mq_read(m, off, dst, len) == 0) {
+		return 0;               /* UP-ufsmq (iceufs_mq=N only): the queue, straight into dst; -1 = the old way below */
+	}
 	while (len > 0) {
 		uint64_t lba = off / BLOCK, skip = off % BLOCK, n;
 		uint32_t nb = (uint32_t)LESSER_U64((skip + len + BLOCK - 1) / BLOCK, BUF_BLOCKS);
@@ -1318,6 +1339,7 @@ ice_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint32_t m = (uint32_t)minor(dev);
 	uint64_t size;
 	uint8_t *bounce;
+	uint32_t chunk = nat_mq_chunk();        /* UP-ufsmq: BUF_SIZE unless iceufs_mq=N is on */
 	int error = 0;
 
 	if (!minor_ok(dev)) {
@@ -1327,12 +1349,12 @@ ice_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 		return EINVAL;
 	}
 	size = parts[m].blocks * BLOCK;
-	bounce = kalloc_data(BUF_SIZE, Z_WAITOK);
+	bounce = kalloc_data(chunk, Z_WAITOK);
 	if (bounce == NULL) {
 		return ENOMEM;
 	}
 	while (error == 0 && uio_resid(uio) > 0 && (uint64_t)uio_offset(uio) < size) {
-		uint64_t at = (uint64_t)uio_offset(uio), want = LESSER_U64(uio_resid(uio), BUF_SIZE);
+		uint64_t at = (uint64_t)uio_offset(uio), want = LESSER_U64(uio_resid(uio), chunk);
 
 		want = LESSER_U64(want, size - at);
 		error = dev_read(m, at, bounce, want);
@@ -1340,7 +1362,7 @@ ice_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 			error = uiomove((caddr_t)bounce, (int)want, uio);
 		}
 	}
-	kfree_data(bounce, BUF_SIZE);
+	kfree_data(bounce, chunk);
 	return error;
 }
 
@@ -2645,7 +2667,7 @@ int
 hakios_iceland_ufs_win_unmap_open(uint64_t first, uint64_t blocks, uint32_t *most)
 {
 	const char *problem = NULL;
-	uint32_t want = 0, max = 0;
+	uint32_t want = 0, max = 0, skip_s = 0;
 
 	*most = 0;
 	if (!PE_parse_boot_argn("iceufs_trim", &want, sizeof(want)) || want != 1) {
@@ -2670,6 +2692,25 @@ hakios_iceland_ufs_win_unmap_open(uint64_t first, uint64_t blocks, uint32_t *mos
 	lck_mtx_unlock(&iceufs_mtx);
 	say("trim: %s%s; LUN 0 blocks %llu+%llu, %u a command\n", problem ? "off: " : "ON (iceufs_trim=1)", problem ? problem : "",
 	    first, blocks, max);
+	if (problem == NULL && PE_parse_boot_argn("iceufs_trimskip", &skip_s, sizeof(skip_s)) && skip_s != 0) {
+		/*
+		 * P123-91: the sweep macOS makes of all free space at every mount (13.6 M blocks in 48 K commands, 12 s) keeps the
+		 * storage busy while the system starts. Skipping a clean-up never harms data: those blocks were cleaned at earlier
+		 * starts and stay clean-able; space freed in these seconds is cleaned at a later full sweep. Every
+		 * TRIM_FULL_EVERY-th boot by the log's own count keeps today's sweep, so free space is still cleaned now and then.
+		 * Without the log's count (log window not open) nothing is skipped.
+		 */
+		if (log_boot_no != 0 && log_boot_no % TRIM_FULL_EVERY != 0) {
+			uint64_t until;
+
+			clock_interval_to_deadline(skip_s, NSEC_PER_SEC, &until);
+			trim.skip_until = until;
+			say("trim: requests in the first %u s are answered done and not sent (iceufs_trimskip=%u; boot %u, the whole sweep "
+			    "every %uth)\n", skip_s, skip_s, log_boot_no, TRIM_FULL_EVERY);
+		} else {
+			say("trim: the whole sweep this boot (iceufs_trimskip=%u; boot %u)\n", skip_s, log_boot_no);
+		}
+	}
 	return problem == NULL ? 0 : EPERM;
 }
 
@@ -2681,6 +2722,23 @@ hakios_iceland_ufs_win_unmap(uint64_t lba, uint64_t blocks)
 		n_refusals++;
 		say("REFUSED: op %#x LUN %#x LBA %llu, %llu blocks\n", 0x42, 0, lba, blocks);
 		return EPERM;
+	}
+	uint64_t until = trim.skip_until;
+
+	if (until != 0) {
+		/* P123-91 (iceufs_trimskip; the range above passed the same checks): answered done, nothing sent; 0 = success, as an error could make macOS stop cleaning for good */
+		if (mach_absolute_time() < until) {
+			__atomic_fetch_add(&trim.n_skipped, 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&trim.n_skipped_blocks, blocks, __ATOMIC_RELAXED);
+			if (!__atomic_exchange_n(&trim.said_skip, true, __ATOMIC_RELAXED)) {
+				say("trim: the first request skipped: LUN 0 blocks %llu+%llu\n", lba, blocks);
+			}
+			return 0;
+		}
+		if (__atomic_compare_exchange_n(&trim.skip_until, &until, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			say("trim: skipping ends: %llu requests, %llu blocks (%llu MiB) not sent; the clean-up goes on from here\n",
+			    trim.n_skipped, trim.n_skipped_blocks, trim.n_skipped_blocks * BLOCK >> 20);
+		}
 	}
 	while (blocks > 0) {
 		uint32_t n = (uint32_t)LESSER_U64(blocks, trim.max);
@@ -2755,6 +2813,8 @@ static struct {
 	int size, x;                    /* ... its size, and the next byte to take */
 	uint32_t whole;                 /* bytes still to take from its oldest (a first look, or after it was replaced) */
 	volatile bool open;
+	char pan[216];                  /* P123-109: a panic's first line, taken after the message buffer's bytes (psci_halt.c) */
+	volatile uint32_t pan_n, pan_x;
 } lg;
 
 /*
@@ -2919,6 +2979,7 @@ lg_open(void)
 	/* kit1: the previous boot's copy, before this boot's first round; `buffer` still holds blocks 0..32 as read above */
 	prev_copy();
 	lg.t0 = h->boot_id;
+	log_boot_no = boot + 1;
 	lg.open = true;
 	say("log: SHLOG001 at %llu, boot %u, %u slots, %llu B before%s\n", L_WIN, boot + 1, h->slots_written, lg.head,
 	    ours ? "" : " (new)");
@@ -2927,7 +2988,7 @@ lg_open(void)
 
 /* up to max new bytes of the kernel's message buffer into dst, NULs left out; how many */
 static uint32_t
-lg_take(uint8_t *dst, uint32_t max)
+lg_take_msgbuf(uint8_t *dst, uint32_t max)
 {
 	struct msgbuf *mb = msgbufp;
 	uint32_t got = 0, avail;
@@ -2959,6 +3020,21 @@ lg_take(uint8_t *dst, uint32_t max)
 		}
 	}
 	bsd_log_unlock();
+	return got;
+}
+
+/*
+ * The message buffer's new bytes, then the panic's line (P123-109): once the panic has begun the kernel stops writing to its
+ * message buffer (printf's log_putc), so psci_panic_reset_wait hands the panic line over by hakios_iceland_ufs_close_panic.
+ */
+static uint32_t
+lg_take(uint8_t *dst, uint32_t max)
+{
+	uint32_t got = lg_take_msgbuf(dst, max);
+
+	while (got < max && lg.pan_x < lg.pan_n) {
+		dst[got++] = (uint8_t)lg.pan[lg.pan_x++];
+	}
 	return got;
 }
 
@@ -3202,6 +3278,15 @@ struct nat {
 	uint32_t ahit_saved;                    /* AHIT as found, for the recovery's restore when AH8 off */
 	uint64_t n_rst, n_rst_fail;
 	struct ufsrst_snap snap;                /* vendor + UniPro snapshot taken in nat_start */
+	/* UP-ufsmq (iceufs_mq=N, iceufs_mqw=1; "The queue depth word" below): heap, all zero without the word */
+	uint32_t mq_want, mq_w, mq_cap;         /* the word's N; iceufs_mqw; CAP as read */
+	uint32_t mq_n;                          /* tags one wave request keeps in flight; 0 = off (once 0 never set again) */
+	uint32_t mq_why;                        /* why it went to 0: MQ_WHY_* */
+	uint32_t mq_max;                        /* most tags in one round */
+	uint64_t mq_cnt[2][4];                  /* [read|write][requests, commands, zero-copy commands, bytes] */
+	uint64_t mq_rounds, mq_flight;          /* rounds rung and the tags in them (average in flight = flight / rounds) */
+	uint64_t mq_fb[4];                      /* requests that went the old way: MQ_FB_* */
+	uint64_t mq_err, mq_last_us, mq_last_bytes[2];
 };
 /*
  * The native path's transfer shape (stor-1, 6 Dec 2026). Method: UniXNU-caihong 881a079 "v110" and e529d5d "v111"
@@ -3259,6 +3344,7 @@ struct nat {
  * Not taken: sheng's panic-reserved last slot (our close path waits for the slots and puts U-Boot's list back instead).
  */
 static struct nat *nat;                 /* allocated by nat_start only */
+static volatile bool coh_skip;          /* INST18W3 K12 probe (coh_probe): tag 0's read data page without maintenance */
 static const char nat_noprdt[] = "no PRDT for this memory";
 static LCK_MTX_DECLARE(nat_mtx, &iceufs_grp);
 static int nat_tag_event, nat_irq_event;
@@ -3524,7 +3610,7 @@ nat_prepare(uint32_t t, const struct cmd *c, vm_offset_t va)
 		}
 		if (c->write && nat->wkeep != 0) {
 			nat_clean(va, c->length);       /* stor-1, iceufs_wkeep: a write's data reach memory and stay cached */
-		} else {
+		} else if (!(coh_skip && t == 0 && c->read)) {  /* (INST18W3 K12: the probe's read only, coh_probe) */
 			nat_inval(va, c->length);       /* (a write's data reach memory here: clean + invalidate) */
 		}
 	}
@@ -4062,7 +4148,7 @@ nat_run0(const struct cmd *c, uint8_t *response)
 		say("  OCS %#x, response %#x, status %#x, sense key %#x asc %#x/%#x\n", ocs, response[6], response[7],
 		    response[32 + 2 + 2] & 0xf, response[32 + 2 + 12], response[32 + 2 + 13]);
 	}
-	if (c->read) {
+	if (c->read && !coh_skip) {     /* (INST18W3 K12: not for the probe's read, coh_probe) */
 		nat_inval(buffer, c->length);
 	}
 	nat_slot_reset(0);
@@ -4082,6 +4168,153 @@ nat_read16(struct cmd *c, uint64_t lba, uint32_t blocks)
 }
 
 /*
+ * ---- The queue depth word (UP-ufsmq, 21 Dec 2026): iceufs_mq=N, iceufs_mqw=1 -----------------------------------------------
+ * Boot words, code default 0, NOT built in. Without iceufs_mq every line below this comment is dead weight: nat_rw_fua goes
+ * straight to nat_rw_core with the old arguments (a NULL account, NAT_WAVE_TAGS), dev_read's and cread's hooks see mq_n == 0.
+ * Method (from the survey row UniXNU-fuxi acd107c "UFS 4.0 zero-copy DMA", which is its ShengUfs.patch / RamBlock.patch; ShengUfs
+ * is BSD-2-Clause, RamBlock NOASSERTION, UniXNU-fuxi has no licence file: read for the idea only, nothing copied): more commands
+ * of one request in flight on the legacy doorbell, the data DMA'd straight into the caller's pages. THIS DRIVER ALREADY HAD
+ * MOST OF IT (the survey row said "one transfer at a time": that is only tag 0): up to 31 queued tags, zero copy into kernel
+ * memory (iceufs_zc, nat_reachable), waves, the flush barrier, the reset and requeue. What this adds, all of it on top of
+ * nat_rw_core and nat_prepare, so every command is still judged by ufs_permitted in its own slot before its doorbell:
+ *   1. iceufs_mq=N   a wave request (more than NAT_WAVE blocks; reads, and with iceufs_mqw=1 writes too) keeps N tags in
+ *                    flight a round instead of NAT_WAVE_TAGS (4). N is clamped at start to CAP.NUTRS (the controller's slot
+ *                    count - 1: tag 0 stays run()'s, which also carries every query / NOP OUT / reset command; there is no task
+ *                    management use and no other reserved slot), to nat->qd, and to (qd + 1) / 2 so a second request always
+ *                    finds tags. A read request through /dev/iceufs0[sN] (dev_read: it was tag 0, 512 KB at a time, under
+ *                    iceufs_mtx, through `buffer`) goes the queue's way straight into its destination when the request is whole
+ *                    blocks, its destination is on a 64-byte line, and its range lies inside the partition and the unit
+ *                    (nat_mq_read); any check that fails, or any error, sends THAT request the old way.
+ *   2. iceufs_mqw=1  the writes of the Data store (win_write_fua) are widened too. Read only without it. The write guards are
+ *                    all in front, unchanged: win_armed / win_inside before nat_rw_fua, and again on the wrapper's way in, then
+ *                    ufs_permitted per command in nat_prepare. FUA, the barrier (iceufs_q31) and SYNCHRONIZE CACHE ordering are
+ *                    nat_rw_core's, untouched: a round waits for ALL its commands before the next starts.
+ *   3. self-test     before mq is on, with the tablet's own U-Boot reference (fnv of LUN 0 blocks 0..1023): the same 4 MB read at
+ *                    depth 1, then through the widened wave, must equal it; a 700-block read from block 13 into a destination 64
+ *                    bytes into a page must equal that slice. Failure: mq stays off, the path is unchanged.
+ *   4. trip          any error in a widened request, or any retry / timeout / UTRLCLR / host reset counted while it ran (the
+ *                    counters are global, so another request's trouble trips it too: conservative), sets mq_n = 0 for the rest
+ *                    of the boot. Commands already rung are never abandoned: nat_rw_core waits for every tag of a round, so
+ *                    "drain" is what it always does; the next round of a running request already uses 4 tags (nat_mq_live).
+ *                    A write is never re-rung here: the reset path's idempotent requeue is nat_rw_core's own, as before.
+ *   5. counters      "iceufs: mq: ..." every 10 s while a widened request ends, one line on a trip, one at the close.
+ * Values: slot count from CAP (this host: NUTRS 31); PRDT limits are NAT_PRDT_MOST (128, the command descriptor's room) and
+ * NAT_SEG (256 KiB, the 18-bit byte count), unchanged, nothing of fuxi's 64 entries / 1 MiB / 8 slots. A command is 256 KiB
+ * (NAT_WAVE blocks) as before, so N is also the MiB-ish depth: 8 tags = 2 MiB in flight.
+ * Not done: a rolling window (refill as each command ends): K11 iceufs_pipe tried a pipelined variant of the reads and was
+ * reverted for no gain on the tablet (b89b413b); the vector store entry points of RamBlock.patch (readv / writev) have no
+ * caller in this tree (the storage archive is built apart).
+ */
+enum { MQ_WHY_NONE, MQ_WHY_ERROR, MQ_WHY_TROUBLE, MQ_WHY_SELFTEST, MQ_WHY_CAP };
+enum { MQ_FB_ALIGN, MQ_FB_BOUNDS, MQ_FB_UNREACH, MQ_FB_OFF };
+
+struct nat_mqs {                        /* one widened request's account, filled by nat_rw_core when it is given one */
+	uint64_t cmds, zc, bytes, rounds, flight, unreach;
+	uint32_t max;
+};
+
+/* the tags a round may take now: the word's N while it is on, NAT_WAVE_TAGS once it has tripped */
+static uint32_t
+nat_mq_live(void)
+{
+	uint32_t n = __atomic_load_n(&nat->mq_n, __ATOMIC_RELAXED);
+
+	return n != 0 ? n : NAT_WAVE_TAGS;
+}
+
+/* everything the recovery counters have seen so far: a change while a widened request ran trips the word */
+static uint64_t
+nat_mq_trouble(void)
+{
+	return __atomic_load_n(&nat->n_retries, __ATOMIC_RELAXED) + __atomic_load_n(&nat->n_timeouts, __ATOMIC_RELAXED) +
+	       __atomic_load_n(&nat->n_cleared, __ATOMIC_RELAXED) + __atomic_load_n(&nat->n_clear_failed, __ATOMIC_RELAXED) +
+	       __atomic_load_n(&nat->n_rst, __ATOMIC_RELAXED) + __atomic_load_n(&nat->n_rst_fail, __ATOMIC_RELAXED);
+}
+
+/* the counter line; `final`: the close's (close_say: no console from interrupt-disabled context); `since`: the last line's time */
+static void
+nat_mq_line(bool final, uint64_t since)
+{
+	char line[400];
+	uint64_t now = now_us(), dt = now > since && now - since != 0 ? now - since : 1, b0 = nat->mq_cnt[0][3],
+	    b1 = nat->mq_cnt[1][3];
+	uint32_t avg10 = nat->mq_rounds != 0 ? (uint32_t)(nat->mq_flight * 10 / nat->mq_rounds) : 0;
+
+	snprintf(line, sizeof(line),
+	    "iceufs: mq: N=%u w=%u %s | rd req %llu cmd %llu zc %llu %llu MB %llu MB/s | wr req %llu cmd %llu zc %llu %llu MB %llu MB/s |"
+	    " tag0 %llu queued %llu | in flight max %u avg %u.%u | old way: align %llu bounds %llu unreach %llu off %llu | err %llu\n",
+	    nat->mq_want, nat->mq_w, nat->mq_n != 0 ? "ON" : nat->mq_why == MQ_WHY_SELFTEST ? "OFF(self-test)" :
+	    nat->mq_why == MQ_WHY_CAP ? "OFF(CAP)" : nat->mq_why == MQ_WHY_ERROR ? "OFF(error)" : "OFF(trouble)",
+	    nat->mq_cnt[0][0], nat->mq_cnt[0][1], nat->mq_cnt[0][2], b0 >> 20, ((b0 - nat->mq_last_bytes[0]) * 1000000 / dt) >> 20,
+	    nat->mq_cnt[1][0], nat->mq_cnt[1][1], nat->mq_cnt[1][2], b1 >> 20, ((b1 - nat->mq_last_bytes[1]) * 1000000 / dt) >> 20,
+	    n_rung, nat->n_cmds, nat->mq_max, avg10 / 10, avg10 % 10, nat->mq_fb[MQ_FB_ALIGN], nat->mq_fb[MQ_FB_BOUNDS],
+	    nat->mq_fb[MQ_FB_UNREACH], nat->mq_fb[MQ_FB_OFF], nat->mq_err);
+	nat->mq_last_bytes[0] = b0;
+	nat->mq_last_bytes[1] = b1;
+	if (final) {
+		close_say(line);
+	} else {
+		printf("%s", line);
+	}
+}
+
+/* a widened request ended: at most one line per 10 s, from whichever thread finds it due */
+static void
+nat_mq_tick(void)
+{
+	uint64_t last = __atomic_load_n(&nat->mq_last_us, __ATOMIC_RELAXED), now = now_us();
+
+	if (now - last < 10000000 || !ml_get_interrupts_enabled() ||
+	    !__atomic_compare_exchange_n(&nat->mq_last_us, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	nat_mq_line(false, last);
+}
+
+/* mq off for the rest of the boot (the first caller says why); commands already rung finish */
+static void
+nat_mq_trip(uint32_t why)
+{
+	static const char *const names[] = { "-", "a widened request failed", "a retry, timeout, UTRLCLR or reset happened while one ran",
+	    "the start-up self-test", "CAP" };
+
+	if (__atomic_exchange_n(&nat->mq_n, 0, __ATOMIC_ACQ_REL) == 0) {
+		return;
+	}
+	nat->mq_why = why;
+	say("mq: OFF for the rest of the boot: %s; wave requests take %u tags again, commands already rung finish\n", names[why],
+	    NAT_WAVE_TAGS);
+	if (ml_get_interrupts_enabled()) {
+		nat_mq_line(false, nat->mq_last_us);
+	}
+}
+
+/* a widened request is over (nat_rw_fua's wrapper) */
+static void
+nat_mq_done(bool write, const struct nat_mqs *st, int error, uint64_t trouble0)
+{
+	NAT_ADD(mq_cnt[write][0], 1);
+	NAT_ADD(mq_cnt[write][1], st->cmds);
+	NAT_ADD(mq_cnt[write][2], st->zc);
+	NAT_ADD(mq_cnt[write][3], st->bytes);
+	NAT_ADD(mq_rounds, st->rounds);
+	NAT_ADD(mq_flight, st->flight);
+	NAT_ADD(mq_fb[MQ_FB_UNREACH], st->unreach);
+	if (st->max > nat->mq_max) {
+		nat->mq_max = st->max;
+	}
+	if (error != 0 && closing) {
+		NAT_ADD(mq_err, 1);     /* (the run is ending: refused, not a fault of the widening) */
+	} else if (error != 0) {
+		NAT_ADD(mq_err, 1);
+		nat_mq_trip(MQ_WHY_ERROR);
+	} else if (nat_mq_trouble() != trouble0) {
+		nat_mq_trip(MQ_WHY_TROUBLE);
+	}
+	nat_mq_tick();
+}
+
+/*
  * S5: LUN 0 blocks [lba, lba + blocks) from (read) or to (write) kernel memory p, through tags 1..min(qd, cap) and their
  * bounce buffers, as many commands at once as there are free tags; 0 or EIO. Reads: READ(16) of up to 1 MB; writes:
  * WRITE(10) FUA of up to 512 KB (win_cmd: the S8-5 command, unchanged). The callers checked the range (the root: inside
@@ -4095,12 +4328,11 @@ nat_rw(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap)
 }
 
 static int
-nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, bool fua)
+nat_rw_core(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, bool fua, struct nat_mqs *st)
 {
 	/* stor-1, iceufs_wave: 256 KiB commands, NAT_WAVE_TAGS of them a round (not for depth 1) */
 	const bool wave = nat->wave != 0 && cap > 1 && blocks > NAT_WAVE;
 	const uint32_t per = wave ? NAT_WAVE : write ? NAT_WCHUNK : NAT_RCHUNK;
-	const uint32_t most = wave ? NAT_WAVE_TAGS : NAT_QD_MOST;
 	int error = 0;
 
 	NAT_ADD(n_wave, wave);
@@ -4110,6 +4342,8 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 		    direct = 0, ticket;
 		uint64_t at[NAT_SLOTS];
 		uint8_t *mem[NAT_SLOTS];
+		/* UP-ufsmq: st is NULL without iceufs_mq (then always NAT_WAVE_TAGS, as before); asked again each round */
+		const uint32_t most = wave ? (st != NULL ? nat_mq_live() : NAT_WAVE_TAGS) : NAT_QD_MOST;
 
 		lck_mtx_lock(&nat_mtx);
 		ticket = nat->tk_next++;        /* kit1, iceufs_fifo: only the oldest taker takes free tags */
@@ -4177,6 +4411,9 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 					/* kit1: a page moved since nat_reachable looked: this command through the bounce buffer */
 					direct &= ~(1u << i);
 					NAT_ADD(n_bounced, 1);
+					if (st != NULL) {
+						st->unreach++;
+					}
 					if (write) {
 						memcpy((void *)nat->bounce[tags[i]], mem[i], (size_t)cnt[i] * BLOCK);
 					}
@@ -4197,6 +4434,13 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 				break;
 			}
 			NAT_ADD(n_cmds, (uint64_t)__builtin_popcount(mask));     /* (queued commands only: tag 0 counts in n_rung) */
+			if (st != NULL) {
+				uint32_t rung = (uint32_t)__builtin_popcount(mask);
+
+				st->rounds++;
+				st->flight += rung;
+				st->max = rung > st->max ? rung : st->max;
+			}
 			if (write) {
 				__atomic_fetch_add(&nat->wr_flight, __builtin_popcount(mask), __ATOMIC_RELAXED);
 			}
@@ -4234,6 +4478,11 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 				}
 				if (end == NAT_OK) {
 					NAT_ADD(n_zc, (direct & 1u << i) != 0);
+					if (st != NULL) {
+						st->cmds++;
+						st->zc += (direct & 1u << i) != 0;
+						st->bytes += (uint64_t)cnt[i] * BLOCK;
+					}
 					if (!write && (direct & 1u << i)) {
 						nat_inval((vm_offset_t)mem[i], (size_t)cnt[i] * BLOCK);   /* kit1: read in place */
 						NAT_ADD(n_rd, cnt[i]);
@@ -4293,6 +4542,108 @@ nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, 
 	return error;
 }
 
+/*
+ * The public door of the queue: nat_rw_core as it always was, unless iceufs_mq made this a widened request (a wave request, reads,
+ * or writes with iceufs_mqw=1 that win_write_fua already checked and that the windows check again here), in which case it
+ * is given an account, and any error or recovery event during it sets mq off for the rest of the boot.
+ */
+static int
+nat_rw_fua(uint64_t lba, uint64_t blocks, uint8_t *p, bool write, uint32_t cap, bool fua)
+{
+	struct nat_mqs st;
+	uint64_t trouble0;
+	int error;
+
+	if (__atomic_load_n(&nat->mq_n, __ATOMIC_RELAXED) == 0 || nat->wave == 0 || cap <= 1 || blocks <= NAT_WAVE ||
+	    (write && (nat->mq_w == 0 || !win_armed || !win_inside(lba, blocks)))) {
+		return nat_rw_core(lba, blocks, p, write, cap, fua, NULL);
+	}
+	bzero(&st, sizeof(st));
+	trouble0 = nat_mq_trouble();
+	error = nat_rw_core(lba, blocks, p, write, cap, fua, &st);
+	nat_mq_done(write, &st, error, trouble0);
+	return error;
+}
+
+/* a /dev read's chunk: the old 512 KB unless iceufs_mq is on, then as many wave commands as it keeps in flight (4 MB at most) */
+static uint32_t
+nat_mq_chunk(void)
+{
+	uint32_t n = nat != NULL && nat_on ? __atomic_load_n(&nat->mq_n, __ATOMIC_RELAXED) : 0, bytes;
+
+	if (n == 0) {
+		return BUF_SIZE;
+	}
+	bytes = n * NAT_SEG;
+	return bytes < BUF_SIZE ? BUF_SIZE : bytes > (4u << 20) ? (4u << 20) : bytes;
+}
+
+/*
+ * dev_read's way through the queue (iceufs_mq=N): bytes [off, off + len) of minor m straight into dst. 0: done; -1: not taken, the
+ * caller reads the old way (tag 0, `buffer`, iceufs_mtx), which is also what an error here becomes (a read changes nothing).
+ * Checked first, and counted by reason when one fails: whole blocks, dst on a 64-byte line (the per-command reachability
+ * check, nat_reachable, then falls back to the tag's bounce buffer on its own), the range inside the partition (the GPT's
+ * entry) and inside the unit, no icevar fence, no recovery, the path alive and not closing.
+ */
+static int
+nat_mq_read(uint32_t m, uint64_t off, uint8_t *dst, uint64_t len)
+{
+	const struct part *p = &parts[m];
+	uint64_t lba, nb;
+
+	if (nat == NULL || nat->mq_want == 0) {
+		return -1;
+	}
+	if (!nat_on || __atomic_load_n(&nat->mq_n, __ATOMIC_RELAXED) == 0 || dead || closing || rst_active() ||
+	    icevar_mode != 0 || var.fence || dst == NULL || len == 0) {
+		NAT_ADD(mq_fb[MQ_FB_OFF], 1);
+		return -1;
+	}
+	if ((off & (BLOCK - 1)) != 0 || (len & (BLOCK - 1)) != 0 || ((uintptr_t)dst & 63) != 0) {
+		NAT_ADD(mq_fb[MQ_FB_ALIGN], 1);
+		return -1;
+	}
+	lba = off / BLOCK;
+	nb = len / BLOCK;
+	if (p->blocks == 0 || lba >= p->blocks || nb > p->blocks - lba || p->first >= lun_blocks || lba + nb > lun_blocks - p->first ||
+	    nb > 0xffffffffULL) {
+		NAT_ADD(mq_fb[MQ_FB_BOUNDS], 1);
+		return -1;
+	}
+	if (nat_rw(p->first + lba, nb, dst, false, NAT_QD_MOST) != 0) {
+		NAT_ADD(mq_err, 1);
+		if (!closing) {
+			nat_mq_trip(MQ_WHY_ERROR);
+		}
+		return -1;
+	}
+	__atomic_fetch_add(&n_dev_reads, 1, __ATOMIC_RELAXED);
+	return 0;
+}
+
+/*
+ * The start-up check of the widened path, read only, with mq_n already set to its value (nat_start, native self-test passed):
+ * `ref` is the fnv of LUN 0 blocks 0..1023 as U-Boot's slot read them before the switch (mem and mem2 are NAT_TEST_BLOCKS blocks).
+ * NULL when every comparison held.
+ */
+static const char *
+nat_mq_selftest(uint8_t *mem, uint8_t *mem2, uint64_t ref)
+{
+	bzero(mem, (size_t)NAT_TEST_BLOCKS * BLOCK);
+	bzero(mem2, (size_t)NAT_TEST_BLOCKS * BLOCK);
+	if (nat_rw(0, NAT_TEST_BLOCKS, mem, false, 1) != 0 || fnv(mem, (size_t)NAT_TEST_BLOCKS * BLOCK) != ref) {
+		return "the depth-1 read of blocks 0..1023 differs from U-Boot's";
+	}
+	if (nat_rw(0, NAT_TEST_BLOCKS, mem2, false, NAT_QD_MOST) != 0 || fnv(mem2, (size_t)NAT_TEST_BLOCKS * BLOCK) != ref) {
+		return "the widened read of blocks 0..1023 differs from U-Boot's";
+	}
+	bzero(mem2, (size_t)NAT_TEST_BLOCKS * BLOCK);
+	if (nat_rw(13, 700, mem2 + 64, false, NAT_QD_MOST) != 0 || memcmp(mem2 + 64, mem + 13 * (size_t)BLOCK, 700 * (size_t)BLOCK) != 0) {
+		return "the widened read of 700 blocks from block 13 into an offset buffer differs";
+	}
+	return NULL;
+}
+
 /* S9 (156ub ah8_off): a read so the link is out of HIBERN8, U-Boot's AHIT back at once, TEST UNIT READY; iceufs_mtx held */
 static void
 nat_ah8_off(void)
@@ -4320,7 +4671,7 @@ static uint32_t
 nat_must_refuse(uint8_t op, uint8_t lun, uint64_t lba, uint32_t n)
 {
 	uint32_t tags[NAT_SLOTS], got;
-	uint64_t cmds = nat->n_cmds;
+	uint64_t cmds = nat->n_cmds, refused = n_refused;
 	const char *problem = "no tag";
 	struct cmd c;
 
@@ -4334,6 +4685,8 @@ nat_must_refuse(uint8_t op, uint8_t lun, uint64_t lba, uint32_t n)
 		nat_give(&nat->busy, 1u << tags[0]);
 		lck_mtx_unlock(&nat_mtx);
 	}
+	/* these refusals are the self-test's own, as win_refused's are (self_test counts only the probe's WRITE(10) as its one) */
+	n_wtest_refused += n_refused - refused;
 	return problem == nat_refused && nat->n_cmds == cmds ? 1 : 0;
 }
 
@@ -4479,13 +4832,17 @@ nat_start(bool ownlist)
 	uint32_t want = 0, irq = 1, ah8 = 1, bench = 0, spin_us = 200, wclist = 1, zc = 1, fifo = 1;
 	uint32_t stor = 1, wave, tmo, aspin, wkeep, qos = 0, rst = 0;
 	bool rst_word = false;
-	vm_offset_t mem = 0;
+	vm_offset_t mem = 0, mem2 = 0;
+	uint32_t mq = 0, mqw = 0, mq_eff = 0, cap_reg = 0, nutrs = 0;     /* UP-ufsmq */
 	uint64_t ref;
 	const char *problem = NULL;
 	char line[120];
 	struct nat *n;
 
 	if (!PE_parse_boot_argn("iceufs_native", &want, sizeof(want)) || want == 0 || want > 2) {
+		if (PE_parse_boot_argn("iceufs_mq", &mq, sizeof(mq)) && mq != 0) {
+			say("native: iceufs_mq=%u needs iceufs_native=1: ignored\n", mq);
+		}
 		return;                 /* the default: nothing of the native path */
 	}
 	(void)PE_parse_boot_argn("iceufs_irq", &irq, sizeof(irq));
@@ -4506,6 +4863,8 @@ nat_start(bool ownlist)
 	(void)PE_parse_boot_argn("iceufs_qos", &qos, sizeof(qos));        /* PERF1 item 8 (built in =1) */
 	(void)PE_parse_boot_argn("iceufs_q31", &q31, sizeof(q31));        /* GAIN8 item 8 (built in =1) */
 	rst_word = PE_parse_boot_argn("iceufs_reset", &rst, sizeof(rst)) != false;    /* S2 (built in =1; =0 off) */
+	(void)PE_parse_boot_argn("iceufs_mq", &mq, sizeof(mq));           /* UP-ufsmq (code default 0, not built in) */
+	(void)PE_parse_boot_argn("iceufs_mqw", &mqw, sizeof(mqw));
 	bench = want == 2;      /* (one word: the tablet test line has 8 bytes to spare) */
 	if (ownlist || dead || closing || lun_blocks < 2 * NAT_TEST_BLOCKS) {
 		say("native: not used (%s)\n", ownlist ? "iceufs_ownlist=1" : "the unit");
@@ -4565,9 +4924,21 @@ nat_start(bool ownlist)
 		}
 		qd = t > qd ? t : qd;
 	}
+	if (mq != 0) {
+		/* UP-ufsmq: the slot count is the controller's (CAP.NUTRS + 1); tag 0 is run()'s, so tags 1..NUTRS are the queue's */
+		cap_reg = rd(hc + REG_CAP);
+		nutrs = cap_reg & 0x1f;
+		n->mq_cap = cap_reg;
+		if (nutrs >= 1 && nutrs < qd) {
+			qd = nutrs;     /* the list this driver builds has 32 descriptors: never ring a tag the controller does not have */
+		}
+		mq_eff = nutrs == 0 ? 0 : LESSER_U32(LESSER_U32(mq, nutrs), LESSER_U32(qd, (qd + 1) / 2));
+	}
 	n->qd = qd;
 	n->q31 = q31 == 1;
 	n->rst_on = (rst == 1);
+	n->mq_want = mq;
+	n->mq_w = mqw == 1;
 	/* the reference: LUN 0 blocks 0..1023 through U-Boot's slot, before the switch */
 	for (uint32_t i = 0; i < NAT_TEST_BLOCKS / BUF_BLOCKS && problem == NULL; i++) {
 		lck_mtx_lock(&iceufs_mtx);
@@ -4642,6 +5013,30 @@ nat_start(bool ownlist)
 	} else if (problem == NULL && rst_word) {
 		printf("ufsrst: OFF (iceufs_reset=0)\n");
 	}
+	if (problem == NULL && mq != 0) {
+		/* UP-ufsmq: read only; mq_n is set for the self-test and goes back to 0 if it fails (the path is then as without the word) */
+		const char *mqp = mq_eff == 0 ? "CAP.NUTRS leaves no queued slot" : "no memory for the check";
+
+		if (mq_eff != 0 && kmem_alloc(kernel_map, &mem2, (vm_size_t)NAT_TEST_BLOCKS * BLOCK, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+			n->mq_n = mq_eff;
+			mqp = nat_mq_selftest((uint8_t *)mem, (uint8_t *)mem2, ref);
+			if (mqp != NULL) {
+				n->mq_n = 0;
+			}
+		}
+		if (mqp != NULL) {
+			n->mq_why = mq_eff == 0 ? MQ_WHY_CAP : MQ_WHY_SELFTEST;
+		}
+		bzero(n->mq_cnt, sizeof(n->mq_cnt));    /* the check's reads are not the run's */
+		n->mq_rounds = n->mq_flight = n->mq_err = 0;
+		n->mq_max = 0;
+		bzero(n->mq_fb, sizeof(n->mq_fb));
+		n->mq_last_us = now_us();
+		say("native: mq: iceufs_mq=%u iceufs_mqw=%u: CAP %#x NUTRS %u (%u slots: tag 0 is run()'s and carries every query / NOP OUT / "
+		    "reset command, tags 1..%u are the queue's, no task management, no other slot reserved), N clamped to %u: %s\n", mq, mqw,
+		    cap_reg, nutrs, nutrs + 1, qd, mq_eff, mqp == NULL ? "ON, self-test PASS (reads only unless iceufs_mqw=1)" : mqp);
+	}
 	say("native: %s: %s; list %#llx (U-Boot's %#x:%#x), tags 1..%u, interrupt %s (%llu), AHIT %#x\n",
 	    problem ? "self-test FAIL" : "ON, self-test PASS", line, n->pa, n->uboot_hi, n->uboot_lo, qd,
 	    n->irq_attached ? "SPI 265" : "polled", n->n_irq_done, rd(hc + REG_AHIT));
@@ -4685,6 +5080,9 @@ out:
 	if (mem != 0) {
 		kmem_free(kernel_map, mem, (vm_size_t)NAT_TEST_BLOCKS * BLOCK);
 	}
+	if (mem2 != 0) {
+		kmem_free(kernel_map, mem2, (vm_size_t)NAT_TEST_BLOCKS * BLOCK);
+	}
 }
 
 /* at the close (close_now: closing set, the commands waited for): polled, AHIT, the line masked, U-Boot's list base back */
@@ -4720,7 +5118,12 @@ nat_close(void)
 	snprintf(line, sizeof(line), "iceufs: closing: native off, U-Boot's list base %#x:%#x back (%s); %llu cmds\n",
 	    rd(hc + REG_UTRLBAU), rd(hc + REG_UTRLBA), problem ? problem : "clean", nat->n_cmds);
 	close_say(line);
+	if (nat->mq_want != 0) {
+		nat_mq_line(true, nat->mq_last_us);     /* UP-ufsmq: the final counter line */
+	}
 }
+
+static unsigned tur_tries = 5;  /* TEST UNIT READY tries, 20 ms apart; 150 when the root's wait started the thread (P123-90) */
 
 /* stages 2 and 3 (iceufs_mtx held); true if the unit may be offered as a device */
 static bool
@@ -4746,7 +5149,7 @@ probe(uint32_t stage, uint32_t mb)
 	{
 		unsigned tries;
 
-		for (tries = 1; tries <= 5; tries++) {          /* (a unit attention is reported once, then cleared) */
+		for (tries = 1; tries <= tur_tries; tries++) {  /* (a unit attention is reported once, then cleared) */
 			problem = run(&c, response);
 			if (problem == NULL || dead) {
 				break;
@@ -4754,6 +5157,7 @@ probe(uint32_t stage, uint32_t mb)
 			delay_for_interval(20, NSEC_PER_MSEC);
 		}
 		say("TEST UNIT READY: %s\n", problem ? problem : tries > 1 ? "ok (retried)" : "ok");
+		run_us = 2000000;       /* D1: the unit has answered (or not): every later command has 2 s */
 	}
 	make(&c, inquiry, 6, 36);
 	problem = run(&c, response);
@@ -4773,7 +5177,22 @@ probe(uint32_t stage, uint32_t mb)
 		say("READ CAPACITY(10): %s\n", problem);
 	}
 	make(&c, cap16, 16, 32);
-	problem = run(&c, response);
+	{
+		/* D1 (iceufs_late bit 1): READ CAPACITY(16) as patient as TEST UNIT READY; without the bit one try, as before */
+		const unsigned most = (ufs_late & 1) ? tur_tries : 1;
+		unsigned tries;
+
+		for (tries = 1; tries <= most; tries++) {
+			problem = run(&c, response);
+			if (problem == NULL || dead) {
+				break;
+			}
+			delay_for_interval(20, NSEC_PER_MSEC);
+		}
+		if (problem == NULL && tries > 1) {
+			say("READ CAPACITY(16): answered at try %u (iceufs_late)\n", tries);
+		}
+	}
 	if (problem == NULL) {
 		const uint8_t *b = (const uint8_t *)buffer;
 		uint64_t last = 0;
@@ -4900,6 +5319,78 @@ sha_ranges(void)
 		say("sha256 LUN 0 blocks %llu+%llu (%llu MB, %llu ms, %llu MB/s): %s\n", first, count, count * BLOCK >> 20,
 		    t0 / 1000, t0 ? (count * BLOCK >> 20) * 1000000 / t0 : 0, hex);
 	}
+}
+
+/*
+ * INST18W3 K12, boot-arg iceufs_coh=1 (code default 0; a PROBE ONLY, RAM boots only: nothing changes how any read or write
+ * is done, the SMMU is not touched). Plan survey/pr-port-2026-12-18 K12. Sheng's way first: ShengUfs 4138a899 (rponeawa,
+ * BSD-2-Clause-Patent) maps the UFS stream WB-IS through its own SMMU context bank, then proves coherence with a 3-round
+ * read-only probe of LBA 1: a 4 KiB data page filled 0x5A / 0xA5 / 0x3C and left DIRTY in the CPU cache, READ of LBA 1 into
+ * it with no data-cache maintenance on that page (e4bff387: the descriptors are still maintained), then compared with the
+ * block as read normally; a stale fill = the stream does not snoop. Adapted: on SM8850 GR1 / the context banks abort from
+ * EL1 and this driver never writes the SMMU, so sheng's map cannot be made; the stream runs as U-Boot / the ADT left it
+ * (iceufs_smmu=1's census says how: SMR / S2CR of SID 0x60; the DT marks it dma-coherent). Only the probe is taken, on
+ * tag 0 of our list (iceufs_native=1) into `buffer`, iceufs_mtx held for all of it (nothing else uses `buffer` then): the
+ * reference read (normal maintenance), then 3 rounds (fill, the read with coh_skip set: nat_prepare / nat_run0 skip only
+ * that data page's dc civac), compare, then the page invalidated (dc civac) as after any read. The buffer is ours for the
+ * whole boot (e4bff387's "do not free a page an abandoned command may write" holds). Lines "iceufs: coh: round R: ..." and
+ * "iceufs: coh: snoop proof N/3 ...". Whether the per-read maintenance could go is a later item: K12 ships only on 3/3.
+ */
+static TUNABLE(uint32_t, iceufs_coh, "iceufs_coh", 0);
+
+static void
+coh_probe(void)
+{
+	static const uint8_t fill[3] = { 0x5a, 0xa5, 0x3c };
+	uint8_t *ref;
+	const char *problem;
+	uint32_t pass = 0;
+
+	if (iceufs_coh != 1) {
+		return;
+	}
+	if (!nat_on || nat == NULL || lun_blocks < 2) {
+		say("coh: needs the native path (iceufs_native=1): not run\n");
+		return;
+	}
+	ref = kalloc_data(BLOCK, Z_WAITOK);
+	if (ref == NULL) {
+		return;
+	}
+	lck_mtx_lock(&iceufs_mtx);
+	problem = read_blocks(1, 1);
+	if (problem == NULL) {
+		memcpy(ref, (const void *)buffer, BLOCK);
+	}
+	for (uint32_t r = 0; r < 3 && problem == NULL; r++) {
+		uint32_t same = 0, stale = 0, differ = 0;
+
+		memset((void *)buffer, fill[r], BLOCK);         /* dirty in the cache: no clean, no invalidate */
+		coh_skip = true;
+		problem = read_blocks(1, 1);
+		coh_skip = false;
+		for (uint32_t i = 0; i < BLOCK && problem == NULL; i++) {
+			uint8_t b = ((const volatile uint8_t *)buffer)[i];
+
+			same += b == ref[i];
+			stale += b != ref[i] && b == fill[r];
+			differ += b != ref[i] && b != fill[r];
+		}
+		nat_inval(buffer, BLOCK);                       /* as after any read: the page as the device wrote it */
+		if (problem == NULL) {
+			pass += same == BLOCK;
+			say("coh: round %u: fill %#x: %u/%u bytes as the device wrote them, %u still the fill, %u other\n", r + 1,
+			    fill[r], same, BLOCK, stale, differ);
+		}
+	}
+	lck_mtx_unlock(&iceufs_mtx);
+	kfree_data(ref, BLOCK);
+	if (problem != NULL) {
+		say("coh: LBA 1: %s: no verdict\n", problem);
+		return;
+	}
+	say("coh: snoop proof %u/3 rounds: %s (read only, the SMMU untouched)\n", pass, pass == 3 ?
+	    "SNOOPS: the stream's writes reached a dirty cached page" : "NOT COHERENT: the per-read maintenance stays");
 }
 
 /* iceufs_ownlist=1: the list into a page of the kernel's (see own_va); true when the controller runs it */
@@ -5038,12 +5529,16 @@ dma_census(void)
 	}
 }
 
-static void iceufs_run(uint32_t stage);
+static void iceufs_run(uint32_t stage, bool by_root);
+
+#define ICEUFS_BY_ROOT          0x100u  /* the thread parameter's flag: started by the root's wait (hakios_iceland_ufs_root_wait) */
 
 static void
 iceufs_thread(void *parameter, __unused wait_result_t result)
 {
-	iceufs_run((uint32_t)(uintptr_t)parameter);
+	uint32_t param = (uint32_t)(uintptr_t)parameter;
+
+	iceufs_run(param & 0xff, (param & ICEUFS_BY_ROOT) != 0);
 	if (root_state == 0) {
 		root_state = -1;
 		__asm__ volatile ("dmb sy" ::: "memory");
@@ -5051,13 +5546,26 @@ iceufs_thread(void *parameter, __unused wait_result_t result)
 }
 
 static void
-iceufs_run(uint32_t stage)
+iceufs_run(uint32_t stage, bool by_root)
 {
 	const uint32_t mb = 64;
-	uint32_t cfg, ownlist = 0;
-	bool device;
+	uint32_t cfg, ownlist = 0, startwait = 0;
+	bool device, poll;
 
-	delay_for_interval(3000, NSEC_PER_MSEC);
+	/*
+	 * P123-90: the 3 s wait that used to open this thread came with the first survey, which ran after the system was up.
+	 * Started by the root's wait, the whole start is waiting for it (the system disk is on this unit), so there the thread
+	 * looks at the controller every 20 ms (below) and goes on as soon as U-Boot's controller and list are running, 3 s at
+	 * most. iceufs_startwait=N (N > 0, ms) is a fixed wait of N ms in both cases, 3000 = as before; the surveys started
+	 * after the root (redwood_input_init) keep their 3 s.
+	 */
+	(void)PE_parse_boot_argn("iceufs_startwait", &startwait, sizeof(startwait));
+	(void)PE_parse_boot_argn("iceufs_late", &ufs_late, sizeof(ufs_late));
+	poll = by_root && startwait == 0;
+	run_us = 2000000;
+	if (!poll) {
+		delay_for_interval(startwait != 0 ? startwait : 3000, NSEC_PER_MSEC);
+	}
 	if (PE_parse_boot_argn("iceufs_hc", &hc_pa, sizeof(hc_pa)) && (hc_pa == 0 || (hc_pa & 0xfff) != 0)) {
 		say("iceufs_hc %#llx is not a page address: not used\n", hc_pa);
 		return;
@@ -5068,6 +5576,34 @@ iceufs_run(uint32_t stage)
 	hc = ml_io_map(hc_pa, UFSHC_SIZE);
 	if (hc == 0) {
 		return;
+	}
+	if (poll) {
+		uint32_t waited = 0;
+		bool ready;
+
+		/*
+		 * What run() demands of every command: controller enabled, list running (U-Boot leaves both set long before),
+		 * the list READY (HCS) and no doorbell bit set. Not ready in 3 s ends as it did before.
+		 */
+		for (;;) {
+			ready = (rd(hc + REG_HCE) & 1) && (rd(hc + REG_UTRLRSR) & 1) && (rd(hc + REG_HCS) & HCS_UTRLRDY) &&
+			    rd(hc + REG_UTRLDBR) == 0;
+			if (ready || waited >= 3000) {
+				break;
+			}
+			delay_for_interval(20, NSEC_PER_MSEC);
+			waited += 20;
+		}
+		/* the unit has the patience it had in the old 3 s as well: TEST UNIT READY 150 times, 20 ms apart (probe) */
+		tur_tries = 150;
+		say("start: the controller is %s after %u ms (iceufs_startwait=0: looked at every 20 ms, 3 s at most)\n",
+		    ready ? "ready" : "NOT ready", waited);
+		if (ufs_late & 1) {
+			/* D1: until the unit has answered (probe sets it back), and READ CAPACITY(16) gets the 150 tries */
+			run_us = 5000000;
+			say("start: iceufs_late=%u: a command may take 5 s until TEST UNIT READY is answered, READ CAPACITY(16) "
+			    "%u tries\n", ufs_late, tur_tries);
+		}
 	}
 	cfg = rd(hc + REG_VER) >= 0x400 ? rd(hc + REG_MEM_CFG) : 0;     /* (MCQ is UFSHCI 4.0's) */
 	say("stage %u: CAP %#x, VER %#x, HCS %#x, HCE %#x, IS %#x, IE %#x, UTRLBA %#x:%#x, DBR %#x, RSR %#x, MEM_CFG %#x\n",
@@ -5129,6 +5665,7 @@ iceufs_run(uint32_t stage)
 		root_state = 1;
 		say("LUN 0 open to the kernel's root reader: %llu blocks of %u bytes, read only\n", lun_blocks, BLOCK);
 		sha_ranges();
+		coh_probe();            /* INST18W3 K12: iceufs_coh=1 only (read only) */
 	}
 	if (icevar_mode != 0) {
 		if (stage == 2 && lun_blocks != 0) {
@@ -5169,12 +5706,12 @@ iceufs_run(uint32_t stage)
  * ENODEV when it never will be in this boot (no iceufs, the controller not as U-Boot leaves it, the probe failed, an
  * icevar fence), ETIMEDOUT while the probe has not finished.
  */
-static void iceufs_start(void);
+static void iceufs_start(bool by_root);
 
 int
 hakios_iceland_ufs_root_wait(uint32_t ms, uint64_t *blocks)
 {
-	iceufs_start();         /* (before the root: redwood_input_init comes only after it) */
+	iceufs_start(true);         /* (before the root: redwood_input_init comes only after it) */
 	for (uint32_t waited = 0; root_state == 0 && waited < ms; waited += 20) {
 		delay_for_interval(20, NSEC_PER_MSEC);
 	}
@@ -5231,7 +5768,7 @@ hakios_iceland_ufs_root_read(uint64_t lba, uint32_t blocks, void *dst)
 static volatile uint32_t started;
 
 static void
-iceufs_start(void)
+iceufs_start(bool by_root)
 {
 	uint32_t stage = 0, expected = 0;
 	thread_t thread;
@@ -5249,7 +5786,7 @@ iceufs_start(void)
 	if (PE_parse_boot_argn("icevar", &icevar_mode, sizeof(icevar_mode)) && icevar_mode > 2) {
 		icevar_mode = 0;        /* (only 1 and 2 exist) */
 	}
-	if (kernel_thread_start(iceufs_thread, (void *)(uintptr_t)stage, &thread) == KERN_SUCCESS) {
+	if (kernel_thread_start(iceufs_thread, (void *)(uintptr_t)(stage | (by_root ? ICEUFS_BY_ROOT : 0)), &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
 		root_state = -1;
@@ -5266,7 +5803,7 @@ hakios_iceland_ufs_init(void)
 {
 	devfs_up = true;        /* (called from redwood_input_init, after devfs is mounted on the root) */
 	__asm__ volatile ("dmb sy" ::: "memory");
-	iceufs_start();
+	iceufs_start(false);
 }
 
 extern void loader_log_putc(char c);            /* osfmk/arm64/loader_return.c: the return log */
@@ -5306,6 +5843,11 @@ close_now(bool locked)
 	}
 	/* S8-5: the log's last round, only when nothing waits for it (see "the log window"); the lock is then kept */
 	if (lg.open && (locked || (!ml_at_interrupt_context() && !in_run && lck_mtx_try_lock(&iceufs_mtx)))) {
+		if (nat_on && !locked) {
+			/* P123-109-fix: as hakios_iceland_ufs_close_panic: no host reset (its mutex), 1 s a command */
+			nat->rst_on = 0;
+			nat->tmo_wr = 1000000;
+		}
 		if ((rd(hc + REG_HCE) & 1) && (rd(hc + REG_HCS) & HCS_UTRLRDY) && !(rd(hc + REG_UTRLDBR) & 1) &&
 		    (rd(hc + REG_UTRLRSR) & 1)) {
 			(void)lg_round(true);
@@ -5352,6 +5894,56 @@ hakios_iceland_ufs_close(void)
 	if (hc != 0) {
 		close_now(false);
 	}
+}
+
+/*
+ * P123-109 (and -fix): a panic that waits for its reset (osfmk/arm64/psci_halt.c psci_panic_reset_wait, before the wait).
+ * ONLY the log's last round, no close_now(): the panic's first line goes after the message buffer's bytes, the commands are
+ * polled, with no host reset (its recovery takes a mutex, which with preemption off is a second panic and an immediate
+ * reset) and 1 s a command instead of iceufs_tmo's 30 s: a dead unit costs about 1.1 s (the first failing command ends
+ * the round), a slow unit that still answers the sum of its commands, never the 30 s a command had. The queue,
+ * the list base and the wait stay as they are (loader_return's close does them later; other processors' writes keep
+ * their time). The storage lock is only tried (and kept when the round ran): when something holds it, or a command is in
+ * the slot, nothing is written. Every write is the log window's own through the same guards; no guard is changed.
+ * Returns NULL when the round is on the medium, else the reason (psci_panic_reset_wait prints it).
+ * Not saved: a crash while another processor holds the storage lock (a flush, a log round, the clean-up at start), or the
+ * storage driver's own panic with its lock held. psci-panic-flush=0 on the line leaves this uncalled.
+ */
+const char *
+hakios_iceland_ufs_close_panic(const char *text)
+{
+	const char *why = "the storage lock is held or a command is in the slot";
+
+	if (hc == 0 || !lg.open) {
+		return "no storage log is open";
+	}
+	if (text != NULL) {
+		uint32_t n = 0;
+
+		while (text[n] != '\0' && n < sizeof(lg.pan) - 2) {
+			lg.pan[n] = text[n];
+			n++;
+		}
+		lg.pan[n++] = '\n';
+		lg.pan_x = 0;
+		__asm__ volatile ("dmb sy" ::: "memory");
+		lg.pan_n = n;
+	}
+	if (nat_on) {
+		nat->irq_use = false;           /* polled */
+		nat->rst_on = 0;                /* a dying kernel: no host reset, no queue lock */
+		nat->tmo_wr = 1000000;          /* 1 s a command; the first that fails ends the round */
+	}
+	if (!in_run && lck_mtx_try_lock(&iceufs_mtx)) {
+		if ((rd(hc + REG_HCE) & 1) && (rd(hc + REG_HCS) & HCS_UTRLRDY) && !(rd(hc + REG_UTRLDBR) & 1) &&
+		    (rd(hc + REG_UTRLRSR) & 1)) {
+			why = lg_round(true);   /* NULL: the round is on the medium */
+		} else {
+			why = "the controller is not ready";
+		}
+		lg.open = false;
+	}
+	return why;
 }
 
 /*

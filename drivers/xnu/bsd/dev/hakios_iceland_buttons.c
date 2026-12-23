@@ -1590,6 +1590,144 @@ pon_read(uint32_t apid, uint8_t reg, uint8_t *bytes, uint32_t count)
 	return true;
 }
 
+/*
+ * ---- survey item 13: the wall clock from the PMIC at start (icertc, READ ONLY) ----------------------------------------
+ * The method of UniXNU-sheng 763a74ecee package/BoardClock.cpp (BSD-2-Clause-Patent; it leaves it off): the RTC's raw
+ * seconds plus the offset our Linux keeps. Values are this tablet's: the counter is PMK8850's RTC, PPID 0x061 (SID 0,
+ * 0x6100), four bytes little endian at +0x48 (IcelandSleep.cpp rtcRaw; rtc-pm8xxx.c: the low byte read again for a
+ * carry); the offset is 8 bytes little endian at +0x7c of SDAM 2, PPID 0x071 -- the block whose +0x48 icesdam reads
+ * (iceland-linux patches 0281, 0282, 0337: real time = counter + offset, 0 = unset; facts only). Both through our
+ * observer channel (pon_read: each read bounded by READ_TIMEOUT_US; two fixed-length APID scans and at most four
+ * transfers, so the whole is bounded too -- the time it took is printed, never a reason to drop the date). NO PMIC write.
+ * Used by iokit/Kernel/GenericARMPE.cpp findBootEpoch (after epoch=, before /chosen boot-epoch) only if the offset is
+ * not 0 and the date lies from one day before the kernel's build (iceland_build_epoch: config/version.c, stamped by
+ * newvers.pl at build time; never before this code's date) to less than 10 years after this code's date (the plan's
+ * "less than 10 years later"; before 2036-12-22), and not before the loader's boot-epoch; otherwise the old way. One line:
+ *   "icertc: counter N offset M date D (used | rejected: why)"
+ * Word icertc: 1 (code default) = this, 0 = the old way (no read, no line).
+ */
+#define ICERTC_CNT_PPID         0x061
+#define ICERTC_CNT_REG          0x48
+#define ICERTC_OFS_PPID         0x071
+#define ICERTC_OFS_REG          0x7c
+#define ICERTC_MIN              1704067200ull   /* 2024-01-01 00:00:00 UTC: the floor if the build stamp is older */
+#define ICERTC_CODE_DATE        1797897600ull   /* 2026-12-22 00:00:00 UTC: this code's date */
+#define ICERTC_END              (ICERTC_CODE_DATE + 3653ull * 86400)    /* 2036-12-22 00:00:00 UTC: + 10 years */
+
+extern const unsigned long long iceland_build_epoch;   /* config/version.c.template (newvers.pl) */
+extern int psci_halt_conduit(void);     /* osfmk/arm64/psci_halt.c: 0 smc (the Pad), 1 hvc (QEMU), -1 none */
+
+/*
+ * NULL = use *date (counter + offset); else why not. built: the build's moment; the lower bound is one day before it
+ * (margin for the build machine's clock), never before this code's date.
+ */
+static const char *
+icertc_judge(uint32_t counter, uint64_t offset, uint64_t not_before, uint64_t built, uint64_t *date)
+{
+	const uint64_t build_day = built > ICERTC_CODE_DATE + 86400 ? built - 86400 : ICERTC_CODE_DATE;
+
+	*date = offset < ICERTC_END ? (uint64_t)counter + offset : 0;
+	if (offset == 0) {
+		return "offset 0 (unset)";
+	}
+	if (offset >= ICERTC_END || *date >= ICERTC_END) {
+		return "10 years or more after this code (2036-12-22 on)";
+	}
+	if (*date < ICERTC_MIN) {
+		return "before 2024-01-01";
+	}
+	if (*date < build_day) {
+		return "before the kernel's build date";
+	}
+	if (*date < not_before) {
+		return "before the loader's boot-epoch";
+	}
+	return NULL;
+}
+
+/* seconds since 1970 as "YYYY-MM-DD hh:mm:ss UTC" (days to civil: H. Hinnant's algorithm) */
+static void
+icertc_civil(uint64_t t, char *buf, size_t size)
+{
+	const uint64_t z = t / 86400 + 719468, era = z / 146097, doe = z - era * 146097;
+	const uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	const uint64_t mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+	const uint64_t y = yoe + era * 400 + (m <= 2), s = t % 86400;
+
+	snprintf(buf, size, "%04llu-%02llu-%02llu %02llu:%02llu:%02llu UTC", y, m, d, s / 3600, s / 60 % 60, s % 60);
+}
+
+/* find_apid's rule (the first apid of the ppid, unless a later one is our ee's), without its lines */
+static bool
+icertc_apid(uint16_t ppid, uint32_t *apid)
+{
+	bool found = false;
+
+	for (uint32_t a = 0; a < bus0_apids; a++) {
+		uint32_t map = pon_rd(arb_map + 4UL * a);
+
+		if (map == 0 || (map & 0x1fff) != ppid) {
+			continue;
+		}
+		if (!found || (pon_rd(arb_owner + 4UL * a) & 7) == ARB_EE) {
+			*apid = a;
+			found = true;
+		}
+	}
+	return found;
+}
+
+/* iokit/Kernel/GenericARMPE.cpp findBootEpoch: 1 and *date when the PMIC's clock is taken, else 0 */
+int hakios_iceland_pmic_clock(uint64_t not_before, uint64_t *date);
+int
+hakios_iceland_pmic_clock(uint64_t not_before, uint64_t *date_out)
+{
+	uint32_t cnt_apid = 0, ofs_apid = 0, counter = 0;
+	uint64_t offset = 0, date = 0, ns;
+	const uint64_t t0 = mach_absolute_time();
+	uint8_t c[4] = { 0 }, again = 0, o[8] = { 0 };
+	const char *why = NULL;
+	char when[40];
+
+	/* psci_smp_hvc is not set yet this early (psci_smp_init runs later): the halt conduit is (STARTUP EARLY_BOOT) */
+	if (psci_halt_conduit() != 0) {
+		printf("icertc: PSCI conduit %d (not smc): not the Pad, nothing read (the old way)\n", psci_halt_conduit());
+		return 0;
+	}
+	if (!arb_setup("no icertc")) {
+		printf("icertc: the arbiter is not set up: nothing read (the old way)\n");
+		return 0;
+	}
+	if (!icertc_apid(ICERTC_CNT_PPID, &cnt_apid) || !icertc_apid(ICERTC_OFS_PPID, &ofs_apid)) {
+		why = "no apid for the RTC counter (0x061) or SDAM 2 (0x071)";
+	} else if (!pon_read(cnt_apid, ICERTC_CNT_REG, c, 4) || !pon_read(cnt_apid, ICERTC_CNT_REG, &again, 1) ||
+	    (again < c[0] && !pon_read(cnt_apid, ICERTC_CNT_REG, c, 4))) {
+		why = "the counter was not read";
+	} else if (!pon_read(ofs_apid, ICERTC_OFS_REG, o, 8)) {
+		why = "the offset was not read";
+	}
+	counter = (uint32_t)c[0] | (uint32_t)c[1] << 8 | (uint32_t)c[2] << 16 | (uint32_t)c[3] << 24;
+	for (int i = 7; i >= 0; i--) {
+		offset = offset << 8 | o[i];
+	}
+	if (why == NULL) {
+		why = icertc_judge(counter, offset, not_before, iceland_build_epoch, &date);
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	if (date != 0) {
+		icertc_civil(date, when, sizeof(when));
+	} else {
+		strlcpy(when, "-", sizeof(when));
+	}
+	printf("icertc: counter %u offset %llu date %s (%s%s) (apids %u / %u, %llu us; read only)\n", counter, offset, when,
+	    why != NULL ? "rejected: " : "used", why != NULL ? why : "", cnt_apid, ofs_apid, ns / NSEC_PER_USEC);
+	if (why != NULL) {
+		return 0;
+	}
+	*date_out = date;
+	return 1;
+}
+
 #define PON_PPID_FROM           0x070
 #define PON_PPID_COUNT          0x30            /* 0x070..0x09f */
 #define PON_SDAM_TYPE           0x2e

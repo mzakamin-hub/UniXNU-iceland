@@ -535,6 +535,9 @@ static struct dp4 {
 	struct icedp_modelist ml;
 	/* DP11: the link as DP10's DPU half sees it (hakios_iceland_dp_link.h), derived from ml at each change; lgen is its
 	 * seqcount (odd while written); modes[k] is ml.m[lmap[k]] */
+	uint32_t tryreset;              /* P123-98b icedp_tryreset (built in 1): icedp_tries counts failed attempts only */
+	uint32_t fails;                 /* P123-98b: attempts since the last picture that stood for 10 s */
+	uint64_t pic_ms;                /* P123-98b: when the link last came up (0 = no picture now) */
 	uint32_t out;                   /* icedp_out= (DP10's word): S3 holds the link for the DPU while the sink is plugged */
 	uint32_t quiet;                 /* D-G8 icedpo_quiet (default 1, =0 the old picture): with icedp_out, no checkered TPG before the DPU's stream */
 	volatile uint32_t lgen, dpu_on;
@@ -4148,6 +4151,47 @@ dpa_off(const char *why)
 	dp->dpa_on = dp->dpa_sdp = false;
 }
 
+/*
+ * P123-98b (22 Dec 2026), icedp_tryreset (code default 1; =0 on a line = as before: icedp_tries counts every plug of the boot).
+ * Why: a monitor was ignored for good after 8 plug-ins of a boot (icedp_tries), good ones included; nothing set the count back.
+ * Now icedp_tries (4, or 8 with icedp_out) counts attempts that gave no lasting picture: an attempt is counted at the plug,
+ * and the count goes back to 0 once a picture (the DP link up, lk_publish) has stood for 10 s, judged when the link goes
+ * down or the next plug comes. A dock that never brings the link up still stops after the same number of tries. Said once
+ * at the start (the icedp line) and, as before, at each ignored plug.
+ */
+#define ICEDP_PIC_OK_MS 10000u
+
+static void
+dp_picture_settle(uint64_t now)
+{
+	if (dp->tryreset && dp->pic_ms != 0 && now - dp->pic_ms >= ICEDP_PIC_OK_MS) {
+		dp->fails = 0;
+		dp->pic_ms = 0;                         /* judged once */
+	}
+}
+
+/* the link comes up: a picture starts; the link goes down: a picture that stood for 10 s clears the failed attempts */
+static void
+dp_picture_up(uint64_t now)
+{
+	dp->pic_ms = now != 0 ? now : 1;
+}
+
+static void
+dp_picture_down(uint64_t now)
+{
+	dp_picture_settle(now);
+	dp->pic_ms = 0;
+}
+
+/* the plugs that count against icedp_tries now */
+static uint32_t
+dp_plugs_used(void)
+{
+	dp_picture_settle(now_ms());
+	return dp->tryreset ? dp->fails : dp->plugs;
+}
+
 /* ---- DP11: the link published for DP10's DPU half (hakios_iceland_dp_link.h); one source of truth: S3's dp->ml ------- */
 /* UP: S3's link runs ml.chosen (trained, the controller's timing on the pixel clock): every FITTING mode published (the
  * best link's budget, the TMDS clock, the range limits, one layer mixer's width: a mode the trained link does not carry is
@@ -4162,6 +4206,11 @@ lk_publish(bool up, const char *why)
 
 	if (!up && !k->up) {
 		return;                                 /* down already: no change */
+	}
+	if (!up) {
+		dp_picture_down(now_ms());              /* P123-98b */
+	} else if (!k->up) {
+		dp_picture_up(now_ms());
 	}
 	dp->lgen |= 1u;
 	__asm__ volatile ("dmb ish" ::: "memory");
@@ -4701,6 +4750,7 @@ static void
 s2_up(void)
 {
 	dp->plugs++;
+	dp->fails++;                                    /* P123-98b: counted as failed until a picture stands for 10 s */
 	dp->up = true;
 	dp->up_ms = now_ms();
 	dp->dpa_done = false;                           /* DPA1: once a plug */
@@ -4825,8 +4875,8 @@ pan_one(const uint8_t *m, uint32_t n)
 	if (svid == 0xff01 && hpd && (mux == 2 || mux == 3) && !dp->up && dp->wait_unplug) {
 		say("s3: HPD high again on the plug S3's hold ended: not re-run until an unplug\n");
 	} else if (svid == 0xff01 && hpd && (mux == 2 || mux == 3) && !dp->up) {
-		if (dp->plugs >= dp->tries) {
-			say("s2: plug ignored: %u plugs this boot (icedp_tries)\n", dp->plugs);
+		if (dp_plugs_used() >= dp->tries) {
+			say("s2: plug ignored: %u plugs this boot, %u counted (icedp_tries)\n", dp->plugs, dp_plugs_used());
 			return;
 		}
 		dp->pin = pin;
@@ -4843,8 +4893,8 @@ pan_one(const uint8_t *m, uint32_t n)
 		 * unplug's PAN was never seen): this HPD high is taken as a new plug */
 		say("s2: HPD high while S2 holds a plug with no S3 link (icedp_out: every plug brings the link up): plugged again\n");
 		s2_down("HPD high again, no S3 link");
-		if (dp->plugs >= dp->tries) {
-			say("s2: plug ignored: %u plugs this boot (icedp_tries)\n", dp->plugs);
+		if (dp_plugs_used() >= dp->tries) {
+			say("s2: plug ignored: %u plugs this boot, %u counted (icedp_tries)\n", dp->plugs, dp_plugs_used());
 			return;
 		}
 		dp->pin = pin;
@@ -5089,6 +5139,9 @@ hakios_iceland_dp_init(void)
 	(void)PE_parse_boot_argn("icedp_census_at", &dp->census_at, sizeof(dp->census_at));
 	(void)PE_parse_boot_argn("icedp_hold", &dp->hold_s, sizeof(dp->hold_s));
 	(void)PE_parse_boot_argn("icedp_tries", &dp->tries, sizeof(dp->tries));
+	dp->tryreset = 1;
+	(void)PE_parse_boot_argn("icedp_tryreset", &dp->tryreset, sizeof(dp->tryreset));
+	dp->tryreset = dp->tryreset != 0;
 	dp->census_at = dp->census_at < 5 ? 5 : dp->census_at > 3600 ? 3600 : dp->census_at;
 	dp->hold_s = dp->hold_s < 30 ? 30 : dp->hold_s > 1800 ? 1800 : dp->hold_s;
 	dp->i2ctest = i2ctest > 2 ? 2 : i2ctest;
@@ -5134,10 +5187,10 @@ hakios_iceland_dp_init(void)
 		}
 	}
 	say("icedp=%#x icedp_census=%u: census at %u s%s; S2 steps %s%s%s%s%s%s (PAN needs icebatt>=3 and iceusbh 0x02), hold %u s, "
-	    "at most %u plugs\n", dp->bits, census, dp->census_at, census ? "" : " (off)", (dp->bits & DP_CLK) ? "clk " : "",
+	    "at most %u %s\n", dp->bits, census, dp->census_at, census ? "" : " (off)", (dp->bits & DP_CLK) ? "clk " : "",
 	    (dp->bits & DP_PHY) ? "phy " : "", (dp->bits & DP_SBU) ? "sbu " : "", (dp->bits & DP_AUX) ? "aux " : "",
 	    (dp->bits & DP_EDID) ? "edid " : "", (dp->bits & 0x3eu) ? ((dp->bits & DP_I2CSET) ? "+i2cset" : "") : "none", dp->hold_s,
-	    dp->tries);
+	    dp->tries, dp->tryreset ? "failed attempts, back to 0 after 10 s of picture (icedp_tryreset=1)" : "plugs (icedp_tryreset=0)");
 	if (dp->bits & DP_PAN) {
 		hakios_iceland_dp_pan_on = 1;
 	}

@@ -391,10 +391,84 @@ extern wait_result_t assert_wait_timeout(event_t event, wait_interrupt_t interru
 extern wait_result_t assert_wait_timeout_with_leeway(event_t event, wait_interrupt_t interruptible, wait_timeout_urgency_t urgency,
     uint32_t interval, uint32_t leeway, uint32_t scale_factor);
 extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+
+/*
+ * P123-108 (22 Dec 2026), boot-arg icesw_run=1 (built in, pexpert/arm/pe_builtin_args.c; icesw_run=0 on a line = as before): one
+ * small moving picture must not keep the graphics chip fast and the cores out of their deep rest. Every SwapEnd opens the ui
+ * windows for 200 ms, so an animation of a few pictures a second (an animated page, a blinking caret) never lets them close.
+ * Measured here on 22 Dec: kc1, 93 pictures and 56 ms of graphics work in 10 s: the GPU at 1000 / 1200 MHz for 95 % of the time,
+ * cpu0 in retention for 3 %; kc3, a still picture: 160 MHz for 100 %, 95 % in retention; medians 6.07 W against 4.36 W.
+ * The rule is not "fast only after some pictures": a drag, Mission Control or a window of a program can start without anything the
+ * kernel sees as input, and their first pictures must stay as they are. So every picture is treated as before until a slow
+ * animation is proven: SLOW_PICTURES pictures in a row, each more than 50 ms (six refreshes of our 120 Hz panel, the limit
+ * icewi_run has) and at most 1.5 s after the one before, and no finger, pen or key for 1 s. From there on a picture is what it is,
+ * the first one after a still screen, and gets what that one always got; only what followed it, 200 ms of waiting for a next
+ * picture, is left out: the GPU's clock goes down when the picture's work is back (bsd/dev/hakios_iceland_gpu.c dcvs_tick), and a
+ * SwapEnd opens no window without core retention (the governor below). A finger, pen or key, 1.5 s without a picture, or a picture at
+ * most 50 ms after the one before end it, and that picture runs both ticks at once: it is the second of a run. Or two slow animations
+ * that know nothing of each other have met, which a page and a blinking caret do all the time. So that picture only sets a mark
+ * (SLOW_NEAR) and the row goes on with the next slow one, the screen is slow again at once; a second near one in a row is a run, and
+ * the count begins anew. The CPU floors stay as they are: icecpu_flooridle lets go of them already when a domain has nothing to do.
+ * Method: Mrioosts/UniXNU-fuxi 0688f13a62 and yzddmr6/onepluspad-2pro-macos 44818cddc2 / f49481a21c (BSD-2-Clause-Patent; idle and
+ * background work earns no interactive floor), zhangxucheng018/UniXNU-iceland 8206748d36 package/adreno840/IcelandGpuPower.cpp
+ * (BSD-2-Clause-Patent; a single picture does not raise the clock as a run does); written here, the numbers are our panel's.
+ */
+#define SLOW_PICTURES   4u
+#define SLOW_NEAR       0x100u                  /* in slow_wide: the last picture came at most 50 ms after the one before, the first to do so */
+static uint32_t slow_on;                        /* icesw_run, set by the governor once the times below are */
+static uint32_t slow_wide;                      /* pictures that came 50 ms to 1.5 s after the one before, in a row (at most SLOW_PICTURES) */
+static uint64_t slow_seen;                      /* the last SwapEnd counted */
+static uint64_t slow_gap_abs, slow_still_abs, slow_input_abs;
+volatile uint32_t hakios_ui_slow_stat[3];       /* such pictures, slow animations found, and how often a near picture ended one */
+
+/* does the screen show a slow animation and nothing else? (DCVS and the governor ask at every tick; never without the word) */
+bool hakios_ui_slow(uint64_t now);
+bool
+hakios_ui_slow(uint64_t now)
+{
+	const uint64_t seen = __atomic_load_n(&slow_seen, __ATOMIC_ACQUIRE);
+	uint64_t input = hakios_ui_touch_at > hakios_ui_htouch_at ? hakios_ui_touch_at : hakios_ui_htouch_at;
+
+	if (__atomic_load_n(&slow_wide, __ATOMIC_ACQUIRE) != SLOW_PICTURES || (now > seen && now - seen > slow_still_abs)) {
+		return false;
+	}
+	input = hakios_ui_hid_at > input ? hakios_ui_hid_at : input;
+	return input == 0 || (now > input && now - input >= slow_input_abs);
+}
+
+/* hakios_ui_kick, for a SwapEnd, a finger or a key: only a newer SwapEnd counts, and once; true: a near picture ends a slow animation */
+static bool
+slow_note(void)
+{
+	const uint64_t at = hakios_ui_swap_at;
+	uint64_t last = __atomic_load_n(&slow_seen, __ATOMIC_RELAXED);
+
+	if (__atomic_load_n(&slow_on, __ATOMIC_ACQUIRE) == 0 || at <= last ||
+	    !__atomic_compare_exchange_n(&slow_seen, &last, at, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return false;
+	}
+	const uint32_t was = __atomic_load_n(&slow_wide, __ATOMIC_RELAXED);
+	const bool near = at - last <= slow_gap_abs, ends = near && was == SLOW_PICTURES;
+	uint32_t wide = was & ~SLOW_NEAR;
+
+	if (!near && at - last <= slow_still_abs) {
+		hakios_ui_slow_stat[0]++;
+		if (wide < SLOW_PICTURES && ++wide == SLOW_PICTURES) {
+			hakios_ui_slow_stat[1]++;
+		}
+	} else {
+		wide = near && wide == was ? wide | SLOW_NEAR : 0;      /* the first near one: the mark; the second, or a still screen: anew */
+	}
+	__atomic_store_n(&slow_wide, wide, __ATOMIC_RELEASE);
+	hakios_ui_slow_stat[2] += ends;
+	return ends;
+}
+
 void hakios_ui_kick(uint64_t before);
 void
 hakios_ui_kick(uint64_t before)
 {
+	const bool run = slow_note();                 /* P123-108: both ticks at once, though the last picture is no 50 ms old */
 	const uint32_t ramp = __atomic_load_n(&hakios_ui_ramp, __ATOMIC_ACQUIRE);
 	const bool legacy = (ramp & 1u) != 0;         /* WS1 iceramp=1: the GPU / TSENS kicks below */
 	const bool cpuwake = (ramp & 2u) != 0;        /* KERNPERF #6: the CPU governor's touchwake default */
@@ -405,7 +479,7 @@ hakios_ui_kick(uint64_t before)
 	const uint64_t now = mach_absolute_time();
 	uint64_t ns = 0;
 
-	if (before != 0 && now > before) {
+	if (before != 0 && now > before && !run) {
 		absolutetime_to_nanoseconds(now - before, &ns);
 		if (ns < 50 * NSEC_PER_MSEC) {
 			return;                         /* still the same animation / gesture: the floors already hold */
@@ -1077,6 +1151,8 @@ SYSCTL_PROC(_hw_iceland, OID_AUTO, battery_deci, CTLTYPE_INT | CTLFLAG_RD | CTLF
 extern int redwood_battery_temperature(void);    /* bsd/dev/redwood_battery.c: the battery's temperature in C, -273: none */
 extern int32_t hakios_iceland_skin_deci(unsigned which); /* bsd/dev/hakios_iceland_buttons.c: 0 skin, 1 board, 3 wlan; -1000 */
 static volatile uint32_t ice_die_level, ice_shell_level;
+static bool die_rise_armed;             /* INST17R6 F-071: the die's first read at level 1's trip, waiting for the second */
+static uint32_t die_spikes;
 static const int32_t ice_die_trip[3] = { 900, 1050, 1120 }, ice_die_hyst[3] = { 50, 50, 40 };
 static const int32_t ice_shell_trip[3] = { 410, 450, 510 }, ice_shell_hyst[3] = { 20, 20, 20 };
 
@@ -1482,6 +1558,8 @@ governor(uint32_t domains)
 	uint32_t boostend = 0, boost_down[DOMAINS_MAX] = { 0 }, boost_steps = 0;
 	uint32_t rest_leeway = 1;       /* S16 K4 CL-09: icecpu_leeway (code default 1; =0 off): the static screen's tick with leeway */
 	uint32_t iopm_on = 1, iopm_warn_last = 0, iopm_pct_last = 100;  /* S16 K4 PT-03: icethermal_iopm (code default 1; =0 off) */
+	uint32_t iopmhot = 1;           /* INST17R6 F-066: icethermal_iopmhot (code default 1; =0 off): the IOPM warning 5 and the speed limit only in the 85 C and up stage */
+	uint32_t two_read = 1;          /* INST17R6 F-071: icethermal_2read (code default 1; =0 off): pressure level 1 needs two consecutive reads */
 	uint32_t heatonly = 1;          /* S17 E16-02: icethermal_heatonly (code default 1; =0 the old rule): the IOPM warning from heat only */
 	uint32_t tsens_sysctl = 1;      /* S17 E16-03: icetsens_sysctl (code default 1; =0 the hw.iceland.tsens_* values answer ENOENT) */
 	/* w5-thermal: icecpu_tstat=1 (B1), icecpu_ceil=1 (B2) and icecpu_gears=1 (B3), icethermal=2's three */
@@ -1801,6 +1879,18 @@ governor(uint32_t domains)
 			    "(the GPU DCVS tick and its ramp floors stay behind iceramp=1; iceramp=0 on a line turns this off too)\n");
 		}
 	}
+	{
+		uint32_t run = 0;        /* P123-108 icesw_run (the block at hakios_ui_slow; built in =1) */
+
+		(void)PE_parse_boot_argn("icesw_run", &run, sizeof(run));
+		nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &slow_gap_abs);
+		nanoseconds_to_absolutetime(1500 * NSEC_PER_MSEC, &slow_still_abs);
+		nanoseconds_to_absolutetime(NSEC_PER_SEC, &slow_input_abs);
+		__atomic_store_n(&slow_on, run == 1, __ATOMIC_RELEASE);
+		say("icesw_run=%u: %s\n", run == 1, run == 1 ? "after 4 pictures in a row 50 ms to 1.5 s apart and no finger, pen or key for 1 s the GPU "
+		    "clock and the deep core rest come back when a picture's work is done" : "every picture holds the GPU's ui floor and the cores out "
+		    "of their deep rest for 200 ms, as before");
+	}
 	/*
 	 * APP3 R6 (5 Dec), boot-arg icecpu_fpoll=1 (built in =1, pexpert/arm/pe_builtin_args.c; icecpu_fpoll=0 = off: the 20 ms
 	 * tick exactly as before). The method is UniXNU-sheng's governor (43cd7a8 CpuFreqProbe.cpp governorThread: a faster poll
@@ -1995,6 +2085,11 @@ governor(uint32_t domains)
 	(void)PE_parse_boot_argn("icecpu_leeway", &rest_leeway, sizeof(rest_leeway));        /* S16 K4 CL-09 */
 	(void)PE_parse_boot_argn("icethermal_iopm", &iopm_on, sizeof(iopm_on));              /* S16 K4 PT-03 */
 	(void)PE_parse_boot_argn("icethermal_heatonly", &heatonly, sizeof(heatonly));        /* S17 E16-02 */
+	(void)PE_parse_boot_argn("icethermal_iopmhot", &iopmhot, sizeof(iopmhot));           /* INST17R6 F-066 */
+	(void)PE_parse_boot_argn("icethermal_2read", &two_read, sizeof(two_read));           /* INST17R6 F-071 */
+	say("heat: icethermal_iopmhot=%u: the IOPM warning 5 and the speed limit %s; icethermal_2read=%u: pressure level 1 %s\n", iopmhot,
+	    iopmhot != 0 ? "only while the hottest die reading is at or over the cap's release temperature" : "from the cap alone, as before",
+	    two_read, two_read != 0 ? "needs two consecutive reads at its trip" : "on one read, as before");
 	(void)PE_parse_boot_argn("icetsens_sysctl", &tsens_sysctl, sizeof(tsens_sysctl));    /* S17 E16-03 */
 	tsens_sysctl_on = tsens_sysctl != 0;
 	say("heat: icethermal_heatonly=%u: the IOPM warning comes from %s; icetsens_sysctl=%u: hw.iceland.tsens_* %s\n", heatonly,
@@ -2471,7 +2566,32 @@ governor(uint32_t domains)
 				if (soc > hottest) {
 					hottest = soc;
 				}
-				ice_die_level = pressure_step(hottest, ice_die_level, ice_die_trip, ice_die_hyst);
+				{
+					uint32_t nl = pressure_step(hottest, ice_die_level, ice_die_trip, ice_die_hyst);
+
+					/*
+					 * INST17R6 F-071, icethermal_2read (code default 1; =0 off): the first rise from level 0 needs two consecutive
+					 * 100 ms reads at the trip (cinst17r2 kmsg 277.3 s and 300.58 s: 74.5 -> 92.6 -> 74.5 C inside 100 ms, each
+					 * spike put d0's ui floor at pressure level 1). Higher levels and every fall are immediate. Method: ios-hyper
+					 * thermal.c's silent-sensor rule (the owner's survey; own observation, no code taken).
+					 */
+					if (two_read != 0 && ice_die_level == 0 && nl >= 1) {
+						if (!die_rise_armed) {
+							die_rise_armed = true;
+							die_spikes++;
+							if (die_spikes <= 8) {
+								say("pressure: a single read of %d.%d C is not level 1 yet (icethermal_2read=1, %u so far)\n",
+								    hottest / 10, hottest < 0 ? -hottest % 10 : hottest % 10, die_spikes);
+							}
+							nl = 0;
+						} else {
+							die_rise_armed = false;
+						}
+					} else {
+						die_rise_armed = false;
+					}
+					ice_die_level = nl;
+				}
 				tsens_hot_pub = hottest;                /* S17 E16-03: what the governor just read, for hw.iceland.* */
 				tsens_soc_pub = soc;
 				if (tick % 250 == 0) {          /* every 50th 100 ms check: 5 s, the battery's temperature changes slowly */
@@ -2648,6 +2768,18 @@ governor(uint32_t domains)
 				warn = cl < dom[d].top_sustained && warn < 5 ? 5 : warn;
 				hotnow = temp_now_deci[d] > hotnow ? temp_now_deci[d] : hotnow;
 			}
+			/*
+			 * INST17R6 F-066, icethermal_iopmhot (code default 1; =0 off): the warning 5 and the speed limit follow the heat, not
+			 * the cap alone. The cap stays down until the die is under cool_deci (85.0 C) and then comes back a level a second; that
+			 * recovery is not a thermal state for powerd, dasd or Spotlight to react to (they read 5 as heat). So under cool_deci
+			 * the cap's share is 0 / 100 %; at and over it 5 as before, and 10 from capstart_deci (90.0 C) or gear 3 unchanged.
+			 * Method: yzddmr6/onepluspad-2pro-macos ThermalEnvelope.h:244-264 (BSD-2-Clause-Patent): the level is the thermal
+			 * stage's, temperature only; the 85.0 C edge is OUR cap's release (COOL_DECI), nothing of theirs.
+			 */
+			if (iopmhot != 0 && hotnow < (int32_t)cool_deci) {
+				warn = 0;
+				pct = 100;
+			}
 			if (hotnow >= 900 || (gears != 0 && gear >= 3)) {
 				warn = 10;
 			}
@@ -2672,7 +2804,9 @@ governor(uint32_t domains)
 			say("eld: storm over %u\n", touch_at > storm_t0);      /* (1: a touch, 0: the 75 s) */
 		}
 		if (idle_ui != 0) {
-			uint64_t end = hakios_ui_swap_at != 0 ? hakios_ui_swap_at + ui_window : 0;
+			/* P123-108: a slow animation's picture opens no window, not even a short one: a core looks at the window only when it goes
+			 * idle, so one that does so inside it would stay in WFI until its next interrupt, long after the end */
+			uint64_t end = hakios_ui_swap_at != 0 && !hakios_ui_slow(now) ? hakios_ui_swap_at + ui_window : 0;
 
 			if (touch_at != 0 && touch_at + (touch_floor > 1 ? touch_win : ui_window) > end) {
 				end = touch_at + (touch_floor > 1 ? touch_win : ui_window);
@@ -3290,7 +3424,10 @@ hakios_iceland_cpu_init(void)
 	uint32_t stage = 0;
 	thread_t thread;
 
-	/* from GenericARMPE::start (before the root is mounted) and from redwood_input_init: once */
+	/*
+	 * from GenericARMPE::start (called before the root is mounted; since P123-90, iceufs_startwait=0, the thread's first
+	 * governor / DDR votes come after the root) and from redwood_input_init: once
+	 */
 	/*
 	 * w4-perf: before anything here, the sensors the trips and the thermal level read (bsd/dev/hakios_iceland_tsens.c).
 	 * It starts nothing without icetsens / icecpu_trips / icegpu_thermal / thermal-level, and its thread waits 2 s, so

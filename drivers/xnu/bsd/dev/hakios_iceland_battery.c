@@ -77,6 +77,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/redwood_input.h>
+#include <sys/reboot.h>
 #include <sys/systm.h>
 
 #include "hakios_iceland_charger_plan.h"
@@ -447,6 +448,9 @@ static bool usbh_own_bus(void);
 static bool usbh_pd_contract(void);     /* S16 K6 DK-04 */
 static bool usbh_queue(const uint8_t *p, uint32_t n, uint32_t owner, uint32_t type, uint32_t opcode);
 static void usbh_service(void);
+/* INST17R6 S19-36 (iceucsi_ppmwait): UCSI's start (PPM_RESET) waits for the first battmgr refresh */
+static bool usbh_ppm_pending, usbh_batt_refreshed;
+static uint64_t usbh_ppm_at;
 /* DP4 (30 Nov 2026, bsd/dev/hakios_iceland_dp.c): icedp 0x01 sets the flag (0 without icedp: nothing changes here) */
 extern volatile uint32_t hakios_iceland_dp_pan_on;
 extern void hakios_iceland_dp_pan(const uint8_t *p, uint32_t n);
@@ -1762,6 +1766,209 @@ load_test(void)
 	    without, again, gauge[2], error, (int32_t)((int64_t)(without - (with + again) / 2) * gauge[2] / 1000), again - with);
 }
 
+/* ---- a low battery (P123-107) ------------------------------------------------------------------------------------ */
+
+/*
+ * P123-107: two things, each its own word, both built in (code default 1; =0 on a line = as before).
+ * icebatt_weak: a source is in (a weak PC port gives 4.4 W while the tablet takes 6 to 12 W: 22 Dec, 1.7 % lost in 13 minutes
+ * with macOS told "AC") but the battery has fallen at 10 % or less for 30 s with a mean below -100 mA: the round reports
+ * battery power (b.external 0), so RedwoodBattery's warn / critical marks and macOS's own low-battery warnings work. Back
+ * to the source as soon as the mean current is above +20 mA (it charges), the charge is 15 % or more, or the source is gone.
+ * icebatt_halt: on battery power (also the weak case above), the charge at 3 % or less with the pack under 3.9 V, or at 10 %
+ * or less with 3.30 V or less (our device tree's lowest design voltage), in three rounds in a row and for 60 s: the root
+ * domain gets the power emergency, which now asks powerd for an orderly shutdown (IOPMrootDomain.cpp; powerd answers with
+ * reboot3(RB_HALT)). Still up 60 s later: the kernel halts itself with RB_HALT (it writes the file systems out), at most 3
+ * tries. Never while a source carries the load, never on an unanswered or implausible reading (a reading out of 2800 mV..
+ * 3900 mV, or any round without a gauge answer, restarts the count). Reads and the root domain's message only: nothing is
+ * written to the charger or the PMIC.
+ * icebatt_testpct=N (1..100, tests only, not built in): N % stands in for the gauge's charge in the round (also for macOS)
+ * and the voltage check is skipped, so an unattended RAM boot can show the warning and the shutdown.
+ * Method: yzddmr6/onepluspad-2pro-macos 4bf785e47d (BSD-2-Clause-Patent) shuts down at 2 %; macOS's powerd answers the root
+ * domain's request with reboot3(RB_HALT) (Apple's published PowerManagement, pmconfigd.m). The marks and times are ours.
+ * Lines "icebatt: low battery: ...", rare.
+ */
+extern bool hakios_iceland_pm_emergency(void);       /* iokit/Kernel/IOPMrootDomain.cpp */
+extern uint32_t hakios_iceland_pm_sent(void);
+#define LOWB_WEAK_S     30
+#define LOWB_HALT_S     60
+#define LOWB_SANE_ROUNDS 5      /* sane readings in a row before anything is acted on */
+#define LOWB_NONE       1000
+static struct {
+	bool read, weak_word, halt_word, weak;
+	uint32_t testpct;
+	uint32_t drain_since_s;
+	uint32_t good_n, last_pct;
+	uint32_t crit_n, crit_since_s;
+	uint32_t asked, sent_base, sent_at_s, halt_tries;
+} lowb = { .last_pct = LOWB_NONE };
+
+static void
+lowb_words(void)
+{
+	uint32_t w;
+
+	if (lowb.read) {
+		return;
+	}
+	lowb.read = true;
+	/*
+	 * KERNEL-C4-FIX (22 Dec 2026, usbpower review): P123-107 is not ready (its repairs follow on p123-usbpower), so in
+	 * kernel-c4 both words are off by default (code default 0) until those repairs are confirmed; icebatt_weak=1 /
+	 * icebatt_halt=1 on a line turn them on for a test. The comment block above still describes the words as built in.
+	 */
+	w = 0;
+	(void)PE_parse_boot_argn("icebatt_weak", &w, sizeof(w));
+	lowb.weak_word = w != 0;
+	w = 0;
+	(void)PE_parse_boot_argn("icebatt_halt", &w, sizeof(w));
+	lowb.halt_word = w != 0;
+	w = 0;
+	(void)PE_parse_boot_argn("icebatt_testpct", &w, sizeof(w));
+	lowb.testpct = w >= 1 && w <= 100 ? w : 0;
+	say("low battery: icebatt_weak=%u icebatt_halt=%u%s\n", lowb.weak_word, lowb.halt_word,
+	    lowb.testpct != 0 ? " (icebatt_testpct set: the charge is pretended)" : "");
+}
+
+static void
+lowb_clear_halt(void)
+{
+	lowb.crit_n = 0;
+	lowb.crit_since_s = 0;
+	lowb.asked = 0;
+	lowb.sent_at_s = 0;
+	lowb.halt_tries = 0;
+}
+
+/* a round that has no usable reading: nothing counts any more, the sane run starts again */
+static void
+lowb_unread(void)
+{
+	lowb.good_n = 0;
+	lowb.last_pct = LOWB_NONE;
+	lowb_clear_halt();
+}
+
+/* true while a source is in but the battery falls at 10 % or less: report battery power */
+static bool
+lowb_weak(bool external, uint32_t pct, int32_t mean_ma)
+{
+	const uint32_t now = uptime_s();
+
+	if (!lowb.weak_word || !external) {
+		lowb.weak = false;
+		lowb.drain_since_s = 0;
+		return false;
+	}
+	if (lowb.weak) {
+		if (mean_ma > 20 || pct >= 15) {
+			lowb.weak = false;
+			lowb.drain_since_s = 0;
+			say("low battery: the source carries the load again (%d mA, %u %%): external power\n", mean_ma, pct);
+		}
+		return lowb.weak;
+	}
+	if (pct <= 10 && mean_ma < -100) {
+		if (lowb.drain_since_s == 0) {
+			lowb.drain_since_s = now;
+		} else if (now - lowb.drain_since_s >= LOWB_WEAK_S) {
+			lowb.weak = true;
+			say("low battery: a source is in but the battery falls (%d mA, %u %%) for %u s: battery power\n", mean_ma, pct,
+			    now - lowb.drain_since_s);
+		}
+	} else {
+		lowb.drain_since_s = 0;
+	}
+	return lowb.weak;
+}
+
+/*
+ * The orderly shutdown; external is what the round reports (0 = battery power, the weak case included). Everything that can reach
+ * the shutdown request, and after it the kernel's own halt (reboot_kernel RB_HALT), is in this function:
+ *  - icebatt_halt on, and the round is a battery-power round (never while a source carries the load);
+ *  - the gauge answered this round (a round without an answer calls lowb_unread) with a sane reading: charge 0..100 %, pack
+ *    2800..4600 mV, and no drop of more than 10 points since the round before (a battery cannot lose 10 % in 30 s: that is a
+ *    broken reading, zero, 0xFFFF or a jump); LOWB_SANE_ROUNDS sane rounds in a row since the thread's start or the last bad
+ *    one before any action, so the first readings after a start never count;
+ *  - the marks: 3 % or less with the pack under 3650 mV (a pack at 3 % is low; a charge reading of 0 beside 3.8 V is a lie), or
+ *    10 % or less with 3300 mV or less (our device tree's lowest design voltage);
+ *  - that held in 3 rounds in a row and for 60 s (a bad reading in between restarts it);
+ *  - then the root domain gets the emergency (repeated each round until it has really sent the shutdown request to powerd; it
+ *    drops it while booting or shutting down), and only after it has sent it, 60 s later and with the marks still holding in
+ *    that round, the kernel halts (RB_HALT), at most 3 tries.
+ * Nothing else calls hakios_iceland_pm_emergency or reboot_kernel from here.
+ */
+static void
+lowb_halt(bool external, uint32_t soc_h, uint32_t mv)
+{
+	static char why[] = "low battery";
+	const uint32_t now = uptime_s(), pct = (soc_h + 50) / 100;
+	const bool range = soc_h <= 10000 && mv >= 2800 && mv <= 4600;
+	const bool jump = lowb.last_pct != LOWB_NONE && lowb.last_pct > pct + 10;
+	bool crit;
+
+	if (!lowb.halt_word || external) {
+		lowb.good_n = 0;
+		lowb.last_pct = LOWB_NONE;
+		lowb_clear_halt();
+		return;
+	}
+	lowb.last_pct = range ? pct : LOWB_NONE;
+	if (!range || jump) {
+		if (lowb.crit_n != 0 || lowb.good_n != 0) {
+			say("low battery: a reading that cannot be (%u.%02u %%, %u mV): the count starts again\n", soc_h / 100, soc_h % 100, mv);
+		}
+		lowb.good_n = 0;
+		lowb_clear_halt();
+		return;
+	}
+	if (lowb.good_n < LOWB_SANE_ROUNDS) {
+		lowb.good_n++;
+		if (lowb.good_n < LOWB_SANE_ROUNDS) {
+			lowb_clear_halt();
+			return;
+		}
+	}
+	crit = (pct <= 3 && (lowb.testpct != 0 || mv < 3650)) || (pct <= 10 && mv <= 3300);
+	if (!crit) {
+		if (lowb.crit_n != 0) {
+			say("low battery: %u %%, %u mV: above the marks again\n", pct, mv);
+		}
+		lowb_clear_halt();
+		return;
+	}
+	if (lowb.crit_n == 0) {
+		lowb.crit_since_s = now;
+		say("low battery: %u %%, %u mV on battery power: the shutdown comes after 3 readings and %u s\n", pct, mv, LOWB_HALT_S);
+	}
+	if (lowb.crit_n < 1000) {
+		lowb.crit_n++;
+	}
+	if (lowb.crit_n < 3 || now - lowb.crit_since_s < LOWB_HALT_S) {
+		return;
+	}
+	if (lowb.sent_at_s == 0) {
+		if (lowb.asked != 0 && hakios_iceland_pm_sent() != lowb.sent_base) {
+			lowb.sent_at_s = now;           /* the root domain has sent the request to powerd: the 60 s start here */
+			say("low battery: powerd has been asked for the shutdown\n");
+			return;
+		}
+		if (lowb.asked == 0) {
+			lowb.sent_base = hakios_iceland_pm_sent();
+			say("low battery: %u %%, %u mV: asking for an orderly shutdown; the kernel halts %u s after powerd has been asked, "
+			    "if it still runs\n", pct, mv, LOWB_HALT_S);
+		}
+		lowb.asked++;
+		if (!hakios_iceland_pm_emergency()) {
+			say("low battery: the power root domain is not ready yet\n");
+		}
+	} else if (now - lowb.sent_at_s >= LOWB_HALT_S && lowb.halt_tries < 3) {
+		lowb.halt_tries++;
+		lowb.sent_at_s = now;
+		say("low battery: still running %u s after powerd was asked: halting (try %u)\n", LOWB_HALT_S, lowb.halt_tries);
+		(void)reboot_kernel(RB_HALT, why);
+	}
+}
+
 /* ---- a round ----------------------------------------------------------------------------------------------------- */
 
 static void
@@ -1771,16 +1978,22 @@ battery_round(unsigned round)
 	uint32_t fcc = 0, chg_type = 0, n;
 	bool have_gauge, have_status, have_online, have_v, have_i, have_adapter;
 	int32_t now_ma, mean_ma, low, high, in_mw, batt_mw;
+	bool ext_real;
 	struct redwood_battery_state b;
 	const uint32_t *g = gauge;
 
+	lowb_words();
 	have_gauge = read_gauge();
 	have_status = get_property(OP_BAT_PROPERTY_GET, BATT_STATUS, &status);
 	have_online = get_property(OP_USB_PROPERTY_GET, USB_ONLINE, &online);
 	if (!have_gauge) {
+		lowb_unread();
 		say("round %u: no gauge answer (status %s %u, usb online %s %u)\n", round, have_status ? "" : "?", status,
 		    have_online ? "" : "?", online);
 		return;
+	}
+	if (lowb.testpct != 0) {
+		gauge[3] = lowb.testpct * 100;          /* P123-107 icebatt_testpct: tests only */
 	}
 	now_ma = -(int32_t)g[1];
 	n = mean.n;
@@ -1833,7 +2046,12 @@ battery_round(unsigned round)
 	b.current_ua = mean_ma * 1000;
 	b.temperature_hundredths = (int32_t)g[0] * 10;
 	b.present = 1;
-	b.external = usbh_own_bus() ? 0 : have_online ? (online != 0) : (mean_ma > 0);   /* USBH-B: our own VBUS is no charger */
+	ext_real = usbh_own_bus() ? 0 : have_online ? (online != 0) : (mean_ma > 0);   /* USBH-B: our own VBUS is no charger */
+	b.external = ext_real && !lowb_weak(true, (g[3] + 50) / 100, mean_ma);   /* P123-107: a source that does not carry the load at <= 10 % */
+	if (!ext_real) {
+		(void)lowb_weak(false, 0, 0);
+	}
+	lowb_halt(b.external != 0, g[3], g[2]);
 	/* as the owner's Linux driver: the status follows the mean current, with 20 mA either side of 0 as "not charging" */
 	b.status = !b.external ? 2 : g[3] >= 10000 ? 4 : mean_ma > 20 ? 1 : mean_ma < -20 ? 2 : 3;
 	b.full_uah = (int32_t)g[6] * 1000;
@@ -1884,19 +2102,19 @@ battery_round(unsigned round)
 		static int last_external = -1;
 		static uint32_t said_r;
 		uint32_t n = 0;
-		bool change = last_external >= 0 && last_external != b.external;
+		bool change = last_external >= 0 && last_external != ext_real;
 
 		if (change) {
 			avg_reset();
 		}
-		last_external = b.external;
+		last_external = ext_real;
 		b.avg_ua = avg_mean(&n) * 1000;
 		b.avg_n = (int32_t)n;
 		if (said_r < 8 || change) {
 			said_r++;
 			say("icebat_avg: round %u: %d mA over %u reading%s of the last %u s (round mean %d mA)%s\n", round,
 			    b.avg_ua / 1000, n, n == 1 ? "" : "s", AVG_WINDOW_S, mean_ma,
-			    change ? (b.external ? "; charger attached: window reset" : "; charger removed: window reset") : "");
+			    change ? (ext_real ? "; charger attached: window reset" : "; charger removed: window reset") : "");
 		}
 	}
 	redwood_battery_report(&b);
@@ -2113,6 +2331,30 @@ usbh_pan(const uint8_t *p, uint32_t n)
 	}
 }
 
+/*
+ * INST17R6 S19-36, iceucsi_ppmwait (code default 1; =0 off = UCSI starts at the channel's open, as before). UCSI's first command
+ * (PPM_RESET on owner 32779) went out at the channel's open, before the battery manager's (owner 32778) first refresh had read the
+ * contract the bootloader handed over. Now the start waits for that first refresh, at least 250 ms and at most 1500 ms after the
+ * open. Method: UniXNU/UniXNU-sheng PR #193 package/ShengBattery.cpp (BSD-2-Clause-Patent; open, not run on Darwin): the same
+ * floor and fallback. Ours: the refresh is battery_round(1) of this thread; while the start is held the VBUS rule holds too
+ * (usbh_vbus), so the r5 dock fix (icebatt_otgfast: no wait without a fresh status) cannot put VBUS out into a dock whose charger
+ * UCSI has not been asked about yet. The PD 9 V request is not touched.
+ */
+static void
+usbh_ppm_check(void)
+{
+	const uint64_t el = usbh_ms() - usbh_ppm_at;
+
+	if (el < 250 || (!usbh_batt_refreshed && el < 1500)) {
+		return;
+	}
+	usbh_ppm_pending = false;
+	say("iceucsi_ppmwait: PPM_RESET after %llu ms (%s)\n", el, usbh_batt_refreshed ? "the first battmgr refresh is done" :
+	    "the 1500 ms fallback");
+	usbh_last_rx = usbh_ms();
+	usbh_send(ucsi_start(&usbh->ucsi, usbh->out));
+}
+
 /* between pumps (wait_pumping): the queued messages, the UCSI poll every 20 ms and its 2 s watchdog */
 static void
 usbh_service(void)
@@ -2123,6 +2365,9 @@ usbh_service(void)
 		return;
 	}
 	usbh_busy = 1;
+	if (usbh_ppm_pending) {
+		usbh_ppm_check();
+	}
 	while (usbh_tail != usbh_head) {
 		uint32_t s = usbh_tail % USBH_SLOTS;
 
@@ -2187,8 +2432,17 @@ usbh_start(void)
 	}
 	say("iceusbh: %#x on the channel\n", usbh_bits);
 	if (usbh_bits & ICEUSBH_TC) {
+		uint32_t w = 1;
+
+		(void)PE_parse_boot_argn("iceucsi_ppmwait", &w, sizeof(w));
 		usbh_last_rx = usbh_ms();
-		usbh_send(ucsi_start(&usbh->ucsi, usbh->out));
+		if (w != 0) {
+			usbh_ppm_pending = true;
+			usbh_ppm_at = usbh_ms();
+			say("iceucsi_ppmwait=1: UCSI's PPM_RESET waits for the first battmgr refresh (250 ms floor, 1500 ms fallback); iceucsi_ppmwait=0 starts it now\n");
+		} else {
+			usbh_send(ucsi_start(&usbh->ucsi, usbh->out));
+		}
 	}
 	if ((usbh_bits & ICEUSBH_DP) && !glink_send(pan_en, sizeof(pan_en))) {
 		say("iceusbh: no intent (%u B)\n", (uint32_t)sizeof(pan_en));
@@ -2224,7 +2478,13 @@ usbh_vbus(void)
 	if (!vb.started) {
 		vb.started = true;
 		vb.ma = 2000;                   /* R5 A1: the owner's Linux asks 2000 mA before VBUS_ENABLE; iceusbh_ma=500 is the earlier default */
-		vb.limit_s = 1200;
+		/*
+		 * P123-98: no time limit by default (0). An unpowered dock, stick or keyboard lost its power after 1200 s (16 Dec,
+		 * "1200/1200 s ... bus 3 mV"). Every other guard of iceusbh_vbus_ok stays (3600 mV, 15 %, 0..45 C, no charger, no
+		 * refusal), checked every 2 to 5 s. Our own Linux on this tablet has no time limit either (qcom_battmgr.c, GPL-2.0, fact only).
+		 * iceusbh_vbus_s=1200 on a line is the old 20 minutes. With no limit the progress line comes every 10 minutes, not every minute.
+		 */
+		vb.limit_s = 0;
 		PE_parse_boot_argn("iceusbh_ma", &vb.ma, sizeof(vb.ma));
 		PE_parse_boot_argn("iceusbh_vbus_s", &vb.limit_s, sizeof(vb.limit_s));
 		vb.ma = vb.ma < 100 ? 100 : vb.ma > 2000 ? 2000 : vb.ma;   /* (the owner's Linux asks 2000) */
@@ -2358,6 +2618,9 @@ usbh_vbus(void)
 			}
 		}
 	}
+	if (ok && usbh_ppm_pending) {
+		ok = 0;         /* INST17R6 S19-36: UCSI has not been started yet (iceucsi_ppmwait): the rule waits for it, at most 1500 ms */
+	}
 	if (ok && !vb.on) {
 		vb.on = set_property(OP_OPLUS_SET, OPLUS_OTG_BOOST_MA, vb.ma, "boost ma") &&
 		    set_property(OP_OPLUS_SET, OPLUS_OTG_VBUS_ENABLE, 1, "vbus on");
@@ -2424,7 +2687,7 @@ usbh_vbus(void)
 		uint32_t now = (uint32_t)vb.on | cid << 1 | online << 3 | (uint32_t)vb.sourcing << 5 | usbh_notif << 6 |
 		    (uint32_t)vb.refused << 10;
 
-		if (now != said || (vb.on && vb.on_s % 60 == 0 && (!now_bits || vb.on_s != said_s))) {
+		if (now != said || (vb.on && vb.on_s % (vb.limit_s == 0 ? 600 : 60) == 0 && (!now_bits || vb.on_s != said_s))) {
 			said = now;
 			said_s = vb.on_s;
 			if (now_bits) {
@@ -2625,6 +2888,7 @@ icebatt_thread(void *parameter, __unused wait_result_t result)
 	}
 	for (unsigned round = 1;; round++) {
 		battery_round(round);
+		usbh_batt_refreshed = true;     /* INST17R6 S19-36: UCSI's start may go (iceucsi_ppmwait) */
 		dark_w = 0;                     /* PWR EL-P5: the round read the gauge */
 		if (stage >= 5) {
 			charger_poll();         /* (the first one decides, right after the first round's lines) */

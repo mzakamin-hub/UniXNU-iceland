@@ -120,6 +120,7 @@ static const struct i2c_bus {
 static uint32_t found_ctl[2][2];
 static uint64_t quarter_ticks;          /* a quarter of a 100 kHz period, in timebase ticks */
 static uint32_t level_max = 3542, level_now, found_level;
+static uint32_t level_shown;            /* what the ICs were told last: level_now, or 0 while the panel is kept dark (set_locked) */
 static bool ready, found_on;
 static bool dry;                        /* icebl_dry=1: a model instead of the ICs */
 static uint32_t writes, write_errors;   /* level writes since ready (each is both ICs) */
@@ -305,6 +306,22 @@ ic_state(unsigned i, uint8_t *id, uint8_t *en, uint32_t *lvl)
  */
 static bool sleep_dark;
 
+/*
+ * P123-107d (22 Dec 2026): the dark of the idle timer (kit2 g-hw (U1), below) keeps a level in the same way. macOS sets a new level by itself, at
+ * every change of the power source for one; shown at once it lit the dark panel, and the timer left it lit until somebody touched the tablet. It
+ * is kept now and comes back with the light: with a touch or a key, or when the light is ordered on (hakios_iceland_backlight_power(1)).
+ */
+static volatile uint32_t idle_dark;     /* 1: the idle timer put the light out */
+static volatile uint64_t idle_last;     /* the last use: the timer's minutes count from here */
+
+/* the light is wanted: the timer's dark is over and its minutes start anew (the time first: idle_tick looks at it again after its idle_dark = 1) */
+static void
+idle_lit(void)
+{
+	idle_last = mach_absolute_time();
+	__atomic_store_n(&idle_dark, 0, __ATOMIC_RELEASE);
+}
+
 /* with icebl_lock held; level 0 = off */
 static int
 set_locked(uint32_t lvl)
@@ -315,7 +332,7 @@ set_locked(uint32_t lvl)
 	if (lvl > level_max) {
 		lvl = level_max;
 	}
-	shown = sleep_dark ? 0 : lvl;
+	shown = (sleep_dark || idle_dark) ? 0 : lvl;
 	writes++;
 	/*
 	 * S16-K1 C2-M11 / OB S13-034, boot-arg icebl_vbl (code default 1, =0 off: as before): one frame is corrupted at each brightness
@@ -334,7 +351,7 @@ set_locked(uint32_t lvl)
 			vbl = v != 0;
 		}
 		extern uint32_t hakios_iceland_dpu_vbl_in_us(void);
-		if (vbl == 1 && !dry && writes > 1 && shown != level_now && !sleep_dark) {
+		if (vbl == 1 && !dry && writes > 1 && shown != level_shown && !sleep_dark) {
 			const uint32_t us = hakios_iceland_dpu_vbl_in_us();
 
 			if (us != 0 && us <= 9000) {
@@ -380,6 +397,7 @@ set_locked(uint32_t lvl)
 		}
 	}
 	level_now = lvl;
+	level_shown = shown;
 	if (!ok) {
 		write_errors++;
 	}
@@ -582,8 +600,10 @@ hakios_iceland_backlight_restore(void)
 	}
 	auto_set(false, "the run's end");       /* w4-auto: off, and a tick still queued goes */
 	lck_mtx_lock(&icebl_lock);
+	idle_lit();                             /* P123-107d: nothing keeps the panel dark for U-Boot and the next system */
+	sleep_dark = false;
 	want = found_on ? found_level : 0;
-	if (writes != 0 && level_now != want) {
+	if (writes != 0 && level_shown != want) {
 		error = set_locked(want);
 		say("the run's end: level back to %u as found (%d); %u writes, %u failed\n", want, error, writes, write_errors);
 	} else {
@@ -607,12 +627,13 @@ hakios_iceland_backlight_set(uint32_t lvl)
 	return error;
 }
 
-/* the level set now (0 before icebl>=2 found the ICs); for iokit/Kernel/HakiosIcelandBacklightUI.cpp (icebl_ui=1) */
+/* the level the panel shows (0: dark, for whatever reason, or before icebl>=2 found the ICs); for iokit/Kernel/HakiosIcelandBacklightUI.cpp
+ * (icebl_ui=1) and the processor's floor while the panel is lit (hakios_iceland_cpu.c icecpu_floor) */
 uint32_t hakios_iceland_backlight_level(void);
 uint32_t
 hakios_iceland_backlight_level(void)
 {
-	return ready ? level_now : 0;
+	return ready ? level_shown : 0;
 }
 
 /*
@@ -686,6 +707,9 @@ hakios_iceland_backlight_power(int on)
 		return ENODEV;
 	}
 	lck_mtx_lock(&icebl_lock);
+	if (on) {
+		idle_lit();                             /* P123-107d: an order to light, whoever gives it */
+	}
 	if (fade_ms != 0 && fade_call != NULL) {        /* 25ap1 */
 		fade_gen++;                             /* a fade still running stops at its next step */
 		if (!on) {
@@ -728,19 +752,42 @@ hakios_iceland_backlight_power(int on)
  * hakios_iceland_backlight_input()) lights it again from a second thread call and is not passed on to macOS (a touch until
  * every finger is up, a key until its release), so waking the panel never taps what is under the finger. Only a dark
  * this timer made is undone by input; a light someone else put out (the power key's icehid_power=4, the system's sleep)
- * is left to them. Input that does not pass those three entries (a Bluetooth or USB keyboard / mouse) does not count:
- * with only such input the panel goes dark after N minutes all the same. Needs icebl=2 (or icebl_dry=1's model).
- * Lines "icebl: idle: ...".
+ * is left to them. A level set in this dark is kept for the light's return (P123-107d, above set_locked). Needs icebl=2 (or
+ * icebl_dry=1's model). Lines "icebl: idle: ...".
+ *
+ * P123-106 (22 Dec 2026), boot-arg iceidle_busy (built in =1; =0 off: only a finger and the side keys count, as before). The light
+ * went out in the middle of a film and while the owner typed on a Bluetooth keyboard. The same look every 10 s now also takes
+ * for use:
+ *   - moving pictures: IDLE_PICS or more new pictures in 10 s (the display's accepted swaps), two looks in a row. A film has 240
+ *     and more; a slow animation (94 to 96 in 10 s for ten minutes in the log of 22 Dec) and the clock (one a minute) stay under
+ *     it, and one burst (an app's start, a notification: 152 and 206 in that log) is no film: the light still goes out;
+ *   - a Bluetooth or USB keyboard or mouse in use (native_gop_user_idle_ns, NativeGopDisplayProbe.cpp: macOS's own time since the
+ *     last user event, asked for only while such a device is attached). Used in the dark it lights the panel, at most a second
+ *     later; its key or click reaches macOS as before. Pictures alone never light a dark panel.
+ * kern.icebl_idle says what the last look found.
  */
-static uint32_t idle_min;
-static volatile uint64_t idle_last;
-static volatile uint32_t idle_dark;     /* 1: this timer put the light out */
+#define IDLE_TICK_S     10
+#define IDLE_PICS       150
+
+extern uint32_t native_gop_swaps_accepted(void);        /* iokit/Native/GopFramebuffer/NativeGopDisplayProbe.cpp */
+extern uint64_t native_gop_user_idle_ns(void);          /* the same file */
+
+static uint32_t idle_min;               /* (idle_dark and idle_last stand above set_locked) */
 static thread_call_t idle_call, idle_on_call;
+static struct {
+	bool on, user, had;             /* iceidle_busy; a Bluetooth or USB keyboard or mouse is attached: at the last look; at any since the start */
+	uint32_t seen, pics, row;       /* the display's picture count at the last look; pictures in 10 s then; looks in a row with IDLE_PICS */
+	uint64_t at, dark_at;           /* when that look was; when this timer put the light out */
+	uint32_t films, keys, lit;      /* looks that found a film; looks where a key or a mouse moved the timer; panels it lit */
+} busy;
 
 int hakios_iceland_backlight_input(void);
 int
 hakios_iceland_backlight_input(void)
 {
+	extern void hakios_iceland_dpu_awake(void);     /* bsd/dev/hakios_iceland_dpu.c */
+
+	hakios_iceland_dpu_awake();             /* P123-64: icevrr: 120 Hz again before the picture that follows (nothing without the word) */
 	if (idle_min == 0 || !ready) {
 		return 0;
 	}
@@ -766,16 +813,63 @@ idle_on(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 	say("idle: input: the panel lit again (%d)\n", hakios_iceland_backlight_power(1));
 }
 
+/* P123-106: a look's pictures against IDLE_PICS in 10 s, whatever the time since the look before (a late tick is no film) */
+static bool
+busy_film(uint32_t pics, uint64_t ns)
+{
+	return ns != 0 && (uint64_t)pics * IDLE_TICK_S * NSEC_PER_SEC >= (uint64_t)IDLE_PICS * ns;
+}
+
+/* P123-106: moving pictures or a Bluetooth / USB keyboard or mouse in use move the idle timer; true: used since the light went out */
+static bool
+busy_look(uint64_t now)
+{
+	const uint32_t seen = native_gop_swaps_accepted(), pics = seen - busy.seen;
+	const uint64_t user = native_gop_user_idle_ns();
+	uint64_t ns, slack, used = 0;
+
+	absolutetime_to_nanoseconds(now - busy.at, &ns);
+	busy.pics = ns != 0 ? (uint32_t)((uint64_t)pics * IDLE_TICK_S * NSEC_PER_SEC / ns) : 0;
+	busy.seen = seen;
+	busy.at = now;
+	busy.row = busy_film(pics, ns) ? busy.row + 1 : 0;
+	if (busy.row >= 2) {
+		busy.films++;
+		idle_last = now;
+	}
+	busy.user = user != UINT64_MAX;
+	busy.had = busy.had || busy.user;
+	if (busy.user) {
+		nanoseconds_to_absolutetime(user, &used);
+		used = used < now ? now - used : 0;
+	}
+	/* the same event read twice differs by the time the look takes: a newer one is newer by more than 100 ms */
+	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &slack);
+	if (used > idle_last + slack) {
+		busy.keys++;
+		idle_last = used;
+	}
+	return used > busy.dark_at;
+}
+
 static void
 idle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 {
 	uint64_t ns, deadline;
 
-	absolutetime_to_nanoseconds(mach_absolute_time() - idle_last, &ns);
+	if (busy.on && busy_look(mach_absolute_time()) && __atomic_exchange_n(&idle_dark, 0, __ATOMIC_ACQ_REL) != 0) {
+		busy.lit++;
+		idle_on(NULL, NULL);
+	}
+	const uint64_t last = idle_last;        /* before the clock: a touch in between must not look like the future */
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
 	if (!idle_dark && !sleep_dark && level_now != 0 && ns >= (uint64_t)idle_min * 60 * NSEC_PER_SEC) {
+		busy.dark_at = mach_absolute_time();
 		idle_dark = 1;                  /* first: an input from here on lights it again */
-		if (hakios_iceland_backlight_power(0) != 0) {
-			idle_dark = 0;
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);        /* against idle_lit() and an input: they see the 1, or this sees their time */
+		if (idle_last != last || hakios_iceland_backlight_power(0) != 0) {
+			(void)hakios_iceland_backlight_power(1);        /* used since the look above, or an IC did not answer: lit, the minutes anew */
 		} else {
 			say("idle: %u min without touch or key: the panel dark\n", idle_min);
 			if (!idle_dark) {
@@ -783,7 +877,9 @@ idle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 			}
 		}
 	}
-	clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
+	/* in the dark once there was a keyboard or mouse: a look a second, so its first key shows soon (a Bluetooth one drops its link when it is
+	 * not used, and comes back with that key) */
+	clock_interval_to_deadline(idle_dark && busy.had ? 1 : IDLE_TICK_S, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(idle_call, deadline);
 }
 
@@ -795,10 +891,37 @@ idle_start(void)
 	}
 	idle_on_call = thread_call_allocate(idle_on, NULL);
 	idle_call = thread_call_allocate(idle_tick, NULL);
-	idle_last = mach_absolute_time();
-	say("idle: the panel dark after %u min without touch or key (iceidle_panel)\n", idle_min);
+	busy.seen = native_gop_swaps_accepted();
+	idle_last = busy.at = busy.dark_at = mach_absolute_time();
+	say("idle: the panel dark after %u min without touch or key (iceidle_panel)%s\n", idle_min,
+	    busy.on ? "; a film and a Bluetooth or USB keyboard or mouse count too (iceidle_busy)" : "");
 	thread_call_enter(idle_call);
 }
+
+/*
+ * P123-106: kern.icebl_idle (read only; ask for it by name): the minutes (0: no timer), iceidle_busy, the panel dark by this timer, seconds
+ * since the last use, then the last look: pictures in 10 s, a keyboard or mouse attached; since the start: looks that found
+ * a film, looks where a keyboard or mouse moved the timer, panels it lit; the level set and the level the panel shows (0: dark).
+ */
+static int
+sysctl_icebl_idle SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[160];
+	uint64_t ns = 0;
+	const uint64_t last = idle_last;
+
+	if (idle_call != NULL) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
+	}
+	const int n = scnprintf(text, sizeof(text), "min=%u busy=%u dark=%u idle_s=%llu pics=%u attached=%u films=%u keys=%u lit=%u level=%u shown=%u",
+	    idle_call != NULL ? idle_min : 0, busy.on, idle_dark, ns / NSEC_PER_SEC, busy.pics, busy.user, busy.films, busy.keys, busy.lit,
+	    level_now, hakios_iceland_backlight_level());
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icebl_idle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_icebl_idle, "A",
+    "the Pad 4's idle light timer (iceidle_panel, iceidle_busy) and what its last look found");
 
 /*
  * ---- w4-auto: the level follows the ambient light ----------------------------------------------------------------
@@ -1185,7 +1308,7 @@ icebl_thread(void *parameter, __unused wait_result_t result)
 		level_max = 3542;
 	}
 	if (dry) {                              /* w3-keys: the model; no pin, no IC */
-		found_level = level_now = 1417;
+		found_level = level_now = level_shown = 1417;
 		found_on = true;
 		ready = stage >= 2;
 		say("icebl_dry=1: NO HARDWARE, a model of the two ICs (found on, level 1417); %s, max %u\n",
@@ -1225,7 +1348,7 @@ icebl_thread(void *parameter, __unused wait_result_t result)
 		say("%s; pins put back\n", any ? "icebl=1: read only, stopping" : "no KTZ8869 answers: no backlight control");
 		return;
 	}
-	level_now = found_on ? found_level : 0;
+	level_now = level_shown = found_on ? found_level : 0;
 	ready = true;
 	lck_mtx_unlock(&icebl_lock);
 	say("ready: level %u (%s), max %u; sysctl kern.icebl_level\n", level_now, found_on ? "on" : "off", level_max);
@@ -1267,6 +1390,11 @@ hakios_iceland_backlight_init(void)
 	}
 	if (PE_parse_boot_argn("iceidle_panel", &idle_min, sizeof(idle_min)) && idle_min > 240) {   /* kit2 g-hw (U1) */
 		idle_min = 240;
+	}
+	{
+		uint32_t b = 0;
+
+		busy.on = PE_parse_boot_argn("iceidle_busy", &b, sizeof(b)) && b != 0;     /* P123-106 */
 	}
 	if (PE_parse_boot_argn("icebl_fade", &fade_ms, sizeof(fade_ms)) && fade_ms != 0) {     /* 25ap1 */
 		fade_ms = fade_ms < 100 ? 100 : fade_ms > 1000 ? 1000 : fade_ms;

@@ -65,6 +65,7 @@ extern "C" volatile uint64_t native_legacy_views[6];
 extern "C" unsigned int vm_page_wire_count;     /* osfmk/vm/vm_resident.c (as iokit/Kernel/RedwoodGPU.cpp reads it) */
 extern "C" volatile uint64_t native_legacy_gpuwait[3];
 extern "C" volatile uint32_t native_legacy_direct[14];
+extern "C" volatile uint32_t native_legacy_fence250;   // kernel C2 d: direct-path fence waits that reached 250 ms, alone
 extern "C" volatile uint64_t native_legacy_lock[12];       // w6-perf vsync-lock=1 (NativeLegacyDisplay.cpp)
 extern "C" int hakios_iceland_dpout_lazy(void (*create)(void));   /* bsd/dev/hakios_iceland_dpu.c */
 extern "C" bool hakios_iceland_gpu_agx_up(void);             /* bsd/dev/hakios_iceland_gpu.c (bsd/conf/files: standard) */
@@ -203,8 +204,8 @@ void report(void *, wait_result_t)
 		const volatile uint32_t *x = native_legacy_direct;
 		if (x[0] || x[2]) {
 			icequiet_stat(IOLog, "disp: %u s: direct: %u flips, %u mapped (%u failed, %u let go), latch %u/%u us, %u copied instead, "
-			    "fence waits %u (%u us mean, %u cut)\n", round * 10, x[0], x[1], x[2], x[6], x[0] ? x[5] / x[0] : 0, x[4], x[7],
-			    x[9], x[9] ? x[10] / x[9] : 0, x[12]);
+			    "fence waits %u (%u us mean, %u cut); %u reached 250 ms\n", round * 10, x[0], x[1], x[2], x[6], x[0] ? x[5] / x[0] : 0, x[4], x[7],
+			    x[9], x[9] ? x[10] / x[9] : 0, x[12], native_legacy_fence250);
 		}
 		// vsync-lock=1 (w6-perf), since the start: ticks placed by the panel's phase / by its period only / by the tick's own clock;
 		// stops when idle and starts after; the panel's measured period (and rate); refreshes a tick; the mean distance of a refresh
@@ -622,11 +623,60 @@ void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uin
 {
 }
 
-/* NMR (b): the swaps this display accepted so far (iokit/Kernel/AGXAccelerator.cpp, agx-nmfb) */
+/* NMR (b): the swaps this display accepted so far (iokit/Kernel/AGXAccelerator.cpp, agx-nmfb; P123-106: bsd/dev/hakios_iceland_backlight.c) */
 extern "C" uint32_t native_gop_swaps_accepted(void);
 uint32_t native_gop_swaps_accepted(void)
 {
 	return gAccepted;
+}
+
+// P123-106 (iceidle_busy=1, bsd/dev/hakios_iceland_backlight.c): nanoseconds since the last user event as macOS counts it, while a keyboard or a
+// mouse that is not the tablet's own is attached (Bluetooth: bluetoothd's IOHIDUserDevice; USB); UINT64_MAX without one, or when macOS does
+// not say. The time is IOHIDSystem's "HIDIdleTime": its event server resets it at every key, click and move (IOHIDSystem::setProperties,
+// "IOHIDActivityUserIdle" 0). The attached device is asked for because macOS counts a turn of the tablet (our motion sensor's orientation
+// event) as user activity too: without it the light would stay on in a bag. Read only: the registry, no hardware.
+// Fact behind it: on macOS 27.3 a Bluetooth keyboard's keys and a mouse's moves reset HIDIdleTime, 7 of 7 (lenzhang/UniXNU-xiaomipad8pro
+// docs/drivers/bluetooth.md 8.8, GPL-2.0-or-later: the fact only).
+extern "C" uint64_t native_gop_user_idle_ns(void);
+uint64_t native_gop_user_idle_ns(void)
+{
+	uint64_t ns = 0;
+	bool external = false;
+	OSDictionary *match = IOService::serviceMatching("IOHIDDevice");
+	OSIterator *devices = match ? IOService::getMatchingServices(match) : nullptr;
+	while (OSObject *object = devices && !external ? devices->getNextObject() : nullptr) {
+		IOService *device = OSDynamicCast(IOService, object);
+		OSObject *all = device && !device->metaCast("NativeIcelandHid") ? device->copyProperty("DeviceUsagePairs") : nullptr;
+		OSArray *pairs = OSDynamicCast(OSArray, all);
+		for (unsigned i = 0; pairs && i < pairs->getCount(); i++) {
+			OSDictionary *pair = OSDynamicCast(OSDictionary, pairs->getObject(i));
+			OSNumber *p = pair ? OSDynamicCast(OSNumber, pair->getObject("DeviceUsagePage")) : nullptr;
+			OSNumber *u = pair ? OSDynamicCast(OSNumber, pair->getObject("DeviceUsage")) : nullptr;
+			// HID Usage Tables, Generic Desktop: pointer 1, mouse 2, keyboard 6, keypad 7
+			external |= p && u && p->unsigned32BitValue() == 1 && u->unsigned32BitValue() < 8 && (0xc6u >> u->unsigned32BitValue() & 1);
+		}
+		OSSafeReleaseNULL(all);
+	}
+	OSSafeReleaseNULL(devices);
+	OSSafeReleaseNULL(match);
+	if (external) {
+		OSDictionary *system = IOService::serviceMatching("IOHIDSystem");
+		IOService *events = system ? IOService::copyMatchingService(system) : nullptr;
+		OSObject *idle = events ? events->copyProperty("HIDIdleTime") : nullptr;     // computed when it is serialized
+		OSSerialize *text = idle ? OSSerialize::withCapacity(256) : nullptr;
+		if (text && idle->serialize(text)) {
+			// <integer size="64" ID="0">0x...</integer>
+			const char *at = strnstr(text->text(), ">0x", text->getLength());
+			for (at = at ? at + 3 : ""; (*at >= '0' && *at <= '9') || (*at >= 'a' && *at <= 'f'); at++) {
+				ns = ns << 4 | (uint64_t)(*at <= '9' ? *at - '0' : *at - 'a' + 10);
+			}
+		}
+		OSSafeReleaseNULL(text);
+		OSSafeReleaseNULL(idle);
+		OSSafeReleaseNULL(events);
+		OSSafeReleaseNULL(system);
+	}
+	return ns ? ns : UINT64_MAX;    // (0: no such device, no answer, or macOS's event system is closed)
 }
 
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *, const void *)

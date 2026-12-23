@@ -61,7 +61,10 @@
 // w4-audio (audio stage 2 / 3): icesnddev=2 publishes a second device beside the speaker, the microphone: UID "Mic", one
 // input stream (48 kHz, 1 x 16 bit, terminal 'micr'), piano's second device. Its engine fills the period the position just
 // passed from redwood_audio_capture() (bsd/dev/redwood_audio.c: the source a driver registered -- on the tablet the DSP's
-// capture service, hakios_iceland_adsp.c icemic_svc=1 -- or silence). Volume and mute stay the audio server's: its
+// capture path, which hakios_iceland_adsp.c opens while this device's IO runs (P123-96, icemic_od=1: iceland_mic_io) -- or
+// silence). Who may hear it is macOS's to decide, as on any Mac: its audio server asks for the permission and shows the
+// recording dot, so with icemic_od=1 nothing but the audio server can open "Mic" (newUserClient).
+// Volume and mute stay the audio server's: its
 // VirtualAudio layer makes the "Speaker" UID a speaker port with its own software volume, so what reaches the ring is
 // already at the user's level, and the kernel's cap (icesnd_cap) bounds it below that; a SetControlValue call is logged.
 // icesnddev_beep=T: at T s of uptime, if the audio server holds the speaker, six presses 3 s apart, the letter q and
@@ -75,7 +78,7 @@
 // and closes (a probe, a restarted client) no longer stops what another plays. Before, one device-wide `running` meant any
 // connection's StopIO, and the close of any connection that had ever started, stopped everyone (sheng #162
 // ShengAudioClient.h; Apple's IOAudioEngine counts its active user clients the same way). The self-test is an owner too.
-// A-1b, icesnd_volctl=1 (off by default; without it nothing here changes): the speaker publishes a volume control
+// A-1b, icesnd_volctl=1 (INST17R8: on by its code default; icesnd_volctl=0: nothing here changes): the speaker publishes a volume control
 // (levl/vlme, raw 0..64, four raw steps per macOS key step) and a mute control (togl/mute) the system slider and keys drive
 // through SetControlValue (selector 2), in piano's IOAudio2 form (lenzhang/UniXNU-xiaomipad8pro e76e8079,
 // package/PianoAudio/PianoAudioDevice.cpp makeControl, AudioLevelDictionary.h, AudioControlNotification.h; BSD-2-Clause-Patent,
@@ -121,6 +124,20 @@
 // 'ispk', so stock DictationServices sees an internal microphone (source 0 with no ssrc/ssc# scored it
 // unusable, PR202's #199 on their tablet). PR202 was host-verified only (stock ASDT factory round-trip,
 // score 101) and explicitly unbooted; the device proof here is owed (kernwa STATUS).
+//
+// INST17R8 N-13 (17 Dec 2026). icemic_level (built in by its code default 1; icemic_level=0 on a line: no input control, as
+// before): the "Mic" device publishes an input-scope level control (ID 1, levl/vlme, scope 'inpt', the main element, raw
+// 0..64 on sheng #162's curve, the speaker's map) that Sound > Input's slider and AppleScript's input volume drive through
+// SetControlValue. It moves the gain of the one TX path the capture service runs, Fedora's UCM default (OnePlus-Pad4
+// HiFi.conf "Mic"): AMIC1, the bottom microphone -> WCD9395 ADC1 -> swr2 -> TX macro DEC0; the gain is TX_DEC0 Volume
+// (TX0_VOL_CTL, 1 dB steps): raw 64 = the UCM level (+0 dB, never above it), lower = that many dB down on the curve, raw 0
+// = the register's floor (-84 dB). bsd/dev/hakios_iceland_adsp.c writes it from its capture loop (iceland_mic_level_set);
+// ADC1 Volume 14 and MIC BIAS1 stay. The second microphone (AMIC5 / ADC2 / DEC1) is not used. A value the HAL sends as a
+// Float32 / Float64 scalar (0..1) is taken as opp's decoder does. Method: opp drivers/soc/audio Sm8750Audio/AudioControl.h
+// (yzddmr6/onepluspad-2pro-macos a7d97d915a, BSD-2-Clause-Patent: the input scope, the scalar decoding), piano's
+// makeControl (above); values from our codec and UCM.
+// The same commit makes icesnd_volctl's code default 1 (icesnd_volctl=0 on a line: no speaker volume, as before): proven on
+// the RAM lines since AUD2, and the install line has no room for the word.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -138,6 +155,8 @@
 #include <kern/ipc_mig.h>
 #include <mach/message.h>
 #include <pexpert/pexpert.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "IcelandAudioVolume.h"
@@ -150,6 +169,14 @@ void redwood_audio_play(const int16_t *frames, uint32_t count);         // bsd/d
 uint32_t redwood_audio_capture(int16_t *mono, uint32_t count);          // bsd/dev/redwood_audio.c
 void iceland_hid_line(const char *line);                                // iokit/Native/IcelandHid/IcelandHidProbe.cpp
 uint32_t iceland_snd_cap(void);                                         // bsd/dev/hakios_iceland_adsp.c
+bool iceland_snd_volume(uint32_t q24);                                  // ... P123-97: true: the sound service applies it
+uint32_t iceland_snd_latency(void);                                     // ... frames from this device to the speakers
+void iceland_mic_level_set(int32_t db);                                 // ... INST17R8 N-13: the TX_DEC0 offset (0 .. -84 dB)
+void iceland_mic_io(bool on);                                           // ... P123-96: macOS records from "Mic" (or stopped)
+uint32_t iceland_mic_latency(void);                                     // ... frames from the microphone to this device
+void iceland_mic_stats(uint32_t *opens, uint32_t *fails, int *rms);     // ... for the self-test
+bool iceland_snd_is_live(void);
+uint32_t hakios_icequiet(uint32_t family);                              // osfmk/arm64/loader_return.c: 0x02 = the statistics family
 // For a post-mortem: the stage (4 published; negative: the step that failed) and the engines' counters.
 extern volatile int iceland_audio_dev_stage;
 extern volatile uint32_t iceland_audio_dev_clients, iceland_audio_dev_running, iceland_audio_dev_in_running;
@@ -243,12 +270,12 @@ inSafetyOffset()
 uint32_t
 outLatency()
 {
-	return periodFrames();
+	return periodFrames() + iceland_snd_latency();  // P123-97: and the pieces at the DSP (0 with icesnd_tone=0)
 }
 uint32_t
 inLatency()
 {
-	return periodFrames();
+	return periodFrames() + iceland_mic_latency();  // P123-96: the DSP's 80 ms buffers (0 without the microphone)
 }
 // The period in us, so a stop line multiplies periods by it and divides once (no integer-ms truncation
 // at the 1 ms period).
@@ -275,9 +302,49 @@ initPeriodFrames()
 // Wired kernel memory a client maps: the engine status and the ring.
 const IOOptionBits kShared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
 uint32_t gUnknownLogged;
+const uid_t kAudioServer = 202;         // P123-96: _coreaudiod, the user macOS's audio server runs as
+uint32_t gRefusedLogged;                // ... the lines about others that tried to open "Mic", bounded
 uint32_t gOwnLogged, gVolLogged;        // AUD2: the ownership and volume lines, bounded
 uint32_t gDpVolLogged;                  // DPA3: the TV's volume / mute lines, bounded (400)
-bool gVolCtl;                           // AUD2: icesnd_volctl=1
+bool gVolCtl;                           // AUD2: icesnd_volctl=1 (INST17R8: the code default)
+bool gMicLevel;                         // INST17R8 N-13: icemic_level=1 (the code default)
+// INST17R8 N-13: a raw value as the HAL sends it to the input: 0..64 as is; else a Float64 / Float32 scalar 0..1 (opp
+// AudioControl.h sm8750_audio_input_percent's decoding), scaled to 0..64; anything else is refused (UINT32_MAX). Integer
+// only (no FP in the kernel): the value is mantissa x 2^exp, times 64, rounded.
+uint32_t
+inputRaw(uint64_t raw)
+{
+	constexpr uint64_t kMax = uint64_t(iceaud::kVolRawMax);
+
+	if (raw <= kMax) {
+		return uint32_t(raw);
+	}
+	uint64_t m;
+	int32_t e;
+	if (raw >> 32) {                                        // Float64: no sign, a normal number
+		const uint32_t ex = uint32_t(raw >> 52) & 0x7ffu;
+		if ((raw >> 63) || ex == 0 || ex == 0x7ffu) {
+			return UINT32_MAX;
+		}
+		m = (raw & ((1ULL << 52) - 1)) | 1ULL << 52;
+		e = int32_t(ex) - 1075 + 6;                     // x 64
+	} else {                                                // Float32: no sign, a normal number (not integer garbage)
+		const uint32_t ex = uint32_t(raw >> 23) & 0xffu;
+		if ((raw >> 31) || ex == 0 || ex == 0xffu) {
+			return UINT32_MAX;
+		}
+		m = (raw & 0x7fffffu) | 1u << 23;
+		e = int32_t(ex) - 150 + 6;
+	}
+	if (e >= 0) {
+		return e > 6 || (m << e) > kMax ? UINT32_MAX : uint32_t(m << e);
+	}
+	if (e <= -63) {
+		return 0;
+	}
+	const uint64_t v = (m + (1ULL << (-e - 1))) >> -e;
+	return v > kMax ? UINT32_MAX : uint32_t(v);
+}
 }  // namespace
 
 class IcelandAudioDevice : public IOService {
@@ -337,6 +404,8 @@ public:
 	void publish(IORegistryEntry *entry);
 	IOReturn setProperties(OSObject *properties) override;
 	IOReturn apply(OSObject *properties, IORegistryEntry *client);
+	using IOService::newUserClient;
+	IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **client) override;
 	static void engineMain(void *, wait_result_t);
 	void run();
 };
@@ -433,8 +502,9 @@ absolute(uint64_t frames)
 }
 // AUD2 A-1b: one IOAudio2 control's description, the keys of piano's makeControl (PianoAudioDevice.cpp e76e8079): the volume
 // (ID 1, levl/vlme, 0..64, a range map) or the mute (ID 2, togl/mute, 0..1), output scope, the main element, both channels.
+// INST17R8 N-13: input = the microphone's level (scope 'inpt', its one channel; opp AudioControl.h's input scope)
 OSDictionary *
-makeControl(bool mute, uint32_t value)
+makeControl(bool mute, uint32_t value, bool input = false)
 {
 	static const char *const keys[] = {
 		"control ID", "UsageCase", "base class", "class", "scope", "element", "value", "minimum value", "maximum value",
@@ -442,8 +512,9 @@ makeControl(bool mute, uint32_t value)
 		"mapping options", "descriptor", "integer steps",
 	};
 	const uint32_t values[] = {
-		mute ? 2u : 1u, mute ? 2u : 1u, mute ? 0x746f676cu : 0x6c65766cu, mute ? 0x6d757465u : 0x766c6d65u, 0x6f757470u, 0,
-		value, 0, mute ? 1u : uint32_t(iceaud::kVolRawMax), value, value, value, 1, 2, 0, 0, 0, 0, 1,
+		mute ? 2u : 1u, mute ? 2u : 1u, mute ? 0x746f676cu : 0x6c65766cu, mute ? 0x6d757465u : 0x766c6d65u,
+		input ? 0x696e7074u : 0x6f757470u, 0,
+		value, 0, mute ? 1u : uint32_t(iceaud::kVolRawMax), value, value, value, 1, input ? 1u : 2u, 0, 0, 0, 0, 1,
 	};
 	static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]), "one value a key");
 	OSDictionary *d = OSDictionary::withCapacity(24);
@@ -586,6 +657,12 @@ IcelandAudioDevice::controls()
 			d->release();
 		}
 	}
+	if (a && isInput && gMicLevel) {        // INST17R8 N-13: the microphone's input level (ID 1 only: no input mute)
+		if (OSDictionary *d = makeControl(false, volRaw, true)) {
+			a->setObject(d);
+			d->release();
+		}
+	}
 	if (a && !isDp) {
 		iceaud::addDataSource<OSDictionary, OSNumber, OSString>(a, 3, isInput, kOSBooleanTrue,
 		    [](OSDictionary *d, const char *key, uint32_t v) { return setNumber(d, key, v); });
@@ -597,7 +674,19 @@ IcelandAudioDevice::controls()
 IOReturn
 IcelandAudioDevice::setControl(uint32_t id, uint64_t raw)
 {
-	if ((!gVolCtl && !isDp) || isInput || (id != 1 && id != 2) || raw > (id == 1 ? uint64_t(iceaud::kVolRawMax) : 1)) {
+	if (isInput) {
+		// INST17R8 N-13: the microphone's level: the curve's dB, rounded to TX_DEC0's 1 dB steps; raw 0 = its floor
+		if (!gMicLevel || id != 1 || raw > uint64_t(iceaud::kVolRawMax)) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(lock);
+		volRaw = uint32_t(raw);
+		IOLockUnlock(lock);
+		iceland_mic_level_set(raw == 0 ? -84 : -((4 - iceaud::rawDb8(uint32_t(raw))) / 8));
+		publish(this);
+		return kIOReturnSuccess;
+	}
+	if ((!gVolCtl && !isDp) || (id != 1 && id != 2) || raw > (id == 1 ? uint64_t(iceaud::kVolRawMax) : 1)) {
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(lock);
@@ -674,6 +763,26 @@ IcelandAudioDevice::setProperties(OSObject *properties)
 	return apply(properties, nullptr);
 }
 
+// P123-96: "Mic" opens for macOS's audio server alone: a program that opened it by itself would hear the room with no question
+// asked and no recording dot. launchd runs that server as a user of its own, _coreaudiod (com.apple.audio.coreaudiod.plist; uid
+// 202 in macOS 27.3's list of users), which no program of a person's is.
+IOReturn
+IcelandAudioDevice::newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **client)
+{
+	if (isInput && iceland_mic_latency() != 0 && kauth_getuid() != kAudioServer) {
+		if (gRefusedLogged < 16) {
+			char name[33] = { 0 };
+
+			gRefusedLogged++;
+			proc_selfname(name, sizeof(name));
+			IOLog("icesnddev: \"Mic\" is not opened for %s[%d] (uid %u): only the audio server may; programs record through it\n",
+			    name, proc_selfpid(), kauth_getuid());
+		}
+		return kIOReturnNotPermitted;
+	}
+	return super::newUserClient(task, security, type, properties, client);
+}
+
 IOMemoryDescriptor *
 IcelandAudioDevice::memory(uint32_t type)
 {
@@ -718,6 +827,9 @@ IcelandAudioDevice::startIO()
 		s->seed = ++seed;
 		s->writeEnd = 0;
 		iceaud::slewReset(slew, volWant);       // AUD2: a new stream starts at the controls' gain, no ramp
+		if (isInput) {
+			iceland_mic_io(true);   // P123-96: the microphone opens now (about half a second, silence till then)
+		}
 		__asm__ volatile ("dmb ish" ::: "memory");
 		running = true;
 		setProperty("is running", kOSBooleanTrue);
@@ -740,6 +852,9 @@ IcelandAudioDevice::startIO()
 			    iceland_audio_dev_dp_starts, dpPlug, dpName, volRaw, volMute ? ", MUTED" : "");
 		} else if (isInput) {
 			iceland_audio_dev_in_running = running ? 1 : 0;
+			if (!running) {
+				iceland_mic_io(false);
+			}
 		} else {
 			iceland_audio_dev_running = running ? 1 : 0;
 		}
@@ -784,6 +899,7 @@ IcelandAudioDevice::stopIO()
 			    iceland_audio_dev_dp_taken - dpStartTaken, iceland_audio_dev_dp_lost - dpStartLost);
 		} else if (isInput) {
 			iceland_audio_dev_in_running = 0;
+			iceland_mic_io(false);          // P123-96: put back 2 s from now, unless it is wanted again
 			// w4-audio round 7: one line per recording with what became of its periods: the engine's, how much of the
 			// source's was missing (zero-padded), what the source's clamp dropped while this reader was reading, the
 			// periods its engine was late for, and the backlog the source found at the recording's first read.
@@ -907,7 +1023,9 @@ IcelandAudioDevice::run()
 			iceland_audio_dev_in_periods = iceland_audio_dev_in_periods + 1;
 		} else {
 			bool sound = false;
-			if (gVolCtl) {
+			if (gVolCtl && iceland_snd_volume(volWant)) {
+				iceaud::slewReset(slew, volWant);       // P123-97: the sound service's, behind its compressor and limiter
+			} else if (gVolCtl) {
 				iceaud::apply(at, gPeriodFrames, slew, volWant, done);  // AUD2 A-1b: the control's gain (ramped, dithered)
 			}
 			for (uint32_t i = 0; i < gPeriodFrames * kChannels && !sound; i++) {
@@ -1027,11 +1145,27 @@ IcelandAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 	}
 	case 1: case 11:                                        // StopIO, StopIOWithFlags: given back (the last stops)
 		return device->own(startedIO, false);
-	case 2:                                                 // SetControlValue: control ID, raw (icesnd_volctl=1)
+	case 2:                                                 // SetControlValue: control ID, raw (icesnd_volctl=1; icemic_level=1)
 		if (a->scalarInputCount >= 2 && a->scalarInput[0] <= 2 &&
-		    device->setControl(uint32_t(a->scalarInput[0]), a->scalarInput[1]) == kIOReturnSuccess) {
-			const uint32_t id = uint32_t(a->scalarInput[0]), raw = uint32_t(a->scalarInput[1]);
+		    device->setControl(uint32_t(a->scalarInput[0]), device->isInput ? inputRaw(a->scalarInput[1]) :
+		    a->scalarInput[1]) == kIOReturnSuccess) {
+			const uint32_t id = uint32_t(a->scalarInput[0]);
+			const uint32_t raw = device->isInput ? device->volRaw : uint32_t(a->scalarInput[1]);
 			const int32_t e = -iceaud::rawDb8(device->volRaw);
+			if (device->isInput) {                  // INST17R8 N-13 (setControl published the device)
+				const mach_msg_return_t sent = notify(id, raw);
+				if (a->scalarOutputCount >= 1) {
+					a->scalarOutput[0] = raw;
+					a->scalarOutputCount = 1;
+				}
+				if (gVolLogged < 64) {
+					gVolLogged++;
+					IOLog("icesnddev: Mic level %u/64 (sent %#llx) = TX_DEC0 %s%d dB from the UCM level (AMIC1 -> ADC1 -> "
+					    "DEC0); cval %#x\n", raw, a->scalarInput[1], raw == 0 ? "floor -" : "-", raw == 0 ? 84 :
+					    (4 + e) / 8, sent);
+				}
+				return kIOReturnSuccess;
+			}
 			device->publish(this);
 			const mach_msg_return_t sent = notify(id, raw);
 			if (a->scalarOutputCount >= 1) {
@@ -1222,6 +1356,102 @@ selfTest()
 	    iceland_audio_dev_late - late, in, iceland_audio_dev_in_periods - inPeriods, iceland_audio_dev_captured - captured);
 }
 
+// The self-test's own tone, 500 Hz: 96 frames a cycle in eight steps, a quarter of full scale.
+const int16_t kTestTone[8] = { 0, 5793, 8192, 5793, 0, -5793, -8192, -5793 };
+
+// How strong that tone is in the last 160 ms "Mic" has recorded (its ring holds 80 cycles of it), whatever else is heard: in dB, in
+// steps of 3, from the smallest sample up; 0: none of it.
+int
+heardTone()
+{
+	const int16_t *ring = static_cast<const int16_t *>(gDevices[1]->ring->getBytesNoCopy());
+	int64_t a = 0, b = 0;
+
+	for (uint32_t f = 0; f < kRingFrames; f++) {
+		a += ring[f] * kTestTone[f / 12 % 8];
+		b += ring[f] * kTestTone[(f / 12 + 2) % 8];             // a quarter of a cycle on: the tone's phase does not matter
+	}
+	a /= int64_t(kRingFrames) << 8;
+	b /= int64_t(kRingFrames) << 8;
+	return a != 0 || b != 0 ? 3 * (63 - __builtin_clzll(uint64_t(a * a + b * b))) : 0;
+}
+
+// icesnddev_selftest=2 (P123-96, the tablet with nobody there): the microphone beside the speakers, by this device's own IO, as
+// the audio server starts it. Once the sound service is up: 9 s of the tone from the speaker with a recording of 5 s in the middle
+// of it. That is the first recording of this boot, so what only the first one asks for (the codec's supplies, one of them the
+// amplifiers' too, and the DSP's clocks) falls into sound that plays. Then a recording of 4 s with nothing playing, then 20 short
+// ones. (The volume is 48 of 64 for the tone, then what it was.) PASS: every recording gave sound, none failed, the sound service
+// is still up, and the tone is at least 21 dB stronger in the recording beside it: the microphone hears the speaker, so both paths
+// run at once. The two levels are for whoever reads the line: a quiet tone may add little to a noisy room.
+void
+micSelfTest()
+{
+	bool out = false, in = false;
+	uint32_t opens = 0, fails = 0, opens0 = 0, fails0 = 0, frames0 = 0, given = 0;
+	int alone = -99, beside = -99, tone = 0, noise = 0;
+
+	for (uint32_t s = 0; s < 120 && !iceland_snd_is_live(); s++) {
+		IOSleep(1000);
+	}
+	if (!gDevices[0] || !gDevices[1] || !iceland_snd_is_live()) {
+		IOLog("icesnddev: mic self-test: not done: %s\n", iceland_snd_is_live() ? "no device" :
+		    "no sound service in 120 s");
+		return;
+	}
+	IOSleep(2000);
+	iceland_mic_stats(&opens0, &fails0, nullptr);
+
+	IcelandAudioDevice *d = gDevices[0];
+	const uint32_t vol = d->volRaw;
+	const bool mute = d->volMute;
+	(void)d->setControl(1, 48);
+	(void)d->setControl(2, 0);
+	if (d->own(out, true) == kIOReturnSuccess) {
+		int16_t *ring = static_cast<int16_t *>(d->ring->getBytesNoCopy());
+		for (uint32_t ms = 0; ms < 9000; ms += 20) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time() - d->startTime, &ns);
+			const uint64_t from = ns * 48 / 1000000 + 2 * gPeriodFrames, to = from + kRingFrames - 4 * gPeriodFrames;
+			for (uint64_t f = from; f < to; f++) {                  // as the server writes: ahead of the engine
+				const uint32_t at = uint32_t(f % kRingFrames);
+				ring[2 * at] = ring[2 * at + 1] = kTestTone[f / 12 % 8];
+			}
+			d->status()->writeEnd = to;
+			if (ms == 2000 || ms == 7000) {
+				tone = ms == 7000 ? heardTone() : 0;
+				gDevices[1]->own(in, ms == 2000);
+			}
+			IOSleep(20);
+		}
+		d->own(out, false);
+	}
+	(void)d->setControl(2, mute);
+	(void)d->setControl(1, vol);
+	IOSleep(4000);
+	iceland_mic_stats(&opens, &fails, &beside);
+	gDevices[1]->own(in, true);
+	IOSleep(4000);
+	noise = heardTone();
+	gDevices[1]->own(in, false);
+	IOSleep(4000);
+	iceland_mic_stats(&opens, &fails, &alone);
+	for (uint32_t i = 0; i < 20; i++) {
+		frames0 = uint32_t(iceland_audio_dev_captured);
+		gDevices[1]->own(in, true);
+		IOSleep(2500);
+		gDevices[1]->own(in, false);
+		given += uint32_t(iceland_audio_dev_captured) != frames0;
+		IOSleep(i % 2 ? 300 : 3500);                                    // within the 2 s it stays open, and after it
+	}
+	IOSleep(4000);
+	iceland_mic_stats(&opens, &fails, nullptr);
+	const bool live = iceland_snd_is_live();
+	IOLog("icesnddev: mic self-test: beside the speaker's tone %d dBFS rms, alone %d dBFS rms; the tone itself %d dB, then %d dB; "
+	    "20 short recordings, %u with sound; %u opened, %u failed; the sound service is %s: %s\n", beside, alone, tone, noise, given,
+	    opens - opens0, fails - fails0, live ? "up" : "DOWN", beside > -99 && alone > -99 && tone >= noise + 21 && given == 20 &&
+	    fails == fails0 && live ? "PASS" : "FAIL");
+}
+
 // AUD2 A-1a's test, icesnddev_own=1 (off by default): two kernel owners on the speaker, as two connections hold it: the
 // first one's stop must leave the engine running, the last one's stops it (one line, PASS / FAIL). =2 also: once the audio
 // server's own IO runs (a sound plays; icesnddev_beep makes some), a probe owner opens and closes beside it: the server's
@@ -1386,7 +1616,8 @@ unpublishDp(const char *why)
 	nub->release();
 }
 
-// a line when the audio server's use of the TV changed (connections, maps, IO), and one every 10 s while its IO runs
+// a line when the audio server's use of the TV changed (connections, maps, IO), and one every 10 s while its IO runs (P123-95: that
+// one is a statistics line, icequiet family 0x02, as the one a minute of the worker below)
 struct DpSeen {
 	uint32_t clients, running;
 	uint64_t maps, periods, taken, lost, sound, late, at;
@@ -1397,7 +1628,7 @@ dpStatus(DpSeen &v, uint64_t nowMs)
 	const uint32_t clients = iceland_audio_dev_dp_clients, running = iceland_audio_dev_dp_running;
 	const uint64_t maps = iceland_audio_dev_dp_maps;
 	const bool changed = clients != v.clients || maps != v.maps || running != v.running;
-	if (!changed && !(running && nowMs - v.at >= 10000)) {
+	if (!changed && !(running && nowMs - v.at >= 10000 && !hakios_icequiet(0x02))) {
 		return;
 	}
 	const uint64_t dt = nowMs - v.at ? nowMs - v.at : 1;
@@ -1587,8 +1818,10 @@ worker(void *parameter, wait_result_t)
 	IOLog("icesnddev: the sound service's cap by this line: %u of 32767 (3277 = -20.0 dBFS, what a line without icesnd_cap "
 	    "gets; more needs icesnd_loud=1)\n", iceland_snd_cap());
 	if (mic) {
-		IOLog("icesnddev: \"Mic\" %s, 48 kHz, 1 x 16 bit, from redwood-audio's capture source (the DSP's capture service "
-		    "with icemic_svc=1; none: silence)\n", micPublished ? "published as an IOAudio2Device" : "NOT published");
+		IOLog("icesnddev: \"Mic\" %s, 48 kHz, 1 x 16 bit, from redwood-audio's capture source (%s); input level %s\n",
+		    micPublished ? "published as an IOAudio2Device" :
+		    "NOT published", iceland_mic_latency() ? "icemic_od=1: the bottom microphone, opened while macOS records" :
+		    "silence", gMicLevel ? "on (icemic_level: AMIC1 -> ADC1 -> TX DEC0, TX_DEC0 Volume)" : "off");
 	}
 	if (gVolCtl) {
 		IOLog("icesnddev: icesnd_volctl=1: \"Speaker\" publishes a volume (0-64 on sheng #162's curve: 0 mute, -51.0..0 dB in 16 "
@@ -1613,6 +1846,8 @@ worker(void *parameter, wait_result_t)
 	uint32_t test = 0;
 	if (PE_parse_boot_argn("icesnddev_selftest", &test, sizeof(test)) && test == 1) {
 		selfTest();
+	} else if (test == 2) {
+		micSelfTest();
 	}
 	uint32_t ownTest = 0;
 	thread_t checker;
@@ -1650,7 +1885,8 @@ worker(void *parameter, wait_result_t)
 		}
 		const uint32_t runningNow = iceland_audio_dev_running | iceland_audio_dev_in_running << 1;
 		if (clients == iceland_audio_dev_clients && running == runningNow &&
-		    selectors == iceland_audio_dev_selectors && maps == iceland_audio_dev_maps && (!running || ++quiet < 12)) {
+		    selectors == iceland_audio_dev_selectors && maps == iceland_audio_dev_maps && (!running || hakios_icequiet(0x02) ||
+		    ++quiet < 12)) {
 			continue;
 		}
 		quiet = 0;
@@ -1676,8 +1912,11 @@ native_iceland_audio_probe(void)
 	if (!PE_parse_boot_argn("icesnddev", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2)) {
 		return;
 	}
-	uint32_t volctl = 0;
-	gVolCtl = PE_parse_boot_argn("icesnd_volctl", &volctl, sizeof(volctl)) && volctl == 1;
+	uint32_t volctl = 1, miclvl = 1;        // INST17R8 N-13: both built in by their code default; =0 on a line: off
+	(void)PE_parse_boot_argn("icesnd_volctl", &volctl, sizeof(volctl));
+	(void)PE_parse_boot_argn("icemic_level", &miclvl, sizeof(miclvl));
+	gVolCtl = volctl == 1;
+	gMicLevel = miclvl == 1;
 	initPeriodFrames();           // A2-lat: set once, before the worker publishes any device
 	if (kernel_thread_start(worker, reinterpret_cast<void *>(uintptr_t(enabled)), &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

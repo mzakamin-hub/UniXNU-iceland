@@ -166,7 +166,7 @@ st_collect(struct proc *p, void *arg)
 }
 
 static void
-st_sample_task(task_t task, int pid, const char *name, uint32_t round)
+st_sample_task(task_t task, int pid, const char *name, const char *tag)
 {
 	uint32_t count = 0, visited = 0, lock_busy = 0, total_threads;
 	vm_map_t map;
@@ -179,7 +179,7 @@ st_sample_task(task_t task, int pid, const char *name, uint32_t round)
 		return;
 	}
 	if (!task_lock_try(task)) {
-		printf("icestall: S%u %s[%d] task lock busy\n", round, name, pid);
+		printf("icestall: %s %s[%d] task lock busy\n", tag, name, pid);
 		return;
 	}
 	map = task->map;
@@ -263,7 +263,7 @@ st_sample_task(task_t task, int pid, const char *name, uint32_t round)
 	}
 	task_unlock(task);
 
-	printf("icestall: S%u %s[%d] threads=%u snap=%u busy=%u slide=0x%x\n", round, name, pid, total_threads, count, lock_busy, slide);
+	printf("icestall: %s %s[%d] threads=%u snap=%u busy=%u slide=0x%x\n", tag, name, pid, total_threads, count, lock_busy, slide);
 
 	uint32_t idle_wq = 0;
 	for (uint32_t i = 0; i < count; ++i) {
@@ -304,14 +304,14 @@ st_sample_task(task_t task, int pid, const char *name, uint32_t round)
 				snprintf(port, sizeof(port), " rcv=%x(set/other)", rn);
 			}
 		}
-		printf("icestall: K S%u %s[%d] #%u tid=%llx '%s' st=%x h=%u(%s) pri=%d/%d qos=%u lq=%u cs=%u ev=%llx ct=%llx klr=%llx%s%s\n",
-		    round, name, pid, s->index, s->tid, s->name, s->state, s->hint,
+		printf("icestall: K %s %s[%d] #%u tid=%llx '%s' st=%x h=%u(%s) pri=%d/%d qos=%u lq=%u cs=%u ev=%llx ct=%llx klr=%llx%s%s\n",
+		    tag, name, pid, s->index, s->tid, s->name, s->state, s->hint,
 		    s->hint < sizeof(st_hint_names) / sizeof(st_hint_names[0]) ? st_hint_names[s->hint] : "?",
 		    s->base_pri, s->sched_pri, s->qos, s->latency_qos, s->cs, s->wait_event, s->continuation, s->klr, port,
 		    "");
 		if (s->timer) {
-			printf("icestall: T S%u %s[%d] #%u tid=%llx timer in %llu us (leeway %llu us)\n",
-			    round, name, pid, s->index, s->tid, tdl_us, leeway_us);
+			printf("icestall: T %s %s[%d] #%u tid=%llx timer in %llu us (leeway %llu us)\n",
+			    tag, name, pid, s->index, s->tid, tdl_us, leeway_us);
 		}
 		if (!s->has_user) {
 			continue;
@@ -335,12 +335,12 @@ st_sample_task(task_t task, int pid, const char *name, uint32_t round)
 			}
 			fp = next_fp;
 		}
-		printf("icestall: U S%u %s[%d] #%u tid=%llx tr=%lld(%s) pc=%llx lr=%llx sp=%llx f=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx\n",
-		    round, name, pid, s->index, s->tid, (long long)(int64_t)s->trap, st_trap_name((int64_t)s->trap),
+		printf("icestall: U %s %s[%d] #%u tid=%llx tr=%lld(%s) pc=%llx lr=%llx sp=%llx f=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx\n",
+		    tag, name, pid, s->index, s->tid, (long long)(int64_t)s->trap, st_trap_name((int64_t)s->trap),
 		    s->pc, s->lr, s->sp, frames[0], frames[1], frames[2], frames[3], frames[4], frames[5], frames[6], frames[7]);
 	}
 	if (idle_wq > 0u) {
-		printf("icestall: S%u %s[%d] idle-workqueue threads=%u\n", round, name, pid, idle_wq);
+		printf("icestall: %s %s[%d] idle-workqueue threads=%u\n", tag, name, pid, idle_wq);
 	}
 	if (space != NULL) {
 		is_release(space);
@@ -348,20 +348,21 @@ st_sample_task(task_t task, int pid, const char *name, uint32_t round)
 	vm_map_deallocate(map);
 }
 
-static void
-st_sample_name(const char *name, uint32_t round)
+static uint32_t
+st_sample_name(const char *name, const char *tag)
 {
 	struct st_match m;
+	uint32_t done = 0;
 
 	if (name[0] == '\0') {
-		return;
+		return 0;
 	}
 	memset(&m, 0, sizeof(m));
 	m.name = name;
 	proc_iterate(ST_PROC_ALLPROCLIST | ST_PROC_NOWAITTRANS, st_collect, &m, st_filter, &m);
 	if (m.n == 0) {
-		printf("icestall: S%u %s not found\n", round, name);
-		return;
+		printf("icestall: %s %s not found\n", tag, name);
+		return 0;
 	}
 	for (uint32_t i = 0; i < m.n; i++) {
 		struct proc *p = proc_find(m.pids[i]);
@@ -376,10 +377,36 @@ st_sample_name(const char *name, uint32_t round)
 		}
 		proc_rele(p);
 		if (t != TASK_NULL) {
-			st_sample_task(t, m.pids[i], name, round);
+			st_sample_task(t, m.pids[i], name, tag);
 			task_deallocate(t);
+			++done;
 		}
 	}
+	return done;
+}
+
+/*
+ * icegap (osfmk/arm64/hakios_icegap.c): one sample of the named process's threads now, its rows tagged TAG ("G3": the rows read
+ * "icestall: K G3 WindowServer[123] ..."). The same read-only sampler as the timed ones, on the caller's thread call thread
+ * (never from interrupt context, and a thread call is not a thread of the sampled process). It does not need icestall=1. false:
+ * a timed sample runs right now (st_busy guards the shared snapshot table), or the process was not found; nothing was sampled.
+ */
+bool icestall_sample_proc_now(const char *name, const char *tag);
+bool
+icestall_sample_proc_now(const char *name, const char *tag)
+{
+	uint32_t keep = st_thr_max, done;
+
+	if (ml_at_interrupt_context() || os_atomic_xchg(&st_busy, 1u, acq_rel) != 0u) {
+		return false;
+	}
+	if (keep == 0) {
+		st_thr_max = 48;                /* icestall=0: the word's default */
+	}
+	done = st_sample_name(name, tag);
+	st_thr_max = keep;
+	os_atomic_store(&st_busy, 0u, release);
+	return done != 0;
 }
 
 /* the next sample at this uptime (seconds; at once when it is already past) */
@@ -401,15 +428,22 @@ st_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 {
 	uint32_t round;
 	uint64_t ns;
+	char tag[12];
 
 	if (os_atomic_xchg(&st_busy, 1u, acq_rel) != 0u) {
+		/* icegap's sample (icestall_sample_proc_now) holds the table: this round tries again shortly, the chain goes on */
+		uint64_t retry;
+
+		clock_interval_to_deadline(20, NSEC_PER_MSEC, &retry);
+		(void)thread_call_enter_delayed(st_call, retry);
 		return;
 	}
 	round = st_total - st_samples_left + 1;
+	snprintf(tag, sizeof(tag), "S%u", round);
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	printf("icestall: === sample %u of %u (uptime %llu ms) ===\n", round, st_total, (unsigned long long)(ns / 1000000ULL));
-	st_sample_name(st_name1, round);
-	st_sample_name(st_name2, round);
+	(void)st_sample_name(st_name1, tag);
+	(void)st_sample_name(st_name2, tag);
 	os_atomic_store(&st_busy, 0u, release);
 	if (--st_samples_left > 0) {
 		uint64_t deadline;

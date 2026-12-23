@@ -29,6 +29,7 @@ struct tnoise {
 	unsigned frames_fing;	/* frames with n >= 1 */
 	unsigned hist[5];	/* n = 1, 2, 3-4, 5-6, 7+ */
 	unsigned wide, dropped, isolations, lifts;
+	unsigned narrow;	/* INST18W12 K08 icetouch_cm: 7+ bursts not taken as noise (no panel-wide span) */
 };
 
 /*
@@ -37,12 +38,23 @@ struct tnoise {
  * Widespread: n >= 7 and (a run is being counted or we are isolated, or the previous raw frame had
  * n <= 3) -- ten fingers arriving over several frames never trip it. n == 0 while not isolated
  * just passes, with prev_n = 0.
+ * INST18W12 K08 icetouch_cm (common-mode isolation, ShengNovatekTouch 6c307268, Apache-2.0, method only):
+ * `span` is the caller's panel-wide test -- the contacts cover all 4 row bands and all 6 column bands of
+ * the panel (sheng's 4 x 6 block grid of the 40 x 60 node matrix, rows 0xf and columns 0x3f, taken to the
+ * report's positions: our NT36536 is the same 60 x 40 node matrix, Linux a2e1ea44 nt36536/nt36xxx.h
+ * TOUCH_DEFAULT_NUM_X / _Y). A 7+ burst without it is a hand, not common-mode noise (counted in `narrow`).
+ * The caller passes true with icetouch_cm=0 (HM-17 as before).
  */
 static inline int
-tnoise_frame(struct tnoise *s, unsigned n, bool held)
+tnoise_frame(struct tnoise *s, unsigned n, bool held, bool span)
 {
 	bool wide = n >= 7u && (s->isolated || s->wide_run != 0 || s->prev_n <= 3u);
 	int r;
+
+	if (wide && !span) {
+		wide = false;
+		s->narrow++;
+	}
 
 	if (n >= 1) {
 		s->frames_fing++;

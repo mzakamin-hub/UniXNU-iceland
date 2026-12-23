@@ -38,8 +38,10 @@
  * Lines go to the kernel log, prefixed "icedsp:".
  */
 #include <kern/clock.h>
+#include <kern/debug.h>                 /* panic_active, kernel_debugger_entry_count (item 7's panic bound) */
 #include <kern/locks.h>
 #include <kern/kalloc.h>
+#include <machine/machine_routines.h>   /* ml_get_interrupts_enabled */
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -57,9 +59,6 @@
 #include <sys/fcntl.h>
 #include <sys/sysctl.h>
 #include <sys/redwood_audio.h>
-#include <sys/conf.h>
-#include <sys/uio.h>
-#include <miscfs/devfs/devfs.h>
 #include <kern/startup.h>
 #include <libkern/zlib.h>
 #include <libkern/crypto/sha2.h>
@@ -114,8 +113,15 @@ static bool g_svc_quiet;
 static volatile uint32_t adsp_stop_req;
 struct gchan;
 static bool audio_tone(struct gchan *apps, uint32_t mode, uint32_t audio, uint32_t smmu);
+static uint64_t snd_again(uint64_t began);      /* P123-95: when the sound service starts again after a failure */
 static void dsp_stop_first(void);       /* STAB (B-S2): icedsp_stopfirst=1, before the GLINK CLOSEs */
 #define chat(...) do { if (!g_quiet && !g_svc_quiet) { say(__VA_ARGS__); } } while (0)
+/*
+ * P123-95: a line that would come again with every sound, now that the sound service has no end: only when something is not as it
+ * should be, or with icequiet=0 (family 0x100, the repeating traces; the test boots' mask 0xf8 leaves it on as well).
+ */
+#define say_if(wrong, ...) do { if ((wrong) || !hakios_icequiet(0x100u)) { say(__VA_ARGS__); } } while (0)
+static volatile int ice_snd_live;       /* the sound service's loop runs: kern.icesnd_live */
 #define LESSER(a, b) ((a) < (b) ? (a) : (b))
 #define GREATER(a, b) ((a) > (b) ? (a) : (b))
 
@@ -187,7 +193,7 @@ now_us(void)
  * A3 iceaud_heal (draft, default ON; boot-arg iceaud_heal=0 turns it off): the playback (tone_FE) session state.
  * READY (0, the zero-init state) -> LOST when an existing detection already logged/counted a failure (the DSP
  * fatal / GLINK broken edges, a GPR answer timeout, a full GLINK fifo with no intent free, a failed amp write
- * (amp_write_fails), a failed capture codec/SoundWire down); -> UNDO_PENDING only inside the next stream open,
+ * (amp_write_fails)); -> UNDO_PENDING only inside the next stream open,
  * where tone_fe_close's existing STOP/CLOSE undo runs, the amps are re-probed with tone_amps_prepare(), and
  * tone_fe_open's GRAPH_OPEN is the rebuild; READY again on success, LOST on failure. A failure while
  * UNDO_PENDING leaves the state for that open's own verdict (iceaud_heal_mark_lost only fires from READY).
@@ -567,6 +573,27 @@ slave_kernel(const struct smp2p *w)
 	return 0;
 }
 
+/*
+ * P123-96: has the DSP crashed? Its fatal bit as it is now: one read of shared memory, from any thread. (g_broken does not say
+ * so: only rubbish in the GLINK fifo sets it, and a DSP that crashes leaves none behind.)
+ */
+static bool
+dsp_fatal(void)
+{
+	static uint32_t at;             /* where its "slave-kernel" word is: found once, the item stays where it is */
+	struct smp2p w;
+
+	if (at == 0 && their_words(&w)) {
+		for (unsigned i = 0; i < w.valid && i < 16; i++) {
+			if (strncmp(w.entry[i].name, "slave-kernel", 16) == 0) {
+				at = their_item + SMP2P_AT_VALUE(i);
+				break;
+			}
+		}
+	}
+	return at != 0 && (rd(smem + at) & DSP_FATAL) != 0;
+}
+
 static void
 show_words(const char *what, const struct smp2p *w)
 {
@@ -895,6 +922,27 @@ out:
 	return sent;
 }
 
+/*
+ * INST21P3 P3-9 (icegpu_acd, bsd/dev/hakios_iceland_gpu.c): one AOSS QMP text for the GPU's ACD request. The ADSP flow maps
+ * the IPCC and AOSS blocks only in its own reads; this maps them here when it has not (the same two ml_io_map calls, the
+ * same physical blocks), then sends through the mailbox the rest of this file uses (one lock, opened on first use).
+ */
+bool hakios_iceland_adsp_qmp(const char *text);
+bool
+hakios_iceland_adsp_qmp(const char *text)
+{
+	if (ipcc == 0) {
+		ipcc = ml_io_map(IPCC_PHYS, 0x1000);
+	}
+	if (aoss == 0) {
+		aoss = ml_io_map(AOSS_PHYS, 0x1000);
+	}
+	if (ipcc == 0 || aoss == 0) {
+		return false;
+	}
+	return qmp_send(text);
+}
+
 /* ---- RPMh: the rails lcx / lmx (cmd-db, rpmh-rsc) ------------------------------------------------------------------- */
 
 struct cmd_db_slave {
@@ -973,6 +1021,7 @@ static struct {
 	uint32_t wait, control, status, enable, cmd, stride;
 } tcs = { 0x10, 0x14, 0x18, 0x1c, 0x30, 20 };
 #define TCS(r)                  (rsc + TCS_BASE + (r))
+#define TCS_IRQ_ENABLE          (rsc + TCS_BASE + 0x00)
 #define TCS_IRQ_STATUS          (rsc + TCS_BASE + 0x04)
 #define TCS_IRQ_CLEAR           (rsc + TCS_BASE + 0x08)
 #define TCS_ACTIVE_MODE         (1u << 16)
@@ -1001,17 +1050,61 @@ rpmh_write_n(const uint32_t *a, const uint32_t *v, unsigned n)
 	return done;
 }
 
+/*
+ * INST18WA Q7, boot-arg icerpmh_irqarm=1 (code default 0: the write is as it was). Method: OnePlus Pad 2 Pro 1b73fee
+ * "require a fresh completion IRQ for GPU RPMh writes" (BSD-2-Clause-Patent; written here) with Linux rpmh-rsc (this tablet's
+ * tree, drivers/soc/qcom/rpmh-rsc.c, enable_tcs_irq :417-428 and tcs_write :678-691, GPL, facts only): the completion bit of the
+ * TCS in use is armed in RSC_DRV_IRQ_ENABLE (a read-modify-write of that one bit) before the trigger, the stale-status check
+ * is made after the clear (a completion bit that stays set after RSC_DRV_IRQ_CLEAR is not ours: nothing is sent, the TCS
+ * is left alone), and on every exit only that bit of IRQ_ENABLE is put back as it was found (a bit another consumer of the
+ * DRV owns is never touched). The existing fresh wait on IRQ_STATUS (cf2a39e) is kept as it is, not duplicated.
+ * Values: IRQ_ENABLE / IRQ_STATUS / IRQ_CLEAR at TCS_BASE + 0x00 / 0x04 / 0x08 (rpmh-rsc.c:162-164, the driver's own TCS_IRQ_*;
+ * TCS_BASE 0xd00 and RSC_PHYS from this file), bit 0 = TCS 0, the only TCS this path uses. Line "icerpmh_irqarm: <0|1> writes N armed N
+ * stale_refused N restored N" on the first write and at 1, 2, 4... armed writes.
+ */
+static int irqarm_word = -1;
+static uint32_t irqarm_writes, irqarm_armed, irqarm_stale, irqarm_restored, irqarm_next = 1;
+
+static bool
+irqarm_on(void)
+{
+	if (irqarm_word < 0) {
+		uint32_t w = 0;
+
+		(void)PE_parse_boot_argn("icerpmh_irqarm", &w, sizeof(w));
+		irqarm_word = w == 1;
+		printf("icerpmh_irqarm: %d writes 0 armed 0 stale_refused 0 restored 0 (%s)\n", irqarm_word,
+		    irqarm_word ? "TCS 0 completion IRQ armed before the trigger, only its bit restored (Q7)" : "as before");
+	}
+	return irqarm_word != 0;
+}
+
 static bool
 rpmh_write_n_locked(const uint32_t *a, const uint32_t *v, unsigned n)
 {
 	uint64_t began;
-	uint32_t done = 0, mask = (1u << n) - 1;
+	uint32_t done = 0, mask = (1u << n) - 1, en_old = 0;
+	const bool arm = irqarm_on();
 
 	if (rd(TCS(tcs.status)) == 0) {
 		say("RPMh TCS 0 busy (control %#x): not asked\n", rd(TCS(tcs.control)));
 		return false;
 	}
 	wr(TCS_IRQ_CLEAR, 1);
+	if (arm) {
+		irqarm_writes++;
+		if (rd(TCS_IRQ_STATUS) & 1) {
+			irqarm_stale++;
+			say("RPMh TCS 0: a completion bit stays set after the clear (status %#x): not asked (icerpmh_irqarm, %u times)\n",
+			    rd(TCS_IRQ_STATUS), irqarm_stale);
+			printf("icerpmh_irqarm: 1 writes %u armed %u stale_refused %u restored %u\n", irqarm_writes, irqarm_armed,
+			    irqarm_stale, irqarm_restored);
+			return false;
+		}
+		en_old = rd(TCS_IRQ_ENABLE);
+		wr(TCS_IRQ_ENABLE, en_old | 1u);
+		irqarm_armed++;
+	}
 	for (unsigned i = 0; i < n; i++) {
 		wr(TCS(tcs.cmd + i * tcs.stride), MSGID_WRITE_WAITED);
 		wr(TCS(tcs.cmd + i * tcs.stride + 4), a[i]);
@@ -1032,6 +1125,15 @@ rpmh_write_n_locked(const uint32_t *a, const uint32_t *v, unsigned n)
 	wr(TCS_IRQ_CLEAR, 1);
 	wr(TCS(tcs.control), rd(TCS(tcs.control)) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
 	wr(TCS(tcs.enable), 0);
+	if (arm) {
+		wr(TCS_IRQ_ENABLE, (rd(TCS_IRQ_ENABLE) & ~1u) | (en_old & 1u));  /* only TCS 0's bit, as it was found */
+		irqarm_restored++;
+		if (irqarm_armed >= irqarm_next) {
+			irqarm_next = irqarm_armed * 2;
+			printf("icerpmh_irqarm: 1 writes %u armed %u stale_refused %u restored %u\n", irqarm_writes, irqarm_armed,
+			    irqarm_stale, irqarm_restored);
+		}
+	}
 	return done != 0;
 }
 
@@ -1520,7 +1622,8 @@ hakios_iceland_rpmh_bcm_aux2(const char *name, uint32_t *unit, uint32_t *width, 
  * of config / status / command words -- nothing is written, no WAIT/ENABLE is programmed, no trigger is set and
  * IRQ_CLEAR is never touched, so a staged sleep/wake command cannot fire from being read and no completion is
  * consumed; this DRV has only ever written TCS0, so TCS3-6 here are the boot chain's image, read at the first
- * APPS vote of the boot (built-in governor votes, seconds in). On QEMU's virt nothing is read (psci_smp_hvc).
+ * APPS vote of the boot (built-in governor votes, seconds in; since P123-90, iceufs_startwait=0, the PCIe start's supply
+ * votes can come first, so the survey can run inside the PCIe start). On QEMU's virt nothing is read (psci_smp_hvc).
  * Register facts are owner's Linux rpmh-rsc.c field layout only (GPL, nothing copied): DRV_PRNT_CHLD_CONFIG at
  * +0x0c (ncpt bits 31:27, max_tcs for drv-2 bits 17:12), TCS stride 672 from the DT tcs-offset 0xd00. The per-TCS
  * offsets are this file's own tcs.* (v2/v3 chosen in rpmh_ensure); cmd STATUS/RESP sit at +0x0c/+0x10 from
@@ -1765,20 +1868,50 @@ smc8(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t
  * never sleeps there either -- with the lock it should not happen at all), "busy" retried after 30 ms up to 20 times.
  */
 /*
- * try_only (a panic's rules: hakios_iceland_adsp_quiesce): the lock is only tried, never waited for -- held means a call
- * is in TrustZone from a core that may be stopped, and another call now would be the one left in TZ's wait queue:
- * nothing is called then (-2). The waits inside are delay_for_interval, which spins with interrupts off.
+ * try_only (hakios_iceland_adsp_quiesce: a panic, and also the normal reset thread with interrupts on when the DSP
+ * thread has not ended in 8 s): the lock is only tried, never waited for -- held means a call is in TrustZone from a
+ * core that may be stopped, and another call now would be the one left in TZ's wait queue: nothing is called then (-2).
+ * try_only decides only how the lock is taken; the time bound comes from scm_in_panic() (below).
  */
+/*
+ * Survey item 7 (pure fix, no word): "interrupted" is resumed until TrustZone finishes the call, bounded by time, not by
+ * a count of 100 (runs wav4 / wav7 / wav9: "TZ shutdown ... returns 1", then 3.6 s in the wait queue). Bounds:
+ *   60 s  normal (telegdyd hakios-xnu-kernel ef28e12e0e, method only; Linux qcom_scm-smc.c resumes without a limit)
+ *    3 s  try_only outside a panic (the reset path, interrupts on: loaded audio stops took 689 to over 970 ms, wav4-wav8)
+ *    2 s  a panic, the debugger or interrupts off (scm_in_panic): TrustZone still makes progress there (run
+ *         gain12-glmh-1: "TZ shutdown (quiesce) ... returns 0"); a normal stop needs about 0.23 s, and a panic must not
+ *         stand still for a minute
+ * The wait-queue polls keep their 300 rounds, inside the same bound. A call that ends unfinished (1, 2 or 3: still in
+ * TrustZone, with what it points at) counts in scm_unfinished: image_done keeps the metadata pages then, never frees them.
+ */
+#define SCM_RESUME_NS           (60ull * NSEC_PER_SEC)
+#define SCM_RESUME_TRY_NS       (3ull * NSEC_PER_SEC)
+#define SCM_RESUME_PANIC_NS     (2ull * NSEC_PER_SEC)
+static uint32_t scm_unfinished;
+
+static bool
+scm_in_panic(void)
+{
+	return panic_active() || kernel_debugger_entry_count != 0 || !ml_get_interrupts_enabled();
+}
+
 static int32_t
 scm_do(const char *what, uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *answer,
     bool try_only)
 {
-	uint64_t session = 0, r0 = 0, r1 = 0, r2 = 0;
+	uint64_t session = 0, r0 = 0, r1 = 0, r2 = 0, bound, ns, wait_ns, in_tz = 0, lock_wait = 0;
+	const bool in_panic = scm_in_panic();
+	const char *bound_name = in_panic ? "panic 2 s" : try_only ? "try-only 3 s" : "60 s";
+	uint32_t resumed = 0;
 	int busy = 0;
 
+	nanoseconds_to_absolutetime(in_panic ? SCM_RESUME_PANIC_NS : try_only ? SCM_RESUME_TRY_NS : SCM_RESUME_NS, &bound);
 	do {
-		uint64_t f = fn, ai = arginfo, x2 = a, x3 = b, x4 = c;
-		int interrupted = 0, waits = 0;
+		uint64_t f = fn, ai = arginfo, x2 = a, x3 = b, x4 = c, t0;
+		const uint64_t t_lock = mach_absolute_time();
+		int waits = 0;
+
+		session = 0;                    /* a new call after "busy" starts with x6 = 0 (Linux __scm_smc_do_quirk) */
 
 		if (!try_only) {
 			lck_mtx_lock(&hakios_iceland_scm_lock);
@@ -1787,10 +1920,16 @@ scm_do(const char *what, uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, 
 			*answer = ~0ull;
 			return -2;
 		}
+		t0 = mach_absolute_time();      /* the bound and the time in TrustZone start under the lock; the wait is its own */
+		lock_wait += t0 - t_lock;
 		for (;;) {
 			r0 = smc8(f, ai, x2, x3, x4, &session, &r1, &r2);
-			if (r0 == SCM_INTERRUPTED && ++interrupted < 100) {
+			if (mach_absolute_time() - t0 >= bound) {
+				break;
+			}
+			if (r0 == SCM_INTERRUPTED) {
 				f = SCM_INTERRUPTED;
+				resumed++;
 				continue;
 			}
 			if (r0 == SCM_WAITQ_SLEEP && waits < 300) {
@@ -1803,7 +1942,6 @@ scm_do(const char *what, uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, 
 				x2 = r2;
 				x3 = x4 = 0;
 				session = 0;
-				interrupted = 0;
 				continue;
 			}
 			/*
@@ -1820,18 +1958,29 @@ scm_do(const char *what, uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, 
 				x2 = r2 & 0xffffffffull;
 				x3 = x4 = 0;
 				session = 0;
-				interrupted = 0;
 				continue;
 			}
 			break;
 		}
+		in_tz += mach_absolute_time() - t0;
 		lck_mtx_unlock(&hakios_iceland_scm_lock);
 		if ((int32_t)r0 == SCM_V2_EBUSY && busy < 20) {
 			delay_for_interval(30, NSEC_PER_MSEC);
 		}
 	} while ((int32_t)r0 == SCM_V2_EBUSY && busy++ < 20);
 	*answer = r1;
-	say("TZ %s (%#llx, %#llx, %#llx): returns %d, answer %#llx\n", what, a, b, c, (int32_t)r0, r1);
+	absolutetime_to_nanoseconds(in_tz, &ns);
+	absolutetime_to_nanoseconds(lock_wait, &wait_ns);
+	if (r0 == SCM_INTERRUPTED || r0 == SCM_WAITQ_SLEEP || r0 == SCM_WAITQ_WAKE) {
+		scm_unfinished++;
+		say("TZ %s: not finished (answer %llu) after %u times resumed, %llu ms (%s bound): left in TrustZone, its pages "
+		    "kept (%u so far)\n", what, r0, resumed, ns / NSEC_PER_MSEC, bound_name,
+		    scm_unfinished);
+	}
+	say("TZ %s (%#llx, %#llx, %#llx): returns %d, answer %#llx; %u times resumed, %llu.%llu ms, lock wait %llu.%llu ms, "
+	    "busy %d times\n",
+	    what, a, b, c, (int32_t)r0, r1, resumed, ns / NSEC_PER_MSEC, ns / (NSEC_PER_MSEC / 10) % 10,
+	    wait_ns / NSEC_PER_MSEC, wait_ns / (NSEC_PER_MSEC / 10) % 10, busy);
 	return r0 == SCM_INTERRUPTED || r0 == SCM_WAITQ_SLEEP ? -1 : (int32_t)r0;
 }
 
@@ -2168,6 +2317,8 @@ struct image {
 	vm_offset_t meta_nc;            /* the same pages, non-cacheable: written only through this */
 	bool loaded;
 	bool pas_init;                  /* TrustZone took its init image: a PAS shutdown of its id is due (in the padding) */
+	bool meta_given;                /* item 7: the metadata went to TrustZone, when scm_unfinished was meta_unfinished0 */
+	uint32_t meta_unfinished0;
 };
 static struct image main_image = { .name = "adsp.mbn", .pas = PAS_ADSP, .region = ADSP_MEM, .region_size = ADSP_MEM_SIZE };
 static struct image dtb_image = { .name = "adsp_dtb.mbn", .pas = PAS_ADSP_DTB, .region = DTB_MEM,
@@ -2302,6 +2453,8 @@ image_load(struct image *im, bool copy, unsigned m_init, unsigned m_mem, unsigne
 	mark(m_init, MARK_BUSY);
 	say("%s: metadata %u bytes (headers %u + hash %u) in %lu contiguous bytes at %#llx\n", im->name, meta_size, ehdr_size,
 	    hash_size, (unsigned long)meta_alloc, (uint64_t)kvtophys(im->meta));
+	im->meta_given = true;
+	im->meta_unfinished0 = scm_unfinished;
 	if (!scm_ok("init image", SCM_PAS_INIT_IMAGE, SCM_ARGS_VAL_RW, im->pas, kvtophys(im->meta), 0)) {
 		say("%s: TrustZone does not take it\n", im->name);
 		mark(m_init, MARK_FAIL);
@@ -2358,6 +2511,12 @@ image_load(struct image *im, bool copy, unsigned m_init, unsigned m_mem, unsigne
 	return im->loaded;
 }
 
+/*
+ * Item 7: a TZ call left unfinished since the metadata went to TrustZone (scm_unfinished moved) may still read it: the
+ * pages are kept for good (counted and printed), never freed. Only the non-cacheable view goes (the pages stay).
+ */
+static uint32_t meta_kept;
+
 static void
 image_done(struct image *im)
 {
@@ -2365,10 +2524,15 @@ image_done(struct image *im)
 		ml_io_unmap(im->meta_nc, meta_bytes(im));
 		im->meta_nc = 0;
 	}
-	if (im->meta != 0) {
+	if (im->meta != 0 && im->meta_given && scm_unfinished != im->meta_unfinished0) {
+		meta_kept++;
+		say("%s: metadata %#llx (%lu bytes) kept: a TZ call was left unfinished and may still read it (%u kept)\n",
+		    im->name, (uint64_t)kvtophys(im->meta), (unsigned long)meta_bytes(im), meta_kept);
+	} else if (im->meta != 0) {
 		kmem_free(kernel_map, im->meta, meta_bytes(im));
-		im->meta = 0;
 	}
+	im->meta = 0;
+	im->meta_given = false;
 }
 
 /* ---- all of it together ------------------------------------------------------------------------------------------- */
@@ -2997,7 +3161,6 @@ static bool svc_shared(void);
 static void svc_shared_init(uint32_t kit);
 static void svc_shared_poll(struct gchan *ipcrtr);
 static void svc_shared_end(bool crashed);
-static void svc_shared_no_frpc(void);
 static bool q_hello_heard, q_hello_sent;
 static struct {
 	uint32_t service, instance, node, port;
@@ -3184,15 +3347,28 @@ static uint32_t tone_done_in, tone_done_out;
 #define DPT_PORT                0x10000002u
 static volatile uint32_t dpt_done_in, dpt_done_bad;
 /*
- * 17r2: the RD_SHARED_MEM_EP's "buffer filled" answers (q6apm.c graph_callback DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2 =
- * struct data_cmd_rsp_rd_sh_mem_ep_data_buffer_done_v2 {status, buf_addr_lsw, buf_addr_msw, mem_map_handle, data_size,
- * offset, timestamp_lsw, timestamp_msw, flags, num_frames, ...}; the GPR token = the buffer index q6apm_read sent)
+ * 17r2: the RD_SHARED_MEM_EP's "buffer filled" answers (DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2 = 0x05001005).
+ * SM8750/SM8850 SPF V2 sends a 56-byte payload without offset: {status, buf_addr_lsw, buf_addr_msw, mem_map_handle,
+ * data_size, timestamp_lsw, timestamp_msw, flags, num_frames, ...}; older 60-byte Linux ABI inserts offset at +20.
+ * The GPR token = the buffer index q6apm_read sent.
  */
 #define DATA_RSP_RD_DONE_V2     0x05001005u
 static struct {
 	uint32_t token, status, lsw, msw, size, offset, frames, flags;
 } mic_rd_ring[32];
 static uint32_t mic_rd_in, mic_rd_out;
+/*
+ * P123-96: the microphone's own thread (0: none runs) does not touch GLINK: its packets go through the sound service's loop
+ * (mic_ask), and an answer to one of them is taken here, by its token, before it can be mistaken for this thread's. gpr_waits:
+ * this thread waits for an answer of its own. mic_left: the loop has gone before a recording's thread was done (mic_end).
+ */
+static volatile thread_t mic_thread;
+static bool gpr_waits;
+static volatile bool mic_left;
+static bool mic_box_answer(uint32_t token, uint32_t opcode, uint32_t w0, uint32_t w1);
+static int32_t mic_gpr(uint32_t src, uint32_t port, uint32_t opcode, const void *p, uint32_t len, uint32_t rsp);
+static void mic_meanwhile(bool pump);
+static bool mic_fault(uint32_t fsr);
 
 static void
 gpr_rx(const uint8_t *p, uint32_t len)
@@ -3236,18 +3412,23 @@ gpr_rx(const uint8_t *p, uint32_t len)
 		return;
 	}
 	if (opcode == DATA_RSP_RD_DONE_V2 && pl >= 40) {
+		const bool has_off = (pl >= 60);
+		const uint8_t *t = has_off ? q + 4 : q;
 		if (mic_rd_in - mic_rd_out < 32) {
 			mic_rd_ring[mic_rd_in % 32].token = token;
 			mic_rd_ring[mic_rd_in % 32].status = le32(q);
 			mic_rd_ring[mic_rd_in % 32].lsw = le32(q + 4);
 			mic_rd_ring[mic_rd_in % 32].msw = le32(q + 8);
 			mic_rd_ring[mic_rd_in % 32].size = le32(q + 16);
-			mic_rd_ring[mic_rd_in % 32].offset = le32(q + 20);
-			mic_rd_ring[mic_rd_in % 32].flags = le32(q + 32);
-			mic_rd_ring[mic_rd_in % 32].frames = le32(q + 36);
+			mic_rd_ring[mic_rd_in % 32].offset = has_off ? le32(q + 20) : 0;
+			mic_rd_ring[mic_rd_in % 32].flags = le32(t + 28);
+			mic_rd_ring[mic_rd_in % 32].frames = le32(t + 32);
 			mic_rd_in++;
 		}
-		chat("GPR < read done %#x status %#x size %u (token %#x)\n", le32(q + 4), le32(q), le32(q + 16), token);
+		chat("GPR < read done %#x status %#x size %u pl %u (token %#x)\n", le32(q + 4), le32(q), le32(q + 16), pl, token);
+		return;
+	}
+	if (mic_box_answer(token, opcode, pl >= 4 ? le32(q) : 0, pl >= 8 ? le32(q + 4) : 0)) {
 		return;
 	}
 	chat("GPR < opcode %#x from port %u (domain %u) to %u, token %u, %u payload bytes: %#x %#x %#x %#x\n", opcode,
@@ -3273,17 +3454,17 @@ gpr_rx(const uint8_t *p, uint32_t len)
 	}
 }
 
-/* one GPR packet: the header, an apm_cmd_header (payload size `extra`), `extra` bytes */
-static bool
-gpr_send(struct gchan *ch, uint32_t src_port, uint32_t dst_port, uint32_t opcode, const void *extra, uint32_t extra_len)
+/* one GPR packet: the header, an apm_cmd_header (payload size `extra`), `extra` bytes; its size, 0: it does not fit */
+#define GPR_PKT                 640u            /* (level D's stream GRAPH_OPEN: 24 + 16 + 512) */
+static uint32_t
+gpr_make(uint8_t *pkt, uint32_t src_port, uint32_t dst_port, uint32_t opcode, const void *extra, uint32_t extra_len)
 {
-	uint8_t pkt[640];       /* (level D's stream GRAPH_OPEN: 24 + 16 + 512) */
 	uint32_t *w = (uint32_t *)pkt, size = 24 + 16 + extra_len;
 
-	if (size > sizeof(pkt)) {
-		return false;
+	if (size > GPR_PKT) {
+		return 0;
 	}
-	bzero(pkt, sizeof(pkt));
+	bzero(pkt, GPR_PKT);
 	w[0] = 0 | 6u << 4 | size << 8;
 	w[1] = GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8;
 	w[2] = src_port;
@@ -3294,7 +3475,16 @@ gpr_send(struct gchan *ch, uint32_t src_port, uint32_t dst_port, uint32_t opcode
 	if (extra_len != 0) {
 		memcpy(pkt + 40, extra, extra_len);
 	}
-	if (!g_tx_data(ch, pkt, size)) {
+	return size;
+}
+
+static bool
+gpr_send(struct gchan *ch, uint32_t src_port, uint32_t dst_port, uint32_t opcode, const void *extra, uint32_t extra_len)
+{
+	uint8_t pkt[GPR_PKT];
+	uint32_t size = gpr_make(pkt, src_port, dst_port, opcode, extra, extra_len);
+
+	if (size == 0 || !g_tx_data(ch, pkt, size)) {
 		return false;
 	}
 	chat("GPR > opcode %#x from port %#x to %#x, %u bytes\n", opcode, src_port, dst_port, size);
@@ -3941,23 +4131,33 @@ gpr_call2(struct gchan *ch, uint32_t src, uint32_t port, uint32_t opcode, const 
 	uint32_t seq = gpr_rx_seq;
 	uint64_t t0 = now_us();
 
+	if (current_thread() == mic_thread) {
+		return mic_gpr(src, port, opcode, p, len, rsp);        /* P123-96 */
+	}
+	gpr_waits = true;
 	if (!gpr_send(ch, src, port, opcode, p, len)) {
 		say("audio: %s: not sent\n", what);
+		gpr_waits = false;
 		return -1;
 	}
 	while (now_us() - t0 < 2000000ull && !g_broken) {
 		g_pump();
+		mic_meanwhile(false);
 		if (gpr_rx_seq != seq) {
 			seq = gpr_rx_seq;
 			if (gpr_rx_opcode == rsp || (gpr_rx_opcode == GPR_BASIC_RSP_RESULT && gpr_rx_w0 == opcode)) {
 				int32_t status = (int32_t)gpr_rx_w1;
 
-				say("audio: %s: %s (status %#x)\n", what, status == 0 ? "OK" : "REFUSED", status);
+				/* (while the service runs only a monitor's stream asks here, about 20 times a sound) */
+				say_if(status != 0 || ice_snd_live == 0, "audio: %s: %s (status %#x)\n", what, status == 0 ? "OK" :
+				    "REFUSED", status);
+				gpr_waits = false;
 				return status;
 			}
 		}
 		sleep_ms(1);
 	}
+	gpr_waits = false;
 	say("audio: %s: NO ANSWER in 2 s\n", what);
 	iceaud_heal_mark_lost();	/* A3: a GPR answer timeout (the wait stays 2 s) */
 	return -1;
@@ -4398,7 +4598,8 @@ smmu_survey(void)
  *   level 1); MAIR0 = io-pgtable's (NC 0x44, WBRWA 0xff, device 0x04, INC_OWBRWA 0xf4); TTBR0 = our level-1 table |
  *   ASID 7 << 48; TLBIASID + sync; SCTLR CFRE | AFE | TRE | M | S1_ASIDPNE (no fault interrupt: nothing handles it);
  *   one 64 KB buffer at IOVA 0x10000000: 16 level-3 pages, normal non-cacheable (the DSP is not coherent:
- *   q6apm-dais has no dma-coherent), access flag, read/write, not executable.
+ *   q6apm-dais has no dma-coherent), access flag, read/write, not executable. P123-96 (icemic_od=1): 16 more behind it for
+ *   the microphone, in the tables from the start, given to the DSP as a region of its own only while macOS records.
  * Before any write: the two SMRs must read invalid, their S2CRs as found by the survey, bank 7 unrouted, SCTLR.M 0, CBAR
  * 0 -- else nothing is written. The DSP is then given the IOVA (APM_CMD_SHARED_MEM_MAP_REGIONS, as q6apm
  * __q6apm_map_memory_fixed_region; its handle comes back), the bank's fault status read, the region unmapped
@@ -4416,6 +4617,7 @@ smmu_survey(void)
  */
 #define C2_IOVA                 0x10000000ull
 #define C2_BUF_SIZE             0x10000u
+#define C2_MIC_SIZE             0x10000u        /* P123-96: the microphone's window, right behind: IOVA 0x10010000 */
 #define C2_TABLES_SIZE          0x4000u         /* three 4 KB tables, whatever the kernel's page size (w4-audio) */
 #define C2_ASID                 (c2.bank)       /* FIX-682: the bank (Linux: cfg->asid = cfg->cbndx); 7 as before */
 #define C2_CBAR                 (1u << 16 | 3u << 8 | 0xfu << 12)       /* 0x1f300: type 1, BPSHCFG NSH, WB */
@@ -4601,6 +4803,7 @@ struct c2_state {
 	bool live;
 };
 static struct c2_state c2;
+static bool mic_od_on(void);
 
 static void
 c2_tlb_sync(void)
@@ -4627,13 +4830,16 @@ c2_setup(void)
 {
 	uint32_t id0, id1, nsmr, ncb;
 	uint64_t *l1, *l2, *l3, pa1, pa2, pa3;
+	const uint32_t bytes = C2_BUF_SIZE + (mic_od_on() ? C2_MIC_SIZE : 0);
 	bool fsmr, fcb;
 
 	c2.smr = 9;
 	c2.bank = 7;
 	fsmr = PE_parse_boot_argn("icesmmu_smr", &c2.smr, sizeof(c2.smr));
 	fcb = PE_parse_boot_argn("icesmmu_cb", &c2.bank, sizeof(c2.bank));
-	c2.smmu = ml_io_map(0x15000000UL, 0x100000UL);
+	if (c2.smmu == 0) {                     /* (mapped once: P123-95's restart comes here again) */
+		c2.smmu = ml_io_map(0x15000000UL, 0x100000UL);
+	}
 	if (c2.smmu == 0) {
 		return false;
 	}
@@ -4685,8 +4891,12 @@ c2_setup(void)
 	 * 4 KB ones, and PAGE_SIZE gave the level 1 table alone -- tablet run w4-audio-2l 20261115-232933 stopped in a
 	 * translation fault on the level 2 entry, tables + 0x1400. Each table's physical address is looked up on its own.)
 	 */
-	if (kmem_alloc(kernel_map, &c2.tables, C2_TABLES_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-	    KERN_SUCCESS || kmem_alloc(kernel_map, &c2.buf, C2_BUF_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (c2.tables != 0 && c2.buf != 0) {
+		/* P123-95: set up once more in this boot (the sound service's restart): the same memory again, not more of it */
+		bzero((void *)c2.tables, C2_TABLES_SIZE);
+		bzero((void *)c2.buf, bytes);
+	} else if (kmem_alloc(kernel_map, &c2.tables, C2_TABLES_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS || kmem_alloc(kernel_map, &c2.buf, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		say("c2: no memory\n");
 		return false;
@@ -4699,7 +4909,7 @@ c2_setup(void)
 	pa3 = kvtophys(c2.tables + 0x2000);
 	l1[(C2_IOVA >> 30) & 0x1ff] = pa2 | 3;                          /* table */
 	l2[(C2_IOVA >> 21) & 0x1ff] = pa3 | 3;                          /* table */
-	for (uint32_t i = 0; i < C2_BUF_SIZE / 0x1000; i++) {
+	for (uint32_t i = 0; i < bytes / 0x1000; i++) {
 		uint64_t pa = kvtophys(c2.buf + i * 0x1000);
 
 		/* page | AF | inner shareable | unprivileged read/write | AttrIndx 0 (NC) | nG | XN */
@@ -4707,9 +4917,9 @@ c2_setup(void)
 		    0ull << 2 | 1ull << 11 | 3ull << 53;
 	}
 	c2_clean(c2.tables, C2_TABLES_SIZE);
-	c2_clean(c2.buf, C2_BUF_SIZE);
-	say("c2: tables at %#llx / %#llx / %#llx, buffer 64 KB at IOVA %#llx (first page %#llx)\n", pa1, pa2, pa3, C2_IOVA,
-	    kvtophys(c2.buf));
+	c2_clean(c2.buf, bytes);
+	say("c2: tables at %#llx / %#llx / %#llx, buffer %u KB at IOVA %#llx (first page %#llx)\n", pa1, pa2, pa3, bytes / 1024,
+	    C2_IOVA, kvtophys(c2.buf));
 	/* the bank, as arm_smmu_write_context_bank: CBA2R, CBAR, TCR2, TTBR0, TCR, MAIR, then SCTLR */
 	wr(c2.smmu + c2.page + 0x800 + 4 * c2.bank, 1);                /* VA64 */
 	wr(c2.smmu + c2.page + 4 * c2.bank, C2_CBAR);
@@ -4810,11 +5020,9 @@ c2_teardown(void)
 
 /*
  * APM_CMD_SHARED_MEM_MAP_REGIONS as __q6apm_map_memory_fixed_region (the command at the GPR payload's start); the token
- * is the front end's graph id (q6apm-dai.c q6apm_dai_memory_map: cpu_dai->driver->id): 1 for C2 / the tone as before,
- * 2 (MultiMedia3, the capture front end) for 17r2
+ * is the front end's graph id (q6apm-dai.c q6apm_dai_memory_map: cpu_dai->driver->id): 1 for C2 / the tone (2, the
+ * capture front end MultiMedia3, for the microphone's window: r2_startup)
  */
-static uint32_t c2_map_token = 1;
-
 static uint32_t
 c2_dsp_map(struct gchan *apps)
 {
@@ -4827,7 +5035,7 @@ c2_dsp_map(struct gchan *apps)
 	w[1] = GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8;
 	w[2] = APM_IID;
 	w[3] = APM_IID;
-	w[4] = c2_map_token;                            /* token: the graph id */
+	w[4] = 1;                                       /* token: the graph id */
 	w[5] = 0x0100100Cu;
 	w[6] = 3u | 1u << 16;                           /* SHMEM8_4K pool, one region */
 	w[7] = 0;                                       /* property flag */
@@ -4868,7 +5076,7 @@ c2_dsp_unmap(struct gchan *apps, uint32_t handle)
 	w[1] = GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8;
 	w[2] = APM_IID;
 	w[3] = APM_IID;
-	w[4] = c2_map_token;
+	w[4] = 1;
 	w[5] = 0x0100100Du;
 	w[6] = handle;
 	if (!g_tx_data(apps, pkt, size)) {
@@ -5805,38 +6013,47 @@ audio_c2(struct gchan *apps)
 }
 
 /*
- * ---- Microphone level E (boot-arg icemic=1, OFF by default; the owner's yes for these LPASS clock writes, 31 Oct) ----
- * Only with icedsp=10 (GPR up: the APM ready and the PRM answering) and none of iceaudio / icesmmu / icetone in the same
- * run. The path (DT/UCM): WCD9395 AMIC1/AMIC5 -> ADC1/ADC2 -> its SoundWire TX device -> swr2 (the TX macro's master)
- * -> TX macro DEC0. E is the bus only: the clocks, the master, the enumeration; no codec register, no capture, no SMMU.
+ * ---- The microphone's bus (level E of the November test boots; the owner's yes for these LPASS clock writes, 31 Oct) -------
+ * P123-96: up when macOS records (mic_bus_up, mic_path_up) and back down afterwards (mic_path_down), by the microphone's
+ * thread: the clocks, the SoundWire master, the codec found on it; then the codec (17r1b), the stream and the decimator (17r1c)
+ * and the DSP's graphs (17r2), below. The path (DT/UCM): WCD9395 AMIC1 -> ADC1 -> its SoundWire TX device -> swr2 (the TX
+ * macro's master) -> TX macro DEC0. The second microphone (AMIC5) is not used.
  * Values (q90t tree): kaanapali.dtsi lpass_txmacro codec@6ae0000 ("qcom,sm8550-lpass-tx-macro": lpass_ver_11, flags
  * RESET_SWR only -- no NPL clock), clocks mclk = q6prmcc LPASS_CLK_ID_TX_CORE_MCLK, macro = LPASS_HW_MACRO_VOTE, dcodec
  * = LPASS_HW_DCODEC_VOTE, fsgen = lpass_vamacro (codec@7660000); swr2 soundwire@7630000 ("qcom,soundwire-v2.2.0",
  * swrm_v2_0_data: 50 rows, 16 columns), iface clock = the TX macro's swclk gate, pinctrl tx_swr_active (lpass_tlmm
  * pinctrl@7760000: gpio0 swr_tx_clk, gpio1/2/14 swr_tx_data, 2 mA, slew 1; clock bias off, data bus-hold); the board:
  * &swr2 wcd_tx codec@0,3 "sdw20217010e00" (SoundWire 2, manufacturer 0x0217, part 0x010e, unique id 3), wcd939x
- * reset-gpios tlmm 161 active low, supplies L15B / BOB1 / L1G (not voted here).
+ * reset-gpios tlmm 161 active low, supplies L15B / BOB1 / L1G.
+ *   0. the codec powered and out of reset (mic_codec_power);
  *   1. PRM (q6prm.c): PRM_CMD_REQUEST_HW_RSC PARAM_ID_RSC_HW_CORE hw block 1 (LPASS_HW_MACRO_VOTE -> Q6PRM_HW_CORE_ID_LPASS)
  *      and 2 (DCODEC), then PARAM_ID_RSC_AUDIO_HW_CLK {TX_CORE_MCLK 0x30c, 19.2 MHz (tx_macro_probe clk_set_rate), attr
  *      COUPLE_NO 1, root 0} -- the order Linux's clocks reach the DSP (lpass_tlmm's probe holds macro + dcodec first);
  *      each answered with status 0 or nothing else is done (what was granted is released);
- *   2. [icemic_fsgen=1] the VA macro's fsgen (lpass-va-macro.c va_clk_rsc_fs_gen_request + fsgen_gate_enable);
+ *   2. the VA macro's fsgen (lpass-va-macro.c va_clk_rsc_fs_gen_request + fsgen_gate_enable);
  *   3. the TX macro: tx_macro_probe's SWR_CONTROL reset 1, clock 1, reset 0, then swclk_gate_enable (swr2's iface clock):
  *      FREQ_MCLK bit 0, MCLK_CONTROL bit 0, FS_CNT_CONTROL bit 0, SWR_CONTROL bit 0 -- each a read-modify-write, read back;
  *   4. swr2 only once MCLK_CONTROL and SWR_CONTROL read back enabled: ONE read of COMP_HW_VERSION (0x0); only if it is a
- *      v2.x version (0x02xxxxxx): the state read, [icemic_pins=0: not] the four LPASS TLMM pads to swr_tx (only if each
+ *      v2.x version (0x02xxxxxx): the state read, the four LPASS TLMM pads to swr_tx (only if each
  *      is found as gpio or already swr_tx), qcom_swrm_init for v2 (FRAME_CTRL_BANK(0) rows 50 / cols 16 = 0xf, auto
  *      enumeration on, MCP_CFG no-pings 0x1f, LINK_MANAGER_EE CPU, V2 CLK_CTRL start, CMD_FIFO_CFG 7 | continue, COMP_CFG
  *      1 / 2, INTERRUPT_CLEAR all, COMP_CFG 3) -- except INTERRUPT_CPU_EN: left as found (no handler here: polled);
  *      the frame generator awaited (LINK_STATUS bit 0), then MCP_SLV_STATUS polled 500 ms; each attached
  *      device's ENUMERATOR_SLAVE_DEV_ID_1/2 read and decoded as sdw_extract_slave_id. Not done: the SCP writes the
- *      SoundWire core makes after an attach, any WCD9395 register, the codec's reset pin (gpio161: read only) or supplies
- *      -- unless icemic_power=1 (OFF by default): then mic_codec_power (below) first, before the PRM votes;
+ *      SoundWire core makes after an attach;
  *   5. everything put back in reverse (swr2, pads, TX macro, VA) with the found values, read back, then the MCLK, dcodec
- *      and macro released. No LPASS register is read after its clocks are given back.
- * Lines: "mic: ...", the result "mic: E PASS ..." / "mic: E FAIL ..."; mark 25.
+ *      and macro released (or held: dsp_holdclk). No LPASS register is read after its clocks are given back.
+ * Lines: "mic: ...". A recording makes about 270 of them, a register each: they need icequiet=0 (family 0x100). Always printed:
+ * the first eight of a recording about something that is not as wanted (micok), and what mic_main says at its start and end.
  */
-#define mic(...) kit_line("mic: ", __VA_ARGS__)
+static unsigned mic_told;
+#define micok(ok, ...) do { \
+	if (!hakios_icequiet(0x100u) || (!(ok) && mic_told++ < 8)) { \
+		kit_line("mic: ", __VA_ARGS__); \
+	} \
+} while (0)
+#define mic(...) micok(true, __VA_ARGS__)
+#define micsay(...) kit_line("mic: ", __VA_ARGS__)
 #define MIC_TXM_PHYS            0x06ae0000UL
 #define MIC_VA_PHYS             0x07660000UL
 #define MIC_SWR_PHYS            0x07630000UL
@@ -5886,29 +6103,53 @@ struct mic_blk {
 };
 static unsigned mic_writes, mic_bad;
 
+/*
+ * P123-96: the LPASS blocks are not touched any more once the DSP has crashed (its votes, and so their clocks, are gone then: an
+ * access could hang the bus), nor once the loop has gone before a recording's thread was done: the DSP may be stopped next.
+ */
+static bool
+mic_dead(void)
+{
+	return g_broken || mic_left || dsp_fatal();
+}
+
+static uint32_t
+mrd(vm_offset_t a)
+{
+	return mic_dead() ? 0 : rd(a);
+}
+
+static void
+mwr(vm_offset_t a, uint32_t v)
+{
+	if (!mic_dead()) {
+		wr(a, v);
+	}
+}
+
 static uint32_t
 mic_rd(const struct mic_blk *b, uint32_t off)
 {
-	return rd(b->va + off);
+	return mrd(b->va + off);
 }
 
 /* one write: the found value, the new one, the read-back (compared under `check`; 0 = write-only, nothing read) */
 static bool
 mic_wr(const struct mic_blk *b, uint32_t off, const char *reg, uint32_t val, uint32_t check)
 {
-	uint32_t was = check ? rd(b->va + off) : 0, now = 0;
+	uint32_t was = check ? mrd(b->va + off) : 0, now = 0;
 	bool ok;
 
-	wr(b->va + off, val);
+	mwr(b->va + off, val);
 	settle();
 	if (check) {
-		now = rd(b->va + off);
+		now = mrd(b->va + off);
 	}
 	ok = check == 0 || (now & check) == (val & check);
 	mic_writes++;
 	mic_bad += !ok;
 	if (check) {
-		mic("W %s %#llx %s: %#x -> %#x, read back %#x (%s)\n", b->name, b->pa + off, reg, was, val, now, ok ? "ok" :
+		micok(ok, "W %s %#llx %s: %#x -> %#x, read back %#x (%s)\n", b->name, b->pa + off, reg, was, val, now, ok ? "ok" :
 		    "NOT AS WANTED");
 	} else {
 		mic("W %s %#llx %s: %#x (write-only)\n", b->name, b->pa + off, reg, val);
@@ -5920,7 +6161,7 @@ mic_wr(const struct mic_blk *b, uint32_t off, const char *reg, uint32_t val, uin
 static bool
 mic_upd(const struct mic_blk *b, uint32_t off, const char *reg, uint32_t mask, uint32_t bits)
 {
-	uint32_t was = rd(b->va + off), val = (was & ~mask) | (bits & mask);
+	uint32_t was = mrd(b->va + off), val = (was & ~mask) | (bits & mask);
 
 	if (val == was) {
 		mic("  %s %#llx %s: %#x already as wanted (mask %#x = %#x): not written\n", b->name, b->pa + off, reg, was, mask,
@@ -5930,14 +6171,12 @@ mic_upd(const struct mic_blk *b, uint32_t off, const char *reg, uint32_t mask, u
 	return mic_wr(b, off, reg, val, mask);
 }
 
-/* one PRM request / release (q6prm.c's packets); the DSP's status, or -1 */
+/* one PRM request / release (q6prm.c's packets), from the microphone's thread; the DSP's status, or -1 */
 static int32_t
-mic_prm(struct gchan *apps, bool request, uint32_t param_id, uint32_t id, uint32_t hz, const char *what)
+mic_prm(bool request, uint32_t param_id, uint32_t id, uint32_t hz, const char *what)
 {
 	uint8_t b[64], *o = b;
-	uint32_t opcode = request ? PRM_REQUEST_HW_RSC : PRM_RELEASE_HW_RSC, rsp = request ? PRM_RSP_REQUEST_HW_RSC :
-	    PRM_RSP_RELEASE_HW_RSC, seq = gpr_rx_seq;
-	uint64_t t0 = now_us();
+	int32_t status;
 
 	if (param_id == PARAM_ID_RSC_HW_CORE) {
 		au_param(&o, GPR_PRM_IID, param_id, 4);
@@ -5951,29 +6190,12 @@ mic_prm(struct gchan *apps, bool request, uint32_t param_id, uint32_t id, uint32
 		au_put(&o, 1);
 		au_put(&o, id);
 	}
-	mic("PRM > %s %#x, param %#x, id %#x%s: %s\n", request ? "REQUEST_HW_RSC" : "RELEASE_HW_RSC", opcode, param_id, id,
-	    param_id == PARAM_ID_RSC_AUDIO_HW_CLK && request ? ", 19.2 MHz, COUPLE_NO, root 0" : "", what);
-	if (!gpr_send(apps, GPR_PRM_IID, GPR_PRM_IID, opcode, b, (uint32_t)(o - b))) {
-		mic("PRM %s: NOT SENT\n", what);
-		return -1;
-	}
-	while (now_us() - t0 < 2000000ull && !g_broken) {
-		g_pump();
-		if (gpr_rx_seq != seq) {
-			seq = gpr_rx_seq;
-			if (gpr_rx_opcode == rsp || (gpr_rx_opcode == GPR_BASIC_RSP_RESULT && gpr_rx_w0 == opcode)) {
-				int32_t status = (int32_t)gpr_rx_w1;
-
-				mic("PRM < %s: %s (status %#x, answer %#x)\n", what, status == 0 ? "OK" : "REFUSED", status,
-				    gpr_rx_opcode);
-				return status;
-			}
-		}
-		sleep_ms(1);
-	}
-	mic("PRM %s: NO ANSWER in 2 s\n", what);
-	iceaud_heal_mark_lost();	/* A3: a GPR answer timeout (the wait stays 2 s) */
-	return -1;
+	status = gpr_call(NULL, GPR_PRM_IID, request ? PRM_REQUEST_HW_RSC : PRM_RELEASE_HW_RSC, b, (uint32_t)(o - b),
+	    request ? PRM_RSP_REQUEST_HW_RSC : PRM_RSP_RELEASE_HW_RSC, what);
+	micok(status == 0, "PRM %s param %#x, id %#x%s: %s: %s (status %#x)\n", request ? "REQUEST_HW_RSC" : "RELEASE_HW_RSC",
+	    param_id, id, param_id == PARAM_ID_RSC_AUDIO_HW_CLK && request ? ", 19.2 MHz, COUPLE_NO, root 0" : "", what,
+	    status == 0 ? "OK" : status == -1 ? "NO ANSWER" : "REFUSED", status);
+	return status;
 }
 
 /*
@@ -5988,7 +6210,7 @@ mic_map(vm_offset_t pa, vm_size_t size)
 }
 
 /*
- * [icemic_power=1, OFF by default; the main session decides] The codec powered up as Linux's wcd939x_probe does on
+ * The codec powered up as Linux's wcd939x_probe does on
  * this board (kaanapali-oneplus-iceland.dts wcd939x node: reset-gpios tlmm 161 ACTIVE_LOW, pinctrl wcd_default =
  * gpio161 function gpio, drive-strength 4, bias-disable; vdd-rxtx / vdd-io / vdd-buck = vreg_l15b_1p8, vdd-mic-bias =
  * vreg_bob1, vdd-px = vreg_l1g_1p2):
@@ -6004,11 +6226,13 @@ mic_map(vm_offset_t pa, vm_size_t size)
  *        L1G_E0  (pmh0110 ldo1, nldo530):  MODE (+8) = 5, VOLTAGE (+0) = 1200 mV, ENABLE (+4) = 1;
  *      all three addresses must be in cmd-db or nothing at all is written;
  *   d. wcd939x_reset: the pad LOW (reset asserted) 30 us, HIGH again, 30 us.
- * The pad is put back as found at level E's end (the codec held in reset again by its pull-down). The three RPMh votes
+ * The pad is put back as found at the recording's end (the codec held in reset again by its pull-down). The three RPMh votes
  * stay (not released): our TCS writes the apps DRV's vote, and a release could take away a vote the boot chain left
  * on the same DRV for the same rail (L15B is also the amplifiers' vddio) -- the same reason ACV is left alone.
  * Returns true when the pad was written (so it must be put back).
  */
+static bool mic_rails;                  /* the three supplies are voted: once a boot, they stay */
+
 static bool
 mic_codec_power(vm_offset_t tlmm161, uint32_t *f_ctl, uint32_t *f_io)
 {
@@ -6024,7 +6248,7 @@ mic_codec_power(vm_offset_t tlmm161, uint32_t *f_ctl, uint32_t *f_io)
 		addr[i] = cmd_db_lookup(sup[i].name, NULL, NULL, 0);
 		mic("power: cmd-db %s = %#x\n", sup[i].name, addr[i]);
 		if (addr[i] == 0) {
-			mic("power: REFUSED: %s not in cmd-db: no pad write, no vote\n", sup[i].name);
+			micok(false, "power: REFUSED: %s not in cmd-db: no pad write, no vote\n", sup[i].name);
 			return false;
 		}
 	}
@@ -6047,19 +6271,20 @@ mic_codec_power(vm_offset_t tlmm161, uint32_t *f_ctl, uint32_t *f_io)
 	wr(c, ctl);
 	settle();
 	/* c: the supplies, through the exported vote (MODE, VOLTAGE, ENABLE each; logged as "RPMh vote: ...") */
-	for (unsigned i = 0; i < 3; i++) {
+	for (unsigned i = 0; i < 3 && !mic_rails; i++) {
 		int r = hakios_iceland_rpmh_vote(sup[i].name, (int32_t)sup[i].mode, sup[i].mv * 1000u, true);
 
 		asked++;
 		done += r == 0;
-		mic("power: RPMh %s mode %u, %u mV, enable 1: %s\n", sup[i].name, sup[i].mode, sup[i].mv, r == 0 ? "done" :
-		    "NOT DONE");
+		micok(r == 0, "power: RPMh %s mode %u, %u mV, enable 1: %s\n", sup[i].name, sup[i].mode, sup[i].mv, r == 0 ?
+		    "done" : "NOT DONE");
 	}
 	if (done != asked) {
-		mic("power: %u of %u supply votes not done: NO RESET PULSE (the pad is put back at the end)\n", asked - done,
+		micok(false, "power: %u of %u supply votes not done: NO RESET PULSE (the pad is put back at the end)\n", asked - done,
 		    asked);
 		return true;
 	}
+	mic_rails = true;
 	/* d: wcd939x_reset (usleep_range(20, 30) after each edge) */
 	mic("power: W tlmm gpio161 IO -> 0 (reset asserted), 30 us, IO -> 0x2 (released), 30 us\n");
 	wr(o, 0);
@@ -6075,7 +6300,7 @@ mic_codec_power(vm_offset_t tlmm161, uint32_t *f_ctl, uint32_t *f_io)
 }
 
 /*
- * 17r1a (icemic_cmd=1 with icemic_power=1, after the enumeration): the WCD9395's registers read through swr2's
+ * 17r1a (after the enumeration, before anything is written): the WCD9395's registers read through swr2's
  * command FIFO, as soundwire/qcom.c qcom_swrm_cmd_fifo_rd_cmd (v2 layout): CMD_FIFO_RD_CMD (+0x5024) = reg | id << 16 |
  * dev << 20 | len 1 << 24 (id 1..14, rising), then CMD_FIFO_STATUS (+0x5050) bits 20:16 > 0 awaited, CMD_FIFO_RD_FIFO
  * (+0x5040): data bits 7:0, its id bits 11:8 must match. The codec's registers sit below 0x8000 (wcd939x.h: 0x3000..)
@@ -6094,22 +6319,22 @@ mic_cmd_read(const struct mic_blk *swr, unsigned dev, uint16_t reg)
 	mic_rcmd_id = mic_rcmd_id >= 14 ? 1 : mic_rcmd_id + 1;
 	val = reg | mic_rcmd_id << 16 | (uint32_t)dev << 20 | 1u << 24;
 	delay_for_interval(100, NSEC_PER_USEC);
-	wr(swr->va + SWR_CMD_FIFO_RD_CMD, val);
+	mwr(swr->va + SWR_CMD_FIFO_RD_CMD, val);
 	delay_for_interval(250, NSEC_PER_USEC);
 	for (int i = 0; i < 20; i++) {
-		st = rd(swr->va + SWR_CMD_FIFO_STATUS);
+		st = mrd(swr->va + SWR_CMD_FIFO_STATUS);
 		if ((st >> 16) & 0x1f) {
 			break;
 		}
 		delay_for_interval(500, NSEC_PER_USEC);
 	}
 	if (!((st >> 16) & 0x1f)) {
-		mic("r1a: read of %#x: nothing in the read FIFO (status %#x)\n", reg, st);
+		micok(false, "r1a: read of %#x: nothing in the read FIFO (status %#x)\n", reg, st);
 		return -1;
 	}
-	data = rd(swr->va + SWR_CMD_FIFO_RD_FIFO);
+	data = mrd(swr->va + SWR_CMD_FIFO_RD_FIFO);
 	if (((data >> 8) & 0xf) != (mic_rcmd_id & 0xf)) {
-		mic("r1a: read of %#x: answer id %u, not ours %u (data %#x)\n", reg, (data >> 8) & 0xf, mic_rcmd_id, data);
+		micok(false, "r1a: read of %#x: answer id %u, not ours %u (data %#x)\n", reg, (data >> 8) & 0xf, mic_rcmd_id, data);
 		return -1;
 	}
 	return (int32_t)(data & 0xff);
@@ -6138,14 +6363,13 @@ mic_cmd_reads(const struct mic_blk *swr, unsigned dev)
 }
 
 /*
- * 17r1b (icemic_cmd=2: after 17r1a's reads passed in the same run): the WCD9395 brought up for AMIC1 -> ADC1, as Linux:
+ * 17r1b (after 17r1a's reads): the WCD9395 brought up for AMIC1 -> ADC1, as Linux:
  * wcd939x_io_init (bind), wcd939x_set_micbias_data (MICB1 2.7 V = VOUT 0x22, MICB2-4 1.8 V = 0x10: the DT), then the
  * DAPM order of AMIC1 -> ADC1: MIC BIAS1 (wcd939x_micbias_control MICB_ENABLE), ADC1 MUX = CH1_AMIC1, ADC1 PRE_PMU
  * (wcd939x_codec_enable_adc), ADC1 REQ PRE_PMU (wcd939x_adc_enable_req, mode NORMAL 3). Each write is a
  * read-modify-write over swr2's command FIFO (CMD_FIFO_WR_CMD +0x5020 = reg | id << 16 | dev << 20 | data << 24, as
- * qcom_swrm_cmd_fifo_wr_cmd), read back and compared under its mask. Held 500 ms, every field read once more, then down
- * in the reverse DAPM order (ADC1 REQ / ADC1 POST_PMD, MICB1 off), and the codec goes back into reset with gpio161
- * (every register to its reset value). No SoundWire port / stream (17r1c), no TX macro decimator, no DSP.
+ * qcom_swrm_cmd_fifo_wr_cmd), read back and compared under its mask. At the recording's end down in the reverse DAPM order
+ * (ADC1 REQ / ADC1 POST_PMD, MICB1 off), and the codec goes back into reset with gpio161 (every register to its reset value).
  */
 #define SWR_CMD_FIFO_WR_CMD     0x5020u
 static uint32_t mic_wcmd_id;
@@ -6156,7 +6380,7 @@ static bool
 mic_cmd_write(const struct mic_blk *swr, unsigned dev, uint16_t reg, uint8_t val)
 {
 	mic_wcmd_id = mic_wcmd_id >= 14 ? 1 : mic_wcmd_id + 1;
-	wr(swr->va + SWR_CMD_FIFO_WR_CMD, reg | mic_wcmd_id << 16 | (uint32_t)dev << 20 | (uint32_t)val << 24);
+	mwr(swr->va + SWR_CMD_FIFO_WR_CMD, reg | mic_wcmd_id << 16 | (uint32_t)dev << 20 | (uint32_t)val << 24);
 	delay_for_interval(100, NSEC_PER_USEC);
 	return true;
 }
@@ -6171,7 +6395,7 @@ mic_cdc_field(const struct mic_blk *swr, unsigned dev, uint16_t reg, const char 
 	bool ok;
 
 	if (was < 0) {
-		mic("%s: W %s %#x: NOT READ: not written\n", mic_tag, name, reg);
+		micok(false, "%s: W %s %#x: NOT READ: not written\n", mic_tag, name, reg);
 		mic_cdc_bad++;
 		return false;
 	}
@@ -6183,7 +6407,7 @@ mic_cdc_field(const struct mic_blk *swr, unsigned dev, uint16_t reg, const char 
 	now = mic_cmd_read(swr, dev, reg);
 	ok = now >= 0 && ((uint32_t)now & mask) == (val & mask);
 	mic_cdc_bad += !ok;
-	mic("%s: W %s %#x [mask %#x] = %u: %#x -> %#x, read back %#x (%s)\n", mic_tag, name, reg, mask, field, was, val,
+	micok(ok, "%s: W %s %#x [mask %#x] = %u: %#x -> %#x, read back %#x (%s)\n", mic_tag, name, reg, mask, field, was, val,
 	    now < 0 ? 0 : (uint32_t)now, ok ? "ok" : now < 0 ? "NOT READ" : "NOT AS WANTED");
 	return ok;
 }
@@ -6251,11 +6475,15 @@ static bool
 mic_cdc_up(const struct mic_blk *swr, unsigned dev)
 {
 	const struct mic_cdc_step *up = mic_cdc_up_list;
+	static bool no_trim;                            /* P123-96: it did not read back once: not tried at every recording */
 	bool ok = true;
 
 	for (size_t i = 0; i < sizeof(mic_cdc_up_list) / sizeof(mic_cdc_up_list[0]) && ok; i++) {
 		if (up[i].mask == 0) {
 			delay_for_interval(up[i].name[1] == '1' && up[i].name[2] == '0' ? 10 : 1, NSEC_PER_MSEC);
+			continue;
+		}
+		if (up[i].reg == 0x3029 && no_trim) {
 			continue;
 		}
 		if (up[i].reg == 0x3029) {              /* round 6: the bandgap trim (see the list) */
@@ -6269,6 +6497,7 @@ mic_cdc_up(const struct mic_blk *swr, unsigned dev)
 			}
 			if (!mic_cdc_field(swr, dev, up[i].reg, up[i].name, up[i].mask, up[i].field)) {
 				mic_cdc_bad = bad;              /* (not one of the path's own writes: the bring-up goes on) */
+				no_trim = true;
 				mic("%s: BIAS_VBG_FINE_ADJ did not read back as written: left, the bring-up goes on\n", mic_tag);
 			}
 			continue;
@@ -6289,38 +6518,8 @@ mic_cdc_down(const struct mic_blk *swr, unsigned dev)
 	}
 }
 
-static bool
-mic_cdc_bringup(const struct mic_blk *swr, unsigned dev)
-{
-	bool ok = true;
-
-	mic_tag = "r1b";
-	mic_cdc_writes = mic_cdc_bad = 0;
-	mic("r1b: the WCD9395 brought up for AMIC1 -> ADC1 (io_init, micbias data, MIC BIAS1 2.7 V on, ADC1 MUX, ADC1, "
-	    "ADC1 REQ), held 500 ms, down again; no SoundWire port, no capture\n");
-	ok = mic_cdc_up(swr, dev);
-	if (ok) {
-		int32_t micb = 0, mux = 0, mode = 0, clk = 0, ana = 0;
-
-		delay_for_interval(500, NSEC_PER_MSEC);
-		micb = mic_cmd_read(swr, dev, 0x3022);
-		mux = mic_cmd_read(swr, dev, 0x3127);
-		mode = mic_cmd_read(swr, dev, 0x3410);
-		clk = mic_cmd_read(swr, dev, 0x3409);
-		ana = mic_cmd_read(swr, dev, 0x3408);
-		mic("r1b: after 500 ms: ANA_MICB1 %#x (enable %u, VOUT %#x), CH12_MUX %#x, TX_ANA_MODE_0_1 %#x, DIG_CLK_CTL %#x, "
-		    "ANA_CLK_CTL %#x\n", micb, ((uint32_t)micb >> 6) & 3, (uint32_t)micb & 0x3f, mux, mode, clk, ana);
-	} else {
-		mic("r1b: a step up did not read back as wanted: going down now\n");
-	}
-	mic_cdc_down(swr, dev);
-	mic("r1b %s: %u codec writes, %u not as wanted; MICBIAS1 off; the codec goes back into reset next\n", ok &&
-	    mic_cdc_bad == 0 ? "PASS" : "FAIL", mic_cdc_writes, mic_cdc_bad);
-	return ok && mic_cdc_bad == 0;
-}
-
 /*
- * ---- 17r1c (icemic_cmd=3, only after 17r1b's up list passed in the same run; ADC1 / MICBIAS1 stay up) -------------
+ * ---- 17r1c (after 17r1b's up list; ADC1 / MICBIAS1 stay up) ------------------------------------------------------------
  * The SoundWire capture stream of ADC1 on both ends and the TX macro's decimator 0, as Linux does it on this board (UCM
  * OnePlus-Pad4 HiFi.conf "Mic": ADC1 MUX CH1_AMIC1, ADC1 Switch 1, ADC1 Volume 14, TX DEC0 MUX SWR_MIC, TX SMIC MUX0
  * SWR_MIC0, TX_AIF1_CAP Mixer DEC0, TX_DEC0 Volume 84 = 0 dB; DT kaanapali-oneplus-iceland.dts wcd-capture-dai-link =
@@ -6359,13 +6558,12 @@ mic_cdc_bringup(const struct mic_blk *swr, unsigned dev)
  *      0x1 << 24 (qcom_swrm_port_enable), switch;
  *   d. the decimator (DAPM, the mux group powers before the codec's mixers): tx_macro_enable_dec PRE_PMU: CFG0 ADC_MODE
  *      [2:1] = dec_mode 0, TX_PATH_CTL PGA_MUTE [4] = 1; POST_PMU: TX0 ADPT_CTRL 0x800 = 0 only for LPASS codec >= 2.8
- *      (the VA macro's CORE_ID_0..2 read as va_macro_set_lpass_codec_version; needs icemic_fsgen=1), CLK_EN [5] = 1, (AMIC:
+ *      (the VA macro's CORE_ID_0..2 read as va_macro_set_lpass_codec_version; VA mapped), CLK_EN [5] = 1, (AMIC:
  *      no SEC2 gate clear), CFG0 HPF_CUT [6:5] = 2 (150 Hz) unless already, SEC2 0x418 [1:0] = 2 then 1, 6 ms, TX_VOL_CTL
  *      rewritten (gain after enable); then a's tx_swr_ctrl; tx_macro_digital_mute(0): PGA_MUTE 0;
  *      tx_macro_tx_hpf_corner_freq_callback at 300 ms: HPF_CUT back as found, SEC2 [1:0] = 2 then 1;
- *   e. held 1000 ms from the enable: swr2 LINK_STATUS / MCP_STATUS / INT_STATUS / CMD_FIFO_STATUS, port 2's
- *      bank registers, the slave's DP1 interrupt / prepare / channel-enable and SCP frame registers, the decimator's
- *      registers read; [icemic_cmd=4: 17r2 runs here, the path running];
+ *   e. 17r2's graphs run, the recording lasts; with icequiet=0 the state is read once while it runs (mic_r1c_status: swr2
+ *      LINK_STATUS / MCP_STATUS / INT_STATUS / CMD_FIFO_STATUS, port 2's bank registers, the slave's DP1, the decimator);
  *   f. down: tx_macro_digital_mute(1); sdw_disable_stream (ports off in the next bank, program, switch, ports off in the
  *      other bank) + sdw_deprepare_stream (program, switch) -- 4 bank switches in all, the bus ends in the bank it
  *      started in; tx_swr_ctrl POST_PMD; tx_macro_enable_dec PRE_PMD / POST_PMD (CLK_EN 0, ADC_MODE 0, PGA_MUTE 0); then
@@ -6409,7 +6607,7 @@ mic_sdw_w(const struct mic_blk *swr, unsigned dev, uint16_t reg, const char *nam
 	now = mic_cmd_read(swr, dev, reg);
 	ok = now >= 0 && ((uint32_t)now & check) == ((uint32_t)val & check);
 	mic_cdc_bad += !ok;
-	mic("%s: W slave %s %#x = %#x: found %#x%s, read back %#x [mask %#x] (%s)\n", mic_tag, name, reg, val,
+	micok(ok, "%s: W slave %s %#x = %#x: found %#x%s, read back %#x [mask %#x] (%s)\n", mic_tag, name, reg, val,
 	    was < 0 ? 0 : (uint32_t)was, was < 0 ? " (NOT READ)" : "", now < 0 ? 0 : (uint32_t)now, check, ok ? "ok" :
 	    now < 0 ? "NOT READ" : "NOT AS WANTED");
 	return ok;
@@ -6418,7 +6616,7 @@ mic_sdw_w(const struct mic_blk *swr, unsigned dev, uint16_t reg, const char *nam
 static struct {
 	uint32_t curr, start;           /* the bus's bank now / at the start */
 	uint32_t f_pc[2], f_pc2[2], f_hc[2], f_bc1, f_frame[2];
-	bool bc1, prepared, enabled;
+	bool prepared, enabled;
 	unsigned switches, switch_bad;
 } mr;
 
@@ -6436,7 +6634,7 @@ mic_bank_switch(const struct mic_blk *swr, unsigned dev, const char *why)
 	(void)mic_wr(swr, SWR_FRAME_CTRL_BANK(next), n, (v & ~0xffu) | MIC_FRAMECTRL, 0xff);
 	mic("%s: bank switch (%s): W BROADCAST SCP_FrameCtrl_B%u %#x = %#x (device 15, command id 15) via CMD_FIFO_WR_CMD\n",
 	    mic_tag, why, next, SDW_SCP_FRAMECTRL(next), MIC_FRAMECTRL);
-	wr(swr->va + SWR_CMD_FIFO_WR_CMD, SDW_SCP_FRAMECTRL(next) | 0xfu << 16 | 15u << 20 | (uint32_t)MIC_FRAMECTRL << 24);
+	mwr(swr->va + SWR_CMD_FIFO_WR_CMD, SDW_SCP_FRAMECTRL(next) | 0xfu << 16 | 15u << 20 | (uint32_t)MIC_FRAMECTRL << 24);
 	mic_cdc_writes++;
 	for (int i = 0; i < 30 && ((mic_rd(swr, SWR_CMD_FIFO_STATUS) >> 8) & 0x1f); i++) {     /* swrm_wait_for_wr_fifo_done */
 		delay_for_interval(500, NSEC_PER_USEC);
@@ -6466,7 +6664,7 @@ mic_bank_switch(const struct mic_blk *swr, unsigned dev, const char *why)
 	ok = bank == next;
 	mr.switches++;
 	mr.switch_bad += !ok;
-	mic("%s: bank switch (%s) %s after %llu us: MCP_STATUS bank %u (wanted %u), INT_STATUS before %#x after %#x "
+	micok(ok, "%s: bank switch (%s) %s after %llu us: MCP_STATUS bank %u (wanted %u), INT_STATUS before %#x after %#x "
 	    "(special command %s%s)\n", mic_tag, why, ok ? "DONE" : "NOT DONE", now_us() - t0, bank, next, st0, st,
 	    (st & SWR_INT_SPECIAL_CMD_DONE) ? "finished" : "bit not seen", ((st & ~st0) & (1u << 19)) ?
 	    "; NEW bit 19: a command since the last read was IGNORED" : "");
@@ -6502,12 +6700,8 @@ mic_sdw_program(const struct mic_blk *swr, unsigned dev, uint32_t b)
 	ok &= mic_wr(swr, SWR_DP_PORT_CTRL_2(MIC_M_PORT, b), n, MIC_LANE, 0xff);
 	snprintf(n, sizeof(n), "DP2 PORT_HCTRL_BANK(%u) = hstop 0xf, hstart 0", b);
 	ok &= mic_wr(swr, SWR_DP_HCTRL(MIC_M_PORT, b), n, 0xf0, 0xff);
-	if (mr.bc1) {
-		(void)mic_wr(swr, SWR_DP_BLOCK_CTRL_1_NUM0, "BLOCK_CTRL_1 of port num 0 = bps - 1 (qcom_swrm_port_params, Linux as is)",
-		    0xffffffffu, 0);
-		mic("%s:   swr2 %#x reads %#x after Linux's write\n", mic_tag, (uint32_t)(MIC_SWR_PHYS + SWR_DP_BLOCK_CTRL_1_NUM0),
-		    mic_rd(swr, SWR_DP_BLOCK_CTRL_1_NUM0));
-	}
+	(void)mic_wr(swr, SWR_DP_BLOCK_CTRL_1_NUM0, "BLOCK_CTRL_1 of port num 0 = bps - 1 (qcom_swrm_port_params, Linux as is)",
+	    0xffffffffu, 0);
 	snprintf(n, sizeof(n), "SCP_HOST_CLK_DIV2_CTL_B%u = 1 (wcd_bus_config)", b);
 	ok &= mic_sdw_w(swr, dev, SDW_SCP_HOST_CLK_DIV2(b), n, 0x01, 0xff);
 	return ok;
@@ -6586,77 +6780,43 @@ static struct {
 } md;
 
 /*
- * w4-audio round 6: icerec=1, one word for a combined run (the tablet's line has no room for six): the sound service
- * FIRST (the self-test's ladder, macOS's own sounds), for icerec_snd s (215), then, once it has put everything back,
- * the microphone's capture service from icemic_at s of uptime (255) for icemic_secs s (150) as the source of macOS's
- * "Mic" -- never both at once (they share bank 7 / SMR 9-10), the order of icemic_then_snd=1 turned round. It stands for
- * icemic=1, and the DSP's thread listens until 14 s before reset-after. Each of icemic_at, icemic_secs, icemic_decvol
- * and icedsp_glink_s on the line still wins. Without icerec nothing changes.
+ * 17u: the capture gain, as the owner's Linux has it (UCM OnePlus-Pad4 HiFi.conf "Mic"): ADC1 Volume 14 (wcd939x.c analog_gain
+ * TLV: 1.5 dB a step -> +21 dB; 14 = stock's maximum for this microphone), TX_DEC0 Volume 84 (lpass-tx-macro.c digital_gain,
+ * S8: TX0_VOL_CTL = Volume - 84 dB -> 0 dB = stock's register value), MICBIAS1 2.7 V (DT qcom,micbias1-microvolt; AMIC1 <-
+ * MIC BIAS1). Stock adds 14 dB after the codec in its DSP; so does Linux behind its echo canceller, under a limiter at -1 dBFS
+ * (61-iceland-mic-gain.conf); P123-96 does it where the samples are taken (mic_take). NOT in the decimator (TX_DEC0 98, as
+ * Linux 0.27r6 - 0.28-3 and the November test boots had it): there the speakers' own sound clipped the recording (r141).
  */
-static bool
-ice_rec(void)
-{
-	static int rec = -1;
-
-	if (rec < 0) {
-		uint32_t wanted = 0;
-
-		rec = PE_parse_boot_argn("icerec", &wanted, sizeof(wanted)) && wanted == 1;
-	}
-	return rec == 1;
-}
-
-/*
- * 17u: the capture gain. Reference = the repo's UCM (gh/iceland-mainline audio/ucm/OnePlus-Pad4/HiFi.conf "Mic"):
- * ADC1 Volume 14 (wcd939x.c analog_gain TLV: 1.5 dB a step -> +21 dB; 14 = stock's maximum for this mic), TX_DEC0
- * Volume 84 (lpass-tx-macro.c digital_gain, S8: TX0_VOL_CTL = Volume - 84 dB -> 0 dB = stock's register value),
- * MICBIAS1 2.7 V (DT qcom,micbias1-microvolt; AMIC1 <- MIC BIAS1); the Pad's capture graph has no gain module. 17t3 had
- * exactly these. Stock adds ~14 dB after the codec in its DSP chain; Linux 0.27r6 - 0.28-3 put those 14 dB into the
- * decimator (TX_DEC0 Volume 98) and 0.28-4 moved them to WebRTC's gain control after the echo canceller. Boot-args:
- * icemic_adcvol=N (ADC1 Volume, default 14, capped at 14) and icemic_decvol=N (TX_DEC0 gain in dB, default 0, capped
- * at +14 = stock's total): never above stock.
- */
-static uint32_t mic_adcvol = 14, mic_decvol;
-static char mic_adcvol_name[64], mic_decvol_name[64];
-
-static void
-mic_gain_args(void)
-{
-	uint32_t a = 14, d = 0;
-
-	/*
-	 * round 6: a recording run (icerec=1) takes stock's total by default, +14 dB in the decimator (TX_DEC0 98), what
-	 * Linux 0.27r6 - 0.28-3 had there and what Fedora's default source ("voice processing", 61-iceland-mic-gain.conf)
-	 * adds after its canceller: the raw path's ADC1 14 / TX_DEC0 84, read on the tablet's Fedora 16 Nov, are this
-	 * kernel's defaults already. Never above it.
-	 */
-	if (ice_rec()) {
-		d = 14;
-	}
-	mic_adcvol = a;
-	mic_decvol = d;
-	snprintf(mic_adcvol_name, sizeof(mic_adcvol_name), "ANA_TX_CH1 ADC1 Volume = %u (+%u.%u dB)", a, a * 15 / 10,
-	    a * 15 % 10);
-	snprintf(mic_decvol_name, sizeof(mic_decvol_name), "TX0_VOL_CTL TX_DEC0 Volume %u = +%u dB", 84 + d, d);
-}
+#define MIC_ADCVOL              14u
+#define MIC_DECVOL              0u              /* dB over TX_DEC0 Volume 84 */
 
 /* one line: the gain registers now (codec over the command FIFO, TX macro MMIO) against the wanted values */
 static void
 mic_gain_log(const struct mic_blk *swr, const struct mic_blk *txm, unsigned dev, const char *when)
 {
-	int32_t ch1 = mic_cmd_read(swr, dev, 0x300e), mb1 = mic_cmd_read(swr, dev, 0x3022);
-	uint32_t vol = mic_rd(txm, TXM_TX0_VOL_CTL), ctl = mic_rd(txm, TXM_TX0_PATH_CTL), g = ch1 < 0 ? 0 : (uint32_t)ch1 & 0x1f;
-	int32_t db = (int32_t)(int8_t)(uint8_t)vol, t = (int32_t)(g * 15) + db * 10;
-	bool ok = ch1 >= 0 && g == mic_adcvol && (vol & 0xff) == mic_decvol;
+	int32_t ch1, mb1, db, t;
+	uint32_t vol, ctl, g;
+	bool ok;
 
+	if (hakios_icequiet(0x100u)) {
+		return;                 /* (reads for a line nobody sees) */
+	}
+	ch1 = mic_cmd_read(swr, dev, 0x300e);
+	mb1 = mic_cmd_read(swr, dev, 0x3022);
+	vol = mic_rd(txm, TXM_TX0_VOL_CTL);
+	ctl = mic_rd(txm, TXM_TX0_PATH_CTL);
+	g = ch1 < 0 ? 0 : (uint32_t)ch1 & 0x1f;
+	db = (int32_t)(int8_t)(uint8_t)vol;
+	t = (int32_t)(g * 15) + db * 10;
+	ok = ch1 >= 0 && g == MIC_ADCVOL && (vol & 0xff) == MIC_DECVOL;
 	/* (round 6: the look before the writes is the codec's reset state, not a verdict: it says "written next") */
 	mic("gain: %s: ANA_TX_CH1 0x300e %#x (ADC1 Volume %u = +%u.%u dB analog), ANA_MICB1 0x3022 %#x (VOUT %u = %u mV, "
 	    "enable %u), TX0_VOL_CTL %#x (TX_DEC0 Volume %d = %+d dB), PGA_MUTE %u; total %+d.%d dB; wanted ADC1 %u, "
 	    "TX_DEC0 %u: %s\n", when, ch1 < 0 ? 0 : (uint32_t)ch1, g, g * 15 / 10, g * 15 % 10, mb1 < 0 ? 0 : (uint32_t)mb1,
 	    mb1 < 0 ? 0 : (uint32_t)mb1 & 0x3f, mb1 < 0 ? 0 : 1000 + 50 * ((uint32_t)mb1 & 0x3f),
 	    mb1 < 0 ? 0 : ((uint32_t)mb1 >> 6) & 3, vol, 84 + db, db, (ctl >> 4) & 1,
-	    t / 10, t < 0 ? -(t % 10) : t % 10, mic_adcvol,
-	    84 + mic_decvol, ok ? "as wanted" : strcmp(when, "found") == 0 ? "before the writes (written next)" :
+	    t / 10, t < 0 ? -(t % 10) : t % 10, MIC_ADCVOL,
+	    84 + MIC_DECVOL, ok ? "as wanted" : strcmp(when, "found") == 0 ? "before the writes (written next)" :
 	    "NOT AS WANTED");
 }
 
@@ -6679,7 +6839,7 @@ mic_dec_mux(const struct mic_blk *txm)
 	ok &= mic_upd(txm, TXM_ADC_MUX0_CFG1, "ADC_MUX0_CFG1 TX DEC0 MUX = SWR_MIC", 0x3, 1);
 	ok &= mic_upd(txm, TXM_TX0_PATH_CFG0, "TX0_PATH_CFG0 ADC_DMIC_SEL 0 (smic_sel_v9_2)", 0x80, 0);
 	ok &= mic_upd(txm, TXM_ADC_MUX0_CFG0, "ADC_MUX0_CFG0 TX SMIC MUX0 = SWR_MIC0", 0xf, 1);
-	ok &= mic_upd(txm, TXM_TX0_VOL_CTL, mic_decvol_name, 0xff, mic_decvol);
+	ok &= mic_upd(txm, TXM_TX0_VOL_CTL, "TX0_VOL_CTL TX_DEC0 Volume 84 = +0 dB", 0xff, MIC_DECVOL);
 	ok &= mic_upd(txm, TXM_TX0_PATH_CTL, "TX0_PATH_CTL PCM_RATE 48 kHz (tx_macro_hw_params)", 0xf, 4);
 	return ok;
 }
@@ -6701,7 +6861,7 @@ mic_dec_up(const struct mic_blk *txm, const struct mic_blk *va)
 		    min, id2 & 0xf, ((id1 >> 3) & 1) ? "" : " (NO VA macro bit)", md.adpt ? "written 0 (>= 2.8)" :
 		    "left alone (< 2.8 or unknown)");
 	} else {
-		mic("r1c: the VA macro is not mapped (icemic_fsgen=0): codec version unknown, ADPT_CTRL left alone\n");
+		mic("r1c: the VA macro is not mapped: codec version unknown, ADPT_CTRL left alone\n");
 	}
 	ok &= mic_upd(txm, TXM_TX0_PATH_CFG0, "TX0_PATH_CFG0 ADC_MODE = dec_mode 0 (PRE_PMU)", 0x6, 0);
 	ok &= mic_upd(txm, TXM_TX0_PATH_CTL, "TX0_PATH_CTL PGA_MUTE 1 (PRE_PMU)", 0x10, 0x10);
@@ -6760,6 +6920,9 @@ mic_dec_down(const struct mic_blk *txm, bool pmd)
 static void
 mic_r1c_status(const struct mic_blk *swr, const struct mic_blk *txm, unsigned dev, const char *when)
 {
+	if (hakios_icequiet(0x100u)) {
+		return;
+	}
 	mic("r1c: %s: swr2 LINK_STATUS %#x, MCP_STATUS %#x (bank %u), INT_STATUS %#x, CMD_FIFO_STATUS %#x, MCP_SLV_STATUS "
 	    "%#x; DP2 PORT_CTRL b0 %#x b1 %#x, PORT_CTRL_2 b0 %#x b1 %#x, HCTRL b0 %#x b1 %#x\n", when,
 	    mic_rd(swr, SWR_LINK_STATUS), mic_rd(swr, SWR_MCP_STATUS), mic_rd(swr, SWR_MCP_STATUS) & 1,
@@ -6777,7 +6940,7 @@ mic_r1c_status(const struct mic_blk *swr, const struct mic_blk *txm, unsigned de
 }
 
 /*
- * ---- 17r2 (icemic_cmd=4: inside 17r1c's hold, only when 17r1c's stream and decimator came up in this run) ---------
+ * ---- 17r2 (once 17r1c's stream and decimator are up) ------------------------------------------------------------------
  * The DSP's capture graphs as Linux opens them for MultiMedia3 <- TX_CODEC_DMA_TX_3 (the Pad's topology, OnePlus-Pad4.m4
  * of iceland-mainline/audio/topology, m4-expanded with audioreach-topology 993a17d: device120 = DEVICE_SG_ADD
  * subgraph-device-codec-dma-capture TX_CODEC_DMA_TX_3, LPAIF_INTF_TYPE_RXTX, CODEC_INTF_IDX_TX3, sg / container
@@ -6794,7 +6957,7 @@ mic_r1c_status(const struct mic_blk *swr, const struct mic_blk *txm, unsigned de
  * Linux's order (DPCM capture): q6apm_lpass_dai_startup opens the back end's graph first ("source graph first"),
  * q6apm_dai_open the stream's; the buffer map (q6apm_dai_memory_map at pcm_new: q6apm_map_memory_fixed_region, token =
  * the front end's graph id 2, address = IOVA | sid << 32 with the same q6apm-dais SID 0x1001 & 0xf = 1 as playback --
- * one q6apm-dais node serves both directions, so C2's bank 7 / SMR 9 / 10 / C2_DSP_ADDR serve capture unchanged);
+ * one q6apm-dais node serves both directions, so C2's bank 7 / SMR 9 / 10 serve capture unchanged, beside the speakers);
  * hw_params: the back end 48 kHz / S16_LE / 1 ch (sc8280xp_be_hw_params_fixup: TX_CODEC_DMA_TX_3 channels min 1; the
  * front end asks 1), q6dma_hw_params' default channel map FL; prepare: the back end (q6apm_lpass_dai_prepare:
  * q6apm_graph_media_format_pcm = audioreach_codec_dma_set_media_format: HW_EP_MF {48000, 16, 1, fixed point} + FRAME_
@@ -6807,17 +6970,15 @@ mic_r1c_status(const struct mic_blk *swr, const struct mic_blk *txm, unsigned de
  * No PRM clock beyond level E's: the codec-DMA back end requests none (q6apm-lpass-dais.c: clocks only for the
  * MI2S / TDM ports), the TX macro's MCLK / macro / dcodec votes are E's (no NPL clock in this DT).
  * Buffers: 8 periods of 7680 bytes (3840 frames = 80 ms: q6apm_dai_hardware_capture period >= 6144 bytes, 480-frame
- * step) in C2's 64 KB at IOVA 0x10000000; each "done" (DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2) checked (token, address,
- * status), the slot invalidated (dc civac: the CPU never writes it after the setup's clean) and read, then queued again
- * (event_handler: q6apm_read while running). LEVEL METER ONLY: per 20 ms window (960 frames) the peak and the RMS in
- * dBFS are logged, one line per buffer, icemic_secs (10) s; nothing stored, nothing uploaded; the buffer is zeroed at
- * the end. Bank 7's FSR is checked before every read: a change stops the stream. Down (DSP side first, so no
+ * step) in the window behind the speakers' (IOVA 0x10010000); each "done" (DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2) checked
+ * (token, address, status), the slot invalidated (dc civac: the CPU never writes it after the setup's clean) and read, then
+ * queued again (event_handler: q6apm_read while running) by the sound service's loop (mic_take). Down (DSP side first, so no
  * SMMU-mapped DMA is live when anything else changes; Linux's hw_free stops SoundWire before the graphs close): no more
  * reads; the back end's GRAPH_STOP + GRAPH_CLOSE (q6apm_lpass_dai_shutdown; dpcm_fe_dai_shutdown closes the back
  * ends first), the stream's GRAPH_STOP + GRAPH_CLOSE (q6apm_dai_close), 100 ms for late answers, SHARED_MEM_UNMAP_REGIONS,
- * C2's teardown; then 17r1c's down path. Lines "mic: r2: ...", result "mic: r2 PASS/FAIL".
+ * the window zeroed; then 17r1c's down path.
  */
-#define R2_PORT                 0x10000001u     /* our graph's GPR port (gpr_alloc_port: GPR_DYNAMIC_PORT_START) */
+#define R2_PORT                 0x10000003u     /* our graph's GPR port (the speakers' 0x10000001, DisplayPort's 0x10000002) */
 #define R2_BE_SG                0x4009u
 #define R2_BE_IID_CDMA          0x6090u
 #define R2_BE_IID_LOG           24721u
@@ -6918,33 +7079,33 @@ r2_graph(uint8_t *b, uint32_t sg, uint32_t n, const uint32_t (*mods)[4], uint32_
 }
 
 static bool
-r2_call(struct gchan *apps, uint32_t opcode, const uint8_t *b, uint32_t n, const char *what)
+r2_call(uint32_t opcode, const uint8_t *b, uint32_t n, const char *what)
 {
-	int32_t s = gpr_call(apps, APM_IID, opcode, b, n, 0xffffffffu, what);
+	int32_t s = gpr_call(NULL, APM_IID, opcode, b, n, 0xffffffffu, what);
 
-	mic("r2: APM %s: %s (status %d)\n", what, s == 0 ? "OK" : "REFUSED / NO ANSWER", (int)s);
+	micok(s == 0, "r2: APM %s: %s (status %#x)\n", what, s == 0 ? "OK" : s == -1 ? "NO ANSWER" : "REFUSED", s);
 	return s == 0;
 }
 
 /* audioreach_logging_set_media_format's pair: PARAM_ID_MODULE_ENABLE, then PARAM_ID_DATA_LOGGING_CONFIG */
 static bool
-r2_log(struct gchan *apps, uint32_t iid, uint32_t code, const char *what)
+r2_log(uint32_t iid, uint32_t code, const char *what)
 {
 	uint8_t b[32], *o = b;
 	bool ok;
 
 	au_param(&o, iid, 0x08001026, 4);
 	au_put(&o, 1);
-	ok = r2_call(apps, APM_CMD_SET_CFG_, b, 20, what);
+	ok = r2_call(APM_CMD_SET_CFG_, b, 20, what);
 	o = b;
 	au_param(&o, iid, 0x08001031, 12);
 	au_put(&o, code); au_put(&o, 1); au_put(&o, 0);
-	return ok && r2_call(apps, APM_CMD_SET_CFG_, b, 28, what);
+	return ok && r2_call(APM_CMD_SET_CFG_, b, 28, what);
 }
 
 /* audioreach_pcm_set_media_format: PARAM_ID_PCM_OUTPUT_FORMAT_CFG, 16 bit, interleaved (topology), 1 ch FL */
 static bool
-r2_pcm(struct gchan *apps, uint32_t iid, const char *what)
+r2_pcm(uint32_t iid, const char *what)
 {
 	uint8_t b[48], *o = b;
 
@@ -6954,18 +7115,21 @@ r2_pcm(struct gchan *apps, uint32_t iid, const char *what)
 	au_put16(&o, 16); au_put16(&o, 1); au_put16(&o, 16); au_put16(&o, 15);
 	au_put16(&o, 1); au_put16(&o, 1); au_put16(&o, 0); au_put16(&o, 1);
 	*o++ = 1;                                                       /* FL */
-	return r2_call(apps, APM_CMD_SET_CFG_, b, 48, what);
+	return r2_call(APM_CMD_SET_CFG_, b, 48, what);
 }
 
-/* q6apm_read: one period to the RD_SHARED_MEM_EP (header + data_cmd_rd_sh_mem_ep_data_buffer_v2) */
-static bool
-r2_read(struct gchan *apps, uint32_t slot, uint32_t handle)
-{
-	uint32_t w[14];
-	uint64_t a = C2_DSP_ADDR + (uint64_t)slot * R2_PERIOD;     /* tagged as q6apm-dai's prtd->phys */
+/* a packet of the microphone's thread, through the sound service's loop (defined with the thread, below) */
+static int32_t mic_ask(uint32_t *pkt, uint32_t len, uint32_t opcode, uint32_t rsp, uint32_t *word);
 
-	bzero(w, sizeof(w));
-	w[0] = 0 | 6u << 4 | (uint32_t)sizeof(w) << 8;
+/* q6apm_read: one period to the RD_SHARED_MEM_EP (header + data_cmd_rd_sh_mem_ep_data_buffer_v2) */
+#define R2_READ_WORDS           14
+static void
+r2_read(uint32_t w[R2_READ_WORDS], uint32_t slot, uint32_t handle)
+{
+	uint64_t a = C2_DSP_ADDR + C2_BUF_SIZE + (uint64_t)slot * R2_PERIOD;    /* tagged as q6apm-dai's prtd->phys */
+
+	bzero(w, R2_READ_WORDS * 4);
+	w[0] = 0 | 6u << 4 | (R2_READ_WORDS * 4u) << 8;
 	w[1] = GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8;
 	w[2] = R2_PORT;
 	w[3] = R2_FE_IID_RDSH;
@@ -6975,7 +7139,6 @@ r2_read(struct gchan *apps, uint32_t slot, uint32_t handle)
 	w[7] = (uint32_t)(a >> 32);
 	w[8] = handle;
 	w[9] = R2_PERIOD;
-	return g_tx_data(apps, w, sizeof(w));
 }
 
 /*
@@ -6988,97 +7151,60 @@ r2_read(struct gchan *apps, uint32_t slot, uint32_t handle)
  *     event (the decimator, tx_swr_ctrl) and mute_stream(0);
  *   front end prepare (q6apm_dai_prepare: media formats, GRAPH_PREPARE, GRAPH_START, the reads);
  *   trigger START: the back end's GRAPH_START (q6apm_lpass_dai_trigger);
- *   then the meter (the TX macro's 300 ms HPF work runs inside it), then the close (DSP side first: no SMMU-mapped DMA
+ *   then the recording (the TX macro's HPF work 300 ms into it), then the close (DSP side first: no SMMU-mapped DMA
  *   while anything else changes).
  */
 static struct {
-	uint32_t handle, fsr0, secs, got, bad, late, sent, pk_all, want, gpr_lines;
-	uint64_t sumsq_all, cnt_all;
-	bool c2, mapped, be_open, fe_open, be_started, fe_started, closed, svc;
-	const char *why;
+	uint32_t handle, bad, peak, full;       /* bad .. sumsq: the loop's counts of this recording (mic_take) */
+	uint64_t frames, sumsq;
+	bool mapped, be_open, fe_open, be_started, fe_started;
 } r2;
+static volatile uint64_t mic_last_us;           /* the latest buffer the DSP filled */
+static const char *volatile mic_why;            /* the loop's reason to end the recording; NULL: none */
 
 /*
- * ---- 17s: the capture SERVICE (boot-arg icemic_svc=1, only with icemic_cmd=4 and only once its path came up) -------
- * 17r2d's whole path and graphs stay up for icemic_secs (60 by default, at most 3600, and always ending 20 s before
- * loader_return_after), the RD_SHARED_MEM_EP buffers read continuously; what the microphone hears goes to userland
- * through /dev/redwood-mic with the interface of dada's (hakios_dada_audio.c dadamic=3, after redwood_mic.c), so the
- * ported plug-in's input side (userland-ipad audio_plugin.c codec_read: open("/dev/redwood-mic", O_RDONLY |
- * O_NONBLOCK), read(fd, samples, frames * 2)) works unchanged: 16-bit signed little-endian samples, ONE channel, 48 kHz
- * (the graph's own format: no conversion); no ioctl; read() never waits -- it gives what has come, keeping the reader
- * about 40 ms (1920 frames) behind the DSP, 0 bytes until that much has come (and again after it ran dry), and the
- * oldest is skipped when more than 100 ms waits; open / close only count (the path runs for the whole service window,
- * whether anything reads or not; nothing is kept beyond the 341 ms ring, and the ring is zeroed at the end). The node
- * is made at the first service (never if boot-arg mic= or dadaaudio= is given: their drivers make the same node); after
- * the service a read gives 0 bytes. Log: one line a second (peak / RMS dBFS of that second, buffers, frames read,
- * skipped / short reads) instead of one per 80 ms buffer. No hardware write beyond 17r2d.
+ * ---- The ring between the sound service's loop (mic_take fills it, 80 ms at a time) and macOS's "Mic" device -------------
+ * 16-bit, one channel, 48 kHz, as the graph gives it. Nothing reads it but redwood_audio_capture (the device's engine): the
+ * iPadOS time's /dev/redwood-mic, readable by every program, is gone (P123-96): macOS decides who may record.
  */
-#define MSV_RING_FRAMES         16384           /* 341 ms; a power of two (dada's MRING_FRAMES) */
-#define MSV_KEEP                1920            /* 40 ms behind the DSP */
-#define MSV_MOST                4800            /* more than 100 ms waiting: the oldest is skipped */
+#define MSV_RING_FRAMES         16384           /* 341 ms; a power of two */
 static int16_t *msv_ring;
-static volatile uint64_t msv_written;
-static uint64_t msv_read, msv_skipped, msv_dry, msv_taken;
-static volatile uint32_t msv_live, msv_opens;
+static volatile uint64_t msv_written, msv_from;  /* all frames so far; the first one of the recording's path that is up */
+static uint64_t msv_read;
+static volatile uint32_t msv_live;
 /*
  * w4-audio round 7: the two numbers behind the IOAudio2 microphone's stop line (iokit/Native/IcelandAudio). msv_take's
  * overrun clamp drops two very different things: frames the reader was too slow for (a loss while it is reading,
  * ice_icemic_skipped) and, at its first read after priming, the backlog that had piled up before it read at all (that one
- * said 1749120 frames in a 30 s recording, though nothing was lost: the DSP had been filling the ring). msv_skipped keeps
- * the same meaning as ice_icemic_skipped now; the backlog is counted apart, for information.
+ * said 1749120 frames in a 30 s recording, though nothing was lost: the DSP had been filling the ring). The backlog is counted
+ * apart, for information.
  */
 volatile uint64_t ice_icemic_skipped;   /* frames the clamp dropped while the reader was already primed */
 volatile uint64_t ice_icemic_backlog;   /* frames the clamp dropped at the reader's first read (the priming clamp) */
-/* 17t2: userland sees when the microphone (and later the speaker service) is live: sysctl kern.icemic_live / icesnd_live */
-static int ice_mic_live, ice_snd_live;
+/* 17t2: userland sees when the microphone and the speaker service are live: sysctl kern.icemic_live / icesnd_live */
+static int ice_mic_live;
 SYSCTL_INT(_kern, OID_AUTO, icemic_live, CTLFLAG_RD | CTLFLAG_LOCKED, &ice_mic_live, 0, "iceland mic service live");
-SYSCTL_INT(_kern, OID_AUTO, icesnd_live, CTLFLAG_RD | CTLFLAG_LOCKED, &ice_snd_live, 0, "iceland sound service live");
-static bool msv_primed, msv_node;
 
+/* P123-95: root's `sysctl kern.icesnd_live=0' starts a live sound service anew (it ends as failed: snd_again) */
 static int
-msv_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+snd_live_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	uint64_t written = __atomic_load_n(&msv_written, __ATOMIC_ACQUIRE), avail, want;
-	int error = 0;
+	int want = 1, changed = 0, error = sysctl_io_number(req, ice_snd_live, sizeof(int), &want, &changed);
 
-	if (msv_ring == NULL || !msv_live || uio_resid(uio) < 2) {
-		return 0;
-	}
-	want = (uint64_t)uio_resid(uio) / 2;
-	avail = written - msv_read;
-	if (avail > MSV_MOST) {
-		msv_skipped += avail - MSV_KEEP;
-		msv_read = written - MSV_KEEP;
-		avail = MSV_KEEP;
-	}
-	if (!msv_primed) {
-		if (avail < MSV_KEEP) {
-			return 0;
-		}
-		msv_primed = true;
-	}
-	if (avail < want) {
-		msv_dry++;
-		msv_primed = false;
-	}
-	while (want > 0 && avail > 0 && error == 0) {
-		uint64_t at = msv_read % MSV_RING_FRAMES, n = want < avail ? want : avail;
-
-		n = n < MSV_RING_FRAMES - at ? n : MSV_RING_FRAMES - at;
-		error = uiomove((caddr_t)&msv_ring[at], (int)(n * 2), uio);
-		msv_read += n;
-		msv_taken += n;
-		want -= n;
-		avail -= n;
+	if (error == 0 && changed && want == 0) {
+		ice_snd_live = 0;
 	}
 	return error;
 }
+SYSCTL_PROC(_kern, OID_AUTO, icesnd_live, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, snd_live_sysctl, "I",
+    "iceland sound service live (write 0: start it anew)");
+static bool msv_primed;
 
 /*
- * w4-audio (macOS): the same ring for a kernel reader -- redwood-audio's capture source (redwood_audio_set_source), which
- * the IOAudio2 "Mic" device asks one 5 ms period at a time (iokit/Native/IcelandAudio, icesnddev=2). The DSP gives 80 ms
- * buffers (R2_PERIOD), so this reader keeps more than msv_dev_read's 40 ms: nothing until 120 ms have come (and again
- * after it ran dry), which leaves it 80 to 160 ms behind the DSP; the oldest is skipped when more than 240 ms wait.
+ * w4-audio (macOS): redwood-audio's capture source (redwood_audio_set_source), which the IOAudio2 "Mic" device asks one 5 ms
+ * period at a time (iokit/Native/IcelandAudio, icesnddev=2). The DSP gives 80 ms buffers (R2_PERIOD), so this reader gives
+ * nothing until 120 ms have come (and again after it ran dry), which leaves it 80 to 160 ms behind the DSP; the oldest is
+ * skipped when more than 240 ms wait.
  * Round 7: the clamp's drop counts as skipped only while the reader is primed (the first read's backlog is told apart), and
  * only an empty ring un-primes -- a short-but-nonzero read is not a gap.
  */
@@ -7090,15 +7216,18 @@ msv_take(int16_t *mono, uint32_t count)
 	uint64_t written = __atomic_load_n(&msv_written, __ATOMIC_ACQUIRE), avail;
 	uint32_t given = 0;
 
-	if (msv_ring == NULL || !msv_live) {
+	if (!__atomic_load_n(&msv_live, __ATOMIC_ACQUIRE)) {
 		return 0;
+	}
+	if (msv_read < msv_from) {              /* P123-96: what an earlier path left behind is not this recording's */
+		msv_read = msv_from;
+		msv_primed = false;
 	}
 	avail = written - msv_read;
 	if (avail > MSV_TAKE_MOST) {
 		uint64_t dropped = avail - MSV_TAKE_PRIME;
 
 		if (msv_primed) {
-			msv_skipped += dropped;
 			ice_icemic_skipped += dropped;
 		} else {
 			ice_icemic_backlog = dropped;
@@ -7115,7 +7244,6 @@ msv_take(int16_t *mono, uint32_t count)
 	if (avail == 0) {
 		/* a gap, not a short read: 120 ms have to come again before this reader is served (round 7: a short-but-nonzero
 		 * read used to un-prime here too, and the next calls gave 0 until the ring had 120 ms in it) */
-		msv_dry++;
 		msv_primed = false;
 	}
 	while (given < count && avail > 0) {
@@ -7123,65 +7251,12 @@ msv_take(int16_t *mono, uint32_t count)
 		msv_read++;
 		avail--;
 	}
-	msv_taken += given;
 	return given;
 }
 
-static int
-msv_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
-{
-	msv_opens++;
-	return 0;
-}
-
-static int
-msv_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
-{
-	return 0;
-}
-
-static const struct cdevsw msv_cdevsw = {
-	.d_open = msv_dev_open, .d_close = msv_dev_close, .d_read = msv_dev_read, .d_write = eno_rdwrt,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
-	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
-};
-
-/* the ring and /dev/redwood-mic (once); false: no service */
+/* startup: the window given to the DSP, both GRAPH_OPENs */
 static bool
-msv_make(void)
-{
-	uint32_t other = 0;
-	int major;
-
-	if (PE_parse_boot_argn("mic", &other, sizeof(other))) {
-		mic("r2: service REFUSED: boot-arg mic= given (its driver makes /dev/redwood-mic): meter only\n");
-		return false;
-	}
-	if (msv_ring == NULL) {
-		msv_ring = (int16_t *)kalloc_data(MSV_RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
-	}
-	if (msv_ring == NULL) {
-		mic("r2: service REFUSED: no memory for the ring\n");
-		return false;
-	}
-	if (!msv_node) {
-		major = cdevsw_add(-1, &msv_cdevsw);
-		if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-mic") == NULL) {
-			mic("r2: service REFUSED: /dev/redwood-mic cannot be made\n");
-			return false;
-		}
-		msv_node = true;
-	}
-	msv_read = msv_skipped = msv_dry = msv_taken = 0;
-	ice_icemic_skipped = 0;
-	msv_primed = false;
-	__atomic_store_n(&msv_written, 0, __ATOMIC_RELEASE);
-	return true;
-}
-
-/* startup: C2, the map, both GRAPH_OPENs */
-static bool
-r2_startup(struct gchan *apps, bool svc)
+r2_startup(void)
 {
 	static const uint32_t be_mods[2][4] = {
 		{ 0x07001024u, R2_BE_IID_CDMA, 0, 1 }, { 0x0700101Au, R2_BE_IID_LOG, 1, 1 },
@@ -7194,68 +7269,43 @@ r2_startup(struct gchan *apps, bool svc)
 		{ R2_BE_IID_LOG, 1, R2_FE_IID_LOG, 2 }, { R2_FE_IID_LOG, 1, R2_FE_IID_MFC, 2 }, { R2_FE_IID_MFC, 1, R2_FE_IID_CNV, 2 },
 		{ R2_FE_IID_CNV, 1, R2_FE_IID_ENC, 2 }, { R2_FE_IID_ENC, 1, R2_FE_IID_RDSH, 2 },
 	};
+	const uint64_t a = C2_DSP_ADDR + C2_BUF_SIZE;
 	uint8_t b[560];
-	uint32_t n;
+	uint32_t w[15] = { 0 }, n;              /* c2_dsp_map's packet, for the second window */
+	int32_t s;
 
-	bzero(&r2, sizeof(r2));
-	r2.closed = true;
-	r2.svc = svc;
-	r2.secs = svc ? (ice_rec() ? 150 : 60) : 10;
-	PE_parse_boot_argn("icemic_secs", &r2.secs, sizeof(r2.secs));
-	if (r2.secs < 1 || r2.secs > (svc ? 3600u : 30u)) {
-		r2.secs = svc ? 60 : 10;
-	}
-	if (svc) {
-		uint32_t lra = 0, up = (uint32_t)(now_us() / 1000000ull);
-
-		/* the service ends 20 s before loader_return_after (the teardown, level E's put-back, the loader); on macOS the
-		 * run's end is reset-after's */
-		if ((PE_parse_boot_argn("loader_return_after", &lra, sizeof(lra)) ||
-		    PE_parse_boot_argn("reset-after", &lra, sizeof(lra))) && lra != 0) {
-			uint32_t room = lra > up + 20 ? lra - up - 20 : 1;
-
-			if (r2.secs > room) {
-				mic("r2: service: icemic_secs %u cut to %u (the run ends at %u s, now %u s)\n", r2.secs, room, lra, up);
-				r2.secs = room;
-			}
-		}
-	}
-	r2.want = r2.secs * 1000u / 80u;
-	mic("r2: 17r2c: the DSP's capture graphs (back end 0x4009 TX_CODEC_DMA_TX_3, stream 0x4003 MultiMedia3 -> "
-	    "RD_SHARED_MEM_EP) in Linux's DPCM order with 17r1c; %s, %u s\n", svc ? "17s SERVICE: the microphone to "
-	    "/dev/redwood-mic, a level line a second" : "LEVEL METER ONLY, 20 ms windows, nothing stored", r2.secs);
-	if (!c2_setup()) {
-		mic("r2 REFUSED: C2's apps-SMMU bank was not set up (see the c2 lines): nothing sent to the DSP\n");
+	w[0] = 0 | 6u << 4 | (uint32_t)sizeof(w) << 8;
+	w[1] = GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8;
+	w[2] = APM_IID;
+	w[3] = APM_IID;
+	w[4] = R2_FE_GRAPH_ID;
+	w[5] = 0x0100100Cu;
+	w[6] = 3u | 1u << 16;                   /* SHMEM8_4K pool, one region */
+	w[8] = (uint32_t)a;
+	w[9] = (uint32_t)(a >> 32);
+	w[10] = C2_MIC_SIZE;
+	s = mic_ask(w, sizeof(w), w[5], 0x02001001u, &r2.handle);
+	r2.mapped = s == 0 && r2.handle != 0;
+	micok(r2.mapped, "r2: SHARED_MEM_MAP_REGIONS of the second window (IOVA %#llx, 64 KB, token %u): handle %#x, status %#x: "
+	    "%s\n", C2_IOVA + C2_BUF_SIZE, R2_FE_GRAPH_ID, r2.handle, s, r2.mapped ? "OK" : "NOT TAKEN");
+	if (!r2.mapped) {
 		return false;
 	}
-	r2.c2 = true;
-	c2_map_token = R2_FE_GRAPH_ID;
-	r2.handle = c2_dsp_map(apps);
-	c2_fault_report("r2 after the map");
-	r2.fsr0 = rd(c2.cb + 0x58);
-	if (r2.handle == 0) {
-		mic("r2 REFUSED: the DSP did not map C2's buffer: no graph\n");
-		return false;
-	}
-	r2.mapped = true;
-	mic("r2: buffer map handle %#x (IOVA %#llx | 1 << 32, 64 KB, token %u), bank %u FSR %#x\n", r2.handle, C2_IOVA,
-	    R2_FE_GRAPH_ID, c2.bank, r2.fsr0);
-	mic_rd_in = mic_rd_out = 0;
 	n = r2_graph(b, R2_BE_SG, 2, be_mods, 1, be_conn);
-	r2.be_open = r2_call(apps, APM_CMD_GRAPH_OPEN_, b, n,
+	r2.be_open = r2_call(APM_CMD_GRAPH_OPEN_, b, n,
 	    "GRAPH_OPEN back end 0x4009 (CODEC_DMA_SOURCE 0x6090 -> LOG 24721) (q6apm_lpass_dai_startup)");
 	if (!r2.be_open) {
 		return false;
 	}
 	n = r2_graph(b, R2_FE_SG, 5, fe_mods, 5, fe_conn);
-	r2.fe_open = r2_call(apps, APM_CMD_GRAPH_OPEN_, b, n, "GRAPH_OPEN stream 0x4003 (LOG -> MFC -> CNV -> ENC -> RD_SH "
+	r2.fe_open = r2_call(APM_CMD_GRAPH_OPEN_, b, n, "GRAPH_OPEN stream 0x4003 (LOG -> MFC -> CNV -> ENC -> RD_SH "
 	    "24612) + FE-BE 24721:1 -> 0x6020:2 (q6apm_dai_open)");
 	return r2.fe_open;
 }
 
 /* q6apm_lpass_dai_prepare (after qcom_snd_sdw_prepare, before the DAPM stream event) */
 static bool
-r2_be_prepare(struct gchan *apps)
+r2_be_prepare(void)
 {
 	uint8_t b[112], *o;
 	uint32_t n;
@@ -7274,273 +7324,136 @@ r2_be_prepare(struct gchan *apps)
 	o = b + 88;
 	au_param(&o, R2_BE_IID_CDMA, 0x08001176, 24 - 16);             /* PARAM_ID_HW_EP_POWER_MODE_CFG */
 	au_put(&o, 0);
-	ok = r2_call(apps, APM_CMD_SET_CFG_, b, 112, "SET_CFG back end codec DMA: 48 kHz / 16 bit / 1 ch, frame factor 1, "
+	ok = r2_call(APM_CMD_SET_CFG_, b, 112, "SET_CFG back end codec DMA: 48 kHz / 16 bit / 1 ch, frame factor 1, "
 	    "RXTX TX3 channels 0x1, power mode 0");
-	ok = ok && r2_log(apps, R2_BE_IID_LOG, 0x19ab, "back end LOG 24721 enable / code 0x19ab tap 1");
+	ok = ok && r2_log(R2_BE_IID_LOG, 0x19ab, "back end LOG 24721 enable / code 0x19ab tap 1");
 	if (ok) {
 		n = au_mgmt(b, R2_BE_SG);
-		ok = r2_call(apps, APM_CMD_GRAPH_PREPARE_, b, n, "GRAPH_PREPARE back end 0x4009");
-	}
-	if (!ok) {
-		r2.why = "the back end's prepare was refused";
+		ok = r2_call(APM_CMD_GRAPH_PREPARE_, b, n, "GRAPH_PREPARE back end 0x4009");
 	}
 	return ok;
 }
 
 /* q6apm_dai_prepare (media formats, PREPARE, START, the reads), then trigger START: the back end's GRAPH_START */
 static bool
-r2_fe_start(struct gchan *apps)
+r2_fe_start(void)
 {
 	uint8_t b[48], *o;
-	uint32_t n;
+	uint32_t n, w[R2_READ_WORDS];
 	bool ok;
 
-	ok = r2_log(apps, R2_FE_IID_LOG, 0x19af, "stream LOG 0x6020 enable / code 0x19af tap 1");
+	ok = r2_log(R2_FE_IID_LOG, 0x19af, "stream LOG 0x6020 enable / code 0x19af tap 1");
 	if (ok) {
 		bzero(b, sizeof(b));
 		o = b;
 		au_param(&o, R2_FE_IID_MFC, 0x08001024, 12);
 		au_put(&o, 48000); au_put16(&o, 16); au_put16(&o, 1); au_put16(&o, 1);
-		ok = r2_call(apps, APM_CMD_SET_CFG_, b, 28, "SET_CFG stream MFC 24609 output 48 kHz / 16 bit / 1 ch FL");
+		ok = r2_call(APM_CMD_SET_CFG_, b, 28, "SET_CFG stream MFC 24609 output 48 kHz / 16 bit / 1 ch FL");
 	}
-	ok = ok && r2_pcm(apps, R2_FE_IID_CNV, "SET_CFG stream PCM converter 24610: 16 bit, interleaved, 1 ch FL");
-	ok = ok && r2_pcm(apps, R2_FE_IID_ENC, "SET_CFG stream PCM encoder 24611: 16 bit, interleaved, 1 ch FL");
+	ok = ok && r2_pcm(R2_FE_IID_CNV, "SET_CFG stream PCM converter 24610: 16 bit, interleaved, 1 ch FL");
+	ok = ok && r2_pcm(R2_FE_IID_ENC, "SET_CFG stream PCM encoder 24611: 16 bit, interleaved, 1 ch FL");
 	if (ok) {
 		n = au_mgmt(b, R2_FE_SG);
-		ok = r2_call(apps, APM_CMD_GRAPH_PREPARE_, b, n, "GRAPH_PREPARE stream 0x4003");
+		ok = r2_call(APM_CMD_GRAPH_PREPARE_, b, n, "GRAPH_PREPARE stream 0x4003");
 	}
 	if (ok) {
 		n = au_mgmt(b, R2_FE_SG);
-		r2.fe_started = r2_call(apps, APM_CMD_GRAPH_START_, b, n, "GRAPH_START stream 0x4003");
+		r2.fe_started = r2_call(APM_CMD_GRAPH_START_, b, n, "GRAPH_START stream 0x4003");
 		ok = r2.fe_started;
 	}
 	for (uint32_t s = 0; ok && s < R2_PERIODS; s++) {      /* "Queue the buffers for Capture ONLY after graph is started" */
-		ok = r2_read(apps, s, r2.handle);
-		r2.sent += ok;
+		r2_read(w, s, r2.handle);
+		ok = mic_ask(w, sizeof(w), 0, 0, NULL) == 0;
 	}
 	if (ok) {
 		n = au_mgmt(b, R2_BE_SG);
-		r2.be_started = r2_call(apps, APM_CMD_GRAPH_START_, b, n, "GRAPH_START back end 0x4009 (trigger START)");
+		r2.be_started = r2_call(APM_CMD_GRAPH_START_, b, n, "GRAPH_START back end 0x4009 (trigger START)");
 		ok = r2.be_started;
 	}
-	if (!ok) {
-		r2.why = "a front end / start step was refused (see the APM lines)";
-	}
 	return ok;
 }
 
-/* the level meter; the TX macro's HPF work (tx_macro_tx_hpf_corner_freq_callback) runs at t_en + 300 ms inside it */
-static bool
-r2_meter(struct gchan *apps, const struct mic_blk *txm, uint64_t t_en, bool *hpf_done, bool *dec_ok)
+/*
+ * INST17R8 N-13 (icemic_level, built in by iokit/Native/IcelandAudio/IcelandAudioDevice.cpp's code default): the "Mic" device's
+ * input level as a dB offset on the TX path this capture runs, Fedora's UCM default (OnePlus-Pad4 HiFi.conf "Mic"): AMIC1 (the
+ * bottom microphone) -> WCD9395 ADC1 -> swr2 -> TX macro DEC0. The gain is TX0_VOL_CTL (TX_DEC0 Volume, S8 dB, 1 dB steps):
+ * the offset, 0 (the UCM level: never above it) .. -84 (the register's floor). Written only by the
+ * microphone's thread while a recording runs, as Linux writes the "TX_DEC0 Volume" kcontrol
+ * (lpass-tx-macro.c digital_gain: method only); ADC1 Volume (14) and MIC BIAS1 stay. A level set while no capture runs is
+ * written when the next one starts.
+ */
+static volatile int32_t ice_mic_level_db;
+static volatile uint32_t ice_mic_level_seq;
+static uint32_t ice_mic_level_lines;
+
+void iceland_mic_level_set(int32_t db);
+void
+iceland_mic_level_set(int32_t db)
 {
-	uint64_t t0, t_last, t_sec, s_sq = 0, s_cnt = 0;
-	uint32_t seq = gpr_rx_seq, s_pk = 0, s_bufs = 0, s_n = 0;
-	bool ok = true;
-
-	if (r2.svc && msv_make()) {
-		msv_live = 1;
-		ice_mic_live = 1;
-		mic("r2: SPEAK NOW: the microphone is live (kern.icemic_live = 1)\n");
-		mic("r2: SERVICE: /dev/redwood-mic is the microphone for %u s (16-bit, 1 channel, 48 kHz; non-blocking read, 40 ms "
-		    "behind)\n", r2.secs);
-		redwood_audio_set_source("the microphone (iceland: ADSP capture graph, icemic_svc)", msv_take);
-	} else if (r2.svc) {
-		r2.svc = false;
-		if (r2.secs > 30) {
-			r2.secs = 10;
-			r2.want = r2.secs * 1000u / 80u;
-		}
-	}
-	mic("r2: THE CAPTURE GRAPHS RUN: %u reads of %u bytes queued; %s %u s\n", r2.sent, R2_PERIOD, r2.svc ? "service for" :
-	    "metering", r2.secs);
-	g_quiet = true;
-	t0 = t_last = t_sec = now_us();
-	while (ok && now_us() - t0 < r2.secs * 1000000ull && !g_broken && !adsp_stop_req) {   /* (w4: or the run ends) */
-		g_pump();
-		if (r2.svc && now_us() - t_sec >= 1000000ull) {         /* one line a second */
-			t_sec += 1000000ull;
-			mic("r2: service %u s: %u buffers, peak/RMS %d/%d dBFS; /dev/redwood-mic: %u opens, %llu frames read, %llu "
-			    "skipped, %llu short reads\n", ++s_n, s_bufs, mic_dbfs(s_pk), mic_dbfs(s_cnt ? mic_isqrt(s_sq / s_cnt) : 0),
-			    msv_opens, msv_taken, msv_skipped, msv_dry);
-			s_pk = s_bufs = 0;
-			s_sq = s_cnt = 0;
-		}
-		if (!*hpf_done && now_us() - t_en >= 300000ull) {
-			*hpf_done = true;
-			*dec_ok &= mic_dec_hpf_work(txm);
-		}
-		if (gpr_rx_seq != seq) {                /* any other DSP packet while capturing (an error event, ...) */
-			seq = gpr_rx_seq;
-			if (r2.gpr_lines++ < 8) {
-				mic("r2: DSP packet while capturing: opcode %#x, words %#x %#x\n", gpr_rx_opcode, gpr_rx_w0, gpr_rx_w1);
-			}
-		}
-		while (mic_rd_out != mic_rd_in) {
-			uint32_t k = mic_rd_out % 32, slot = mic_rd_ring[k].token, size = mic_rd_ring[k].size,
-			    off = mic_rd_ring[k].offset, fsr = rd(c2.cb + 0x58), frames, pos = 0;
-			char line[200];
-			int ln;
-
-			mic_rd_out++;
-			if (fsr != 0 && fsr != r2.fsr0) {
-				mic("r2: bank %u FSR %#x (FAR %#x_%08x FSYNR0 %#x): a DSP access faulted -- no further read\n", c2.bank,
-				    fsr, rd(c2.cb + 0x64), rd(c2.cb + 0x60), rd(c2.cb + 0x68));
-				r2.why = "an SMMU fault on bank 7 while capturing";
-				ok = false;
-				break;
-			}
-			if (slot >= R2_PERIODS || mic_rd_ring[k].lsw != (uint32_t)(C2_IOVA + (uint64_t)slot * R2_PERIOD) ||
-			    mic_rd_ring[k].status != 0) {
-				if (r2.bad++ == 0) {
-					mic("r2: unexpected read done: token %u, address %#x_%08x, status %#x, size %u, offset %u\n", slot,
-					    mic_rd_ring[k].msw, mic_rd_ring[k].lsw, mic_rd_ring[k].status, size, off);
-				}
-				continue;
-			}
-			if (r2.got == 0) {
-				mic("r2: first buffer: token %u, %u bytes at offset %u, %u frames, flags %#x, after %llu ms\n", slot, size,
-				    off, mic_rd_ring[k].frames, mic_rd_ring[k].flags, (now_us() - t0) / 1000);
-			}
-			if (off > R2_PERIOD) {
-				off = 0;
-			}
-			if (size > R2_PERIOD - off) {
-				size = R2_PERIOD - off;
-			}
-			frames = size / 2;
-			c2_clean(c2.buf + (vm_offset_t)slot * R2_PERIOD, R2_PERIOD);   /* the DSP wrote it: drop stale lines */
-			ln = snprintf(line, sizeof(line), "r2: meter %5llu ms, buffer %u (%u frames): 20 ms peak/RMS dBFS:",
-			    (now_us() - t0) / 1000, slot, frames);
-			while (pos < frames) {
-				const int16_t *pcm = (const int16_t *)(c2.buf + (vm_offset_t)slot * R2_PERIOD + off) + pos;
-				uint32_t cnt = LESSER(R2_WIN, frames - pos), pk = 0;
-				uint64_t sq = 0;
-
-				for (uint32_t f = 0; f < cnt; f++) {
-					int32_t v = pcm[f];
-					uint32_t m = (uint32_t)(v < 0 ? -v : v);
-
-					pk = GREATER(pk, m);
-					sq += (uint64_t)((int64_t)v * v);
-				}
-				r2.pk_all = GREATER(r2.pk_all, pk);
-				r2.sumsq_all += sq;
-				r2.cnt_all += cnt;
-				s_pk = GREATER(s_pk, pk);
-				s_sq += sq;
-				s_cnt += cnt;
-				if (ln > 0 && ln < (int)sizeof(line) - 12) {
-					ln += snprintf(line + ln, sizeof(line) - (size_t)ln, " %d/%d", mic_dbfs(pk),
-					    mic_dbfs(mic_isqrt(sq / cnt)));
-				}
-				pos += cnt;
-			}
-			if (r2.svc) {
-				/* 17s: into /dev/redwood-mic's ring (16-bit, one channel, 48 kHz: as the graph gives it) */
-				const int16_t *pcm = (const int16_t *)(c2.buf + (vm_offset_t)slot * R2_PERIOD + off);
-				uint64_t at = msv_written;
-
-				for (uint32_t f = 0; f < frames; f++) {
-					msv_ring[(at + f) % MSV_RING_FRAMES] = pcm[f];
-				}
-				__atomic_store_n(&msv_written, at + frames, __ATOMIC_RELEASE);
-				s_bufs++;
-			} else {
-				mic("%s\n", line);
-			}
-			r2.got++;
-			t_last = now_us();
-			if (!r2_read(apps, slot, r2.handle)) {          /* event_handler: q6apm_read while running */
-				r2.why = "a read could not be queued again";
-				ok = false;
-				break;
-			}
-			r2.sent++;
-		}
-		if (ok && now_us() - t_last > 1000000ull) {
-			r2.why = "the DSP filled no buffer for 1 s";
-			ok = false;
-		}
-		sleep_ms(2);
-	}
-	g_quiet = false;
-	if (r2.svc) {
-		msv_live = 0;                           /* reads give 0 bytes from now on */
-		ice_mic_live = 0;
-		redwood_audio_set_source("nothing (iceland icemic_svc ended)", NULL);
-		delay_for_interval(5, NSEC_PER_MSEC);
-		bzero(msv_ring, MSV_RING_FRAMES * sizeof(int16_t));
-		mic("r2: SERVICE ended: /dev/redwood-mic %u opens, %llu frames read (%llu ms), %llu skipped, %llu short reads; ring "
-		    "zeroed\n", msv_opens, msv_taken, msv_taken * 1000 / 48000, msv_skipped, msv_dry);
-	}
-	if (!*hpf_done) {
-		*hpf_done = true;
-		*dec_ok &= mic_dec_hpf_work(txm);
-	}
-	return ok;
+	ice_mic_level_db = db > 0 ? 0 : db < -84 ? -84 : db;
+	__atomic_add_fetch(&ice_mic_level_seq, 1, __ATOMIC_RELEASE);
 }
 
-/* the close: back end (q6apm_lpass_dai_shutdown) then stream (q6apm_dai_close), late answers, unmap, C2 put back */
+static void
+mic_level_apply(const struct mic_blk *txm, uint32_t *applied)
+{
+	uint32_t seq = __atomic_load_n(&ice_mic_level_seq, __ATOMIC_ACQUIRE), was;
+	int32_t v;
+
+	if (seq == *applied) {
+		return;
+	}
+	*applied = seq;
+	v = (int32_t)MIC_DECVOL + ice_mic_level_db;
+	was = mic_rd(txm, TXM_TX0_VOL_CTL);
+	mwr(txm->va + TXM_TX0_VOL_CTL, (was & ~0xffu) | (uint32_t)(uint8_t)(int8_t)v);
+	if (ice_mic_level_lines++ < 64) {
+		mic("icemic_level: TX0_VOL_CTL %#x -> %#x (TX_DEC0 Volume %d = %+d dB; %+d dB from the UCM level)\n", was,
+		    mic_rd(txm, TXM_TX0_VOL_CTL), 84 + v, v, (int)ice_mic_level_db);
+	}
+}
+
+/* the close: back end (q6apm_lpass_dai_shutdown) then stream (q6apm_dai_close), late answers, unmap, the window zeroed */
 static bool
-r2_close(struct gchan *apps, bool metered)
+r2_close(void)
 {
 	uint8_t b[32];
-	uint32_t n;
-	bool ok;
+	uint32_t n, w[11] = { 0 };              /* c2_dsp_unmap's packet */
+	bool ok = true;
 
 	if (r2.be_started) {
 		n = au_mgmt(b, R2_BE_SG);
-		r2.closed &= r2_call(apps, APM_CMD_GRAPH_STOP_, b, n, "GRAPH_STOP back end 0x4009");
+		ok &= r2_call(APM_CMD_GRAPH_STOP_, b, n, "GRAPH_STOP back end 0x4009");
 	}
 	if (r2.be_open) {
 		n = au_mgmt(b, R2_BE_SG);
-		r2.closed &= r2_call(apps, APM_CMD_GRAPH_CLOSE_, b, n, "GRAPH_CLOSE back end 0x4009");
+		ok &= r2_call(APM_CMD_GRAPH_CLOSE_, b, n, "GRAPH_CLOSE back end 0x4009");
 	}
 	if (r2.fe_started) {
 		n = au_mgmt(b, R2_FE_SG);
-		r2.closed &= r2_call(apps, APM_CMD_GRAPH_STOP_, b, n, "GRAPH_STOP stream 0x4003");
+		ok &= r2_call(APM_CMD_GRAPH_STOP_, b, n, "GRAPH_STOP stream 0x4003");
 	}
 	if (r2.fe_open) {
 		n = au_mgmt(b, R2_FE_SG);
-		r2.closed &= r2_call(apps, APM_CMD_GRAPH_CLOSE_, b, n, "GRAPH_CLOSE stream 0x4003");
+		ok &= r2_call(APM_CMD_GRAPH_CLOSE_, b, n, "GRAPH_CLOSE stream 0x4003");
 	}
-	for (int i = 0; i < 100 && !g_broken; i++) {
-		g_pump();
-		sleep_ms(1);
-	}
-	while (mic_rd_out != mic_rd_in) {               /* 17r2c: each late answer shown (17r2b: 8 came back at the stop) */
-		uint32_t k = mic_rd_out % 32;
+	if (r2.mapped) {
+		int32_t s;
 
-		if (r2.late++ < 8) {
-			mic("r2: answer after the stop: token %u, address %#x_%08x, status %#x, %u bytes at offset %u, %u frames, "
-			    "flags %#x\n", mic_rd_ring[k].token, mic_rd_ring[k].msw, mic_rd_ring[k].lsw, mic_rd_ring[k].status,
-			    mic_rd_ring[k].size, mic_rd_ring[k].offset, mic_rd_ring[k].frames, mic_rd_ring[k].flags);
-		}
-		mic_rd_out++;
+		sleep_ms(100);                  /* (the buffers that come back at the stop: the loop drops them) */
+		w[0] = 0 | 6u << 4 | (uint32_t)sizeof(w) << 8;
+		w[1] = GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8;
+		w[2] = APM_IID;
+		w[3] = APM_IID;
+		w[4] = R2_FE_GRAPH_ID;
+		w[5] = 0x0100100Du;
+		w[6] = r2.handle;
+		s = mic_ask(w, sizeof(w), w[5], 0xffffffffu, NULL);
+		micok(s == 0, "r2: SHARED_MEM_UNMAP_REGIONS %#x: %s (status %#x)\n", r2.handle, s == 0 ? "OK" : "NOT DONE", s);
+		ok &= s == 0;
+		bzero((void *)(c2.buf + C2_BUF_SIZE), C2_MIC_SIZE);     /* nothing of the recording kept in memory */
+		c2_clean(c2.buf + C2_BUF_SIZE, C2_MIC_SIZE);
 	}
-	if (r2.c2) {
-		c2_fault_report("r2 before the unmap");
-		if (r2.mapped) {
-			c2_dsp_unmap(apps, r2.handle);
-		}
-		c2_teardown();
-		bzero((void *)c2.buf, C2_BUF_SIZE);     /* nothing of the capture kept in memory */
-		c2_clean(c2.buf, C2_BUF_SIZE);
-	}
-	c2_map_token = 1;
-	mic("r2: %u buffers metered (%u expected in %u s), %u not as expected, %u answers after the stop, %u other DSP "
-	    "packets while capturing; overall peak %u (%d dBFS), RMS %u (%d dBFS); graphs %s; buffer unmapped, SMMU put "
-	    "back, buffer zeroed\n", r2.got, r2.want, r2.secs, r2.bad, r2.late, r2.gpr_lines, r2.pk_all, mic_dbfs(r2.pk_all),
-	    r2.cnt_all ? mic_isqrt(r2.sumsq_all / r2.cnt_all) : 0,
-	    mic_dbfs(r2.cnt_all ? mic_isqrt(r2.sumsq_all / r2.cnt_all) : 0), r2.closed ? "stopped and closed" :
-	    "NOT ALL CLOSED (see above)");
-	ok = metered && r2.closed && r2.bad == 0 && r2.got >= r2.want * 9 / 10;
-	if (!ok && r2.why == NULL) {
-		r2.why = !metered ? "not metered" : r2.got < r2.want * 9 / 10 ? "fewer buffers than real time" : r2.bad ?
-		    "unexpected read answers" : "a graph did not stop / close cleanly";
-	}
-	mic("r2 %s%s\n", ok ? "PASS: the DSP captured the microphone through TX_CODEC_DMA_TX_3 into our buffer (level meter "
-	    "above)" : "FAIL: ", ok ? "" : r2.why);
 	return ok;
 }
 
@@ -7577,7 +7490,7 @@ mic_va_probe_init(const struct mic_blk *va)
 	bool ok = true;
 
 	if (va == NULL || va->va == 0) {
-		mic("r1c: the VA macro is not mapped (icemic_fsgen=0): VA SWR_MIC_CTL0-2 NOT set (Linux sets them at probe)\n");
+		mic("r1c: the VA macro is not mapped: VA SWR_MIC_CTL0-2 NOT set (Linux sets them at probe)\n");
 		return true;
 	}
 	for (uint32_t i = 0; i < 3; i++) {
@@ -7633,33 +7546,220 @@ mic_txm_probe_back(const struct mic_blk *txm)
 	mp.done = false;
 }
 
-/* 17r1c (+ 17r2 interleaved in Linux's order): see the comments above mic_sdw_w and r2 */
-static bool
-mic_r1c(const struct mic_blk *swr, const struct mic_blk *txm, const struct mic_blk *va, unsigned dev, uint32_t cmd,
-    struct gchan *apps)
-{
-	uint32_t params = mic_rd(swr, SWR_COMP_PARAMS), din = (params >> 5) & 0x1f, hold = 1000, svc = 0;
-	unsigned bad0 = mic_bad;
-	int32_t f_ch1;
-	uint64_t t_en;
-	bool ok = true, stream = false, dec = false, down, r2_ok = false, swr_tried = false, dec_tried = false;
-	bool dsp = false, dsp_tried = false, metered = false, hpf_done = false;
+/*
+ * ---- The path in two halves (P123-96) ---------------------------------------------------------------------------------
+ * The November test boots went up, held the path and went down in one function each (levels E and 17r1c); the same writes in
+ * the same order, now up when macOS starts to record and down when it has stopped, more than once a boot. What differs the
+ * second time: the supplies' votes and (icedsp_holdclk=1) the PRM votes are still there and are not asked again, and swr2's
+ * start bit, which stays set once its frames ran (17q3), is our own.
+ */
+static const unsigned mic_lpi_pins[4] = { 0, 1, 2, 14 };
+static const uint32_t mic_lpi_pull[4] = { 0, 2, 2, 2 };       /* clock: bias off; data: bus-hold (keeper) */
+static const struct {
+	uint32_t param, id, hz;
+	const char *name;
+} mic_vote_tab[3] = {
+	{ PARAM_ID_RSC_HW_CORE, MIC_HW_LPASS, 0, "LPASS_HW_MACRO_VOTE (hw block 1)" },
+	{ PARAM_ID_RSC_HW_CORE, MIC_HW_DCODEC, 0, "LPASS_HW_DCODEC_VOTE (hw block 2)" },
+	{ PARAM_ID_RSC_AUDIO_HW_CLK, MIC_CLK_TX_CORE_MCLK, MIC_MCLK_HZ, "TX_CORE_MCLK 0x30c" },
+};
+static uint8_t mic_votes;               /* bit n: mic_vote_tab[n] granted and not given back */
+static bool mic_ours;                   /* swr2 has been started here in this boot */
 
-	PE_parse_boot_argn("icemic_svc", &svc, sizeof(svc));
-	if (svc && cmd < 4) {
-		mic("r2: service REFUSED: icemic_svc=1 runs only on icemic_cmd=4's path (here icemic_cmd=%u)\n", cmd);
-		svc = 0;
+/* one recording's path, on its thread's stack: which parts were begun, and what their registers held before */
+struct mic_path {
+	struct mic_blk txm, va, swr, lpi;
+	vm_offset_t tlmm161;
+	uint32_t f161_ctl, f161_io, f_txm[4], f_va[4], f_lpi[4];
+	uint32_t f_comp_cfg, f_ee, f_fifo_cfg, f_enum, f_frame, f_mcp_cfg, f_clk;
+	int32_t f_ch1;
+	uint32_t level;                 /* the input level written (mic_level_apply) */
+	unsigned dev;                   /* the codec's number on the bus */
+	uint64_t on_us;                 /* the decimator came on: the high-pass work is due 300 ms later */
+	bool powered, clocks, pads, bus, codec, params, graphs, stream, dec;
+};
+
+/* steps 0 to 4 of the bus and 17r1b: power, votes, clocks, the master, the codec found and brought up; NULL or what failed */
+static const char *
+mic_bus_up(struct mic_path *p)
+{
+	struct mic_blk *txm = &p->txm, *va = &p->va, *swr = &p->swr, *lpi = &p->lpi;
+	uint32_t version, slv, last_slv = 0xffffffffu, seen = 0, f_link;
+	bool usable = true, frames = false;
+	uint64_t t0;
+
+	/* 0: the codec's reset pad (main TLMM, not a reserved range) and its supplies */
+	p->tlmm161 = mic_map(MIC_TLMM161_PAGE, 0x4000);
+	if (p->tlmm161 == 0) {
+		return "the codec's reset pad cannot be mapped";
 	}
+	if ((rd(p->tlmm161 + 0x1004) & 1) && !mic_rails) {
+		mic("power: the codec is already out of reset, and not by us: no vote, no pad write\n");
+	} else {
+		p->powered = mic_codec_power(p->tlmm161, &p->f161_ctl, &p->f161_io);
+	}
+
+	/* 1: the PRM votes */
+	for (unsigned i = 0; i < 3; i++) {
+		if (!(mic_votes & (1u << i)) && mic_prm(true, mic_vote_tab[i].param, mic_vote_tab[i].id, mic_vote_tab[i].hz,
+		    mic_vote_tab[i].name) != 0) {
+			return "a PRM vote was not granted";
+		}
+		mic_votes |= (uint8_t)(1u << i);
+	}
+	*txm = (struct mic_blk){ "txmacro", MIC_TXM_PHYS, mic_map(MIC_TXM_PHYS, 0x4000) };
+	*va = (struct mic_blk){ "vamacro", MIC_VA_PHYS, mic_map(MIC_VA_PHYS, 0x4000) };
+	*swr = (struct mic_blk){ "swr2", MIC_SWR_PHYS, mic_map(MIC_SWR_PHYS, 0x10000) };
+	*lpi = (struct mic_blk){ "lpi_tlmm", MIC_LPI_PHYS, mic_map(MIC_LPI_PHYS, 0x10000) };
+	if (txm->va == 0 || va->va == 0 || swr->va == 0 || lpi->va == 0) {
+		return "the LPASS registers cannot be mapped";
+	}
+
+	/* 2: the VA macro's fsgen */
+	p->f_va[0] = mic_rd(va, TXM_MCLK_CONTROL);
+	p->f_va[1] = mic_rd(va, TXM_FS_CNT_CONTROL);
+	p->f_va[2] = mic_rd(va, TXM_SWR_CONTROL);
+	p->f_va[3] = mic_rd(va, TXM_TOP_CFG0);
+	p->f_txm[0] = mic_rd(txm, TXM_MCLK_CONTROL);
+	p->f_txm[1] = mic_rd(txm, TXM_FS_CNT_CONTROL);
+	p->f_txm[2] = mic_rd(txm, TXM_SWR_CONTROL);
+	p->f_txm[3] = mic_rd(txm, TXM_FREQ_MCLK);
+	mic("vamacro found: MCLK_CONTROL %#x, FS_CNT_CONTROL %#x, SWR_CONTROL %#x, TOP_CFG0 %#x; txmacro: MCLK_CONTROL %#x, "
+	    "FS_CNT_CONTROL %#x, SWR_CONTROL %#x, FREQ_MCLK %#x\n", p->f_va[0], p->f_va[1], p->f_va[2], p->f_va[3], p->f_txm[0],
+	    p->f_txm[1], p->f_txm[2], p->f_txm[3]);
+	p->clocks = true;
+	(void)mic_upd(va, TXM_MCLK_CONTROL, "MCLK_CONTROL", 0x1, 0x1);
+	(void)mic_wr(va, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL (enable + counter clear)", (p->f_va[1] & ~3u) | 3u, 0x1);
+	(void)mic_upd(va, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL (clear off)", 0x3, 0x1);
+	(void)mic_upd(va, TXM_TOP_CFG0, "TOP_CFG0 FS_BROADCAST_EN", 0x2, 0x2);
+	(void)mic_upd(va, TXM_SWR_CONTROL, "SWR_CONTROL clock", 0x1, 0x1);
+
+	/* 3: the TX macro (probe, then swr2's iface clock) */
+	(void)mic_upd(txm, TXM_SWR_CONTROL, "SWR_CONTROL reset on (probe)", 0x2, 0x2);
+	(void)mic_upd(txm, TXM_SWR_CONTROL, "SWR_CONTROL clock on (probe)", 0x1, 0x1);
+	(void)mic_upd(txm, TXM_SWR_CONTROL, "SWR_CONTROL reset off (probe)", 0x2, 0x0);
+	/* (17q3 / 17r1a: bit 0 always reads back 0 -- write-only here; the bus ran regardless: not checked) */
+	(void)mic_wr(txm, TXM_FREQ_MCLK, "FREQ_MCLK bit 0 (swclk gate, write-only)", p->f_txm[3] | 1u, 0);
+	(void)mic_upd(txm, TXM_MCLK_CONTROL, "MCLK_CONTROL enable (swclk gate)", 0x1, 0x1);
+	(void)mic_upd(txm, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL enable (swclk gate)", 0x1, 0x1);
+	(void)mic_upd(txm, TXM_SWR_CONTROL, "SWR_CONTROL clock on (swclk gate)", 0x1, 0x1);
+	if (!(mic_rd(txm, TXM_MCLK_CONTROL) & 1) || (mic_rd(txm, TXM_SWR_CONTROL) & 3) != 1) {
+		return "the TX macro's clocks did not come on";
+	}
+
+	/* 4: swr2: one version read; the rest only if it is v2.x and nobody else's */
+	version = mic_rd(swr, SWR_HW_VERSION);
+	if ((version >> 24) != 2) {
+		return "swr2 is not a v2.x master";
+	}
+	p->f_comp_cfg = mic_rd(swr, SWR_COMP_CFG);
+	p->f_ee = mic_rd(swr, SWR_LINK_MANAGER_EE);
+	p->f_fifo_cfg = mic_rd(swr, SWR_CMD_FIFO_CFG);
+	p->f_enum = mic_rd(swr, SWR_ENUMERATOR_CFG);
+	p->f_frame = mic_rd(swr, SWR_FRAME_CTRL_BANK0);
+	p->f_mcp_cfg = mic_rd(swr, SWR_MCP_CFG);
+	p->f_clk = mic_rd(swr, SWR_CLK_CTRL);
+	f_link = mic_rd(swr, SWR_LINK_STATUS);
+	mic("swr2 %#x found: COMP_CFG %#x, LINK_MANAGER_EE %#x, COMP_PARAMS %#x, CMD_FIFO_CFG %#x, ENUMERATOR_CFG %#x, "
+	    "FRAME_CTRL_BANK0 %#x, MCP_CFG %#x, MCP_STATUS %#x, MCP_SLV_STATUS %#x, INT_STATUS %#x, INT_CPU_EN %#x (left: "
+	    "no handler here, polled), CLK_CTRL %#x, LINK_STATUS %#x\n", version, p->f_comp_cfg, p->f_ee,
+	    mic_rd(swr, SWR_COMP_PARAMS), p->f_fifo_cfg, p->f_enum, p->f_frame, p->f_mcp_cfg, mic_rd(swr, SWR_MCP_STATUS),
+	    mic_rd(swr, SWR_MCP_SLV_STATUS), mic_rd(swr, SWR_INT_STATUS), mic_rd(swr, SWR_INT_CPU_EN), p->f_clk, f_link);
+	if (!mic_ours && ((p->f_comp_cfg & 1) || (f_link & 1) || (p->f_clk & 1))) {
+		return "swr2 runs already, and not by us";
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		p->f_lpi[i] = mrd(lpi->va + 0x1000UL * mic_lpi_pins[i]);
+		usable &= ((p->f_lpi[i] >> 2) & 0xf) <= 1;
+	}
+	mic("lpi_tlmm found: gpio0 %#x, gpio1 %#x, gpio2 %#x, gpio14 %#x%s\n", p->f_lpi[0], p->f_lpi[1], p->f_lpi[2], p->f_lpi[3],
+	    usable ? "" : ": a pad has another function: pads LEFT ALONE");
+	p->pads = usable;
+	for (unsigned i = 0; i < 4 && usable; i++) {
+		char reg[40];
+
+		/* set_mux: function 1 (swr_tx_*); config_set: pull, 2 mA (0), OE 0; slew 1 at bit 11 (same register) */
+		snprintf(reg, sizeof(reg), "gpio%u CFG -> swr_tx_%s", mic_lpi_pins[i], i == 0 ? "clk" : "data");
+		(void)mic_wr(lpi, 0x1000u * mic_lpi_pins[i], reg, (p->f_lpi[i] & ~(0x3ffu | 3u << 11)) | mic_lpi_pull[i] | 1u << 2 |
+		    1u << 11, 0x3ffu | 3u << 11);
+	}
+	/* qcom_swrm_init, v2 (no audio_cgcr reset in the DT; no interrupt mask register on v2) */
+	p->bus = mic_ours = true;
+	(void)mic_wr(swr, SWR_FRAME_CTRL_BANK0, "MCP_FRAME_CTRL_BANK(0) rows 50 (index 1) cols 16 (index 7)", 1u << 3 | 7u, 0xff);
+	(void)mic_wr(swr, SWR_ENUMERATOR_CFG, "ENUMERATOR_CFG auto enumeration", 1, 0x1);
+	(void)mic_wr(swr, SWR_MCP_CFG, "MCP_CFG max no-ping commands 0x1f", (p->f_mcp_cfg & ~(0x1fu << 17)) | 0x1fu << 17,
+	    0x1fu << 17);
+	(void)mic_wr(swr, SWR_LINK_MANAGER_EE, "LINK_MANAGER_EE = CPU", 1, 0x3);
+	(void)mic_wr(swr, SWR_CLK_CTRL, "V2 CLK_CTRL clock start", 1, 0x1);
+	(void)mic_wr(swr, SWR_CMD_FIFO_CFG, "CMD_FIFO_CFG 7 retries | continue on ignore", 7u | 1u << 31, 0x80000007u);
+	(void)mic_wr(swr, SWR_COMP_CFG, "COMP_CFG enable", 1, 0x3);
+	(void)mic_wr(swr, SWR_COMP_CFG, "COMP_CFG irq pulse", 2, 0x3);
+	(void)mic_wr(swr, SWR_INT_CLEAR, "INTERRUPT_CLEAR all", 0xffffffffu, 0);
+	(void)mic_wr(swr, SWR_COMP_CFG, "COMP_CFG irq pulse | enable", 3, 0x3);
+	for (unsigned i = 0; i <= 100 && !frames; i++) {        /* swrm_wait_for_frame_gen_enabled: 100 x 0.5 ms */
+		frames = mic_rd(swr, SWR_LINK_STATUS) & 1;
+		if (!frames) {
+			delay_for_interval(500, NSEC_PER_USEC);
+		}
+	}
+	if (!frames) {
+		return "the SoundWire bus did not start";
+	}
+
+	/* the enumeration: auto enumeration assigns device numbers; the attached devices' ids are read */
+	t0 = now_us();
+	while (now_us() - t0 < 500000ull && !mic_dead() && (p->dev == 0 || now_us() - t0 <= 100000ull)) {
+		slv = mic_rd(swr, SWR_MCP_SLV_STATUS);
+		if (slv != last_slv) {
+			mic("swr2 MCP_SLV_STATUS %#x at %llu ms (INT_STATUS %#x)\n", slv, (now_us() - t0) / 1000,
+			    mic_rd(swr, SWR_INT_STATUS));
+			last_slv = slv;
+		}
+		for (unsigned m = 1; m <= 11; m++) {
+			uint32_t id1, id2, mfg, part, uniq;
+
+			if (((slv >> (2 * m)) & 3) == 0 || (seen & (1u << m))) {
+				continue;
+			}
+			seen |= 1u << m;
+			/* (sdw_extract_slave_id: DEV_ID_1 = the address's bytes 2, 3, 4, 5 from the top, DEV_ID_2 = 1, 0) */
+			id1 = mic_rd(swr, SWR_DEV_ID_1(m));
+			id2 = mic_rd(swr, SWR_DEV_ID_2(m));
+			uniq = id1 & 0xf;
+			mfg = ((id1 >> 8) & 0xff) << 8 | ((id1 >> 16) & 0xff);
+			part = ((id1 >> 24) & 0xff) << 8 | (id2 & 0xff);
+			if (mfg == WCD_SDW_MFG && part == WCD_SDW_PART && uniq == WCD_SDW_TX_UNIQUE) {
+				p->dev = m;
+			}
+			mic("swr2 device %u: DEV_ID_1 %#x DEV_ID_2 %#x -> unique %u, manufacturer %#06x, part %#06x%s\n", m, id1,
+			    id2, uniq, mfg, part, p->dev == m ? ": THE WCD9395 TX DEVICE (sdw20217010e00 unique 3)" : "");
+		}
+		sleep_ms(2);
+	}
+	if (p->dev == 0) {
+		return "the codec did not answer on its bus";
+	}
+	if (!mic_cmd_reads(swr, p->dev)) {
+		return "the codec's registers cannot be read";
+	}
+	mic_tag = "r1b";
+	p->codec = true;
+	return mic_cdc_up(swr, p->dev) && mic_cdc_bad == 0 ? NULL : "a register of the codec did not take its value";
+}
+
+/* 17r1c with 17r2 in Linux's order (see the comments above mic_sdw_w and r2): NULL, or what failed */
+static const char *
+mic_path_up(struct mic_path *p)
+{
+	const struct mic_blk *txm = &p->txm, *swr = &p->swr;
+	const unsigned bad0 = mic_bad, dev = p->dev;
+	bool ok;
+
 	mic_tag = "r1c";
-	mic("r1c: the SoundWire capture stream for ADC1 (WCD9395 TX port 1 -> swr2 port 2, lane 2) and the TX macro's DEC0 "
-	    "(SWR_MIC0)%s; swr2 COMP_PARAMS %#x (%u din ports)\n", cmd >= 4 ? ", with 17r2c's DSP graphs in Linux's DPCM order" :
-	    ", held", params, din);
-	if (din < MIC_M_PORT) {
-		mic("r1c REFUSED: swr2 has no port %u (din ports %u): nothing written\n", MIC_M_PORT, din);
-		return false;
+	if (((mic_rd(swr, SWR_COMP_PARAMS) >> 5) & 0x1f) < MIC_M_PORT) {
+		return "swr2 has no port 2";
 	}
 	bzero(&mr, sizeof(mr));
-	mr.bc1 = true;
 	mr.curr = mr.start = mic_rd(swr, SWR_MCP_STATUS) & 1;
 	for (uint32_t b = 0; b < 2; b++) {
 		mr.f_pc[b] = mic_rd(swr, SWR_DP_PORT_CTRL(MIC_M_PORT, b));
@@ -7668,504 +7768,178 @@ mic_r1c(const struct mic_blk *swr, const struct mic_blk *txm, const struct mic_b
 		mr.f_frame[b] = mic_rd(swr, SWR_FRAME_CTRL_BANK(b));
 	}
 	mr.f_bc1 = mic_rd(swr, SWR_DP_BLOCK_CTRL_1_NUM0);
-	mic("r1c: swr2 found: bank %u, DP2 PORT_CTRL %#x / %#x, PORT_CTRL_2 %#x / %#x, HCTRL %#x / %#x, BLOCK_CTRL_1(2) %#x, "
-	    "0x102c %#x, FRAME_CTRL_BANK %#x / %#x, INT_STATUS %#x; Linux's 0x102c write %s\n", mr.curr, mr.f_pc[0], mr.f_pc[1],
-	    mr.f_pc2[0], mr.f_pc2[1], mr.f_hc[0], mr.f_hc[1], mic_rd(swr, 0x122c), mr.f_bc1, mr.f_frame[0], mr.f_frame[1],
-	    mic_rd(swr, SWR_INT_STATUS), "ON");
-	f_ch1 = mic_cmd_read(swr, dev, 0x300e);
-	if (f_ch1 < 0) {
-		mic("r1c REFUSED: ANA_TX_CH1 not read: nothing written\n");
-		return false;
+	mic("r1c: swr2 found: bank %u, DP2 PORT_CTRL %#x / %#x, PORT_CTRL_2 %#x / %#x, HCTRL %#x / %#x, 0x102c %#x, "
+	    "FRAME_CTRL_BANK %#x / %#x, INT_STATUS %#x\n", mr.curr, mr.f_pc[0], mr.f_pc[1], mr.f_pc2[0], mr.f_pc2[1], mr.f_hc[0],
+	    mr.f_hc[1], mr.f_bc1, mr.f_frame[0], mr.f_frame[1], mic_rd(swr, SWR_INT_STATUS));
+	p->f_ch1 = mic_cmd_read(swr, dev, 0x300e);
+	if (p->f_ch1 < 0) {
+		return "the codec's gain register cannot be read";
 	}
 	/* the TX macro's component-probe init (card bind), the mixer control (a), the TX macro's kcontrols + hw_params (b) */
-	ok &= mic_va_probe_init(va);
+	p->params = true;
+	ok = mic_va_probe_init(&p->va);
 	ok &= mic_txm_probe_init(txm);
-	mic_gain_args();
 	mic_gain_log(swr, txm, dev, "found");
-	mic("gain: wanted: ADC1 Volume %u (+%u.%u dB analog), TX_DEC0 Volume %u (+%u dB), MICBIAS1 2.7 V; Linux 0.28-4's UCM: "
-	    "ADC1 14 (+21 dB), TX_DEC0 84 (0 dB); Linux 0.27r6 - 0.28-3 / stock's codec + DSP total: TX_DEC0 98 (+14 dB); "
-	    "capped at stock (ADC1 <= 14, TX_DEC0 <= +14 dB)\n", mic_adcvol, mic_adcvol * 15 / 10, mic_adcvol * 15 % 10,
-	    84 + mic_decvol, mic_decvol);
-	ok &= mic_cdc_field(swr, dev, 0x300e, mic_adcvol_name, 0x1f, (uint8_t)mic_adcvol);
+	ok &= mic_cdc_field(swr, dev, 0x300e, "ANA_TX_CH1 ADC1 Volume = 14 (+21.0 dB)", 0x1f, MIC_ADCVOL);
 	ok &= mic_dec_mux(txm);
-	/* [17r2c] startup: map + both GRAPH_OPENs (pcm_new / q6apm_lpass_dai_startup / q6apm_dai_open: before prepare) */
-	if (cmd >= 4) {
-		if (ok && mic_cdc_bad == 0 && mic_bad == bad0) {
-			dsp_tried = true;
-			dsp = r2_startup(apps, svc != 0);
-		} else {
-			mic("r2 REFUSED: 17r1c's set-up did not read back as wanted: no SMMU write, no graph\n");
-		}
+	if (!ok || mic_cdc_bad != 0 || mic_bad != bad0) {
+		return "a register did not take its value";
 	}
-	/* c: the BE link's prepare: qcom_snd_sdw_prepare (sdw_prepare_stream + sdw_enable_stream) */
-	if (ok) {
-		swr_tried = true;
-		stream = mic_swr_up(swr, dev);
-		mic("r1c: the SoundWire stream %s (bank %u)\n", stream ? "PREPARED AND ENABLED: port 2 / DP1 on" : "NOT UP",
-		    mr.curr);
+	/* startup: map + both GRAPH_OPENs (pcm_new / q6apm_lpass_dai_startup / q6apm_dai_open: before prepare) */
+	p->graphs = true;
+	if (!r2_startup()) {
+		return "the DSP did not open the recording's graphs";
 	}
-	/* [17r2c] q6apm_lpass_dai_prepare */
-	if (dsp) {
-		dsp = stream && r2_be_prepare(apps);
+	/* c: the BE link's prepare: qcom_snd_sdw_prepare (sdw_prepare_stream + sdw_enable_stream), then q6apm_lpass_dai_prepare */
+	p->stream = true;
+	if (!mic_swr_up(swr, dev)) {
+		return "the SoundWire stream did not come up";
 	}
-	/* d: the DAPM stream event (decimator, then the codec's ADC1_MIXER tx_swr_ctrl), then mute_stream(0) */
-	if (ok && stream) {
-		dec_tried = true;
-		dec = mic_dec_up(txm, va);
-		dec &= mic_cdc_field(swr, dev, 0x3405, "SWR_TX_CLK_RATE current bank 9.6 MHz (tx_swr_ctrl)", mr.curr ? 0xf0 : 0x0f,
-		    0);
-		dec &= mic_cdc_field(swr, dev, 0x3405, "SWR_TX_CLK_RATE other bank 9.6 MHz (tx_swr_ctrl)", mr.curr ? 0x0f : 0xf0,
-		    0);
-		dec &= mic_upd(txm, TXM_TX0_PATH_CTL, "TX0_PATH_CTL PGA_MUTE 0 (tx_macro_digital_mute 0)", 0x10, 0);
-		mic_gain_log(swr, txm, dev, "as written (decimator running, unmuted)");
+	if (!r2_be_prepare()) {
+		return "the DSP did not take the recording's format";
 	}
-	t_en = now_us();
-	if (cmd >= 4) {
-		/* [17r2c] the front end's prepare + trigger START, then the meter (the HPF work inside it) */
-		if (dsp && dec && mic_cdc_bad == 0 && mic_bad == bad0 && mr.switch_bad == 0) {
-			if (r2_fe_start(apps)) {
-				metered = r2_meter(apps, txm, t_en, &hpf_done, &dec);
-			}
-			mic_r1c_status(swr, txm, dev, "after the meter");
-			mic_gain_log(swr, txm, dev, "after the meter");
-		} else if (dsp_tried) {
-			mic("r2: the stream / decimator / back end did not come up as wanted: no front end, no meter\n");
-		}
-		if (dsp_tried) {
-			r2_ok = r2_close(apps, metered);
-		}
-	} else if (ok && stream && dec) {
-		while (now_us() - t_en < 300000ull) {
-			g_pump();
-			sleep_ms(5);
-		}
-		dec &= mic_dec_hpf_work(txm);
-		while (now_us() - t_en < (uint64_t)hold * 1000ull) {
-			g_pump();
-			sleep_ms(5);
-		}
-		mic_r1c_status(swr, txm, dev, "held");
+	/* d: the DAPM stream event (decimator, then the codec's ADC1_MIXER tx_swr_ctrl), the input level, then mute_stream(0) */
+	p->dec = true;
+	ok = mic_dec_up(txm, &p->va);
+	ok &= mic_cdc_field(swr, dev, 0x3405, "SWR_TX_CLK_RATE current bank 9.6 MHz (tx_swr_ctrl)", mr.curr ? 0xf0 : 0x0f, 0);
+	ok &= mic_cdc_field(swr, dev, 0x3405, "SWR_TX_CLK_RATE other bank 9.6 MHz (tx_swr_ctrl)", mr.curr ? 0x0f : 0xf0, 0);
+	mic_level_apply(txm, &p->level);
+	ok &= mic_upd(txm, TXM_TX0_PATH_CTL, "TX0_PATH_CTL PGA_MUTE 0 (tx_macro_digital_mute 0)", 0x10, 0);
+	mic_gain_log(swr, txm, dev, "as written (decimator running, unmuted)");
+	p->on_us = now_us();
+	if (!ok || mic_cdc_bad != 0 || mic_bad != bad0 || mr.switch_bad != 0) {
+		return "a register did not take its value";
 	}
-	/* f: down (each part only if its up part was started) */
-	if (dec_tried) {
+	/* the front end's prepare + trigger START; the loop takes the buffers from here on (mic_take) */
+	mic_last_us = now_us();
+	__atomic_store_n(&msv_live, 1, __ATOMIC_RELEASE);
+	return r2_fe_start() ? NULL : "the DSP did not start the recording";
+}
+
+/* everything back in reverse, each part only if it was begun; false: something did not go back as wanted */
+static bool
+mic_path_down(struct mic_path *p)
+{
+	const struct mic_blk *txm = &p->txm, *va = &p->va, *swr = &p->swr, *lpi = &p->lpi;
+	const unsigned dev = p->dev, bad0 = mic_bad + mic_cdc_bad;
+	bool ok = true, held;
+	char n[48];
+
+	if (p->graphs) {
+		ok &= r2_close();
+	}
+	if (mic_dead()) {
+		mic_votes = 0;
+		ok = false;
+		goto unmap;
+	}
+	if (p->dec) {
 		(void)mic_upd(txm, TXM_TX0_PATH_CTL, "TX0_PATH_CTL PGA_MUTE 1 (tx_macro_digital_mute 1)", 0x10, 0x10);
 	}
-	down = swr_tried ? mic_swr_down(swr, dev) : true;
-	if (!down) {
-		iceaud_heal_mark_lost();	/* A3: a failed capture codec/SoundWire stop */
+	if (p->stream) {
+		ok &= mic_swr_down(swr, dev);
 	}
-	if (dec_tried) {
+	if (p->dec) {
 		(void)mic_cdc_field(swr, dev, 0x3405, "SWR_TX_CLK_RATE other bank (tx_swr_ctrl POST_PMD)", mr.curr ? 0x0f :
 		    0xf0, 0);
 		(void)mic_cdc_field(swr, dev, 0x3405, "SWR_TX_CLK_RATE current bank (tx_swr_ctrl POST_PMD)", mr.curr ? 0xf0 :
 		    0x0f, 0);
 	}
-	mic_dec_down(txm, dec_tried);
-	mic_txm_probe_back(txm);
-	mic_va_probe_back(va);
-	(void)mic_cdc_field(swr, dev, 0x300e, "ANA_TX_CH1 ADC1 Volume back", 0x1f, (uint8_t)(f_ch1 & 0x1f));
-	for (uint32_t b = 0; b < 2 && swr_tried; b++) {
-		char n[48];
-
-		snprintf(n, sizeof(n), "DP2 PORT_CTRL_BANK(%u) back", b);
-		(void)mic_wr(swr, SWR_DP_PORT_CTRL(MIC_M_PORT, b), n, mr.f_pc[b], 0xffffffffu);
-		snprintf(n, sizeof(n), "DP2 PORT_CTRL_2_BANK(%u) back", b);
-		(void)mic_wr(swr, SWR_DP_PORT_CTRL_2(MIC_M_PORT, b), n, mr.f_pc2[b], 0xff);
-		snprintf(n, sizeof(n), "DP2 PORT_HCTRL_BANK(%u) back", b);
-		(void)mic_wr(swr, SWR_DP_HCTRL(MIC_M_PORT, b), n, mr.f_hc[b], 0xff);
+	if (p->params) {
+		mic_dec_down(txm, p->dec);
+		mic_txm_probe_back(txm);
+		mic_va_probe_back(va);
+		(void)mic_cdc_field(swr, dev, 0x300e, "ANA_TX_CH1 ADC1 Volume back", 0x1f, (uint8_t)(p->f_ch1 & 0x1f));
 	}
-	if (mr.bc1 && swr_tried) {
+	if (p->stream) {
+		for (uint32_t b = 0; b < 2; b++) {
+			snprintf(n, sizeof(n), "DP2 PORT_CTRL_BANK(%u) back", b);
+			(void)mic_wr(swr, SWR_DP_PORT_CTRL(MIC_M_PORT, b), n, mr.f_pc[b], 0xffffffffu);
+			snprintf(n, sizeof(n), "DP2 PORT_CTRL_2_BANK(%u) back", b);
+			(void)mic_wr(swr, SWR_DP_PORT_CTRL_2(MIC_M_PORT, b), n, mr.f_pc2[b], 0xff);
+			snprintf(n, sizeof(n), "DP2 PORT_HCTRL_BANK(%u) back", b);
+			(void)mic_wr(swr, SWR_DP_HCTRL(MIC_M_PORT, b), n, mr.f_hc[b], 0xff);
+		}
 		(void)mic_wr(swr, SWR_DP_BLOCK_CTRL_1_NUM0, "0x102c back", mr.f_bc1, 0);
-		mic("r1c:   swr2 0x102c reads %#x (found %#x)\n", mic_rd(swr, SWR_DP_BLOCK_CTRL_1_NUM0), mr.f_bc1);
-	}
-	if (!swr_tried) {
-		/* (no bank switch was made: the frame control registers were not written) */
-	} else if (mr.curr == mr.start) {
-		char n[48];
-
-		snprintf(n, sizeof(n), "MCP_FRAME_CTRL_BANK(%u) back (the idle bank)", mr.start ^ 1u);
-		(void)mic_wr(swr, SWR_FRAME_CTRL_BANK(mr.start ^ 1u), n, mr.f_frame[mr.start ^ 1u], 0xff);
-	} else {
-		mic("r1c: the bus ended in bank %u, not %u: MCP_FRAME_CTRL_BANK left as the switches set them\n", mr.curr,
-		    mr.start);
-	}
-	mic_r1c_status(swr, txm, dev, "after the down path");
-	ok = ok && stream && dec && down && mic_cdc_bad == 0 && mic_bad == bad0 && mr.switch_bad == 0 &&
-	    mr.curr == mr.start;
-	mic("r1c %s: %u codec / SoundWire writes (incl. the 17r1b up list), %u not as wanted; %u bank switches, %u not done; "
-	    "%u MMIO writes not as wanted in 17r1c; the bus back in bank %u (started %u)%s\n", ok ? "PASS" : "FAIL",
-	    mic_cdc_writes, mic_cdc_bad, mr.switches, mr.switch_bad, mic_bad - bad0, mr.curr, mr.start, cmd >= 4 ? (r2_ok ?
-	    "; 17r2 PASS" : "; 17r2 NOT PASSED") : "");
-	return ok;
-}
-
-static const unsigned mic_lpi_pins[4] = { 0, 1, 2, 14 };
-static const uint32_t mic_lpi_pull[4] = { 0, 2, 2, 2 };       /* clock: bias off; data: bus-hold (keeper) */
-
-static bool
-mic_level_e(struct gchan *apps)
-{
-	struct mic_blk txm = { "txmacro", MIC_TXM_PHYS, 0 }, va = { "vamacro", MIC_VA_PHYS, 0 },
-	    swr = { "swr2", MIC_SWR_PHYS, 0 }, lpi = { "lpi_tlmm", MIC_LPI_PHYS, 0 };
-	uint32_t fsgen = 0, pins = 1, poll_ms = 500, version = 0, mcp_status, slv, last_slv = 0xffffffffu, lpi_found[4] = { 0 };
-	uint32_t f_txm[4] = { 0 }, f_va[4] = { 0 }, f_comp_cfg = 0, f_ee = 0, f_fifo_cfg = 0, f_enum = 0, f_frame = 0,
-	    f_mcp_cfg = 0, f_clk = 0, f_cpu_en = 0, f_link = 0;
-	bool v_macro = false, v_dcodec = false, v_mclk = false, clocks = false, sane = false, inited = false, frames = false,
-	    pins_set = false, found_tx = false, put_back = true, running = false;
-	unsigned attached = 0, seen = 0;
-	vm_offset_t tlmm161;
-	uint64_t t0;
-	uint32_t power = 0, f161_ctl = 0, f161_io = 0, cmd = 0;
-	unsigned tx_dev = 0;
-	bool powered = false;
-
-	PE_parse_boot_argn("icemic_power", &power, sizeof(power));
-	PE_parse_boot_argn("icemic_cmd", &cmd, sizeof(cmd));
-	if (cmd && !power) {
-		mic("r1a: icemic_cmd=1 needs icemic_power=1 (the codec out of reset): not done\n");
-		cmd = 0;
-	}
-	PE_parse_boot_argn("icemic_fsgen", &fsgen, sizeof(fsgen));
-	mic_writes = mic_bad = 0;
-	mark(M_AUDIO, MARK_BUSY);
-	mic("level E: the microphones' bus (swr2 + the WCD9395 TX device), reads beyond the votes only; fsgen %s, pads %s, "
-	    "poll %u ms; no codec register, no capture, no SMMU\n", fsgen ? "ON (icemic_fsgen=1)" : "off", pins ? "swr_tx" :
-	    "untouched (icemic_pins=0)", poll_ms);
-
-	/* the codec's reset pad (main TLMM, not a reserved range): read; [icemic_power=1] the codec powered up */
-	tlmm161 = mic_map(MIC_TLMM161_PAGE, 0x4000);
-	if (tlmm161 != 0) {
-		uint32_t ctl = rd(tlmm161 + 0x1000), io = rd(tlmm161 + 0x1004);
-
-		mic("WCD9395 reset gpio161 (%s): ctl %#x (function %u, pull %u, %u mA, OE %u), io %#x (in %u, out %u): "
-		    "the codec is %s\n", power ? "icemic_power=1" : "read only", ctl, (ctl >> 2) & 0xf, ctl & 3,
-		    ((ctl >> 6) & 7) * 2 + 2, (ctl >> 9) & 1, io, io & 1, (io >> 1) & 1, (io & 1) ? "OUT OF RESET (pad high)" :
-		    "HELD IN RESET (pad low): no device can attach");
-		if (power) {
-			if (io & 1) {
-				mic("power: the codec is already out of reset: icemic_power does nothing (no vote, no pad write)\n");
-			} else {
-				powered = mic_codec_power(tlmm161, &f161_ctl, &f161_io);
-			}
-		}
-		if (!powered) {
-			ml_io_unmap(tlmm161, 0x4000);
-			tlmm161 = 0;
+		if (mr.curr == mr.start) {
+			snprintf(n, sizeof(n), "MCP_FRAME_CTRL_BANK(%u) back (the idle bank)", mr.start ^ 1u);
+			(void)mic_wr(swr, SWR_FRAME_CTRL_BANK(mr.start ^ 1u), n, mr.f_frame[mr.start ^ 1u], 0xff);
+		} else {
+			mic("r1c: the bus ended in bank %u, not %u: MCP_FRAME_CTRL_BANK left as the switches set them\n", mr.curr,
+			    mr.start);
 		}
 	}
-
-	/* 1: the PRM votes */
-	v_macro = mic_prm(apps, true, PARAM_ID_RSC_HW_CORE, MIC_HW_LPASS, 0, "LPASS_HW_MACRO_VOTE (hw block 1)") == 0;
-	if (v_macro) {
-		v_dcodec = mic_prm(apps, true, PARAM_ID_RSC_HW_CORE, MIC_HW_DCODEC, 0, "LPASS_HW_DCODEC_VOTE (hw block 2)") == 0;
+	if (p->codec) {
+		mic_tag = "r1b";
+		mic_cdc_down(swr, dev);
 	}
-	if (v_dcodec) {
-		v_mclk = mic_prm(apps, true, PARAM_ID_RSC_AUDIO_HW_CLK, MIC_CLK_TX_CORE_MCLK, MIC_MCLK_HZ,
-		    "TX_CORE_MCLK 0x30c 19.2 MHz") == 0;
-	}
-	if (!v_mclk) {
-		mic("E FAIL: a PRM vote was not granted: no LPASS register touched\n");
-		goto release;
-	}
-	txm.va = mic_map(MIC_TXM_PHYS, 0x4000);
-	swr.va = mic_map(MIC_SWR_PHYS, 0x10000);
-	lpi.va = pins ? mic_map(MIC_LPI_PHYS, 0x10000) : 0;
-	va.va = fsgen ? mic_map(MIC_VA_PHYS, 0x4000) : 0;
-	if (txm.va == 0 || swr.va == 0 || (pins && lpi.va == 0) || (fsgen && va.va == 0)) {
-		mic("E FAIL: no mapping: no LPASS register touched\n");
-		goto unmap;
-	}
-
-	/* 2: [the VA macro's fsgen] */
-	if (fsgen) {
-		f_va[0] = mic_rd(&va, TXM_MCLK_CONTROL);
-		f_va[1] = mic_rd(&va, TXM_FS_CNT_CONTROL);
-		f_va[2] = mic_rd(&va, TXM_SWR_CONTROL);
-		f_va[3] = mic_rd(&va, TXM_TOP_CFG0);
-		mic("vamacro found: MCLK_CONTROL %#x, FS_CNT_CONTROL %#x, SWR_CONTROL %#x, TOP_CFG0 %#x\n", f_va[0], f_va[1],
-		    f_va[2], f_va[3]);
-		(void)mic_upd(&va, TXM_MCLK_CONTROL, "MCLK_CONTROL", 0x1, 0x1);
-		(void)mic_wr(&va, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL (enable + counter clear)", (f_va[1] & ~3u) | 3u, 0x1);
-		(void)mic_upd(&va, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL (clear off)", 0x3, 0x1);
-		(void)mic_upd(&va, TXM_TOP_CFG0, "TOP_CFG0 FS_BROADCAST_EN", 0x2, 0x2);
-		(void)mic_upd(&va, TXM_SWR_CONTROL, "SWR_CONTROL clock", 0x1, 0x1);
-	}
-
-	/* 3: the TX macro (probe, then swr2's iface clock) */
-	f_txm[0] = mic_rd(&txm, TXM_MCLK_CONTROL);
-	f_txm[1] = mic_rd(&txm, TXM_FS_CNT_CONTROL);
-	f_txm[2] = mic_rd(&txm, TXM_SWR_CONTROL);
-	f_txm[3] = mic_rd(&txm, TXM_FREQ_MCLK);
-	mic("txmacro found: MCLK_CONTROL %#x, FS_CNT_CONTROL %#x, SWR_CONTROL %#x, FREQ_MCLK %#x, TOP_CFG0 %#x\n", f_txm[0],
-	    f_txm[1], f_txm[2], f_txm[3], mic_rd(&txm, TXM_TOP_CFG0));
-	(void)mic_upd(&txm, TXM_SWR_CONTROL, "SWR_CONTROL reset on (probe)", 0x2, 0x2);
-	(void)mic_upd(&txm, TXM_SWR_CONTROL, "SWR_CONTROL clock on (probe)", 0x1, 0x1);
-	(void)mic_upd(&txm, TXM_SWR_CONTROL, "SWR_CONTROL reset off (probe)", 0x2, 0x0);
-	/* (17q3 / 17r1a: bit 0 always reads back 0 -- write-only here; the bus ran regardless: not checked) */
-	(void)mic_wr(&txm, TXM_FREQ_MCLK, "FREQ_MCLK bit 0 (swclk gate, write-only)", f_txm[3] | 1u, 0);
-	(void)mic_upd(&txm, TXM_MCLK_CONTROL, "MCLK_CONTROL enable (swclk gate)", 0x1, 0x1);
-	(void)mic_upd(&txm, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL enable (swclk gate)", 0x1, 0x1);
-	(void)mic_upd(&txm, TXM_SWR_CONTROL, "SWR_CONTROL clock on (swclk gate)", 0x1, 0x1);
-	clocks = (mic_rd(&txm, TXM_MCLK_CONTROL) & 1) && (mic_rd(&txm, TXM_SWR_CONTROL) & 3) == 1;
-	if (!clocks) {
-		mic("E FAIL: the TX macro's MCLK / SoundWire clock did not read back enabled: swr2 not read\n");
-		goto put_back;
-	}
-
-	/* 4: swr2: one version read; the rest only if it is v2.x */
-	version = mic_rd(&swr, SWR_HW_VERSION);
-	sane = (version >> 24) == 2;
-	mic("swr2 COMP_HW_VERSION %#x: %s\n", version, sane ? "v2.x, as the DT's soundwire-v2.2.0: SANE" :
-	    "NOT a v2.x master: nothing more read or written on swr2");
-	if (!sane) {
-		goto put_back;
-	}
-	f_comp_cfg = mic_rd(&swr, SWR_COMP_CFG);
-	f_ee = mic_rd(&swr, SWR_LINK_MANAGER_EE);
-	f_fifo_cfg = mic_rd(&swr, SWR_CMD_FIFO_CFG);
-	f_enum = mic_rd(&swr, SWR_ENUMERATOR_CFG);
-	f_frame = mic_rd(&swr, SWR_FRAME_CTRL_BANK0);
-	f_mcp_cfg = mic_rd(&swr, SWR_MCP_CFG);
-	f_cpu_en = mic_rd(&swr, SWR_INT_CPU_EN);
-	f_clk = mic_rd(&swr, SWR_CLK_CTRL);
-	f_link = mic_rd(&swr, SWR_LINK_STATUS);
-	mcp_status = mic_rd(&swr, SWR_MCP_STATUS);
-	mic("swr2 found: COMP_CFG %#x, LINK_MANAGER_EE %#x, COMP_PARAMS %#x, MASTER_ID %#x, CMD_FIFO_CFG %#x, ENUMERATOR_CFG "
-	    "%#x, FRAME_CTRL_BANK0 %#x, MCP_CFG %#x, MCP_STATUS %#x (bank %u), MCP_SLV_STATUS %#x, INT_STATUS %#x, "
-	    "INT_CPU_EN %#x, CMD_FIFO_STATUS %#x, CLK_CTRL %#x, LINK_STATUS %#x\n", f_comp_cfg, f_ee,
-	    mic_rd(&swr, SWR_COMP_PARAMS), mic_rd(&swr, SWR_COMP_MASTER_ID), f_fifo_cfg, f_enum, f_frame, f_mcp_cfg,
-	    mcp_status, mcp_status & 1, mic_rd(&swr, SWR_MCP_SLV_STATUS), mic_rd(&swr, SWR_INT_STATUS), f_cpu_en,
-	    mic_rd(&swr, SWR_CMD_FIFO_STATUS), f_clk, f_link);
-	running = (f_comp_cfg & 1) || (f_link & 1) || (f_clk & 1);
-	if (running) {
-		mic("swr2 is ALREADY RUNNING (someone else's set-up): no init, no write on swr2; its devices read only\n");
-	}
-
-	if (pins && !running) {
-		bool usable = true;
-
-		for (unsigned i = 0; i < 4; i++) {
-			uint32_t fn;
-
-			lpi_found[i] = rd(lpi.va + 0x1000UL * mic_lpi_pins[i]);
-			fn = (lpi_found[i] >> 2) & 0xf;
-			usable &= fn == 0 || fn == 1;
-		}
-		mic("lpi_tlmm found: gpio0 %#x, gpio1 %#x, gpio2 %#x, gpio14 %#x%s\n", lpi_found[0], lpi_found[1], lpi_found[2],
-		    lpi_found[3], usable ? "" : ": a pad has another function: pads LEFT ALONE");
-		if (usable) {
-			for (unsigned i = 0; i < 4; i++) {
-				char reg[40];
-				/* set_mux: function 1 (swr_tx_*); config_set: pull, 2 mA (0), OE 0; slew 1 at bit 11 (same register) */
-				uint32_t v = (lpi_found[i] & ~(0x3ffu | 3u << 11)) | mic_lpi_pull[i] | 1u << 2 | 1u << 11;
-
-				snprintf(reg, sizeof(reg), "gpio%u CFG -> swr_tx_%s", mic_lpi_pins[i], i == 0 ? "clk" : "data");
-				(void)mic_wr(&lpi, 0x1000u * mic_lpi_pins[i], reg, v, 0x3ffu | 3u << 11);
-			}
-			pins_set = true;
-		}
-	}
-
-	if (!running) {
-		/* qcom_swrm_init, v2 (no audio_cgcr reset in the DT; no interrupt mask register on v2) */
-		(void)mic_wr(&swr, SWR_FRAME_CTRL_BANK0, "MCP_FRAME_CTRL_BANK(0) rows 50 (index 1) cols 16 (index 7)",
-		    1u << 3 | 7u, 0xff);
-		(void)mic_wr(&swr, SWR_ENUMERATOR_CFG, "ENUMERATOR_CFG auto enumeration", 1, 0x1);
-		(void)mic_wr(&swr, SWR_MCP_CFG, "MCP_CFG max no-ping commands 0x1f", (f_mcp_cfg & ~(0x1fu << 17)) | 0x1fu << 17,
-		    0x1fu << 17);
-		(void)mic_wr(&swr, SWR_LINK_MANAGER_EE, "LINK_MANAGER_EE = CPU", 1, 0x3);
-		(void)mic_wr(&swr, SWR_CLK_CTRL, "V2 CLK_CTRL clock start", 1, 0x1);
-		(void)mic_wr(&swr, SWR_CMD_FIFO_CFG, "CMD_FIFO_CFG 7 retries | continue on ignore", 7u | 1u << 31,
-		    0x80000007u);
-		(void)mic_wr(&swr, SWR_COMP_CFG, "COMP_CFG enable", 1, 0x3);
-		(void)mic_wr(&swr, SWR_COMP_CFG, "COMP_CFG irq pulse", 2, 0x3);
-		(void)mic_wr(&swr, SWR_INT_CLEAR, "INTERRUPT_CLEAR all", 0xffffffffu, 0);
-		mic("  swr2 INTERRUPT_CPU_EN left at %#x (Linux: 0x1ffff; here no handler: status polled)\n", f_cpu_en);
-		(void)mic_wr(&swr, SWR_COMP_CFG, "COMP_CFG irq pulse | enable", 3, 0x3);
-		inited = true;
-		for (unsigned i = 0; i <= 100 && !frames; i++) {   /* swrm_wait_for_frame_gen_enabled: 100 x 0.5 ms */
-			frames = mic_rd(&swr, SWR_LINK_STATUS) & 1;
-			if (!frames) {
-				delay_for_interval(500, NSEC_PER_USEC);
-			}
-		}
-		mic("swr2 frame generator %s (LINK_STATUS %#x), COMP_PARAMS %#x, MCP_STATUS %#x, INT_STATUS %#x\n", frames ?
-		    "ENABLED: THE BUS RUNS" : "NOT ENABLED after 50 ms", mic_rd(&swr, SWR_LINK_STATUS),
-		    mic_rd(&swr, SWR_COMP_PARAMS), mic_rd(&swr, SWR_MCP_STATUS), mic_rd(&swr, SWR_INT_STATUS));
-	} else {
-		frames = true;
-	}
-
-	/* the enumeration: auto enumeration assigns device numbers; we read the attached devices' ids */
-	t0 = now_us();
-	while (now_us() - t0 < poll_ms * 1000ull && !g_broken) {
-		slv = mic_rd(&swr, SWR_MCP_SLV_STATUS);
-		if (slv != last_slv) {
-			mic("swr2 MCP_SLV_STATUS %#x at %llu ms (INT_STATUS %#x)\n", slv, (now_us() - t0) / 1000,
-			    mic_rd(&swr, SWR_INT_STATUS));
-			last_slv = slv;
-		}
-		for (unsigned m = 1; m <= 11; m++) {
-			uint32_t st = (slv >> (2 * m)) & 3, id1, id2;
-			uint64_t addr;
-
-			if (st == 0 || (seen & (1u << m))) {
-				continue;
-			}
-			seen |= 1u << m;
-			attached++;
-			id1 = mic_rd(&swr, SWR_DEV_ID_1(m));
-			id2 = mic_rd(&swr, SWR_DEV_ID_2(m));
-			addr = (uint64_t)((id2 >> 8) & 0xff) | (uint64_t)(id2 & 0xff) << 8 | (uint64_t)((id1 >> 24) & 0xff) << 16 |
-			    (uint64_t)((id1 >> 16) & 0xff) << 24 | (uint64_t)((id1 >> 8) & 0xff) << 32 | (uint64_t)(id1 & 0xff) << 40;
-			{
-				uint32_t sver = (uint32_t)(addr >> 44) & 0xf, uniq = (uint32_t)(addr >> 40) & 0xf,
-				    mfg = (uint32_t)(addr >> 24) & 0xffff, part = (uint32_t)(addr >> 8) & 0xffff,
-				    cls = (uint32_t)addr & 0xff;
-				bool tx = mfg == WCD_SDW_MFG && part == WCD_SDW_PART && uniq == WCD_SDW_TX_UNIQUE;
-
-				found_tx |= tx;
-				if (tx) {
-					tx_dev = m;
-				}
-				mic("swr2 device %u: status %u (%s), DEV_ID_1 %#x DEV_ID_2 %#x -> SoundWire %u, unique %u, "
-				    "manufacturer %#06x, part %#06x, class %#x%s\n", m, st, st == 1 ? "attached" : st == 2 ? "alert" :
-				    "reserved", id1, id2, sver, uniq, mfg, part, cls, tx ? ": THE WCD9395 TX DEVICE (sdw20217010e00 unique 3)" :
-				    "");
-			}
-		}
-		if (found_tx && now_us() - t0 > 100000ull) {
-			break;
-		}
-		g_pump();
-		sleep_ms(2);
-	}
-	mic("enumeration after %llu ms: %u device(s) attached; WCD9395 TX %s\n", (now_us() - t0) / 1000, attached,
-	    found_tx ? "FOUND" : "NOT FOUND");
-	/* 17r1a (icemic_cmd=1): the codec's registers read over swr2's command FIFO -- reads only */
-	if (cmd && found_tx && tx_dev != 0 && !running) {
-		bool reads = mic_cmd_reads(&swr, tx_dev);
-
-		if (reads && cmd >= 3) {
-			/* 17r1c / 17r2: 17r1b's up list, kept up while the stream runs, then 17r1b's down list */
-			mic_tag = "r1b";
-			mic_cdc_writes = mic_cdc_bad = 0;
-			mic("r1b (for 17r1c%s): the WCD9395 up for AMIC1 -> ADC1 as 17r1b, KEPT UP for the stream\n", cmd >= 4 ?
-			    " + 17r2" : "");
-			if (mic_cdc_up(&swr, tx_dev) && mic_cdc_bad == 0) {
-				(void)mic_r1c(&swr, &txm, &va, tx_dev, cmd, apps);
-			} else {
-				mic("r1c REFUSED: 17r1b's up list did not read back as wanted in this run: no SoundWire port, no "
-				    "decimator, no DSP graph\n");
-			}
-			mic_tag = "r1b";
-			mic_cdc_down(&swr, tx_dev);
-			if (mic_cdc_bad != 0) {
-				iceaud_heal_mark_lost();	/* A3: a failed capture codec stop (down list) */
-			}
-			mic("r1b down list done (MICBIAS1 off, ADC1 off); %u codec / SoundWire writes in all, %u not as wanted; the "
-			    "codec goes back into reset next\n", mic_cdc_writes, mic_cdc_bad);
-		} else if (reads && cmd == 2) {
-			(void)mic_cdc_bringup(&swr, tx_dev);
-		} else if (cmd >= 2) {
-			mic("r1b REFUSED: 17r1a's reads did not pass in this run: no codec write\n");
-		}
-	} else if (cmd) {
-		mic("r1a REFUSED: no WCD9395 TX device enumerated by us in this run (or swr2 was someone else's)\n");
-	}
-
-put_back:
-	/* 5: everything back, swr2 first (while its clock still runs), then the pads, the TX macro, the VA macro */
-	if (inited) {
-		(void)mic_wr(&swr, SWR_COMP_CFG, "COMP_CFG back", f_comp_cfg, 0x3);
-		(void)mic_wr(&swr, SWR_INT_CLEAR, "INTERRUPT_CLEAR all", 0xffffffffu, 0);
-		(void)mic_wr(&swr, SWR_CMD_FIFO_CFG, "CMD_FIFO_CFG back", f_fifo_cfg, 0x80000007u);
+	/* 5: swr2 first (while its clock still runs), then the pads, the TX macro, the VA macro */
+	if (p->bus) {
+		(void)mic_wr(swr, SWR_COMP_CFG, "COMP_CFG back", p->f_comp_cfg, 0x3);
+		(void)mic_wr(swr, SWR_INT_CLEAR, "INTERRUPT_CLEAR all", 0xffffffffu, 0);
+		(void)mic_wr(swr, SWR_CMD_FIFO_CFG, "CMD_FIFO_CFG back", p->f_fifo_cfg, 0x80000007u);
 		/* (CLK_START stays 1 once the frames run -- 17q3 / 17r1a; Linux never clears it; the TX macro's clock gate
 		 * and the MCLK release below stop the bus: not checked) */
-		(void)mic_wr(&swr, SWR_CLK_CTRL, "V2 CLK_CTRL back (sticky start bit)", f_clk, 0);
-		(void)mic_wr(&swr, SWR_LINK_MANAGER_EE, "LINK_MANAGER_EE back", f_ee, 0x3);
-		(void)mic_wr(&swr, SWR_MCP_CFG, "MCP_CFG back", f_mcp_cfg, 0x1fu << 17);
-		(void)mic_wr(&swr, SWR_ENUMERATOR_CFG, "ENUMERATOR_CFG back", f_enum, 0x1);
-		(void)mic_wr(&swr, SWR_FRAME_CTRL_BANK0, "MCP_FRAME_CTRL_BANK(0) back", f_frame, 0xff);
-		mic("swr2 after: LINK_STATUS %#x, MCP_SLV_STATUS %#x, INT_STATUS %#x\n", mic_rd(&swr, SWR_LINK_STATUS),
-		    mic_rd(&swr, SWR_MCP_SLV_STATUS), mic_rd(&swr, SWR_INT_STATUS));
+		(void)mic_wr(swr, SWR_CLK_CTRL, "V2 CLK_CTRL back (sticky start bit)", p->f_clk, 0);
+		(void)mic_wr(swr, SWR_LINK_MANAGER_EE, "LINK_MANAGER_EE back", p->f_ee, 0x3);
+		(void)mic_wr(swr, SWR_MCP_CFG, "MCP_CFG back", p->f_mcp_cfg, 0x1fu << 17);
+		(void)mic_wr(swr, SWR_ENUMERATOR_CFG, "ENUMERATOR_CFG back", p->f_enum, 0x1);
+		(void)mic_wr(swr, SWR_FRAME_CTRL_BANK0, "MCP_FRAME_CTRL_BANK(0) back", p->f_frame, 0xff);
 	}
-	if (pins_set) {
-		for (unsigned i = 4; i-- > 0;) {
-			char reg[32];
-
-			snprintf(reg, sizeof(reg), "gpio%u CFG back", mic_lpi_pins[i]);
-			(void)mic_wr(&lpi, 0x1000u * mic_lpi_pins[i], reg, lpi_found[i], 0x3ffu | 3u << 11);
+	for (unsigned i = 4; i-- > 0 && p->pads;) {
+		snprintf(n, sizeof(n), "gpio%u CFG back", mic_lpi_pins[i]);
+		(void)mic_wr(lpi, 0x1000u * mic_lpi_pins[i], n, p->f_lpi[i], 0x3ffu | 3u << 11);
+	}
+	if (p->clocks) {
+		(void)mic_wr(txm, TXM_SWR_CONTROL, "SWR_CONTROL back", p->f_txm[2], 0x3);
+		(void)mic_wr(txm, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL back", p->f_txm[1], 0x1);
+		(void)mic_wr(txm, TXM_MCLK_CONTROL, "MCLK_CONTROL back", p->f_txm[0], 0x1);
+		(void)mic_wr(txm, TXM_FREQ_MCLK, "FREQ_MCLK back", p->f_txm[3], 0x1);
+		(void)mic_wr(va, TXM_SWR_CONTROL, "SWR_CONTROL back", p->f_va[2], 0x3);
+		(void)mic_wr(va, TXM_MCLK_CONTROL, "MCLK_CONTROL back", p->f_va[0], 0x1);
+		(void)mic_wr(va, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL back", p->f_va[1], 0x1);
+		(void)mic_wr(va, TXM_TOP_CFG0, "TOP_CFG0 back", p->f_va[3], 0x2);
+	}
+	ok &= mic_bad + mic_cdc_bad == bad0;
+unmap:
+	if (txm->va != 0) {
+		ml_io_unmap(txm->va, 0x4000);
+	}
+	if (va->va != 0) {
+		ml_io_unmap(va->va, 0x4000);
+	}
+	if (swr->va != 0) {
+		ml_io_unmap(swr->va, 0x10000);
+	}
+	if (lpi->va != 0) {
+		ml_io_unmap(lpi->va, 0x10000);
+	}
+	/* the codec's reset pad back as found (the bus is already put back): CTL first (OE back), then IO */
+	if (p->powered) {
+		wr(p->tlmm161 + 0x1000, p->f161_ctl);
+		settle();
+		wr(p->tlmm161 + 0x1004, p->f161_io & 2);
+		settle();
+		mic("power: gpio161 back: ctl %#x io %#x (the codec held in reset again); the RPMh votes for L15B / BOB1 / L1G "
+		    "stay\n", rd(p->tlmm161 + 0x1000), rd(p->tlmm161 + 0x1004));
+		ok &= rd(p->tlmm161 + 0x1000) == p->f161_ctl;
+	}
+	if (p->tlmm161 != 0) {
+		ml_io_unmap(p->tlmm161, 0x4000);
+	}
+	/*
+	 * No LPASS register is read from here on. KIT3 G1: with icedsp_holdclk=1 the votes stay (yzddmr6 CapturePipeline.cpp:73
+	 * closeClocks: CapturePRMHeldForIsland), for the next recording; also after one that failed: beside the speakers nothing is
+	 * released that could send the DSP into its LLCC island (SCID 12, which nobody sets up here: it crashes).
+	 */
+	held = dsp_holdclk();
+	for (unsigned i = 3; i-- > 0 && !held;) {
+		if (mic_votes & (1u << i)) {
+			ok &= mic_prm(false, mic_vote_tab[i].param, mic_vote_tab[i].id, 0, mic_vote_tab[i].name) == 0;
+			mic_votes &= (uint8_t)~(1u << i);
 		}
 	}
-	(void)mic_wr(&txm, TXM_SWR_CONTROL, "SWR_CONTROL back", f_txm[2], 0x3);
-	(void)mic_wr(&txm, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL back", f_txm[1], 0x1);
-	(void)mic_wr(&txm, TXM_MCLK_CONTROL, "MCLK_CONTROL back", f_txm[0], 0x1);
-	(void)mic_wr(&txm, TXM_FREQ_MCLK, "FREQ_MCLK back", f_txm[3], 0x1);
-	if (fsgen) {
-		(void)mic_wr(&va, TXM_SWR_CONTROL, "SWR_CONTROL back", f_va[2], 0x3);
-		(void)mic_wr(&va, TXM_MCLK_CONTROL, "MCLK_CONTROL back", f_va[0], 0x1);
-		(void)mic_wr(&va, TXM_FS_CNT_CONTROL, "FS_CNT_CONTROL back", f_va[1], 0x1);
-		(void)mic_wr(&va, TXM_TOP_CFG0, "TOP_CFG0 back", f_va[3], 0x2);
-	}
-unmap:
-	if (txm.va != 0) {
-		ml_io_unmap(txm.va, 0x4000);
-	}
-	if (swr.va != 0) {
-		ml_io_unmap(swr.va, 0x10000);
-	}
-	if (lpi.va != 0) {
-		ml_io_unmap(lpi.va, 0x10000);
-	}
-	if (va.va != 0) {
-		ml_io_unmap(va.va, 0x4000);
-	}
-release:
-	/* [icemic_power] the codec's reset pad back as found (the bus is already put back): CTL first (OE back), then IO */
-	if (powered) {
-		mic("power: W tlmm gpio161 CTL %#x -> %#x, IO -> %#x (as found: the codec held in reset again)\n",
-		    rd(tlmm161 + 0x1000), f161_ctl, f161_io & 2);
-		wr(tlmm161 + 0x1000, f161_ctl);
-		settle();
-		wr(tlmm161 + 0x1004, f161_io & 2);
-		settle();
-		mic("power: gpio161 back: ctl %#x io %#x; the RPMh votes for L15B / BOB1 / L1G stay (not released)\n",
-		    rd(tlmm161 + 0x1000), rd(tlmm161 + 0x1004));
-		put_back &= rd(tlmm161 + 0x1000) == f161_ctl;
-		ml_io_unmap(tlmm161, 0x4000);
-		tlmm161 = 0;
-	}
-	/* no LPASS register is read from here on */
-	/* A3: a failed capture codec stop (mic_cdc_bad, or a put-back write) must not keep the LPASS votes held
-	 * under icedsp_holdclk: the releases below then run anyway. Success (both 0, as before) is unchanged. */
-	const bool held = (v_mclk || v_dcodec || v_macro) && dsp_holdclk() && mic_cdc_bad == 0 && mic_bad == 0;
-	if (held) {
-		/* KIT3 G1: the capture's PRM votes held (yzddmr6 CapturePipeline.cpp:73 closeClocks: CapturePRMHeldForIsland) */
-		mic("icedsp_holdclk=1: TX_CORE_MCLK / DCODEC / MACRO votes held (LLCC ISLAND1 not set up): not released\n");
-	}
-	if (v_mclk && !held) {
-		put_back &= mic_prm(apps, false, PARAM_ID_RSC_AUDIO_HW_CLK, MIC_CLK_TX_CORE_MCLK, 0, "TX_CORE_MCLK released") == 0;
-	}
-	if (v_dcodec && !held) {
-		put_back &= mic_prm(apps, false, PARAM_ID_RSC_HW_CORE, MIC_HW_DCODEC, 0, "LPASS_HW_DCODEC_VOTE released") == 0;
-	}
-	if (v_macro && !held) {
-		put_back &= mic_prm(apps, false, PARAM_ID_RSC_HW_CORE, MIC_HW_LPASS, 0, "LPASS_HW_MACRO_VOTE released") == 0;
-	}
-	put_back &= mic_bad == 0;
-	mic("%u register writes, %u not read back as wanted; votes %s\n", mic_writes, mic_bad, put_back ?
-	    "all given back" : "NOT ALL GIVEN BACK / a write not as wanted");
-	if (v_mclk && clocks && sane && frames && found_tx && put_back) {
-		mic("E PASS: votes granted, TX macro clocks on, swr2 v%u.%u.%u (%#x), frames running, THE WCD9395 TX DEVICE "
-		    "ENUMERATED; everything put back\n", version >> 24, (version >> 16) & 0xff, version & 0xffff, version);
-	} else {
-		mic("E FAIL: votes %s, clocks %s, swr2 version %#x %s, frames %s, WCD9395 TX %s, put back %s\n", v_mclk ? "ok" :
-		    "NOT GRANTED", clocks ? "on" : "NOT ON", version, sane ? "sane" : "not read / NOT SANE", frames ? "running" :
-		    "NOT RUNNING", found_tx ? "found" : "NOT FOUND", put_back ? "ok" : "NOT ALL");
-	}
-	mark(M_AUDIO, v_mclk && clocks && sane && frames && found_tx && put_back ? MARK_OK : MARK_FAIL);
-	return found_tx && put_back;
+	return ok;
 }
 
 /* levels 7-11: attach, listen `seconds`, (8) answer and open, (9) QRTR, (10) GPR, (11) SNS; then the summary */
@@ -8178,9 +7952,8 @@ glink_listen(uint32_t level, uint32_t seconds)
 	struct gchan *ipcrtr = NULL, *apps = NULL;
 	uint32_t gpr_step = 0, prm_wanted = 1, sns_step = 0, rate_hz = 10, audio_wanted = 0, smmu_wanted = 0, tone_wanted = 0;
 	uint32_t sns_stream_s = 5, lux_wanted = 0;
-	uint32_t mic_wanted = 0, mic_then_snd = 0, mic_at_s = 0;
-	bool audio_done = false, smmu_done = false, mic_done = true, snd_then_mic = false;
-	uint64_t sns_at = 0;
+	bool audio_done = false, smmu_done = false;
+	uint64_t sns_at = 0, snd_next = 0;      /* snd_next: P123-95, the sound service's next start after a failure (0: none) */
 	bool ok;
 
 	PE_parse_boot_argn("icelux", &lux_wanted, sizeof(lux_wanted));             /* the light sensor too (kern.icelux) */
@@ -8195,51 +7968,10 @@ glink_listen(uint32_t level, uint32_t seconds)
 	if (!PE_parse_boot_argn("icetone", &tone_wanted, sizeof(tone_wanted))) {
 		tone_wanted = PE_iceland_laned('4') ? 1 : 0;
 	}
-	PE_parse_boot_argn("icemic", &mic_wanted, sizeof(mic_wanted));
-	/* icemic=1 (microphone level E, OFF by default): alone, at exactly icedsp=10, with PRM asked */
-	/*
-	 * 17t: icemic_then_snd=1 lets level E (with its capture service) run FIRST and level D's sound service (icesnd=1,
-	 * iceaudio=1 icesmmu=1 icetone=1) AFTER it has put everything back -- never both at once (they share bank 7 / SMR
-	 * 9-10): the tone block below waits for mic_done.
-	 */
-	PE_parse_boot_argn("icemic_then_snd", &mic_then_snd, sizeof(mic_then_snd));
-	PE_parse_boot_argn("icemic_at", &mic_at_s, sizeof(mic_at_s));
-	/* round 6: icerec=1 (see ice_rec): the sound service first, the microphone after it */
-	if (ice_rec()) {
-		if (tone_wanted == 1 && audio_wanted == 1 && smmu_wanted == 1 && (mic_wanted == 0 || mic_wanted == 1) &&
-		    !mic_then_snd) {
-			snd_then_mic = true;
-			mic_wanted = 1;
-			if (!PE_parse_boot_argn("icemic_at", &mic_at_s, sizeof(mic_at_s))) {
-				mic_at_s = 255;
-			}
-			mic("icerec=1: the sound service first, then the microphone's capture service from %u s of uptime\n",
-			    mic_at_s);
-		} else {
-			mic("icerec=1 needs iceaudio=1 icesmmu=1 icetone=1 and no icemic_then_snd: ignored\n");
-		}
-	}
-	if (mic_then_snd && !(mic_wanted == 1 && tone_wanted == 1 && audio_wanted == 1 && smmu_wanted == 1)) {
-		mic("17t: icemic_then_snd=1 needs icemic=1 iceaudio=1 icesmmu=1 icetone=1: ignored\n");
-		mic_then_snd = 0;
-	}
-	if (mic_wanted != 0) {
-		if (mic_wanted != 1 || level != 10 || !prm_wanted || ((audio_wanted || smmu_wanted || tone_wanted) &&
-		    !mic_then_snd && !snd_then_mic)) {
-			mic("E REFUSED: icemic=1 runs only with icedsp=10, the PRM asked (icedsp_prm not 0) and none of iceaudio / "
-			    "icesmmu / icetone (here icemic=%u, icedsp=%u, icedsp_prm=%u, iceaudio=%u, icesmmu=%u, icetone=%u): "
-			    "nothing touched\n", mic_wanted, level, prm_wanted, audio_wanted, smmu_wanted, tone_wanted);
-		} else {
-			mic_done = false;
-		}
-	}
 	/* laneD: the share (iceadsp_share=1) wants IPCRTR and FastRPC's intents as the service's own life does */
 	if (svc_shared()) {
 		g_wanted[0].intents = 20;
 		g_wanted[3].intents = 4;
-		if (mic_wanted) {
-			svc_shared_no_frpc();
-		}
 		say("service: SHARED: the kit's GLINK stays up until the run's end (not %u s)\n", seconds);
 	}
 	g_level = level;
@@ -8315,43 +8047,25 @@ glink_listen(uint32_t level, uint32_t seconds)
 		 * icetone=1/2 (audio level D, OFF by default): only together with iceaudio=1 and icesmmu=1 (C2, the owner's
 		 * yes) -- audio_tone refuses otherwise; it runs C2's setup, C1's back end and the tone in one go
 		 */
-		if (tone_wanted && !audio_done && level >= 10 && gpr_step == 9 && gpr_apm_answers && gpr_apm_state != 0 &&
-		    apps != NULL && (!mic_then_snd || mic_done)) {
-			if (mic_then_snd) {
-				mic("17t: the mic's part is over (everything put back): the sound service starts now\n");
-			}
+		if (tone_wanted && (!audio_done || (snd_next != 0 && now_us() >= snd_next)) && level >= 10 && gpr_step == 9 &&
+		    gpr_apm_answers && gpr_apm_state != 0 && apps != NULL) {
+			uint64_t began = now_us();
+
 			audio_done = smmu_done = true;
 			(void)audio_tone(apps, tone_wanted, audio_wanted, smmu_wanted);
+			snd_next = snd_again(began);    /* P123-95: a failed sound service (icesnd=1) starts again after a pause */
 		}
 		/* iceaudio=1 (audio level C1): once the APM has said it is ready */
 		if (audio_wanted && !audio_done && level >= 10 && gpr_step == 9 && gpr_apm_answers && gpr_apm_state != 0 &&
-		    apps != NULL && !mic_then_snd) {
+		    apps != NULL) {
 			audio_done = true;
 			(void)audio_c1(apps, 0, NULL);
 		}
 		/* icesmmu=1 (audio level C2, OFF by default: only with the owner's yes) */
 		if (smmu_wanted == 1 && !smmu_done && (!audio_wanted || audio_done) && level >= 10 && gpr_step == 9 &&
-		    gpr_apm_answers && gpr_apm_state != 0 && apps != NULL && !mic_then_snd) {
+		    gpr_apm_answers && gpr_apm_state != 0 && apps != NULL) {
 			smmu_done = true;
 			(void)audio_c2(apps);
-		}
-		/* icemic=1 (microphone level E): once the APM is ready and the PRM has answered; refused otherwise */
-		/* 17t2: icemic_at=N holds the mic's start until N s of uptime (userland up); */
-		if (!mic_done && level == 10 && gpr_step == 9 && now_us() >= (uint64_t)mic_at_s * 1000000ull &&
-		    (!snd_then_mic || audio_done)) {
-			mic_done = true;
-			if (snd_then_mic) {
-				mic("icerec=1: the sound service's part is over (everything put back): the microphone starts now, at "
-				    "%llu s\n", now_us() / 1000000ull);
-			}
-			if (apps != NULL && gpr_apm_answers && gpr_apm_state != 0 && gpr_prm_answers) {
-				(void)mic_level_e(apps);
-			} else {
-				mic("E REFUSED: GPR not ready (adsp_apps %s, APM %s state %d, PRM %s): nothing touched\n", apps ? "open" :
-				    "NOT OPEN", gpr_apm_answers ? "answers," : "SILENT,", (int)gpr_apm_state, gpr_prm_answers ? "answers" :
-				    "SILENT");
-				mark(M_AUDIO, MARK_FAIL);
-			}
 		}
 		/* level 11: SNS (steps 0 find the service, 1/2 SUIDs, 3 samples, 4 disabled, 5 done) */
 		if (level >= 11 && sns_step != 5) {
@@ -8420,11 +8134,11 @@ glink_listen(uint32_t level, uint32_t seconds)
 			}
 		}
 		/*
-		 * DSP1 (icedsp_irq=1): once every step above has settled (HELLO out, GPR asked, the sound service / mic / FastRPC /
+		 * DSP1 (icedsp_irq=1): once every step above has settled (HELLO out, GPR asked, the sound service / FastRPC /
 		 * SNS turns over), the pass waits for the DSP's doorbell (or the safety timeout) instead of 2 ms; else as before
 		 */
 		hakios_iceland_ipcc_dsp_wait(2, (level < 9 || q_hello_sent) && (level < 10 || gpr_step == 9) &&
-		    (!tone_wanted || audio_done) && (!audio_wanted || audio_done) && (smmu_wanted != 1 || smmu_done) && mic_done &&
+		    (!tone_wanted || audio_done) && (!audio_wanted || audio_done) && (smmu_wanted != 1 || smmu_done) &&
 		    (level < 11 || sns_step == 5) && q_resume_due == 0, dsp_glink_waiting);
 	}
 	/*
@@ -9087,15 +8801,6 @@ icedsp_levels(void *parameter)
 		    (PE_parse_boot_argn("icesmmu", &audio, sizeof(audio)) && audio != 0)) && glink_s < 30) {
 			glink_s = 30;
 		}
-		if (PE_parse_boot_argn("icemic", &audio, sizeof(audio)) && audio != 0 && glink_s < 20) {
-			glink_s = 20;
-		}
-		if (ice_rec()) {        /* round 6: the microphone comes after the sound service: listen until the run's end */
-			uint32_t end = 0;
-
-			glink_s = PE_parse_boot_argn("reset-after", &end, sizeof(end)) && end > 60 ? end - 14 : 600;
-		}
-
 		PE_parse_boot_argn("icedsp_glink_s", &glink_s, sizeof(glink_s));
 		if (up && !adsp_stop_req) {
 			(void)glink_listen(stage, glink_s);
@@ -9562,7 +9267,7 @@ amp_levels(unsigned d, const char *when, bool fix)
 {
 	unsigned a = amp_dev[d].addr;
 	int32_t g = amp_read_retry(a, 0x5f), v = amp_read_retry(a, 0x76), l[4];
-	bool read_ok = g >= 0 && v >= 0, lim_ok = true, loud;
+	bool read_ok = g >= 0 && v >= 0, lim_ok = true, loud, stock;
 
 	for (unsigned i = 0; i < 4; i++) {
 		l[i] = amp_read_retry(a, (uint8_t)amp_stock_lim[i][0]);
@@ -9570,11 +9275,11 @@ amp_levels(unsigned d, const char *when, bool fix)
 		lim_ok &= l[i] == (int32_t)amp_stock_lim[i][1];
 	}
 	loud = read_ok && (((g >> 5) & 0x1f) < 5 || (uint32_t)((v >> 8) & 0xff) > amp_dcvos);
-	say("amp: levels %s: %s: 0x76 %#x (boost ceiling %#x; wanted %#x, stock 0xf0) 0x5f %#x (attenuation %d; stock 5) "
-	    "0x50 %#x 0x5a %#x 0x5b %#x 0x5c %#x (stock 0xc000 0x2d8e 0x6095 0x330b): %s\n", when, amp_dev[d].name, v,
+	stock = read_ok && lim_ok && (uint32_t)((v >> 8) & 0xff) == amp_dcvos && ((g >> 5) & 0x1f) == 5;
+	say_if(!stock || fix, "amp: levels %s: %s: 0x76 %#x (boost ceiling %#x; wanted %#x, stock 0xf0) 0x5f %#x (attenuation %d; stock "
+	    "5) 0x50 %#x 0x5a %#x 0x5b %#x 0x5c %#x (stock 0xc000 0x2d8e 0x6095 0x330b): %s\n", when, amp_dev[d].name, v,
 	    v < 0 ? 0 : (v >> 8) & 0xff, amp_dcvos, g, g < 0 ? -1 : (g >> 5) & 0x1f, l[0], l[1], l[2], l[3],
-	    !read_ok ? "A READ FAILED" : loud ? "ABOVE STOCK" : !lim_ok || (uint32_t)((v >> 8) & 0xff) != amp_dcvos ||
-	    ((g >> 5) & 0x1f) != 5 ? "NOT AS STOCK" : "AS STOCK");
+	    !read_ok ? "A READ FAILED" : loud ? "ABOVE STOCK" : !stock ? "NOT AS STOCK" : "AS STOCK");
 	if (!fix) {
 		return read_ok && !loud;
 	}
@@ -10403,8 +10108,9 @@ dpt_down(struct gchan *apps, const char *why)
 		n = au_mgmt(b, DPT_BE_SG);
 		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "DP: back end GRAPH_CLOSE sub-graph 0x4010");
 	}
-	say("%s: down (%s): %u pieces sent, %u done (%u status not 0), %llu frames, %llu ms since the start; graphs %s; no PRM "
-	    "message, the ADSP untouched\n", dpd_on ? "DP dev" : "DP tone", why, dpt_sent, dpt_done, dpt_done_bad, dpt_frames,
+	say_if(!dpd_on || dpt_done_bad != 0, "%s: down (%s): %u pieces sent, %u done (%u status not 0), %llu frames, %llu ms since the "
+	    "start; graphs %s; no PRM message, the ADSP untouched\n", dpd_on ? "DP dev" : "DP tone", why, dpt_sent, dpt_done,
+	    dpt_done_bad, dpt_frames,
 	    dpt_t0 ? (now_us() - dpt_t0) / 1000 : 0, dpt_fe_open || dpt_be_open ? "stopped and closed" : "none was open");
 	dpt_fe_run = dpt_fe_open = dpt_be_run = dpt_be_open = false;
 }
@@ -10552,7 +10258,7 @@ dpt_step(struct gchan *apps, bool ending)
 		uint32_t slot = DPT_SLOT0 + dpt_sent % DPT_SLOTS, fsr = rd(c2.cb + 0x58);
 		int16_t *pcm = (int16_t *)(c2.buf + (vm_offset_t)slot * TONE_PIECE);
 
-		if (fsr != 0 && fsr != c2_fsr_found) {
+		if (fsr != 0 && fsr != c2_fsr_found && !mic_fault(fsr)) {
 			g_quiet = false;
 			say("DP tone: bank %u FSR %#x (FAR %#x_%08x): a DSP access faulted -- no further piece\n", c2.bank, fsr,
 			    rd(c2.cb + 0x64), rd(c2.cb + 0x60));
@@ -10600,7 +10306,8 @@ dpt_step(struct gchan *apps, bool ending)
  *   close  icedp's stop (HPD low, a mode change: before the device goes and before the engine is off), the service's end,
  *          or idle: macOS's IO stopped DPD_IDLE_MS ago and everything sent came back; a refused step or a DSP that takes no
  *          piece for 2 s closes too and waits for macOS's next IO start. NO PRM message, never an ADSP stop (DPA2's rules).
- * A line every 10 s while open: pieces sent / done, frames from macOS (per second), zeros padded, underruns, the ring.
+ * A line every 10 s while open: pieces sent / done, frames from macOS (per second), zeros padded, underruns, the ring (P123-95:
+ * a statistics line, icequiet family 0x02; the lines of each opening and closing are in 0x100 unless something went wrong).
  * Sheng (cd89265 package/ShengAudioService.cpp / ShengAudioReach.c, BSD-2-Clause-Patent): the stream graph opened at the
  * client's first StartIO and closed after its last StopIO, a ring between the HAL side and the WR_SH_MEM writer -- this
  * file's shape; sheng has no DP sink and one device only.
@@ -10714,8 +10421,8 @@ dpd_close(struct gchan *apps, const char *why, uint32_t state_after)
 {
 	g_quiet = false;
 	dpt_set(3);
-	say("DP dev: closing (%s), open %u: %llu frames from macOS, %llu zero frames padded, %llu underrun(s), ring %llu ms, %llu "
-	    "frames lost at the ring in all\n", why, dpd_opens, dpd_from_mac, dpd_padded, dpd_underruns,
+	say_if(state_after == 5, "DP dev: closing (%s), open %u: %llu frames from macOS, %llu zero frames padded, %llu underrun(s), ring "
+	    "%llu ms, %llu frames lost at the ring in all\n", why, dpd_opens, dpd_from_mac, dpd_padded, dpd_underruns,
 	    dpd_fill() * 1000 / TONE_RATE, dpd_lost);
 	dpt_down(apps, why);
 	if (state_after == 5) {
@@ -10750,8 +10457,8 @@ dpd_step(struct gchan *apps, bool ending)
 		waited = dpd_fill();
 		dropped = dpd_trim();
 		g_quiet = false;
-		say("DP dev: macOS plays to the DisplayPort device (IO start %u, open %u): the DISPLAY_PORT_RX_0 graphs open now; "
-		    "%llu ms waited in the ring, %llu ms dropped (older than %u ms or leading silence); C2 slots %u-%u; no PRM message\n",
+		say_if(false, "DP dev: macOS plays to the DisplayPort device (IO start %u, open %u): the DISPLAY_PORT_RX_0 graphs open "
+		    "now; %llu ms waited in the ring, %llu ms dropped (older than %u ms or leading silence); C2 slots %u-%u; no PRM message\n",
 		    dpd_start_no(), dpd_opens, waited * 1000 / TONE_RATE, dropped * 1000 / TONE_RATE, DPD_START_MS, DPT_SLOT0,
 		    DPT_SLOT0 + DPT_SLOTS - 1);
 		if (!dpt_be_up(apps) || !dpt_fe_open_graph(apps) || !dpt_fe_up(apps)) {
@@ -10763,8 +10470,8 @@ dpd_step(struct gchan *apps, bool ending)
 			g_quiet = true;
 			return;
 		}
-		say("DP dev: THE DP GRAPHS RUN (back end 0x4010 and stream 0x400b started) after %llu ms: macOS's audio goes out\n",
-		    (now_us() - t0) / 1000);
+		say_if(false, "DP dev: THE DP GRAPHS RUN (back end 0x4010 and stream 0x400b started) after %llu ms: macOS's audio goes "
+		    "out\n", (now_us() - t0) / 1000);
 		g_quiet = true;
 		dpt_prog = dpd_last_line = now_us();
 		dpt_set(2);
@@ -10814,7 +10521,7 @@ dpd_step(struct gchan *apps, bool ending)
 			break;          /* IO on: a whole piece later; IO off: what is left went out, then nothing (the DSP drains) */
 		}
 		fsr = rd(c2.cb + 0x58);
-		if (fsr != 0 && fsr != c2_fsr_found) {
+		if (fsr != 0 && fsr != c2_fsr_found && !mic_fault(fsr)) {
 			g_quiet = false;
 			say("DP dev: bank %u FSR %#x (FAR %#x_%08x): a DSP access faulted -- no further piece\n", c2.bank, fsr,
 			    rd(c2.cb + 0x64), rd(c2.cb + 0x60));
@@ -10848,11 +10555,12 @@ dpd_step(struct gchan *apps, bool ending)
 		dpd_from_mac += take;
 		if (dpt_sent == 1) {
 			g_quiet = false;
-			say("DP dev: the first piece is out (slot %u, map handle %#x, %u frames from macOS)\n", slot, tone_handle, take);
+			say_if(false, "DP dev: the first piece is out (slot %u, map handle %#x, %u frames from macOS)\n", slot, tone_handle,
+			    take);
 			g_quiet = true;
 		}
 	}
-	if (now_us() - dpd_last_line >= 10000000ull) {
+	if (!hakios_icequiet(0x02u) && now_us() - dpd_last_line >= 10000000ull) {      /* (P123-95: a statistics line) */
 		dpd_last_line = now_us();
 		g_quiet = false;
 		say("DP dev: %llu s: %u pieces sent, %u done (%u status not 0); %llu frames from macOS (%llu/s in the last 10 s), %llu zero "
@@ -11012,6 +10720,9 @@ amp_mode_note(unsigned d, int32_t s1, int32_t s2)
 	}
 	amp_mode_last[d] = mode;
 	amp_mode_notes[d]++;
+	if (hakios_icequiet(0x100u)) {          /* P123-95: up to 30 information lines at every sound: icequiet=0 only */
+		return;
+	}
 	say("amp: mode: %s: 0x11 %#x 0x12 %#x: engaged %u, low power %u, low noise %u, follower %u, boost %u, Vddp above "
 	    "Vbat %u, AMPSTE %#x, QPCLKSTS %u (information)\n", amp_dev[d].name, s1, s2, (s1 >> 9) & 1, (s1 >> 3) & 1,
 	    (s1 >> 4) & 1, (s1 >> 5) & 1, (s1 >> 6) & 1, (s1 >> 14) & 1, (s2 >> 4) & 0xf, (s2 >> 11) & 3);
@@ -11032,7 +10743,7 @@ amp_status(unsigned d, const char *when)
 	bool known = (s0 == 0x7eaf || s0 == 0x7e8e) && (s1 == 0x18 || (s1 & ~(int32_t)AMP_MODE_BITS) == 0x881) &&
 	    i0 == 0 && i1 == 0 && i2 == 0;
 
-	say("amp: status %s: %s: 0x10 %#x 0x11 %#x 0x13 %#x 0x1b %#x 0x1c %#x 0x40-0x42 %#x %#x %#x (raw; 0x11: 0x18 "
+	say_if(!known, "amp: status %s: %s: 0x10 %#x 0x11 %#x 0x13 %#x 0x1b %#x 0x1c %#x 0x40-0x42 %#x %#x %#x (raw; 0x11: 0x18 "
 	    "powered down, 0x881 + mode bits up): %s\n", when, amp_dev[d].name, s0, s1, s3, r1b, r1c, i0, i1, i2,
 	    s0 < 0 || s1 < 0 || i0 < 0 ? "A READ FAILED" : known ? "as expected" :
 	    "NOT AS EXPECTED (0x7e8e / 0x7eaf, 0x18 / 0x881 + mode bits, 0 0 0)");
@@ -11143,8 +10854,8 @@ amp_guard_poll(uint32_t *clips)
 			amp_mode_note(d, s1, s2);
 			if ((amp_guard_noted[d] & 0x0001) == 0) {       /* the notes, each once per power-up */
 				amp_guard_noted[d] |= 0x0001;
-				say("amp: guard: %s: first read after the clear: 0x10 %#x (0x7e8e expected) 0x11 %#x 0x12 "
-				    "%#x 0x13 %#x 0x40 %#x\n", amp_dev[d].name, s0, s1, s2, s3, i0);
+				say_if(s0 != 0x7e8e || s3 != 0 || i0 != 0, "amp: guard: %s: first read after the clear: 0x10 %#x (0x7e8e "
+				    "expected) 0x11 %#x 0x12 %#x 0x13 %#x 0x40 %#x\n", amp_dev[d].name, s0, s1, s2, s3, i0);
 			}
 			if ((s1 & 0x1000) != 0) {               /* CLIPS */
 				clipped = true;
@@ -11207,7 +10918,8 @@ amp_guard_silence(void)
 /*
  * tfa9865.c's DAPM order for all six. Up: POWER (DEVICE_CONTROL power down 0), its POST_PMU (SYS_CONTROL1 MANSCONF 1),
  * AMP (DEVICE_CONTROL bit 3 = 1), mute_stream 0 (MISC_CONTROL H_MUTE 0). Down: the reverse (H_MUTE 1, AMP 0, PRE_PMD
- * MANSCONF 0, power down 1) -- always run in full. Every write logged; each amplifier read back.
+ * MANSCONF 0, power down 1) -- always run in full. Each amplifier is read back. P123-95: about 150 lines at every sound, now that
+ * the service has no end: a write not acknowledged and a state that is not as wanted always, the rest with icequiet=0.
  */
 static bool
 tone_amps_power(bool up)
@@ -11215,7 +10927,7 @@ tone_amps_power(bool up)
 	unsigned good = 0, fails0 = amp_write_fails;
 	bool failed[6] = { false };
 
-	amp_log_writes = true;
+	amp_log_writes = !hakios_icequiet(0x100u);
 	for (unsigned b = 0; b < 2; b++) {
 		if (!amp_bus_take(b)) {
 			continue;
@@ -11230,7 +10942,7 @@ tone_amps_power(bool up)
 		if (!up) {                              /* round 6: what the guard's polls saw of each one's mode */
 			for (unsigned d = 0; d < 6; d++) {
 				if (amp_dev[d].bus == b && amp_mode_polls[d] != 0) {
-					say("amp: mode: %s: engaged in %u of %u polls, boost mode in %u%s\n", amp_dev[d].name,
+					say_if(false, "amp: mode: %s: engaged in %u of %u polls, boost mode in %u%s\n", amp_dev[d].name,
 					    (unsigned)amp_mode_engaged[d], (unsigned)amp_mode_polls[d], (unsigned)amp_mode_boost[d],
 					    amp_mode_engaged[d] == 0 ? ": NEVER ENGAGED (no signal in its slot?)" : "");
 					amp_mode_polls[d] = 0;
@@ -11238,6 +10950,7 @@ tone_amps_power(bool up)
 			}
 		}
 		for (unsigned step = 0; step < 4; step++) {
+			mic_meanwhile(true);            /* P123-96: a recording goes on while this takes its 170 ms */
 			for (unsigned d = 0; d < 6; d++) {
 				unsigned a = amp_dev[d].addr;
 				int32_t r;
@@ -11287,6 +11000,7 @@ tone_amps_power(bool up)
 			if (amp_dev[d].bus != b) {
 				continue;
 			}
+			mic_meanwhile(true);
 			c0 = amp_read_retry(a, 0x00);
 			c1 = amp_read_retry(a, 0x01);
 			st = amp_read_retry(a, 0x12);
@@ -11294,8 +11008,8 @@ tone_amps_power(bool up)
 			as_wanted = c0 >= 0 && c1 >= 0 && mute >= 0 && (up ? (!(c0 & 1) && (c0 & 8) && (c1 & 4) && !(mute & 2)) :
 			    ((c0 & 1) && !(c0 & 8) && (mute & 2)));
 			good += as_wanted;
-			say("tone: amp %s: DEVICE_CONTROL %#x (power down %u, amplifier %u), SYS_CONTROL1 %#x (MANSCONF %u), "
-			    "STATUS2 %#x (manager state %u), MISC %#x (mute %u): %s\n", amp_dev[d].name, c0, c0 & 1, (c0 >> 3) & 1,
+			say_if(!as_wanted, "tone: amp %s: DEVICE_CONTROL %#x (power down %u, amplifier %u), SYS_CONTROL1 %#x (MANSCONF "
+			    "%u), STATUS2 %#x (manager state %u), MISC %#x (mute %u): %s\n", amp_dev[d].name, c0, c0 & 1, (c0 >> 3) & 1,
 			    c1, (c1 >> 2) & 1, st, st & 0xf, mute, (mute >> 1) & 1, as_wanted ? (up ? "UP, UNMUTED" :
 			    "MUTED, POWERED DOWN") : "NOT AS WANTED");
 			if (up) {
@@ -11314,8 +11028,10 @@ tone_amps_power(bool up)
 
 /*
  * ---- Sound service S1 (boot-arg icesnd=1 with icetone=1, OFF by default) ----------------------------------------------
- * Level D's whole path (amplifiers ready, C2, the back end, the stream graph) kept up for icesnd_secs (default 60, at
- * most 3600) as a sink of /dev/redwood-audio (redwood_audio.c, the device dada's userland audio plug-in writes: 48 kHz,
+ * Level D's whole path (amplifiers ready, C2, the back end, the stream graph) kept up with no time limit (P123-95:
+ * icesnd_secs=0, built in; icesnd_secs=10..3600 on a line: for that many seconds, 3600 = as before; with reset-after= it
+ * ends 12 s before the restart in either case) as a sink of /dev/redwood-audio (redwood_audio.c, the device dada's
+ * userland audio plug-in writes: 48 kHz,
  * 2 x 16 bit; the sink as hakios_dada_audio.c's, credited): what is written goes into a 2 s ring and from there, in
  * level D's 4 KB pieces (WR_SH_MEM_EP, IOVA | sid << 32), to the DSP. Every sample is scaled by icesnd_cap / 32767
  * (default until 16 Nov 327: full scale -> -40.02 dBFS, as the tone; now SND_CAP_DEFAULT, -20.0 dBFS, see there) and
@@ -11351,10 +11067,11 @@ tone_amps_power(bool up)
  * ceiling here too, SND_CAP_LOUD_MAX), and a full-scale steady tone leaves it, at full volume, at about -8 dBFS at the
  * most (1.2 kHz; 440 Hz: about -10 dBFS) -- an ESTIMATE from the chain's static curves (scratchpad w4-audio/v09-hp.py),
  * to be replaced by a measurement of Fedora with the same microphone.
- * This path has the high-pass (snd_hp) and no compressor, so full scale maps to SND_CAP_STOCK = 13045 (-8.0 dBFS), the
- * stock level: never louder than Fedora for the loudest steady signal, quieter than it for quiet material (which
- * Fedora's make-up raises). It is NOT the default (SND_CAP_DEFAULT below); it and anything else above the default, up to
- * the ceiling, needs icesnd_loud=1.
+ * With icesnd_tone=0 this path has the high-pass (snd_hp) and no compressor, so full scale maps to SND_CAP_STOCK = 13045
+ * (-8.0 dBFS), the stock level: never louder than Fedora for the loudest steady signal, quieter than it for quiet material
+ * (which Fedora's make-up raises). With icesnd_tone=1 (P123-97, below) it has all four of Fedora's stages, the limiter at the
+ * cap. The stock level is NOT the default (SND_CAP_DEFAULT below); it and anything else above the default, up to the
+ * ceiling, needs icesnd_loud=1.
  */
 #define SND_CAP_STOCK           13045           /* 20 log10(13045 / 32767) = -8.00 dBFS */
 /*
@@ -11368,7 +11085,15 @@ static LCK_GRP_DECLARE(snd_lck_grp, "iceland-snd");
 static LCK_MTX_DECLARE(snd_lock, &snd_lck_grp);
 static int16_t *snd_ring;
 static uint64_t snd_head, snd_tail, snd_lost;
-static uint32_t snd_wanted, snd_secs = 60, snd_selftest, snd_cap = SND_CAP_DEFAULT, snd_hp_on = 1, snd_preroll = SND_PREROLL_MS;
+static uint32_t snd_wanted, snd_selftest, snd_cap = SND_CAP_DEFAULT, snd_hp_on = 1, snd_preroll = SND_PREROLL_MS;
+/*
+ * P123-95: the service's end. snd_secs: how long it runs, 0 = no time limit. snd_end: the uptime (s) at which it ends
+ * because the run does (reset-after= on the line), 0 = never. snd_how: how its last run ended -- by a failure (a start that
+ * never got to the loop is one too), by an amplifier alarm, or as asked.
+ */
+enum { SND_FAILED, SND_ALARM, SND_ASKED };
+static uint32_t snd_secs, snd_end;
+static uint8_t snd_how, snd_tries;
 /*
  * w4-audio round 5b: the amplifiers follow the audio server's IO (icesnd_iogate, the default), and while they are up a
  * piece of zeros keeps the stream from starving (icesnd_feed, the default). Both 0: the amplifiers come up with the
@@ -11466,6 +11191,361 @@ snd_hp(uint32_t channel, int32_t sample)
 	}
 	return (int32_t)((x + 2048) >> 12);
 }
+
+/*
+ * ---- P123-97: the tone the owner chose in his own Linux on this tablet (icesnd_tone=1, built in; 0 = as before) ------------
+ * What its speaker sink does to every sound (62-iceland-speakers.conf of iceland-device, the "stock" tone: his choice of 17 Oct
+ * 2026 after listening; only that file's numbers are used), in whole numbers, for the built-in speakers only:
+ *   filters     each channel: the 150 Hz high-pass (as snd_hp), then the curve fitted to the tablet's original system: a
+ *               high-pass at 228 Hz, cuts at 280 Hz, 612 Hz, 3.9 kHz and 9.1 kHz, a shelf of -22 dB from 2.5 kHz up
+ *   compressor  one for both channels: 2.5:1 over -24 dBFS with a knee of +-8 dB, 9 dB of make-up, on the mean of an RMS
+ *               (5.3 ms) and a peak follower, 11.7 ms up and 199 ms down (what Linux makes of the file's 10 and 200 ms)
+ *   limiter     5.5 ms ahead: its gain has come down, by a ramp of 5 ms, when a peak comes out, and goes up over 250 ms. Its
+ *               ceiling is the cap: 13045 = -8.0 dBFS as before, not Linux's -1 dBFS; icesnd_cap=29204 with icesnd_loud=1 on
+ *               a line is that one. A cap below 13045 takes everything down with it, as before.
+ *   volume      last (IcelandAudioDevice.cpp leaves it to this: iceland_snd_volume): 480 frames from one gain to the next and
+ *               the dither its own code has. In front of the compressor it would make the level pump.
+ * So quiet sound comes out up to 8 dB louder than the old path's flat -8 dB; no sample is louder than the old ceiling. Old
+ * path = the high-pass, the flat -8 dB and the clamp: kern.icesnd_tone=0 goes back to it at once (a 21 ms cross-fade), for the ear.
+ * Method: the usual forms (biquads, a soft-knee compressor, a look-ahead limiter); that a compressor belongs in front of
+ * the volume: UniXNU/UniXNU-sheng PR 162 / 188 (BSD-2-Clause-Patent). Numbers: runs/surv10g/p123/sound/host/t97/gen.py from
+ * the file. The same code runs on the PC against a floating-point model of the Linux chain (t97.c).
+ */
+/* TONE97-BEGIN */
+#define TN_FILTERS              9
+#define TN_CHUNK                24u             /* the limiter's step: 0.5 ms */
+#define TN_LOOK                 11u             /* steps it looks ahead */
+#define TN_BOX                  10u             /* steps its gain is the mean of: the ramp */
+#define TN_ONE                  (1u << 30)
+#define TN_MIX                  1024            /* frames from the old path to the new one (kern.icesnd_tone) */
+#define TN_CLAMP(v, m)          ((v) > (m) ? (m) : (v) < -(m) ? -(m) : (v))
+static const int32_t tn_bq[TN_FILTERS][5] = {  /* b0, b1, b2, a1, a2; 26 fraction bits */
+	{ 65906474, -131812948, 65906474, -131800243, 64716790 },       /* high-pass 150 Hz, Q 0.541 */
+	{ 66602149, -133204298, 66602149, -133191458, 66108273 },       /* high-pass 150 Hz, Q 1.307 */
+	{ 65293187, -130586374, 65293187, -130557290, 63506594 },       /* high-pass 228 Hz, Q 0.541 */
+	{ 66336640, -132673280, 66336640, -132643732, 65593965 },       /* high-pass 228 Hz, Q 1.307 */
+	{ 65149669, -128401010, 63337511, -128401010, 61378316 },       /* 279.8 Hz, Q 0.73, -10 dB */
+	{ 63924157, -126064533, 62546514, -126064533, 59361808 },       /* 612.4 Hz, Q 1.55, -15 dB */
+	{ 7251384, -8491548, 3084266, -117588134, 52323371 },           /* high shelf 2515.6 Hz, Q 0.707, -22 dB */
+	{ 46566493, -73427769, 37680257, -73427769, 17137885 },         /* 3914.3 Hz, Q 0.98, -15 dB */
+	{ 60755883, -42107986, 52510466, -42107986, 46157484 },         /* 9090.1 Hz, Q 4, -8.1 dB */
+};
+#define TN_ATTACK               29800u          /* 1 - exp(-1 / 562.5), 24 fraction bits */
+#define TN_RELEASE              1754u           /* 1 - exp(-1 / 9562.5) */
+#define TN_LIM_RELEASE          2145338u        /* 1 - exp(-24 / 12000), 30 fraction bits */
+/* the compressor's gain with the make-up (24 fraction bits) at 512 .. 131072 of 32768, 16 points an octave */
+static const uint32_t tn_gain[129] = {
+	47284619, 47284619, 47284619, 47284619, 47284619, 47284619, 47284619, 47284619, 47284619, 47284619, 47283727, 47266508,
+	47229185, 47173931, 47102666, 47017092, 46918725, 46688860, 46422243, 46126248, 45806850, 45468917, 45116440, 44752704,
+	44380425, 44001856, 43618873, 43233036, 42845653, 42457813, 42070428, 41684261, 41299950, 40538927, 39790611, 39057212,
+	38340179, 37640412, 36958404, 36294355, 35648250, 35019915, 34409065, 33815333, 33238299, 32677504, 32132468, 31602698,
+	31087698, 30100030, 29165593, 28280694, 27441861, 26651049, 25917450, 25235341, 24599095, 24003904, 23445628, 22920686,
+	22425961, 21958723, 21516574, 21097396, 20699311, 19959908, 19286987, 18671350, 18105473, 17583135, 17099140, 16649116,
+	16229350, 15836670, 15468346, 15122014, 14795616, 14487354, 14195645, 13919091, 13656452, 13168628, 12724666, 12318497,
+	11945158, 11600543, 11281225, 10984320, 10707378, 10448306, 10205302, 9976808, 9761466, 9558089, 9365633, 9183175,
+	9009898, 8688054, 8395148, 8127177, 7880865, 7653504, 7442833, 7246949, 7064235, 6893311, 6732989, 6582239,
+	6440166, 6305987, 6179013, 6058636, 5944316, 5731978, 5538732, 5361937, 5199432, 5049429, 4910439, 4781203,
+	4660657, 4547889, 4442116, 4342658, 4248925, 4160400, 4076628, 3997209, 3921786,
+};
+
+/* the look-ahead limiter: samples with 12 fraction bits, gains with 30 */
+struct snd_limiter {
+	int32_t late[TN_LOOK * TN_CHUNK][2];    /* the last 5.5 ms */
+	uint32_t need[TN_LOOK];                 /* the gain each of the last steps' peak allows */
+	uint32_t hold[TN_BOX];                  /* the least of them, held and let go slowly */
+	uint32_t at, box, peak, held, next, least;
+	int32_t gain, slope;
+};
+
+static void
+lim_reset(struct snd_limiter *m)
+{
+	bzero(m, sizeof(*m));
+	for (unsigned i = 0; i < TN_LOOK; i++) {
+		m->need[i] = TN_ONE;
+	}
+	for (unsigned i = 0; i < TN_BOX; i++) {
+		m->hold[i] = TN_ONE;
+	}
+	m->held = m->next = m->least = TN_ONE;
+	m->gain = (int32_t)TN_ONE;
+}
+
+/*
+ * A step is in. The gain at the end of the next one: the mean of the last ten holds, each the least of eleven steps' needs, so
+ * a step's samples leave (eleven steps after they came) with a gain that is at no moment above what their peak allows.
+ */
+static void
+lim_step(struct snd_limiter *m, uint32_t limit)
+{
+	uint32_t low = TN_ONE;
+	uint64_t sum = 0;
+
+	m->need[m->at / TN_CHUNK - 1] = m->peak <= limit ? TN_ONE : (uint32_t)(((uint64_t)limit << 30) / m->peak);
+	m->peak = 0;
+	for (unsigned i = 0; i < TN_LOOK; i++) {
+		low = LESSER(low, m->need[i]);
+	}
+	m->held = low < m->held ? low : m->held + (uint32_t)(((uint64_t)(low - m->held) * TN_LIM_RELEASE) >> 30);
+	m->hold[m->box] = m->held;
+	m->box = (m->box + 1) % TN_BOX;
+	for (unsigned i = 0; i < TN_BOX; i++) {
+		sum += m->hold[i];
+	}
+	m->gain = (int32_t)m->next;             /* (the slope is rounded) */
+	m->next = (uint32_t)(sum / TN_BOX);
+	m->slope = ((int32_t)m->next - m->gain) / (int32_t)TN_CHUNK;
+	m->least = LESSER(m->least, m->next);
+}
+
+/* one frame in, the one of 5.5 ms ago out: at no time above limit */
+static inline void
+lim_frame(struct snd_limiter *m, uint32_t limit, int32_t s[2])
+{
+	int32_t *d = m->late[m->at], a = d[0], b = d[1];
+
+	d[0] = s[0];
+	d[1] = s[1];
+	m->peak = GREATER(m->peak, (uint32_t)(s[0] < 0 ? -s[0] : s[0]));
+	m->peak = GREATER(m->peak, (uint32_t)(s[1] < 0 ? -s[1] : s[1]));
+	m->gain += m->slope;
+	s[0] = (int32_t)(((int64_t)a * m->gain) >> 30);
+	s[1] = (int32_t)(((int64_t)b * m->gain) >> 30);
+	if (++m->at % TN_CHUNK == 0) {
+		lim_step(m, limit);
+		if (m->at == TN_LOOK * TN_CHUNK) {
+			m->at = 0;
+		}
+	}
+}
+
+struct snd_tone {
+	int64_t z[2][TN_FILTERS + 1][2];        /* a channel's samples between the filters, the last two (16 fraction bits) */
+	uint64_t sq[64], sq_sum, sq_now;        /* the RMS window: 64 sums of four squares */
+	uint64_t rms, env_rms, env_peak;        /* 20 fraction bits */
+	uint32_t n, seed;
+	int32_t comp, comp_to, comp_step, mix;
+	uint32_t comp_least, vol, vol_to, vol_left;
+	int32_t vol_step;
+	struct snd_limiter lim;
+};
+
+static void
+tone_reset(struct snd_tone *t)
+{
+	bzero(t, sizeof(*t));
+	lim_reset(&t->lim);
+	t->comp = t->comp_to = (int32_t)tn_gain[0];
+	t->comp_least = tn_gain[0];
+	t->mix = TN_MIX;
+	t->seed = 0x2545f491u;
+}
+
+/* a sample through one channel's filters; *old: what the first two, the old path's high-pass, make of it */
+static inline int64_t
+tn_filter(int64_t z[TN_FILTERS + 1][2], int64_t x, int64_t *old)
+{
+	for (unsigned s = 0; s < TN_FILTERS; s++) {
+		const int32_t *k = tn_bq[s];
+		int64_t y = (k[0] * x + k[1] * z[s][0] + k[2] * z[s][1] - k[3] * z[s + 1][0] - k[4] * z[s + 1][1] + (1 << 25)) >> 26;
+
+		z[s][1] = z[s][0];
+		z[s][0] = x;
+		x = TN_CLAMP(y, 1ll << 33);     /* 12 dB over full scale: the products above stay inside 63 bits */
+		if (s == 1) {
+			*old = x;
+		}
+	}
+	z[TN_FILTERS][1] = z[TN_FILTERS][0];
+	z[TN_FILTERS][0] = x;
+	return x;
+}
+
+static inline void
+tn_follow(uint64_t *e, uint64_t to)
+{
+	if (to > *e) {
+		*e += ((to - *e) * TN_ATTACK) >> 24;
+	} else {
+		*e -= ((*e - to) * TN_RELEASE) >> 24;
+	}
+}
+
+/* the compressor's gain at the level e (20 fraction bits) */
+static inline uint32_t
+tn_comp(uint64_t e)
+{
+	unsigned n;
+	uint32_t i;
+
+	if (e < 512ull << 20) {
+		return tn_gain[0];
+	}
+	if (e >= 131072ull << 20) {
+		return tn_gain[128];
+	}
+	n = 63 - (unsigned)__builtin_clzll(e);  /* 29 .. 36 */
+	i = (n - 29) * 16 + (uint32_t)((e >> (n - 4)) & 15);
+	return tn_gain[i] - (uint32_t)(((uint64_t)(tn_gain[i] - tn_gain[i + 1]) * ((e >> (n - 14)) & 1023)) >> 10);
+}
+
+/* `frames' frames of pcm, in place: the whole chain; cap: no sample above it; vol: the volume (24 fraction bits); on: the tone */
+static void
+tone_run(struct snd_tone *t, int16_t *pcm, uint32_t frames, uint32_t cap, uint32_t vol, bool on)
+{
+	const uint32_t top = GREATER(cap, (uint32_t)SND_CAP_STOCK);
+	/* (2: the dither's room.) The old path has no limiter, only the clamp below: there the limiter lets everything through */
+	const uint32_t limit = on ? (top - 2) << 12 : 0x7fffffffu;
+	const int64_t flat = (int64_t)(((uint64_t)top << 24) / 32767);
+	int64_t in = 0, tail = 0;
+
+	vol = cap < top ? (uint32_t)((uint64_t)vol * cap / top) : vol;
+	if (vol != t->vol_to) {
+		t->vol_to = vol;
+		t->vol_left = 480;
+		t->vol_step = (int32_t)((int64_t)vol - t->vol) / 480;
+	}
+	for (uint32_t f = 0; f < frames; f++, pcm += 2) {
+		int64_t w[2], old[2], v[2];
+		uint64_t level;
+		int32_t s[2];
+
+		in |= pcm[0] | pcm[1];
+		w[0] = tn_filter(t->z[0], pcm[0] * 65536ll, &old[0]);
+		w[1] = tn_filter(t->z[1], pcm[1] * 65536ll, &old[1]);
+
+		/* the louder channel's level, its followers every frame, the gain every fourth, reached over the next four */
+		level = (uint64_t)GREATER(w[0] < 0 ? -w[0] : w[0], w[1] < 0 ? -w[1] : w[1]);
+		t->sq_now += (level >> 8) * (level >> 8);
+		tn_follow(&t->env_rms, t->rms);
+		tn_follow(&t->env_peak, level << 4);
+		if ((++t->n & 3) == 0) {
+			uint64_t *q = &t->sq[(t->n >> 2) & 63];
+
+			t->sq_sum += t->sq_now - *q;
+			*q = t->sq_now;
+			t->sq_now = 0;
+			t->rms = (uint64_t)mic_isqrt(t->sq_sum >> 8) << 12;
+			t->comp = t->comp_to;
+			t->comp_to = (int32_t)tn_comp((t->env_rms + t->env_peak) / 2);
+			t->comp_step = (t->comp_to - t->comp) / 4;
+			t->comp_least = LESSER(t->comp_least, (uint32_t)t->comp_to);
+		}
+		t->comp += t->comp_step;
+		t->mix = on ? LESSER(t->mix + 1, TN_MIX) : GREATER(t->mix - 1, 0);
+		for (unsigned c = 0; c < 2; c++) {
+			v[c] = (w[c] * t->comp) >> 28;
+			if (t->mix != TN_MIX) {         /* the old path, or on the way to or from it */
+				v[c] = (v[c] * t->mix + ((old[c] * flat) >> 28) * (TN_MIX - t->mix)) >> 10;
+			}
+			s[c] = (int32_t)TN_CLAMP(v[c], 1ll << 30);
+			tail |= v[c] < 0 ? -v[c] : v[c];
+		}
+		lim_frame(&t->lim, limit, s);
+		if (t->vol_left != 0) {
+			t->vol = --t->vol_left == 0 ? t->vol_to : (uint32_t)((int64_t)t->vol + t->vol_step);
+		}
+		for (unsigned c = 0; c < 2; c++) {
+			int64_t p = (int64_t)s[c] * t->vol, o;
+
+			t->seed ^= t->seed << 13;
+			t->seed ^= t->seed >> 17;
+			t->seed ^= t->seed << 5;
+			if (p != 0) {                   /* (silence stays silence) */
+				p += ((int64_t)(t->seed & 0xffff) - (int64_t)(t->seed >> 16)) * (1 << 20);
+			}
+			o = (p + (1ll << 35)) >> 36;
+			pcm[c] = (int16_t)TN_CLAMP(o, (int64_t)cap);
+		}
+	}
+	/* nothing came in and what is left of it is below half a step of 16 bits: exact silence from here on */
+	if (in == 0 && tail < 1 << 11) {
+		bzero(t->z, sizeof(t->z));
+		bzero(t->lim.late, sizeof(t->lim.late));
+		t->vol = t->vol_to;
+		t->vol_left = 0;
+	}
+}
+
+/*
+ * The chain on four made-up pieces (a sine, a square wave, noise at full scale, silence) in the piece's own memory before the
+ * first sound: the sum of all it gives is the one the same code gave on the PC, where it was compared with Linux's chain.
+ */
+#define TN_SUM                  0xc189188du
+static uint32_t
+tone_sum(struct snd_tone *t, int16_t *pcm)
+{
+	uint32_t sum = 2166136261u, x = 1;
+
+	tone_reset(t);
+	for (uint32_t n = 0; n < 4096; n++) {
+		const uint32_t f = n % 1024, k = (n * 11u) % 1200u;
+		const int32_t q = k <= 300 ? tone_q[k] : k <= 600 ? tone_q[600 - k] : k <= 900 ? -tone_q[k - 600] : -tone_q[1200 - k];
+
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		pcm[2 * f] = (int16_t)(n < 1024 ? q : n < 2048 ? (n / 200 % 2 ? 32767 : -32768) : n < 3072 ? (int32_t)(x >> 16) - 32768 : 0);
+		pcm[2 * f + 1] = (int16_t)(n < 2048 ? -q / 2 : n < 3072 ? (int32_t)(x & 0xffff) - 32768 : 0);
+		if (f == 1023) {
+			tone_run(t, pcm, 1024, SND_CAP_STOCK, n < 2048 ? 1u << 24 : 1u << 23, true);
+			for (unsigned i = 0; i < 2048; i++) {
+				sum = (sum ^ (uint16_t)pcm[i]) * 16777619u;
+			}
+		}
+	}
+	bzero(pcm, 4096);
+	tone_reset(t);
+	return sum;
+}
+/* TONE97-END */
+
+/* the built-in speakers' volume as macOS set it (24 fraction bits); true: it is applied here, after the tone curve */
+static volatile uint32_t snd_dev_vol = 1u << 24;
+static volatile bool snd_vol_here;
+
+bool iceland_snd_volume(uint32_t q24);
+bool
+iceland_snd_volume(uint32_t q24)
+{
+	snd_dev_vol = q24;
+	return snd_vol_here;
+}
+
+/*
+ * What the device adds to the latency it tells macOS (pictures wait for it): four pieces from its ring to the end of the DSP's
+ * queue (host/sim/sim97.c: 83 to 86 ms on average, with the cushion below) and the limiter's 5.5 ms. With icesnd_tone=0 none,
+ * as before (47 to 55 ms that nobody was told of).
+ */
+uint32_t iceland_snd_latency(void);
+uint32_t
+iceland_snd_latency(void)
+{
+	uint32_t w = 1;
+
+	(void)PE_parse_boot_argn("icesnd_tone", &w, sizeof(w));
+	return w == 1 ? 4 * SND_PIECE_FRAMES + TN_LOOK * TN_CHUNK : 0;
+}
+
+/* kern.icesnd_tone: 1 the tone curve plays, 0 the old path does; written by root it changes over at once (with icesnd_tone=1) */
+static volatile int ice_snd_tone;
+
+static int
+snd_tone_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int want = 0, changed = 0, error = sysctl_io_number(req, ice_snd_tone, sizeof(int), &want, &changed);
+
+	if (error == 0 && changed) {
+		if (!snd_vol_here) {
+			return ENOTSUP;         /* icesnd_tone=0 on the line (or no sound service): there is no curve to turn on */
+		}
+		ice_snd_tone = want != 0;
+	}
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, icesnd_tone, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, snd_tone_sysctl, "I",
+    "iceland speakers' tone curve on");
+
 static volatile uint64_t snd_last_us;   /* now_us() of the latest write into the ring */
 static uint32_t snd_vol_q15 = 32768, snd_vol_gen;       /* 21v: iOS's volume as a Q15 gain on top of the cap */
 static bool snd_vol_known;
@@ -11559,26 +11639,507 @@ snd_args(void)
 	PE_parse_boot_argn("icesnd_clkfirst", &snd_clkfirst, sizeof(snd_clkfirst));      /* CH2 item 3 */
 	PE_parse_boot_argn("icesnd", &snd_wanted, sizeof(snd_wanted));
 	PE_parse_boot_argn("icesnd_secs", &snd_secs, sizeof(snd_secs));
-	if (ice_rec()) {        /* round 6: the microphone needs the path after it (icesnd_secs is built in: its own word) */
-		snd_secs = 215;
-		say("snd: icerec=1: the sound service runs %u s, the microphone's service comes after it\n", snd_secs);
-	}
 	PE_parse_boot_argn("icesnd_selftest", &snd_selftest, sizeof(snd_selftest));
 	PE_parse_boot_argn("iceamp_stat", &amp_stat, sizeof(amp_stat));
-	snd_secs = snd_secs < 10 ? 10 : snd_secs > 3600 ? 3600 : snd_secs;
+	snd_secs = snd_secs == 0 ? 0 : snd_secs < 10 ? 10 : snd_secs > 3600 ? 3600 : snd_secs;
 	{
-		/* w4 (macOS): the service ends 12 s before reset-after's end of the run, so the amplifiers are down, the graphs
-		 * closed and bank 7 put back by this thread, in order, before the stop hook's 8 s */
+		/* w4 (macOS): the service ends 12 s before reset-after's end of the run (10 s from now at the earliest), so the
+		 * amplifiers are down, the graphs closed and bank 7 put back by this thread, in order, before the stop hook's 8 s */
 		uint32_t end = 0, up = (uint32_t)(now_us() / 1000000ull);
 
-		if (PE_parse_boot_argn("reset-after", &end, sizeof(end)) && end != 0 && up + snd_secs + 12 > end) {
-			uint32_t room = end > up + 22 ? end - up - 12 : 10;
-
-			say("snd: icesnd_secs %u cut to %u (the run ends at %u s, now %u s)\n", snd_secs, room, end, up);
-			snd_secs = room;
-		}
+		snd_end = PE_parse_boot_argn("reset-after", &end, sizeof(end)) && end != 0 ? (end > up + 22 ? end - 12 : up + 10) : 0;
 	}
 	snd_cap = snd_cap_wanted(true);
+}
+
+/* P123-95: true once the service, begun at t0, is over: its own limit (icesnd_secs), or the run's end */
+static bool
+snd_over(uint64_t t0)
+{
+	uint64_t now = now_us();
+
+	return (snd_secs != 0 && now - t0 >= (uint64_t)snd_secs * 1000000ull) ||
+	    (snd_end != 0 && now >= (uint64_t)snd_end * 1000000ull);
+}
+
+/*
+ * P123-95: the sound service (or its start) has just ended: does it start again? Only after a failure -- a GPR call refused
+ * or not answered, an SMMU fault, an amplifier that did not come up: everything is muted, closed and put back by then --
+ * and never after an amplifier alarm: that one keeps the speakers off until the next start of the system; nor after a crash of
+ * the DSP, which nothing here starts again. At most
+ * icesnd_retry times (3 built in, 0 = never, as before), after 2, 10 and 60 s; a run of ten minutes counts as a repair and
+ * the count begins anew. `began': when the run that ended was started. Returns the uptime (us) of the next start, or 0.
+ */
+static uint64_t
+snd_again(uint64_t began)
+{
+	static const uint8_t pause_s[3] = { 2, 10, 60 };
+	uint32_t most = 3, pause;
+	uint64_t now = now_us();
+
+	if (snd_wanted != 1 || snd_how == SND_ASKED || g_broken || adsp_stop_req) {
+		return 0;
+	}
+	PE_parse_boot_argn("icesnd_retry", &most, sizeof(most));
+	most = LESSER(most, 3u);
+	if (now - began >= 600000000ull) {
+		snd_tries = 0;
+	}
+	if (snd_how == SND_ALARM || dsp_fatal() || snd_tries >= most) {
+		say("snd: SOUND STAYS OFF until the next start of the system (%s)\n", snd_how == SND_ALARM ?
+		    "an amplifier alarm: never started again after one" : dsp_fatal() ? "the DSP has crashed" : most == 0 ?
+		    "icesnd_retry=0" : "every new start failed");
+		return 0;
+	}
+	pause = pause_s[snd_tries];
+	if (snd_end != 0 && now + (pause + 20ull) * 1000000ull > (uint64_t)snd_end * 1000000ull) {
+		return 0;                       /* the run ends first */
+	}
+	snd_tries++;
+	say("snd: the service starts again in %u s (new start %u of %u)\n", pause, snd_tries, most);
+	return now + pause * 1000000ull;
+}
+
+/*
+ * ---- P123-96: the microphone beside the speakers (icemic_od=1, built in; 0: "Mic" gives silence, as before) -----------------
+ * The bottom microphone (AMIC1, the one the owner's Linux uses) is macOS's "Mic". Nothing of its path runs until the audio
+ * server starts the device's IO (iceland_mic_io); 2 s after its end all of it is put back. Who may hear it is macOS's to
+ * decide, as on every Mac: its samples go to the audio server and nowhere else. Two threads share the work, so that the
+ * speakers never wait for the microphone:
+ *   mic_main   one per recording: every register of the path and every wait (up in about half a second, down in a quarter). It
+ *              does not touch GLINK: its GPR packets go, one at a time, into mic_box;
+ *   mic_pass   a look in each pass of the sound service's loop, which owns GLINK: it sends what lies in mic_box and gives the
+ *              answer back (gpr_rx knows it by its token), takes each filled buffer (80 ms), adds 14 dB under a limiter, as
+ *              Linux does for its programs, and puts it into the ring msv_take reads.
+ * The DSP gets a second window (64 KB behind the speakers' own, the same bank 7, a map handle of its own), other graphs and
+ * another GPR port: nothing of the speakers' is changed. What goes wrong ends the recording, never the speakers: a step the DSP
+ * refuses or does not answer in 2 s, no buffer for 3 s, a fault in the bank outside the speakers' window (it is cleared). Then
+ * "Mic" gives silence, one line says why, and the next recording tries again; after three in a row that gave no sound, or a crash
+ * of the DSP, none does until the next start of the system.
+ */
+#define MIC_KEEP_US             2000000ull      /* up this long after a recording: programs stop and start in a row */
+#define MIC_GAIN                20529           /* 14 dB, 12 fraction bits (61-iceland-mic-gain.conf) */
+#define MIC_LIMIT               (29205u << 12)  /* -1 dBFS, there too; the release of 250 ms is the speakers' limiter's */
+#define MIC_LINES               20u             /* recordings of a boot that get their two lines; failures always do */
+enum { BOX_FREE, BOX_POSTED, BOX_SENT, BOX_DONE };
+static struct {
+	volatile uint32_t state;        /* POSTED and FREE by the microphone's thread, SENT and DONE by the loop */
+	const uint32_t *pkt;
+	uint32_t len, opcode, rsp, word, lost;
+	int32_t status;
+	uint64_t sent_us;
+} mic_box;
+static bool mic_od;                     /* icemic_od=1, looked up as the sound service starts */
+static volatile uint32_t mic_want;      /* the number of the recording macOS has running; 0: none */
+static volatile bool mic_run, mic_stop; /* a thread is there; it shall end */
+static uint32_t mic_tried, mic_fails, mic_opens, mic_failed;
+static int mic_rms = -99;               /* the latest recording's, dBFS */
+static struct snd_limiter *mic_lim;
+static struct gchan *mic_apps;
+static bool mic_seen;                   /* the loop: a recording's path was there at its last look at the bank */
+static uint64_t mic_look_us;            /* ... and when the next one is due */
+
+static bool
+mic_od_on(void)
+{
+	uint32_t w = 1;
+
+	(void)PE_parse_boot_argn("icemic_od", &w, sizeof(w));
+	return w == 1;
+}
+
+/* macOS begins (on) or has ended a recording from "Mic": IcelandAudioDevice.cpp's StartIO, before its engine runs, and StopIO */
+void iceland_mic_io(bool on);
+void
+iceland_mic_io(bool on)
+{
+	static uint32_t n;
+
+	if (on) {
+		msv_primed = false;             /* what came before this moment is not for this recording */
+		msv_read = __atomic_load_n(&msv_written, __ATOMIC_ACQUIRE);
+		n = n == 0xffffffffu ? 1 : n + 1;
+	}
+	__atomic_store_n(&mic_want, on ? n : 0, __ATOMIC_RELEASE);
+	hakios_iceland_ipcc_dsp_kick();         /* DSP1: a sound service asleep on the doorbell looks at once */
+}
+
+/* frames from the microphone to what the device reads: two of the DSP's 80 ms buffers (msv_take), the limiter's 5.5 ms */
+uint32_t iceland_mic_latency(void);
+uint32_t
+iceland_mic_latency(void)
+{
+	return mic_od_on() ? 2 * R2_PERIOD / 2 + TN_LOOK * TN_CHUNK : 0;
+}
+
+/* for the device's self-test: recordings opened and failed so far, the latest one's level */
+void iceland_mic_stats(uint32_t *opens, uint32_t *fails, int *rms);
+void
+iceland_mic_stats(uint32_t *opens, uint32_t *fails, int *rms)
+{
+	*opens = mic_opens;
+	*fails = mic_failed;
+	if (rms != NULL) {
+		*rms = mic_rms;
+	}
+}
+
+bool iceland_snd_is_live(void);
+bool
+iceland_snd_is_live(void)
+{
+	return ice_snd_live != 0;
+}
+
+/* the microphone's thread: a packet (its token in pkt[4]) sent by the loop; opcode 0: no answer is waited for */
+static int32_t
+mic_ask(uint32_t *pkt, uint32_t len, uint32_t opcode, uint32_t rsp, uint32_t *word)
+{
+	int32_t status;
+
+	if (mic_dead()) {
+		return -1;                      /* (nobody would answer) */
+	}
+	mic_box.pkt = pkt;
+	mic_box.len = len;
+	mic_box.opcode = opcode;
+	mic_box.rsp = rsp;
+	__atomic_store_n(&mic_box.state, BOX_POSTED, __ATOMIC_RELEASE);
+	while (__atomic_load_n(&mic_box.state, __ATOMIC_ACQUIRE) != BOX_DONE) {
+		if (mic_left) {
+			return -1;
+		}
+		sleep_ms(1);
+	}
+	status = mic_box.status;
+	if (word != NULL) {
+		*word = mic_box.word;
+	}
+	__atomic_store_n(&mic_box.state, BOX_FREE, __ATOMIC_RELEASE);
+	return status;
+}
+
+/* gpr_call2 on that thread; the tokens are its own (0x4d......; the speakers' and the DP stream's calls have 0 and 1) */
+static int32_t
+mic_gpr(uint32_t src, uint32_t port, uint32_t opcode, const void *p, uint32_t len, uint32_t rsp)
+{
+	static uint32_t n;
+	uint32_t pkt[GPR_PKT / 4], size = gpr_make((uint8_t *)pkt, src, port, opcode, p, len);
+
+	pkt[4] = 0x4d000000u | (++n & 0xffffffu);
+	return size != 0 ? mic_ask(pkt, size, opcode, rsp, NULL) : -1;
+}
+
+/* the loop: an answer that is for mic_box (gpr_rx asks for every one); a DSP that gave the token back as 0 is understood too */
+static bool
+mic_box_answer(uint32_t token, uint32_t opcode, uint32_t w0, uint32_t w1)
+{
+	/* (mic_left: the thread that was left to itself may be gone by now, and the packet with it: it lies on its stack) */
+	if (mic_left || mic_box.state != BOX_SENT || !(opcode == mic_box.rsp || (opcode == GPR_BASIC_RSP_RESULT && w0 ==
+	    mic_box.opcode)) || !(token == mic_box.pkt[4] || (token == 0 && !gpr_waits))) {
+		return (token >> 24) == 0x4d;           /* (one that came too late: nobody's any more) */
+	}
+	mic_box.word = opcode == mic_box.rsp ? w0 : 0;
+	mic_box.status = opcode == 0x02001001u ? 0 : (int32_t)w1;       /* (a map's answer is its handle, nothing more) */
+	__atomic_store_n(&mic_box.state, BOX_DONE, __ATOMIC_RELEASE);
+	return true;
+}
+
+/* the loop: the packet in mic_box goes out; no answer in 2 s (0.2 s after a first silence, or when the run ends): -1 */
+static void
+mic_box_serve(struct gchan *apps)
+{
+	switch (__atomic_load_n(&mic_box.state, __ATOMIC_ACQUIRE)) {
+	case BOX_POSTED:
+		mic_box.sent_us = now_us();
+		mic_box.status = -1;
+		if (!mic_dead() && g_tx_data(apps, mic_box.pkt, mic_box.len)) {
+			mic_box.status = 0;
+			if (mic_box.opcode != 0) {
+				__atomic_store_n(&mic_box.state, BOX_SENT, __ATOMIC_RELEASE);
+				break;
+			}
+		}
+		__atomic_store_n(&mic_box.state, BOX_DONE, __ATOMIC_RELEASE);
+		break;
+	case BOX_SENT:
+		if (mic_dead() || now_us() - mic_box.sent_us > (mic_box.lost != 0 || adsp_stop_req ? 200000ull : 2000000ull)) {
+			mic_box.lost++;
+			mic_box.status = -1;
+			__atomic_store_n(&mic_box.state, BOX_DONE, __ATOMIC_RELEASE);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+/* the loop: the DSP's filled buffers into the ring, each back to the DSP; while the path goes down they are dropped */
+static void
+mic_take(struct gchan *apps)
+{
+	while (mic_rd_out != mic_rd_in) {
+		const uint32_t k = mic_rd_out % 32, slot = mic_rd_ring[k].token, off = mic_rd_ring[k].offset,
+		    size = mic_rd_ring[k].size;
+		const vm_offset_t buf = c2.buf + C2_BUF_SIZE + (vm_offset_t)slot * R2_PERIOD;
+		const uint64_t at = msv_written;
+		const int16_t *pcm = (const int16_t *)(buf + off);
+		uint32_t w[R2_READ_WORDS];
+
+		mic_rd_out++;
+		if (!__atomic_load_n(&msv_live, __ATOMIC_ACQUIRE)) {
+			continue;
+		}
+		if (slot >= R2_PERIODS || mic_rd_ring[k].lsw != (uint32_t)(C2_IOVA + C2_BUF_SIZE + slot * R2_PERIOD) ||
+		    mic_rd_ring[k].status != 0 || off > R2_PERIOD || size > R2_PERIOD - off || (off & 1)) {
+			if (r2.bad == 0) {
+				micsay("bad capture buffer: slot %u lsw %#x status %#x size %u off %u\n", slot,
+				    mic_rd_ring[k].lsw, mic_rd_ring[k].status, size, off);
+			}
+			r2.bad++;                       /* (not given back: eight of them end the recording) */
+			continue;
+		}
+		c2_clean(buf, R2_PERIOD);               /* the DSP wrote it: drop stale lines */
+		for (uint32_t f = 0; f < size / 2; f++) {
+			int32_t v = pcm[f], s[2];
+
+			r2.full += v >= 32760 || v <= -32760;
+			s[0] = s[1] = v * MIC_GAIN;
+			lim_frame(mic_lim, MIC_LIMIT, s);
+			v = (s[0] + 2048) >> 12;
+			r2.peak = GREATER(r2.peak, (uint32_t)(v < 0 ? -v : v));
+			r2.sumsq += (uint64_t)((int64_t)v * v);
+			msv_ring[(at + f) % MSV_RING_FRAMES] = (int16_t)v;
+		}
+		__atomic_store_n(&msv_written, at + size / 2, __ATOMIC_RELEASE);
+		r2.frames += size / 2;
+		mic_last_us = now_us();
+		r2_read(w, slot, r2.handle);            /* event_handler: q6apm_read while running */
+		if (!g_tx_data(apps, w, sizeof(w)) && mic_why == NULL) {
+			mic_why = "a buffer could not be given back to the DSP";
+		}
+	}
+}
+
+/*
+ * the loop's thread is busy elsewhere (the amplifiers' power-up takes 170 ms, a graph of DisplayPort's as long): the ring has 80
+ * to 160 ms, so the buffers are looked after from there. Nothing when no recording runs.
+ */
+static void
+mic_meanwhile(bool pump)
+{
+	if (mic_run && !mic_left) {
+		if (pump) {
+			g_pump();
+		}
+		mic_take(mic_apps);
+	}
+}
+
+/* a fault in bank 7 while a recording's path is there and outside the speakers' window: the recording's; it is cleared */
+static bool
+mic_fault(uint32_t fsr)
+{
+	const uint32_t far = rd(c2.cb + 0x60);
+
+	if (!mic_seen || (far >= (uint32_t)C2_IOVA && far < (uint32_t)C2_IOVA + C2_BUF_SIZE)) {
+		return false;
+	}
+	if (mic_why == NULL) {
+		mic_why = "an SMMU fault";
+		micsay("bank %u FSR %#x (FAR %#x_%08x, FSYNR0 %#x): not in the speakers' window: the recording ends, they go on\n",
+		    c2.bank, fsr, rd(c2.cb + 0x64), far, rd(c2.cb + 0x68));
+	}
+	wr(c2.cb + 0x58, fsr);
+	settle();
+	return true;
+}
+
+/* one recording: up, as long as macOS records, down */
+static void
+mic_main(__unused void *arg, __unused wait_result_t result)
+{
+	struct mic_path p;
+	const uint64_t t0 = now_us();
+	uint64_t t1, off = 0;
+	const char *why;
+	bool hpf = false, clean, worked;
+
+	mic_thread = current_thread();
+	bzero(&p, sizeof(p));
+	mic_writes = mic_bad = mic_cdc_writes = mic_cdc_bad = mic_told = 0;
+	why = mic_dead() ? "the DSP has crashed" : mic_bus_up(&p);
+	if (why == NULL) {
+		why = mic_path_up(&p);
+	}
+	t1 = now_us();
+	if (why == NULL) {
+		ice_mic_live = 1;
+		mic_opens++;
+		if (mic_opens <= MIC_LINES) {
+			micsay("ON in %llu ms: macOS records from the bottom microphone (AMIC1, ADC1 +21 dB, TX DEC0, "
+			    "TX_CODEC_DMA_TX_3; +14 dB under a limiter at -1 dBFS); the speakers go on\n", (t1 - t0) / 1000);
+		}
+		while (why == NULL && !mic_stop) {
+			const uint64_t now = now_us();
+
+			if (mic_want != 0) {
+				off = 0;
+			} else if (off == 0) {
+				off = now;
+			} else if (now - off > MIC_KEEP_US) {
+				break;
+			}
+			if (!hpf && now - p.on_us >= 300000ull) {       /* tx_macro_tx_hpf_corner_freq_callback */
+				hpf = true;
+				(void)mic_dec_hpf_work(&p.txm);
+				mic_r1c_status(&p.swr, &p.txm, p.dev, "300 ms on");
+			}
+			mic_level_apply(&p.txm, &p.level);      /* INST17R8 N-13: the Mic device's input level, if it moved */
+			sleep_ms(10);
+			why = mic_why;
+			if (why == NULL && now_us() - mic_last_us > 3000000ull) {
+				why = "the DSP filled no buffer for 3 s";
+			}
+			if (mic_dead()) {
+				why = "the DSP has crashed";
+			}
+		}
+	}
+	ice_mic_live = 0;
+	__atomic_store_n(&msv_live, 0, __ATOMIC_RELEASE);
+	worked = why == NULL || r2.frames != 0;
+	clean = mic_path_down(&p);
+	bzero(msv_ring, MSV_RING_FRAMES * sizeof(int16_t));     /* nothing of the recording kept in memory */
+	mic_rms = mic_dbfs(r2.frames != 0 ? mic_isqrt(r2.sumsq / r2.frames) : 0);
+	if (mic_dead() && !mic_left) {
+		why = "the DSP has crashed";            /* (not what came of it: an answer that is missing) */
+	} else if (why == NULL && !clean) {
+		why = "it did not go back down as wanted";
+	}
+	if (why != NULL) {
+		/* three in a row that gave no sound end the tries, and so does a crash of the DSP; one that worked is none of them */
+		mic_fails = mic_dead() ? 3 : worked ? 0 : mic_fails + 1;
+		mic_failed++;
+		micsay("FAILED after %llu ms: %s; %llu frames given (%u bad buffers); %u register writes, %u not as wanted; %s; %s\n",
+		    (now_us() - t0) / 1000, why, r2.frames, r2.bad, mic_writes + mic_cdc_writes, mic_bad + mic_cdc_bad, clean ?
+		    "everything put back" : "NOT ALL PUT BACK", mic_fails < 3 ? "the next recording tries again" :
+		    "\"Mic\" gives silence until the next start of the system");
+	} else {
+		mic_fails = 0;
+		if (mic_opens <= MIC_LINES) {
+			micsay("OFF after %llu ms: %llu frames, peak %d dBFS, RMS %d dBFS, limiter down to %d dB, %u samples at "
+			    "full scale in front of it, %u buffers not as expected; everything put back%s\n", (now_us() - t1) / 1000,
+			    r2.frames, mic_dbfs(r2.peak), mic_rms, mic_dbfs(mic_lim->least >> 15), r2.full, r2.bad,
+			    mic_opens == MIC_LINES ? " (no more of these lines in this boot)" : "");
+		}
+	}
+	mic_thread = NULL;
+	__atomic_store_n(&mic_run, false, __ATOMIC_RELEASE);    /* (the last thing: the loop may begin the next one now) */
+}
+
+static bool
+mic_may(uint32_t want)
+{
+	return mic_od && want != 0 && want != mic_tried && mic_fails < 3;
+}
+
+/* the sound service's loop, each pass */
+static void
+mic_pass(struct gchan *apps, bool begin)
+{
+	const uint32_t want = __atomic_load_n(&mic_want, __ATOMIC_ACQUIRE);
+	const bool runs = __atomic_load_n(&mic_run, __ATOMIC_ACQUIRE);
+	const uint64_t now = now_us();
+	thread_t thread;
+
+	if (mic_left) {
+		return;                         /* (its thread may still be there: nothing of its is touched any more) */
+	}
+	if (runs) {
+		mic_box_serve(apps);
+		mic_take(apps);
+	}
+	if (runs ? now >= mic_look_us : mic_seen) {     /* the bank: every 20 ms, and once more when the path has gone */
+		const uint32_t fsr = rd(c2.cb + 0x58);
+
+		mic_look_us = now + 20000;
+		if (fsr != 0 && fsr != c2_fsr_found) {
+			(void)mic_fault(fsr);
+		}
+		mic_seen = runs;
+	}
+	if (!runs && begin && mic_may(want)) {
+		mic_tried = want;
+		mic_apps = apps;
+		if (msv_ring == NULL) {                 /* once: they stay for the next recordings */
+			msv_ring = (int16_t *)kalloc_data(MSV_RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
+		}
+		if (mic_lim == NULL) {
+			mic_lim = (struct snd_limiter *)kalloc_data(sizeof(*mic_lim), Z_WAITOK | Z_ZERO);
+		}
+		if (msv_ring == NULL || mic_lim == NULL) {
+			micsay("no memory: \"Mic\" gives silence\n");
+			return;
+		}
+		lim_reset(mic_lim);
+		bzero(&r2, sizeof(r2));
+		mic_box.state = BOX_FREE;
+		mic_box.lost = 0;
+		mic_rd_out = mic_rd_in;
+		msv_from = msv_written;
+		mic_why = NULL;
+		mic_stop = false;
+		mic_seen = mic_run = true;
+		if (kernel_thread_start(mic_main, NULL, &thread) != KERN_SUCCESS) {
+			mic_seen = mic_run = false;
+			micsay("no thread: \"Mic\" gives silence\n");
+			return;
+		}
+		thread_deallocate(thread);
+	}
+}
+
+/* true: the loop must not sleep on the doorbell */
+static bool
+mic_busy(void)
+{
+	return !mic_left && (mic_run || mic_may(mic_want));
+}
+
+/* the sound service starts: the word, and once a boot where "Mic" gets its samples from */
+static void
+mic_ready(void)
+{
+	static bool told;
+
+	mic_od = mic_od_on();
+	if (mic_od && !told) {
+		told = true;
+		redwood_audio_set_source("the bottom microphone (icemic_od=1: opened while macOS records, beside the speakers)",
+		    msv_take);
+	}
+}
+
+/* the sound service ends: a recording is put back while this loop still carries its packets, in 4 s at the most */
+static void
+mic_end(struct gchan *apps)
+{
+	const uint64_t t0 = now_us();
+
+	mic_stop = true;
+	while (mic_run && now_us() - t0 < 4000000ull) {
+		g_pump();
+		mic_pass(apps, false);
+		sleep_ms(1);
+	}
+	mic_pass(apps, false);          /* (its last look at the bank) */
+	if (mic_run) {
+		mic_left = true;
+		micsay("a recording's path was not back down after 4 s: left to itself, no other before the next start of the "
+		    "system\n");
+	}
+	mic_tried = 0;                  /* a program that still records gets the microphone again if the service comes back */
 }
 
 /* the service loop (the stream graph runs; the amplifiers are down): false on a failure */
@@ -11586,7 +12147,7 @@ static bool
 snd_service(struct gchan *apps)
 {
 	uint64_t t0 = now_us(), last_loud = 0, fed = 0, selftest_k = 0;
-	uint64_t last_io = 0, fed_silence = 0, dropped = 0;
+	uint64_t last_io = 0, fed_silence = 0, dropped = 0, done_at = t0;
 	uint64_t last_guard = 0;
 	uint32_t clips = 0, guard_polls = 0;
 	uint32_t sent = 0, done = 0, bad = 0, peak_in = 0, peak_out = 0, pieces_loud = 0, ups = 0;
@@ -11595,7 +12156,16 @@ snd_service(struct gchan *apps)
 	bool io = false;
 	uint64_t amps_at = 0;
 	const char *why = NULL;
-	uint32_t spk_slots = TONE_SLOTS, spk_ahead = TONE_AHEAD, dpa_w = 0;
+	char life[112];
+	int life_n;
+	uint32_t spk_slots = TONE_SLOTS, spk_ahead = TONE_AHEAD, dpa_w = 0, tone_w = 1, tone_got = 0;
+	struct snd_tone *tone = NULL;           /* P123-97: the curve's state; NULL: the old path */
+	uint64_t tone_us = 0;
+	/*
+	 * P123-97: dry: no sound is on its way to the DSP. rest: the audio server's IO runs, or has ended and not all of its sound
+	 * is out: the ring's last frames, then a piece of zeros that pushes the curve's last 5.5 ms out, go at once.
+	 */
+	bool dry = true, rest = false;
 
 	(void)PE_parse_boot_argn("icedpa", &dpa_w, sizeof(dpa_w));      /* DPA2: bit 0x20, the DP tone (absent: as before) */
 	dpt_word = dpa_w & 0x60u;
@@ -11630,22 +12200,51 @@ snd_service(struct gchan *apps)
 	}
 	snd_head = snd_tail = snd_lost = 0;
 	tone_done_in = tone_done_out = 0;
+	(void)PE_parse_boot_argn("icesnd_tone", &tone_w, sizeof(tone_w));
+	if (tone_w == 1 && (tone = (struct snd_tone *)kalloc_data(sizeof(*tone), Z_WAITOK | Z_ZERO)) != NULL) {
+		tone_got = tone_sum(tone, (int16_t *)c2.buf);
+		if (tone_got != TN_SUM) {
+			kfree_data(tone, sizeof(*tone));
+			tone = NULL;
+		}
+	}
+	if (tone == NULL || !snd_vol_here) {
+		ice_snd_tone = tone != NULL;    /* (a new start keeps what kern.icesnd_tone says) */
+	}
+	if (tone == NULL && snd_vol_here) {     /* (only if a new start lost its curve: a period the device left alone passes) */
+		snd_vol_here = false;
+		sleep_ms(10);
+	}
+	snd_vol_here = tone != NULL;
 	redwood_audio_set_sink("the speakers (iceland: ADSP stream graph, icesnd)", snd_sink);
+	mic_ready();                            /* P123-96 */
 	ice_snd_live = 1;
-	say("snd: SERVICE UP for %u s: /dev/redwood-audio -> ring -> WR_SH_MEM_EP; cap %u of 32767 (%s), selftest %u; "
-	    "amplifiers come up with the first sound\n", snd_secs, snd_cap, snd_cap == (uint32_t)SND_CAP_DEFAULT ?
+	life_n = snd_secs == 0 ? snprintf(life, sizeof(life), "with no time limit (icesnd_secs=0)") :
+	    snprintf(life, sizeof(life), "for %u s (icesnd_secs)", snd_secs);
+	if (snd_end != 0) {
+		snprintf(life + life_n, sizeof(life) - (size_t)life_n, ", until %u s at the latest (12 s before reset-after)", snd_end);
+	}
+	say("snd: SERVICE UP %s: /dev/redwood-audio -> ring -> WR_SH_MEM_EP; cap %u of 32767 (%s), selftest %u; "
+	    "amplifiers come up with the first sound\n", life, snd_cap, snd_cap == (uint32_t)SND_CAP_DEFAULT ?
 	    "-20.0 dBFS" : snd_cap < (uint32_t)SND_CAP_DEFAULT ? "below -20 dBFS" : snd_cap == (uint32_t)SND_CAP_STOCK ?
 	    "LOUD: -8.0 dBFS, the stock level" : "LOUD TEST",
 	    snd_selftest);
-	say("snd: high-pass 150 Hz %s, %u ms of quiet after the amplifiers come up; the self-test's tones climb 4 dB each, "
-	    "the last one at the cap\n", snd_hp_on ? "on" : "OFF (icesnd_hp=0)", snd_preroll);
+	if (tone != NULL) {
+		say("snd: tone curve ON (icesnd_tone=1; kern.icesnd_tone): 9 filters, 2.5:1 over -24 dBFS, +9 dB, limiter at the cap, "
+		    "then the volume; self-check %#x as on the PC\n", tone_got);
+	} else {
+		say("snd: tone curve OFF (%s): flat, as before; high-pass 150 Hz %s\n", tone_w != 1 ? "icesnd_tone=0" : tone_got == 0 ?
+		    "no memory" : "ITS SELF-CHECK FAILED", snd_hp_on ? "on" : "OFF (icesnd_hp=0)");
+	}
+	say("snd: %u ms of quiet after the amplifiers come up; the self-test's tones climb 4 dB each, the last one at %s\n",
+	    snd_preroll, tone != NULL ? "full scale (before the tone curve)" : "the cap");
 	say("snd: amplifiers follow the audio server's IO: %s; silence pieces while they are up: %s\n",
 	    "yes", "yes");
 	say("snd: amplifier guard: %s (iceamp_guard=%u): latches cleared at power-up, six amplifiers read every 250 ms "
 	    "while up\n", "stops on an alarm", 2u);
 	bzero(snd_hp_state, sizeof(snd_hp_state));
 	g_quiet = true;
-	while (ok && !g_broken && !adsp_stop_req && now_us() - t0 < (uint64_t)snd_secs * 1000000ull) {
+	while (ok && !g_broken && !adsp_stop_req && !snd_over(t0)) {
 		uint64_t now = now_us();
 		uint32_t gen = 0, below = 0;
 
@@ -11675,9 +12274,10 @@ snd_service(struct gchan *apps)
 
 			if (fed == 0 && due != 0) {
 				g_quiet = false;
-				say("snd: self-test tone %llu of %u: %s, 1 s, %u dB under full scale (peak %u of 32767 after the cap)\n",
+				say("snd: self-test tone %llu of %u: %s, 1 s, %u dB under full scale (peak %u of 32767 %s)\n",
 				    selftest_k + 1, last + 1, "440 / 600 Hz in turn, 125 ms each",
-				    4 * LESSER(down, 5u), (uint32_t)(((uint64_t)snd_cap * (uint32_t)step) >> 15));
+				    4 * LESSER(down, 5u), (uint32_t)(((uint64_t)(tone != NULL ? 32767u : snd_cap) * (uint32_t)step) >> 15),
+				    tone != NULL ? "in front of the tone curve" : "after the cap");
 				g_quiet = true;
 			}
 			/*
@@ -11740,11 +12340,27 @@ snd_service(struct gchan *apps)
 			}
 			tone_done_out++;
 			done++;
+			done_at = now;
+		}
+		/* P123-95: a path that takes nothing any more (a piece is 21 ms) plays nothing: the service ends and starts anew */
+		if (sent == done) {
+			done_at = now;
+		} else if (now - done_at > 2000000ull) {
+			ok = false;
+			why = "the DSP took no buffer for 2 s";
+			break;
+		}
+		if (ice_snd_live == 0) {
+			ok = false;
+			why = "kern.icesnd_live=0 was written: a new start is asked";
+			break;
 		}
 		dpt_step(apps, false);          /* DPA2 (icedpa 0x20): the DP tone's pass (nothing without the word) */
+		mic_pass(apps, true);           /* P123-96: the microphone's packets and buffers; its start when macOS records */
 		io = snd_io_running();
 		if (io) {
 			last_io = now;
+			rest = tone != NULL;
 		}
 		if (io && !amps) {
 			/*
@@ -11755,7 +12371,8 @@ snd_service(struct gchan *apps)
 			uint64_t silent = 0;
 
 			g_quiet = false;
-			say("snd: the audio server started IO at %llu ms: amplifiers up before the first sample\n", (now - t0) / 1000);
+			say_if(false, "snd: the audio server started IO at %llu ms: amplifiers up before the first sample\n", (now - t0) /
+			    1000);
 			amps = true;
 			ups++;
 			amps_at = now;
@@ -11778,7 +12395,7 @@ snd_service(struct gchan *apps)
 				}
 				lck_mtx_unlock(&snd_lock);
 				dropped += silent;
-				say("snd: amplifiers up after %llu ms; %llu silent frames that waited were dropped\n",
+				say_if(false, "snd: amplifiers up after %llu ms; %llu silent frames that waited were dropped\n",
 				    (now_us() - now) / 1000, silent);
 				last_guard = now_us();
 			}
@@ -11798,7 +12415,15 @@ snd_service(struct gchan *apps)
 				    (now - t0) / 1000);
 				g_quiet = true;
 				ok = false;
+				snd_how = SND_ALARM;            /* P123-95: no new start after this one */
 				why = "GUARD: an amplifier alarm";
+			}
+		}
+		if (tone != NULL) {                     /* P123-97: (a guard poll has just taken its 26 ms: what the DSP holds now) */
+			g_pump();
+			for (; tone_done_out != tone_done_in; tone_done_out++, done++) {
+				bad += tone_done_ring[tone_done_out % 64].status != 0;
+				done_at = now;
 			}
 		}
 		while (ok && sent - done < spk_ahead) {
@@ -11821,10 +12446,10 @@ snd_service(struct gchan *apps)
 			 * clock and the path running the same way), and at most two pieces (43 ms) stand before the next real
 			 * frame.
 			 */
-			if (avail == 0 && !(amps && sent - done < 2)) {
+			if (avail == 0 && !(amps && (sent - done < 2 || (rest && !io)))) {
 				break;
 			}
-			if (avail < SND_PIECE_FRAMES) {
+			if (avail < SND_PIECE_FRAMES && (io || !rest)) {
 				uint64_t wrote = snd_last_write_us(), clock = now_us();
 
 				if (clock < wrote || clock - wrote < 30000ull) {
@@ -11832,7 +12457,7 @@ snd_service(struct gchan *apps)
 				}
 			}
 			fsr = rd(c2.cb + 0x58);
-			if (fsr != 0 && fsr != c2_fsr_found) {
+			if (fsr != 0 && fsr != c2_fsr_found && !mic_fault(fsr)) {
 				say("snd: bank %u FSR %#x (FAR %#x_%08x): a DSP access faulted -- the service stops\n", c2.bank, fsr,
 				    rd(c2.cb + 0x64), rd(c2.cb + 0x60));
 				ok = false;
@@ -11840,6 +12465,23 @@ snd_service(struct gchan *apps)
 				break;
 			}
 			take = (uint32_t)LESSER(avail, (uint64_t)SND_PIECE_FRAMES);
+			/*
+			 * P123-97: a cushion. A stretch of sound (the ring was empty, or the DSP has run out) begins with at least three
+			 * pieces, 64 ms, at the DSP and in the ring, zeros in front if that is what it takes (the piece that plays is
+			 * not counted: it may be nearly over). A poll of the six amplifiers holds this thread for 26 ms four times a
+			 * second, longer than a piece lasts: with one piece ahead each sound began with a row of short gaps.
+			 */
+			if (tone != NULL) {
+				rest &= io || take != 0;
+				dry |= take == 0 || sent == done;
+				if (dry && take != 0) {
+					if ((uint64_t)(sent - done) * SND_PIECE_FRAMES + avail < (sent == done ? 3 : 4) * SND_PIECE_FRAMES) {
+						take = 0;
+					} else {
+						dry = false;
+					}
+				}
+			}
 			if (take == 0) {
 				fed_silence++;          /* a piece of zeros, not padding behind a short piece */
 			} else {
@@ -11857,6 +12499,10 @@ snd_service(struct gchan *apps)
 					m = (uint32_t)(in < 0 ? -in : in);
 					peak_in = GREATER(peak_in, m);
 					loudest = GREATER(loudest, m);
+					if (tone != NULL) {
+						pcm[2 * i + c] = (int16_t)in;   /* P123-97: the curve below, not under the lock */
+						continue;
+					}
 					if (snd_hp_on) {
 						in = snd_hp(c, in);     /* (it may overshoot full scale: the clamp below holds the cap) */
 					}
@@ -11869,6 +12515,16 @@ snd_service(struct gchan *apps)
 			}
 			snd_tail += take;
 			lck_mtx_unlock(&snd_lock);
+			if (tone != NULL) {
+				uint64_t t1 = now_us();
+
+				tone_run(tone, pcm, SND_PIECE_FRAMES, snd_cap, (uint32_t)(((uint64_t)snd_dev_vol * snd_vol_q15) >> 15),
+				    ice_snd_tone != 0);
+				tone_us += now_us() - t1;
+				for (uint32_t i = 0; i < 2 * SND_PIECE_FRAMES; i++) {
+					peak_out = GREATER(peak_out, (uint32_t)(pcm[i] < 0 ? -pcm[i] : pcm[i]));
+				}
+			}
 			if (peak_out > snd_cap) {
 				ok = false;
 				why = "GUARD: a sample above the cap";
@@ -11879,7 +12535,7 @@ snd_service(struct gchan *apps)
 				pieces_loud++;
 				if (!amps) {
 					g_quiet = false;
-					say("snd: sound at %llu ms: amplifiers up\n", (now - t0) / 1000);
+					say_if(false, "snd: sound at %llu ms: amplifiers up\n", (now - t0) / 1000);
 					amps = true;
 					ups++;
 					amps_at = now;
@@ -11896,9 +12552,10 @@ snd_service(struct gchan *apps)
 					 */
 					for (uint64_t until = now_us() + (uint64_t)snd_preroll * 1000ull; now_us() < until;) {
 						g_pump();
+						mic_meanwhile(false);
 						sleep_ms(1);
 					}
-					say("snd: amplifiers up after %llu ms, %u ms of it quiet: the sound goes out\n",
+					say_if(false, "snd: amplifiers up after %llu ms, %u ms of it quiet: the sound goes out\n",
 					    (now_us() - now) / 1000, snd_preroll);
 					last_guard = now_us();
 					g_quiet = true;
@@ -11920,7 +12577,7 @@ snd_service(struct gchan *apps)
 		}
 		if (amps && !io && now - GREATER(last_loud, last_io) > SND_QUIET_MS * 1000ull) {
 			g_quiet = false;
-			say("snd: %u ms without sound or IO at %llu ms: amplifiers down\n", SND_QUIET_MS, (now - t0) / 1000);
+			say_if(false, "snd: %u ms without sound or IO at %llu ms: amplifiers down\n", SND_QUIET_MS, (now - t0) / 1000);
 			amps = false;
 			(void)snd_amps(false);          /* CH2: icesnd_clkfirst */
 			g_quiet = true;
@@ -11931,7 +12588,7 @@ snd_service(struct gchan *apps)
 		 * before
 		 */
 		hakios_iceland_ipcc_dsp_wait(1, !amps && !io && snd_selftest == 0 && sent == done && snd_head == snd_tail &&
-		    !dpt_busy(), dsp_glink_waiting);
+		    !dpt_busy() && !mic_busy(), dsp_glink_waiting);
 	}
 	g_quiet = false;
 	dpt_step(apps, true);                   /* DPA2: the DP graphs closed with the service (never left to the DSP's stop) */
@@ -11953,6 +12610,7 @@ snd_service(struct gchan *apps)
 	if (amps) {
 		(void)snd_amps(false);                  /* CH2: icesnd_clkfirst */
 	}
+	mic_end(apps);                          /* P123-96: a recording's path is put back before the bank and GLINK go */
 	for (int i = 0; i < 300 && done != sent; i++) {    /* what the DSP still holds */
 		g_pump();
 		while (tone_done_out != tone_done_in) {
@@ -11971,8 +12629,16 @@ snd_service(struct gchan *apps)
 	    "now DOWN; bank 7 FSR %#x\n",
 	    ok ? "ENDED" : "FAILED", (now_us() - t0) / 1000000, sent, pieces_loud, done, bad, snd_lost, padded, fed_silence,
 	    dropped, guard_polls, clips, peak_in, peak_out, snd_cap, ups, rd(c2.cb + 0x58));
+	if (tone != NULL) {
+		say("snd: tone curve: compressor down to %d dB, limiter down to %d dB, %llu us a piece (of 21333)\n",
+		    mic_dbfs((uint32_t)(((uint64_t)tone->comp_least << 15) / tn_gain[0])), mic_dbfs(tone->lim.least >> 15),
+		    sent != 0 ? tone_us / sent : 0);
+		kfree_data(tone, sizeof(*tone));
+	}
 	if (!ok) {
 		say("snd: FAIL: %s\n", why);
+	} else {
+		snd_how = SND_ASKED;
 	}
 	return ok;
 }
@@ -12135,6 +12801,7 @@ audio_tone(struct gchan *apps, uint32_t mode, uint32_t audio, uint32_t smmu)
 	bool c1 = false, played = false;
 	uint32_t amp = TONE_AMP_MAX;
 
+	snd_how = SND_FAILED;                   /* P123-95: until the service itself says otherwise (snd_service) */
 	mark(M_AUDIO, MARK_BUSY);
 	say("tone: level D (icetone=%u, %s order): 440 Hz for 1 s, 48 kHz, 2 ch x 16 bit, amplitude %u of 32767 (%s), "
 	    "10 ms fades; stream volume %u (Q13; 0 dB = the topology's cap %u); back end 8 x 32 bit TDM; amplifier gain: "
@@ -12572,7 +13239,7 @@ svc_serve(void)
  * the service is READY on the kit's IPCRTR channel and the same svc_serve() as the service's own life runs (clients'
  * ready / tick, replays, RESUME_TX, FastRPC's sensors PD on bank 8 beside audio's bank 7). The kit's GLINK stays up until
  * the run's end instead of its 30 s look (the hold no longer stops the DSP), and at the end the clients are stopped
- * (or told of a crash) before GLINK closes. Not with icemic (its capture service and FastRPC are kept apart, as icefrpc).
+ * (or told of a crash) before GLINK closes.
  * The share's flag is a bit of svc_fails: no new __DATA (at its limit), and svc_main never runs while it is set.
  */
 #define SVC_SHARED_BIT          0x80000000u
@@ -12605,16 +13272,6 @@ svc_shared_init(uint32_t kit)
 	svc_enabled = true;
 	say("service: SHARED with the audio kit (iceadsp_share, icedsp=%u): clients ride its DSP once QRTR is up; FastRPC's "
 	    "sensors PD first\n", kit);
-}
-
-/* with icemic (its capture service): no FastRPC turn, as icefrpc refuses beside it; the clients ride QRTR only */
-static void
-svc_shared_no_frpc(void)
-{
-	if (SVC_SHARED && !svc_frpc_done) {
-		svc_frpc_done = true;
-		say("service: SHARED: no FastRPC beside icemic (as icefrpc): the clients ride QRTR only\n");
-	}
 }
 
 static void
@@ -12988,9 +13645,6 @@ hakios_iceland_adsp_init(void)
 
 		if (PE_parse_boot_argn("icelux_test", &lux_test, sizeof(lux_test)) && lux_test != 0) {
 			lux_selftest(lux_test);         /* (the light's receive path on made-up packets: no hardware) */
-		}
-		if (PE_parse_boot_argn("icemic", &amp, sizeof(amp)) && amp != 0) {
-			mic("E REFUSED: icemic=%u needs icedsp=10 (GPR / PRM up): nothing touched\n", amp);
 		}
 		return;
 	}

@@ -83,6 +83,7 @@
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/proc_internal.h>
+#include <sys/resourcevar.h>
 #include <sys/select.h>
 #include <sys/signalvar.h>
 #include <sys/sysctl.h>
@@ -1434,8 +1435,8 @@ stage_c(void)
  *                   empty extension faults (w5-bt, icepac run pac1). 0x98 = BCM_4378, 0x96 = BCM_4364B3, 0x5c = BCM_4350
  *   icebt_legacy=1  (default 0) the chip's LE features and supported commands lose extended / periodic advertising
  *                   and extended scanning, so a host that asks first stays with the legacy commands
- *   icebt_kick=1    (default) bluetoothd started before the controller was up and did not open the node within
- *                   10 seconds of it: one SIGTERM, launchd starts it again
+ *   icebt_kick=1    (default) a bluetoothd that has itself run for 10 seconds (counted from its own start, and at least
+ *                   10 seconds after the controller was up) without opening the node: one SIGTERM, launchd starts it again
  *   icebt_vmm=0     (default) kern.hv_vmm_present reads 0 for bluetoothd and BlueTool: the loader's tree carries
  *                   vmm-present for other components, and the daemon, told 1, skips the controller altogether
  *   icebt_trace=N   0 none (default since S12-CLN CL-05; icebt_trace=1 brings it back), 1 (the old default, w5-bt) opcodes and statuses, 2 + the parameter bytes of commands and answers that
@@ -4454,14 +4455,32 @@ sv_prepare(void)
 }
 
 static int
-kick_one(proc_t p, __unused void *arg)
+kick_one(proc_t p, void *arg)
 {
+	/* P123-94: only a bluetoothd that has itself run for the kick time without opening the node; a younger one is still starting */
+	uint64_t min_age = *(uint64_t *)arg;
+
 	if (strncmp(proc_best_name(p), "bluetoothd", 11) == 0) {
+		uint64_t st = p->p_stats != NULL ? p->p_stats->ps_start : 0, now = mach_absolute_time();
+
+		if (st != 0 && now > st && now - st < min_age) {
+			return PROC_RETURNED;
+		}
+		if (sd.opens != 0) {
+			return PROC_RETURNED;   /* the node was opened while the walk waited for another process: nothing to end */
+		}
 		say("(d) bluetoothd[%d] has not opened the node: SIGTERM once, launchd starts it again (icebt_kick)\n", proc_pid(p));
 		psignal(p, SIGTERM);
 		sd.kicked++;
 	}
 	return PROC_RETURNED;
+}
+
+/* the walk's filter: only bluetoothd is visited, so the walk does not wait for any process that is just being started */
+static int
+kick_name(proc_t p, __unused void *arg)
+{
+	return strncmp(proc_best_name(p), "bluetoothd", 11) == 0;
 }
 
 static void
@@ -4537,6 +4556,7 @@ extern boolean_t pmap_valid_page(ppnum_t pn);
 /* l7bt, 24 Nov: ml_io_map gives a PERMANENT kernel mapping here; ml_io_unmap of it panics in vm_map_delete
  * ("Attempting to remove permanent VM map entry", 2 MiB). SMEM is mapped once and kept for the boot. */
 static vm_offset_t b4_smem_va;
+static LCK_MTX_DECLARE(b4_smem_lock, &sv_grp);        /* P123-102: the Wi-Fi side asks for the unit id too */
 
 static const char *
 b4_unit_id(char *id, size_t n)
@@ -4554,10 +4574,12 @@ b4_unit_id(char *id, size_t n)
 			return NULL;
 		}
 	}
+	lck_mtx_lock(&b4_smem_lock);
 	if (b4_smem_va == 0) {
 		b4_smem_va = ml_io_map(B4_SMEM_PA, B4_SMEM_SZ);
 	}
 	m = b4_smem_va;
+	lck_mtx_unlock(&b4_smem_lock);
 	if (m == 0) {
 		strlcpy(id, "SMEM not mapped", n);
 		return NULL;
@@ -4570,6 +4592,13 @@ b4_unit_id(char *id, size_t n)
 	}
 	snprintf(id, n, "%08x", serial);
 	return how == 1 ? "SMEM socinfo serial (global partition)" : "SMEM socinfo serial (global heap)";
+}
+
+/* P123-102: the same unit id for hakios_iceland_wlan.c (the Wi-Fi address). false = none; the id is never logged. */
+bool
+hakios_iceland_unit_id(char *id, size_t n)
+{
+	return b4_unit_id(id, n) != NULL;
 }
 
 /* icebt_bdaddr: the unit's address through EDL 0xfc14, before Read_BD_ADDR and the service */
@@ -4802,7 +4831,7 @@ stage_d(void)
 	uint8_t shown[6] = { 0x02, 0x00, 0x00, 0x00, 0x51, 0x4d };
 	const uint32_t kick_s = 10;
 	uint32_t kick = 1;
-	uint64_t t_up, t_stat, iv60, now, idle_since;
+	uint64_t t_up, t_stat, t_kick = 0, iv60, now, idle_since;
 	bool kicked = false, fine;
 
 	(void)PE_parse_boot_argn("icebt_kick", &kick, sizeof(kick));
@@ -4897,12 +4926,12 @@ stage_d(void)
 		}
 		b4_ibs_tick(B4);                        /* bt4: this side sleeps after 2 s without a frame */
 		now = mach_absolute_time();
-		if (kick && !kicked && sd.opens == 0 && now - t_up > (uint64_t)kick_s * (iv60 / 60)) {
-			kicked = true;
-			proc_iterate(PROC_ALLPROCLIST, kick_one, NULL, NULL, NULL);
-			if (sd.kicked == 0) {
-				say("(d) no bluetoothd process to tell (icebt_kick)\n");
-			}
+		if (kick && !kicked && sd.opens == 0 && now - t_up > (uint64_t)kick_s * (iv60 / 60) && now - t_kick > iv60 / 60) {
+			uint64_t min_age = (uint64_t)kick_s * (iv60 / 60);
+
+			t_kick = now;                   /* P123-94: look once a second until one old enough was really ended */
+			proc_iterate(PROC_ALLPROCLIST, kick_one, &min_age, kick_name, NULL);
+			kicked = sd.kicked != 0;
 		}
 		if (now - t_stat > iv60) {
 			static uint32_t shown_n;

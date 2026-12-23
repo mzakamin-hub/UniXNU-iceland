@@ -156,6 +156,21 @@ iceirq_t *iceirq_spmi_attach(const char *name, uint32_t bus, uint32_t sid, uint3
 uint32_t iceirq_spmi_status(iceirq_t *periph);  /* the arbiter status bits gathered since the last call (taken) */
 uint32_t iceirq_spmi_apid(iceirq_t *periph);    /* its APID (0xffffffff: none) */
 
+/* ---- icegap (hakios_icegap.c, test word icegap=1): a read-only look at gic_v3_irq.c's S16-K7 census counters (iceirq_cpucount, on
+ * by default: the cell per (attached line, core) and per core the timer / signal / stop / SPI / unhandled counts). No counter is
+ * added: the interrupt path is unchanged. SNAP copies CORE's counts and every line's count on CORE and on all cores (false: the
+ * census is off); SAY prints "iceirq: census: gap #N ..." with the deltas B - A, only the lines that moved. */
+#define ICEIRQ_CENSUS_LINES     48      /* = gic_v3_irq.c GIC_SPI_MOST */
+#define ICEIRQ_CENSUS_KINDS     5       /* timer, signal, stop, spi, unhandled */
+struct iceirq_census {
+	uint64_t kind[ICEIRQ_CENSUS_KINDS];
+	uint64_t line_core[ICEIRQ_CENSUS_LINES];
+	uint64_t line_all[ICEIRQ_CENSUS_LINES];
+	uint32_t intid[ICEIRQ_CENSUS_LINES];
+};
+bool iceirq_census_snap(struct iceirq_census *s, uint32_t core);
+void iceirq_census_say(const struct iceirq_census *a, const struct iceirq_census *b, uint32_t core, uint32_t gap);
+
 #ifdef __cplusplus
 }
 #endif

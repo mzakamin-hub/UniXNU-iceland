@@ -148,12 +148,19 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * user-space plugins read from kern.bootargs, and that shows the command line only (see above): they stay on the line.
      */
     /*
-     * w4-audio: the audio kit's own settings on macOS, each read only once icedsp= / icesnd=1 / icemic=1 is on the
-     * line (bsd/dev/hakios_iceland_adsp.c): no progress marks over macOS's screen; the sound service for the whole run
-     * (it ends 12 s before reset-after); the capture service on level E's proven path (iPadOS 17r2d / 17s: the frame
-     * sync generator, the codec powered, command 4). They keep the tablet's line under its 970 bytes.
+     * w4-audio: the audio kit's own settings on macOS, each read only once icedsp= / icesnd=1 is on the line
+     * (bsd/dev/hakios_iceland_adsp.c): no progress marks over macOS's screen. They keep the tablet's line under its 970 bytes.
+     * P123-95 (22 Dec 2026): icesnd_secs=0: the sound service has no time limit (with reset-after= it ends 12 s before the
+     * restart); until then it was 3600 and all sound ended one hour after every start; icesnd_secs=3600 on a line = that.
+     * icesnd_retry=3: after a failure (never after an amplifier alarm) the service starts again, 3 times at most, after 2,
+     * 10 and 60 s (adsp.c snd_again); icesnd_retry=0 = never, as before.
+     * P123-97: icesnd_tone=1: the built-in speakers' tone curve, compressor and limiter as in the owner's Linux, the ceiling
+     * unchanged at -8 dBFS (adsp.c TONE97); icesnd_tone=0 = the flat path as before. THE OWNER HEARS IT BEFORE AN INSTALL.
+     * P123-96: icemic_od=1: the bottom microphone is macOS's "Mic", opened beside the speakers while macOS records (adsp.c
+     * mic_main); icemic_od=0 = "Mic" gives silence, as before. It replaces the test routes' icemic, icerec, icemic_then_snd,
+     * icemic_at, icemic_secs, icemic_cmd, icemic_power, icemic_fsgen and icemic_svc (the last four were built in here).
      */
-    " icedsp_marks=0 icesnd_secs=3600 icemic_fsgen=1 icemic_power=1 icemic_cmd=4 icemic_svc=1"
+    " icedsp_marks=0 icesnd_secs=0 icesnd_retry=3 icesnd_tone=1 icemic_od=1"
     /*
      * install6 (20 Nov): the touch doze return, built in the same way - the line has no room for it (the install-6.2
      * line is 960 of 969 bytes; icetouch_doze=3 there would be 976). icetouch_doze=3 (bsd/dev/hakios_iceland_touch.c
@@ -232,8 +239,12 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * icehid_power=2 (iokit/Native/IcelandHid/IcelandHidProbe.cpp, w3-keys): the power key as Apple's keyboard shortcuts,
      * a short press Control-Command-Q (lock the screen), a long one (1200 ms) the restart / sleep / shut down dialog; the
      * key event also wakes the dark display (STATE 0z97). Read only with icehid=1.
+     * INST17R8 N-11 (17 Dec): =5 since, a MacBook's key (a tap sleeps the display, the next wakes it through the root
+     * domain; a long press only logged); icehid_power=2 on a line goes back.
+     * P123-105 (22 Dec): icehid_power_lock=0, the tap only darkens the screen and no longer types Control-Command-Q (the lock
+     * screen cannot be left without a keyboard); icehid_power_lock=1 on a line types it again.
      */
-    " icewi_any=1 icesched=1 icehid_power=2"
+    " icewi_any=1 icesched=1 icehid_power=5 icehid_power_lock=0"
     /*
      * install65 (23 Nov): native brightness and the test line's room. name=0 on a line still wins, as for every word here.
      * icebl_ui=1 (iokit/Kernel/HakiosIcelandBacklightUI.cpp, w3-keys): our IcelandBacklight answers as Apple's
@@ -415,6 +426,26 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " icewifi_rxwd=1"
     /*
+     * P123-101: joined 15 s with 4 DHCP questions out and no answer in = the station leaves and joins again (3 times per start at
+     * most); icewifi_dhcpfix=0 on a line = as before, =2 a test (the first join's DHCP answers are thrown away). Reader:
+     *   icewifi_dhcpfix bsd/dev/hakios_iceland_ath12k.c   w2_dhfix()
+     */
+    " icewifi_dhcpfix=1"
+    /*
+     * P123-102: the radio gets one fixed address made from the unit's id (wifi_mac= and md1 fw/wlan_mac.bin first) instead of a
+     * random one at every start; icewifi_mac=0 on a line = as before. Reader:
+     *   icewifi_mac     bsd/dev/hakios_iceland_wlan.c   wlan_mac_fix(), given to the driver as wlan_mac.bin
+     */
+    " icewifi_mac=1"
+    /*
+     * P123-5G: off (=0) until one RAM start has shown 5 GHz, so the radio calls are exactly as before; icewifi_5g=1 on a line (or here)
+     * lets the join take 5 GHz when the private network is heard there at -72 dBm or better (stays down to -76, 30 s hold, within
+     * 20 dB of 2.4 GHz, not on radar channels), else 2.4 GHz; a failed or lost 5 GHz link = 2.4 GHz for the rest of the start.
+     * icewifi_band= on a line still decides alone. Reader:
+     *   icewifi_5g      bsd/dev/hakios_iceland_ath12k.c   w2_b5_word(), ice_b5_pick()
+     */
+    " icewifi_5g=0"
+    /*
      * WIFI8 (8 Dec, the WCN7860 firmware hang of runs cam3t, elda and i76g): on by default here; name=0 on a line turns
      * it off. Reader:
      *   icewifi_wmiwd   bsd/dev/hakios_iceland_ath12k.c   WMI credits 0 for 5 s after a WMI command timed out: the device
@@ -530,6 +561,22 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " iceufs_trim=1"
     /*
+     * P123-90 (22 Dec 2026, survey delta-2026-12-22 B2): on by default here; iceufs_startwait=3000 on a line is the old fixed
+     * 3 s wait (any N > 0 is N ms). Started by the root's wait, the storage thread looks every 20 ms for U-Boot's controller
+     * and list (3 s at most) instead of sleeping 3 s. Reader:
+     *   iceufs_startwait  bsd/dev/hakios_iceland_ufs.c   iceufs_run (the line "iceufs: start: the controller is ready after N ms")
+     */
+    " iceufs_startwait=0"
+    /*
+     * P123-90 D1 (23 Dec 2026, the confirm review of 22 Dec, CONFIRM-REPAIRS-2026-12-22.json storagestart/data D1; RC
+     * agreed): on by default here, bit 1 only (bit 2, D3, is not in this kernel); iceufs_late=0 on a line is 4e84e4c8's
+     * start. Acts only on the root's start route above (iceufs_startwait=0; iceufs_startwait=3000 leaves it out). Reader:
+     *   iceufs_late     bsd/dev/hakios_iceland_ufs.c   iceufs_run (the line "iceufs: start: iceufs_late=1: a command may
+     *                   take 5 s ..."), run() (slot 0 waits 5 s until TEST UNIT READY is answered) and probe() (READ
+     *                   CAPACITY(16) gets TEST UNIT READY's 150 tries)
+     */
+    " iceufs_late=1"
+    /*
      * DUMP (7 Dec, the end-of-run reset that landed in crash-dump mode, runs kinv0 / kgst1 / wb1): on by default here;
      * icepcie_stopsafe=0 on a line turns it off. Reader:
      *   icepcie_stopsafe  bsd/dev/hakios_iceland_pcie.c   the run's end waits 12 s for the Wi-Fi driver thread, and one
@@ -570,6 +617,17 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      *                   GpuPowerProbe.cpp:1996-1999 wake boost, BSD-2-Clause-Patent; iceland018 5489362)
      */
     " icegpu_dcvs8=1 icegpu_wake=1"
+    /*
+     * P123-108 (22 Dec 2026, the owner: packs 1 to 3): less power with small animations. icesw_run=0 on a line = as before.
+     *   icesw_run       bsd/dev/hakios_iceland_cpu.c hakios_ui_slow() (the rule and its reasons), read by hakios_iceland_gpu.c
+     *                   dcvs_tick() and the governor: after 4 pictures in a row 50 ms to 1.5 s apart, with no finger, pen or key for
+     *                   1 s, the GPU's clock and the deep core rest come back when a picture's work is done, not 200 ms after it
+     * P123-118: two of macOS's own programs see the graphics chip (iokit/Kernel/AGXAccelerator.cpp); =0 on a line = as before.
+     *   iceagx_sgx      agx_name_sgx(): the names System Information > Graphics/Displays looks for; an off word of its own, because
+     *                   other programs of Apple's may look for them too
+     *   iceagx_stats    agx_perf_stats(): the GPU's load for Activity Monitor, made when it is read
+     */
+    " icesw_run=1 iceagx_sgx=1 iceagx_stats=1"
     /*
      * PERF1 item 5 (8 Dec, PORTQ O1): the boot boost instead of the boot cap; icecpu_boost=0 on a line = the boot as before.
      *   icecpu_boost    bsd/dev/hakios_iceland_cpu.c governor (hw1)   every domain at its thermal cap until 45 s of uptime
@@ -735,7 +793,8 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * behaviour until the GAIN8 measurement step (runs/gain8/stage) has found OUR underrun-free host DDR floor; then
      * " icegpu_slumber=<that MHz>" goes here. Readers: bsd/dev/hakios_iceland_gpu.c slumber_arm (MINBW's zero GPU bus vote
      * at idle) and bsd/dev/hakios_iceland_cpu.c ddr_gpu_floor (the MC0 floor while lit; yzddmr6 eb1b431, BSD-2-Clause-Patent).
-     * Likewise iceabi_pipe2 (GAIN8 item 6d, bsd/kern/sys_pipe.c) stays off: unproven.
+     * iceabi_pipe2 (GAIN8 item 6d, bsd/kern/sys_pipe.c) needs no entry here since INST18W12 K01: its code default is 1
+     * (copyout + retval[0..1], UniXNU #381's method); iceabi_pipe2=0 on a line = copyout only.
      */
     /*
      * GAIN8 item 8 (8 Dec, SURV8 rank 20, owner-approved): on by default here; iceufs_q31=0 on a line = as before. A STORAGE
@@ -879,11 +938,44 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * install line did not. Reader:
      *   icedpu_vblirq   bsd/dev/hakios_iceland_dpu.c (INTF_0's vsync is TOP bit 25 on the panel's SPI 115)   iokit/Native/GopFramebuffer/
      *                   NativeLegacyDisplay.cpp startVbl: the display's tick and the latch are made at the vblank interrupt, the timer 50 ms
-     *                   back-up; icevrr needs it (a line with icevrr and icedpu_vblirq=0 is refused by the kit builder).
+     *                   back-up.
      * The other K1 words (icefence_own, icefps_stage, icedisp_qorder, icedisp_retfix, icedisp_tpcal; iceagx_irqdone) are code default 1
      * in NativeLegacyDisplay.cpp, so they need no word here; =0 on a line turns each off.
      */
     " icedpu_vblirq=2"
+    /*
+     * P123-106 (22 Dec 2026): on by default here; iceidle_busy=0 on a line = only a finger and the side keys keep the panel's light on, as
+     * before. Inert without iceidle_panel (set 4: 10 minutes). Reader:
+     *   iceidle_busy    bsd/dev/hakios_iceland_backlight.c idle_tick: 150 or more new pictures in 10 s, two looks in a row (a film), and a
+     *                   Bluetooth or USB keyboard or mouse in use restart the ten minutes; kern.icebl_idle says what the last look found
+     */
+    " iceidle_busy=1"
+    /*
+     * P123-64 (22 Dec 2026): OFF by default here until a boot has proven it; icevrr=30 on a line turns it on. Reader:
+     *   icevrr          bsd/dev/hakios_iceland_dpu.c (its last block): the panel at 30 Hz (=60: 60 Hz) once nothing was drawn, touched or pressed
+     *                   for 1 s, 120 Hz again with the first sign of a picture; checked by the panel's own counters; kern.icevrr
+     */
+    " icevrr=0"
+    /*
+     * KERNEL C c and item 19 (22 Dec 2026, reviewer's list for kernel C): tested words on by default here; each keeps its off word on a
+     * line (the line wins, then an iceset, then this string: pexpert/gen/bootargs.c PE_parse_boot_argn). Readers:
+     *   icegop_fencewait=1  iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp fenceWait() through hakios_chk_word: a late GPU
+     *                       fence is waited for up to 1 s, not taken for done at 50 ms; icegop_fencewait=0 = 50 ms as before
+     *                       (with the word here, icechk bit 0x10 no longer matters)
+     *   icewifi_rxfill=3    bsd/dev/hakios_iceland_ath12k.c ice_rxfill_init (TUNABLES): bit 1 RX refill retry + bit 2 send limit
+     *                       (bit 4, the level check, stays off); icewifi_rxfill=0 = as before; kern.icewifi_rxfill still changes it
+     *   icewifi_wmm=1       hakios_iceland_wifi_wmm(): the WMM element and the router's queue settings; icewifi_wmm=0 = as before
+     *   icewifi_rts=1       hakios_iceland_wifi_rts(): RTS threshold off ((u32)-1); icewifi_rts=0 = threshold 0 as before
+     *   icessbs=1           osfmk/arm/commpage/commpage.c (item 16): user threads start with PSTATE.SSBS set where the cores have
+     *                       FEAT_SSBS, the kernel keeps its guard (it7a's value; it7b was its control without the word);
+     *                       icessbs=0 = clear as before
+     *   kern.compressor_pool_multiplier=4  osfmk/vm/vm_compressor.c vm_compressor_set_size (item 19 step 1; until now a word on
+     *                       svd1's line only): the compressor's page limit 46260 segments x 16 pages x 4 = 2960640 (was the
+     *                       786432 floor of max_mem / 4 KiB); the pool itself is unchanged. Any value on a line wins
+     *                       (=1 = as before; below 1 is taken as 1). Step 2 (a larger pool) is not here.
+     * NOT here: winid (a line word only: on a sealed volume it panics) and icewifi_rxfail (a test: nothing without its word).
+     */
+    " icegop_fencewait=1 icewifi_rxfill=3 icewifi_wmm=1 icewifi_rts=1 icessbs=1 kern.compressor_pool_multiplier=4"
 #endif /* XNU_TARGET_OS_OSX */
     "";
 
@@ -914,8 +1006,21 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
  *          device console, which all1o gives to the host role, and with KDP a panic waits for lldb); STAB's icegpu_restart=2
  *          icegpu_hangtest=60 (OUT: the tablet's stabhr run failed "restart 1 FAILED at step 5 (secure mode)").
  */
-const char PE_iceset1_user[] = "";   /* S12-CLN CL-08: set 1 emptied (no line has iceset bit 0); its words stay readable by name on a line */
-const char PE_iceset1_kern[] = "";
+/*
+ * INST18W3 (18 Dec 2026): set 1 carries the W3 RAM tests' diagnostics (no line had iceset bit 0 since S12-CLN CL-08), so a
+ * W3-style case keeps w12h's line byte for byte apart from iceset=. No install line has bit 0 (install lines say iceset=10),
+ * so set 1 never acts on an install.
+ *   set 1 (bit 0), diagnostics, read only: iceswap=1 + iceswap_stat=15 (the swap / jetsam lines), iceufs_coh=1 (the
+ *          read-only snoop probe, K12), iceufs_sha= LUN 0's GPT, userdata's inner GPT, the backup GPT and 512 MiB of
+ *          userdata's image area (36684032+131072: below the Data window, written only by an install).
+ * INST18W4: set 3 emptied again with the last W3 word: K02 icecprot, K04 iceswap_pol and K11 iceufs_pipe (and its
+ * iceufs_rdstat diagnostic) left with their reverts (no gain on the tablet; no dead words).
+ * INST18W5: set 3 emptied again: W4's icedtr=3 disp-sleep-test=430 (90799258) served the W4 A/B (census 0 tears on and off,
+ * the display returned) and leave with it.
+ */
+const char PE_iceset1_user[] = "";
+const char PE_iceset1_kern[] = "iceswap=1 iceswap_stat=15 iceufs_coh=1"
+    " iceufs_sha=0:6,36683776:6,61853691:5,36684032:131072";
 /*
  * MERGE (kit2-all, 01 Dec 2026; the owner: "merge and test all possible on tablet"): set 2 (iceset bit 1, so the lines say
  * iceset=10 with the install set) is now THE GAINS SET of the merged kernel: every word the lanes proved on the tablet, which
@@ -938,7 +1043,7 @@ const char PE_iceset1_kern[] = "";
 const char PE_iceset2_user[] = "";
 const char PE_iceset2_kern[] = "icedsp_irq=1 icewifi_irq=1 iceusb_tiers=1 iceusb_irq=1 icebt_irq=1 icetherm_irq=1"
     " icevideo_park=1 icevideo_irq=1 icegpu_dcvs_park=1 iceramp=1";
-const char PE_iceset3_user[] = "";   /* S12-CLN CL-08: set 3 emptied (no line has iceset bit 2) */
+const char PE_iceset3_user[] = "";   /* S12-CLN CL-08: set 3 emptied (no line has iceset bit 2); INST18W5: again (set 1's note) */
 const char PE_iceset3_kern[] = "";
 /*
  * SIZE1 C1 (30 Nov 2026, owner "A" = OD-SZ4): set 4, iceset=8 (bit 3), the INSTALL SET: install-6.9's line

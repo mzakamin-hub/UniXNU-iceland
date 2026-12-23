@@ -126,6 +126,54 @@ class NativeAdrenoGpuPublished : public IOService
 
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService);
 
+/*
+ * P123-118 (22 Dec 2026), iceagx_sgx=1 (built in; 0 = as before): the GPU and the display in System Information > Graphics/Displays, which was
+ * empty. What Apple's reporter looks for, read in macOS 27.3 26C5035r's SPDisplaysReporter (facts only):
+ *   - the GPU: a registered service NAMED "sgx" (IOServiceNameMatching) that has a child, "device_type" "sgx" and an
+ *     "AAPL,phandle"; the chip's name and cores it takes from the children's properties (agx_ident's on the accelerator);
+ *   - the displays: it walks the whole service plane for an object of class AppleCLCD, AppleCLCD2 or IOMobileFramebufferShim that has a
+ *     parent, and lists under each one every display WindowServer knows, so there has to be exactly one. Of the three names the shim's
+ *     is the one nothing else in macOS asks for (all of the shared cache and 4093 programs of the system volume searched): VideoToolbox,
+ *     the camera and MobileGestalt look for the other two. No kext of this kernel's collection has the class.
+ * So the nub gets that name and the two properties before it is registered, and an empty object of the third class below it, never
+ * registered: no IOServiceMatching finds it, only a walk of the registry. The accelerator matches the nub by its class (kAGXNubName) and
+ * Metal finds the accelerator by its own, so WindowServer's choice of our driver is not touched. libMobileGestalt asks a service named
+ * "sgx" for two properties and takes its default when they are missing, as without the service.
+ * The same lookup is described by sqlsec/Snapdragon-Hackintosh 1fd0881cf3 tools/stage1-kc/native-display/X1ECpuMetal.cpp (SPDX APSL-2.0) and
+ * Cosmo/pectin d6efa594b8 (MIT); nothing copied.
+ */
+class IOMobileFramebufferShim : public IOService
+{
+	OSDeclareDefaultStructors(IOMobileFramebufferShim);
+};
+
+OSDefineMetaClassAndStructors(IOMobileFramebufferShim, IOService);
+
+static void
+agx_name_sgx(IOService * nub)
+{
+	static const char sgx[4] = "sgx";       /* (with its end, as a device tree has its strings) */
+	uint32_t on = 0;
+
+	(void)PE_parse_boot_argn("iceagx_sgx", &on, sizeof(on));
+	if (on == 0) {
+		return;
+	}
+
+	OSData * data = OSData::withBytes(sgx, sizeof(sgx));
+	IOMobileFramebufferShim * shim = new IOMobileFramebufferShim;
+	const bool ok = data != NULL && shim != NULL && shim->init() && shim->attach(nub) && nub->setProperty("device_type", data) &&
+	    nub->setProperty("AAPL,phandle", data);
+
+	if (ok) {
+		nub->setName(sgx);
+	}
+	IOLog("agx: iceagx_sgx=1: %s\n", ok ? "the GPU's service is named sgx, with one IOMobileFramebufferShim for the list of displays (System "
+	    "Information)" : "no memory for the display's object: the names stay");
+	OSSafeReleaseNULL(shim);                /* (the registry holds it while it is attached) */
+	OSSafeReleaseNULL(data);
+}
+
 /* ---- the accelerator: an IOService in C++, an IOAccelerator to IOKit (its metaclass is made late) ------------------ */
 
 class AGXAccelerator : public IOService
@@ -189,6 +237,7 @@ OSDefineOperatorMethods(AGXAccelerator)
 
 static volatile SInt32 agx_opens, agx_reads;
 static bool agx_set(OSDictionary * dictionary, const char * key, const char * value);
+static void agx_ident(IOService * accel);      /* INST17R8 N-01 in N-28 (iceid_set) */
 
 bool
 AGXAccelerator::start(IOService * provider)
@@ -204,6 +253,7 @@ AGXAccelerator::start(IOService * provider)
 	setProperty("NativeAdrenoRenderServer", kRenderServer);
 	plugin = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
+	agx_ident(this);
 	registerService();
 	IOLog("agx: started on %s: plugin %s / %s, render server %s, super %s (%s, %u B)\n", provider->getName(),
 	    plugin != NULL ? plugin->getCStringNoCopy() : "?", pluginClass != NULL ? pluginClass->getCStringNoCopy() : "?",
@@ -393,6 +443,7 @@ int hakios_iceland_gpu_agx_submit(uint32_t id, const uint64_t * ib, const uint32
 bool hakios_iceland_gpu_agx_full_epilogue(void);        /* S10G-K1 N3-FE: iceagx_full=1 (submit_ex's full-form epilogue runs) */
 bool hakios_iceland_gpu_agx_done(uint32_t fence);
 int hakios_iceland_gpu_wait(uint32_t fence, uint32_t ms);
+int hakios_iceland_gpu_agx_load(void);          /* P123-118 (iceagx_stats): the GPU's load since the last look, percent; -1: none */
 uint64_t hakios_iceland_gpu_agx_ticks(void);
 void hakios_iceland_gpu_agx_facts(uint32_t * chip, uint64_t * gmem_base, uint64_t * trap, uint64_t * va_start, uint64_t * va_size);
 unsigned int ml_phys_read_word(vm_offset_t paddr);
@@ -403,6 +454,8 @@ bool hakios_iceland_gpu_tlbkeep(void);          /* PUD-G2: icegpu_tlbkeep=1 */
 bool hakios_iceland_gpu_say_nth(uint32_t n);    /* PUD-G3: icegpu_subchk=1's line limit */
 void hakios_iceland_gpu_agx_stat(void * line);  /* KFP: the 64-byte status line the GPU half keeps current */
 void agx_surface_wrote(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, uint32_t fence);    /* P2 surface table (GPU half) */
+bool agx_scanout_busy(uint64_t first_pa);       /* INST18W4 K18: iceagx_scansync (hakios_iceland_gpu.c) */
+bool agx_scanout_wait(uint64_t first_pa);
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);     /* KFP, KFIX: the physical aperture (sptm pmap.h) */
 boolean_t pmap_valid_address(uint64_t addr);
 void _disable_preemption(void);
@@ -414,6 +467,34 @@ static const AGXGpu agx_a840 = {
 	hakios_iceland_gpu_agx_map, hakios_iceland_gpu_unmap, hakios_iceland_gpu_agx_submit, hakios_iceland_gpu_agx_done,
 	hakios_iceland_gpu_wait, hakios_iceland_gpu_agx_ticks, hakios_iceland_gpu_agx_facts
 };
+
+/*
+ * INST17R8 N-01 in N-28 (iceid_set group 0x02, built in; owner 17 Dec: the GPU is the identity's chip's): what a MacBook Neo's
+ * System Information > Graphics/Displays reads from the accelerator, "model" (Chipset Model) = its chip's name and
+ * "gpu-core-count" (Total Number of Cores) = 5 (Apple's MacBook Neo tech specs: A18 Pro, 5-core GPU). Our A840's own count,
+ * the slices in the chip id's bits 7:4 (cx_misc SLICE_ENABLE_FINAL, bsd/dev/hakios_iceland_gpu.c:2074-2076; 3 here, Fedora's
+ * 0x44050a31), goes to the log only. Shown values only: IOClass, the personality, MetalPluginName / MetalPluginClassName, the
+ * nub's vendor-id / device-id (browsers) and /product graphics-featureset-class (Metal's family) are untouched, so AGX and
+ * Metal match and pick as before. Method: WhateverGreen (BSD-3-Clause) / NootedRed, method only: "model" on the
+ * accelerator so System Information names the GPU; written here.
+ */
+extern "C" uint32_t iceid_set_mask(void);       /* iokit/Kernel/IOPlatformExpert.cpp */
+
+static void
+agx_ident(IOService * accel)
+{
+	uint32_t chip = 0;
+	uint64_t base, trap, start, size;
+
+	if (!(iceid_set_mask() & 0x02)) {
+		return;
+	}
+	hakios_iceland_gpu_agx_facts(&chip, &base, &trap, &start, &size);
+	accel->setProperty("model", "Apple A18 Pro");
+	accel->setProperty("gpu-core-count", 5ULL, 32);
+	IOLog("agx: iceid_set: model \"Apple A18 Pro\", gpu-core-count 5 (MacBook Neo); our A840: %u slices (chip id %#x)\n",
+	    (chip >> 4) & 0xf, chip);
+}
 
 /*
  * The software stand-in (iceagx_selftest=3 only, the self-test's kernel connections only, one thread): a space is a list of
@@ -1311,6 +1392,7 @@ class AGXDeviceUserClient : public IOUserClient
 	void scopedClean(const AGXSubmitView * s);
 	void recordWrites(const AGXSubmitView * s, uint32_t fence);   /* GAIN10A item1: surface gens + P2 feed after a manifest submit */
 	void noteWrite(AGXBo * bo, uint32_t fence);                   /* GAIN10A item3: one BO's gen bump + P2 feed (lock_ held) */
+	void scanoutWait(const AGXSubmitView * s);                     /* INST18W4 K18: iceagx_scansync (no lock held) */
 	IOReturn scopedSubmit(const void * in, uint32_t inSize, void * out, uint32_t * outSize);
 	void scopedSubmitClean(const AGXSubmitView * s);              /* GAIN10A item3: whole-BO cleans of the scoped list */
 	/* KFIX (iceagx_impclean): on for this connection; submissions that cleaned imports, their pages, time, longest */
@@ -3556,6 +3638,7 @@ AGXDeviceUserClient::manifest(uint32_t method, const void * in, uint32_t inSize,
 	v.tags = (flags & kAGXManifestCpuTags) != 0;
 	v.scoped = (flags & (kAGXManifestHas | kAGXManifestComplete)) == (kAGXManifestHas | kAGXManifestComplete) &&
 	    (flags >> 8 & 0xff) == 0;
+	scanoutWait(&v);                        /* INST18W4 K18: a write to an on-screen surface waits for its release */
 	r = live(mSubmit, in, out, &v);
 	if (r == kIOReturnSuccess) {
 		recordWrites(&v, (uint32_t)((AGXAbiU64 *)out)->value);   /* GAIN10A item1: gens + the P2 surface table */
@@ -3710,6 +3793,46 @@ AGXDeviceUserClient::recordWrites(const AGXSubmitView * s, uint32_t fence)
 	IOLockUnlock(lock_);
 }
 
+
+/*
+ * INST18W4 K18 (iceagx_scansync, hakios_iceland_gpu.c agx_scanout_wait): sheng's submitManifest check (UniXNU Adreno740
+ * 29ae9924, MIT: a write entry on an imported buffer whose first physical page the display has on the screen blocks the
+ * submission until the display lets go of it), on a complete manifest of the A840 half only, as recordWrites feeds P2. The
+ * pages are read under lock_ (the first page of the whole import, as noteWrite keys the P2 table); the wait runs after it is
+ * dropped. At most four such buffers a submission (a frame writes one drawable); each wait is bounded on the GPU side.
+ */
+void
+AGXDeviceUserClient::scanoutWait(const AGXSubmitView * s)
+{
+	uint64_t pa[4];
+	uint32_t n = 0;
+
+	if (!s->scoped || gpu_ != &agx_a840) {
+		return;
+	}
+	IOLockLock(lock_);
+	for (uint32_t i = 0; i < s->acc_count && n < 4; i++) {
+		AGXAbiAccess a;
+		AGXBo * bo;
+		IOByteCount got = 0;
+		uint64_t first;
+
+		bzero(&a, sizeof(a));
+		memcpy(&a, s->acc + (size_t)i * s->acc_stride, s->acc_stride);
+		if ((a.pages_and_flags >> 30 & 2) == 0 || (bo = find(a.handle)) == NULL || !bo->imported || bo->memory == NULL ||
+		    bo->iova == 0) {
+			continue;
+		}
+		first = bo->memory->getPhysicalSegment(bo->from, &got, kIOMemoryMapperNone);
+		if (agx_scanout_busy(first)) {
+			pa[n++] = first;
+		}
+	}
+	IOLockUnlock(lock_);
+	for (uint32_t i = 0; i < n; i++) {
+		(void)agx_scanout_wait(pa[i]);
+	}
+}
 
 /* GAIN10A item3: one GPU-written BO's generation bump (recordWrites' body, shared with the scoped submit below);
  * lock_ held. The P2 feed is the A840 half's only, for an imported BO (see recordWrites). */
@@ -4341,6 +4464,40 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 }
 
 /*
+ * P123-118, iceagx_stats=1 (built in; 0 = as before): PerformanceStatistics on the accelerator, as Apple's GPU drivers have it, for the GPU
+ * history of Activity Monitor: it asks for this property of the service whose registry id the Metal device names (ours does) and
+ * takes "Device Utilization %" out of it. Made only when it is read, so nothing wakes up for it. Only what we measure is in it: no
+ * share of a renderer or tiler, no memory. (The load of each program stays empty: that needs a user client of Apple's class.)
+ */
+static OSObject *
+agx_perf_stats(void)
+{
+	static volatile SInt32 told;
+	OSDictionary * table;
+	OSNumber * n;
+	uint32_t on = 0;
+	int load;
+
+	(void)PE_parse_boot_argn("iceagx_stats", &on, sizeof(on));
+	if (on == 0 || (load = hakios_iceland_gpu_agx_load()) < 0) {
+		return NULL;
+	}
+	table = OSDictionary::withCapacity(1);
+	n = OSNumber::withNumber((unsigned long long)load, 32);
+	if (table != NULL && (n == NULL || !table->setObject("Device Utilization %", n))) {
+		OSSafeReleaseNULL(table);
+	}
+	OSSafeReleaseNULL(n);
+	if (table != NULL && told == 0 && OSIncrementAtomic(&told) == 0) {
+		char name[33] = {};
+
+		proc_selfname(name, sizeof(name));
+		IOLog("agx: iceagx_stats=1: %s reads the GPU's load: %d %% since DCVS began (from now on: since the last look)\n", name, load);
+	}
+	return table;
+}
+
+/*
  * who looks for the plug-in: Metal's discovery reads MetalPluginName in every process that asks for a device. For an agx-nmv2
  * process (above) the answer to MetalPluginName / MetalPluginClassName is NativeMetal's (returned, retained), and the line
  * says so for both keys; NULL: the registry's value.
@@ -4355,6 +4512,9 @@ agx_note_read(const char * key)
 
 	if (key == NULL) {
 		return NULL;
+	}
+	if (strcmp(key, "PerformanceStatistics") == 0) {
+		return agx_perf_stats();        /* P123-118 */
 	}
 	plugin = strcmp(key, "MetalPluginName") == 0;
 	if (!plugin && strcmp(key, "MetalPluginClassName") != 0) {
@@ -4401,13 +4561,15 @@ AGXAccelerator::copyProperty(const char * key) const
 	return nm != NULL ? nm : IOService::copyProperty(key);
 }
 
-/* the whole table (IORegistryEntryCreateCFProperties): an agx-nmv2 process gets a copy with NativeMetal's two names */
+/* the whole table (IORegistryEntryCreateCFProperties): an agx-nmv2 process gets a copy with NativeMetal's two names; P123-118: every
+ * process one with the GPU's load */
 bool
 AGXAccelerator::serializeProperties(OSSerialize * s) const
 {
 	char name[33] = {};
 	OSDictionary * table;
-	bool ok;
+	OSObject * stats;
+	bool ok = true;
 	int route;
 
 	proc_selfname(name, sizeof(name));
@@ -4416,17 +4578,25 @@ AGXAccelerator::serializeProperties(OSSerialize * s) const
 	if (route == 2 && agx_is_render_server(name, sizeof(name))) {
 		agx_nm_told();
 	}
-	if (route != 1 || (table = dictionaryWithProperties()) == NULL) {
+	stats = agx_perf_stats();       /* P123-118 */
+	if ((route != 1 && stats == NULL) || (table = dictionaryWithProperties()) == NULL) {
+		OSSafeReleaseNULL(stats);
 		return IOService::serializeProperties(s);
 	}
-	if (agx_is_render_server(name, sizeof(name))) {
-		agx_nm_told();
+	if (stats != NULL) {
+		(void)table->setObject("PerformanceStatistics", stats);
+		OSSafeReleaseNULL(stats);
 	}
-	ok = agx_set(table, "MetalPluginName", "NMAdrenoMetal") && agx_set(table, "MetalPluginClassName", "NMAdrenoMetalDevice") &&
-	    table->serialize(s);
+	if (route == 1) {
+		if (agx_is_render_server(name, sizeof(name))) {
+			agx_nm_told();
+		}
+		ok = agx_set(table, "MetalPluginName", "NMAdrenoMetal") && agx_set(table, "MetalPluginClassName", "NMAdrenoMetalDevice");
+	}
+	ok = ok && table->serialize(s);
 	OSSafeReleaseNULL(table);
 	/* (agx_note_read's line, so its format is shared) */
-	if (ok && OSIncrementAtomic(&agx_reads) < 24) {
+	if (route == 1 && ok && OSIncrementAtomic(&agx_reads) < 24) {
 		IOLog("agx: %s reads %s%s%s%s\n", name, "all properties", ": ", "NMAdrenoMetal", "");
 	}
 	return ok;
@@ -5332,6 +5502,7 @@ agx_accelerator_publish(const char * why)
 			IOLog("agx: %s: vendor-id 0x5143, device-id %#x%s\n", kAGXNubName, chip, chip != 0 ? "" : " (none: no chip id)");
 		}
 	}
+	agx_name_sgx(nub);                      /* P123-118 (before the registration: nobody sees it without its name) */
 	nub->registerService(kIOServiceSynchronous);
 	agx_nub = nub;
 	ok = true;

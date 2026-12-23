@@ -77,6 +77,11 @@ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
 // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
 // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
 extern "C" {volatile uint32_t native_legacy_direct[14];}
+// Kernel C2 d: fence waits of the direct path that reached 250 ms, alone. [12] above counts them too and, with
+// icegop_fencewait=1, the same wait once more when it is given up at 1 s, so [12] is not "frames cut" any more; this one
+// is the 250 ms count by itself (the [ZC] line's last field "250 ms waits N", kept short: the console cuts a line at ~330 characters; the 10 s
+// direct line's "N reached 250 ms").
+extern "C" {volatile uint32_t native_legacy_fence250;}
 extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
@@ -155,6 +160,11 @@ extern "C" void hakios_iceland_dpu_scanw_totals(uint64_t *by_latch,uint64_t *bef
 // iceland w6-perf, vsync-lock=1: the panel's frame counter and the time since its refresh began (read only, bsd/dev/hakios_iceland_dpu.c)
 extern "C" bool hakios_iceland_dpu_refresh_probe(void);
 extern "C" bool hakios_iceland_dpu_refresh(uint32_t *frame,uint64_t *since_ns,uint32_t *since_q16);
+// P123-64 (icevrr; each does nothing and answers 0 without it): a picture is coming; the rate's number (odd: not the plain 120 Hz); us
+// until the long frame being scanned at rest ends (0: a 120 Hz frame)
+extern "C" void hakios_iceland_dpu_awake(void);
+extern "C" uint32_t hakios_iceland_dpu_rate_epoch(void);
+extern "C" uint32_t hakios_iceland_dpu_long_left(void);
 // CH2 item 1 (bsd/dev/hakios_iceland_dpu.c): icedpu_vblirq=1 counts the DPU's vblank interrupt (SPI 115) against the refresh
 // tick, read only for the present path; =2 the tick and the direct path's latch check run at the interrupt (one-shot, armed by
 // each tick), the timer only a backup; 64 spurious interrupts in a row: the timer alone again.
@@ -173,6 +183,8 @@ extern "C" void hakios_iceland_gpu_fence_unwatch(void);
 extern "C" void hakios_iceland_gpu_fence_late(uint32_t target);   // PERF1 item 3 (icegpu_fboost)
 // P2: the per-surface producer table (agx_surface_wrote's; empty until a producer feeds it): read at each flip, counted only
 extern "C" bool agx_surface_fence(uint64_t first_pa,uint32_t *fence);
+// INST18W4 K19 (icefb_latch): the surfaces on the screen, for the GPU half's iceagx_scansync (hakios_iceland_gpu.c, K18)
+extern "C" void agx_scanout_set(uint64_t shown_pa,uint64_t pending_pa);
 // The lock's counters for the report (NativeGopDisplayProbe.cpp): [0] ticks placed by the panel's phase, [1] by the period only,
 // [2] by the tick's own clock, [3] stops when idle, [4] starts after one, [5] the measured period in ps, [6] refreshes a tick,
 // [7] phase error sum (us) and [8] its count, [9] time since the refresh at the tick, sum (us), [10] late ticks, [11] phase dropped
@@ -821,7 +833,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // once calibrated. The 100 ms is the PR's; the period is OUR panel's measured one (native_legacy_lock[5]).
     uint64_t lockIdle=0;bool vbIdleSaid=false;
     static bool vbIdleOn() {static int on=-1;if(on<0){unsigned v=0;PE_parse_boot_argn("icedisp_vbidle",&v,sizeof v);on=v!=0;}return on==1;}
-    uint32_t lockSwaps=0,lockF0=0;
+    uint32_t lockSwaps=0,lockF0=0,lockEpoch=0;
     uint64_t lockT0=0,lockPeriodQ16=0,lockLastStart=0,lockErrUs=0,lockErrN=0;
     unsigned lockK=1;
     static constexpr uint64_t kLockLeadUs=250;    // after the refresh began, so the tick reads a small, fresh time since it
@@ -996,6 +1008,48 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     unsigned vblMode;
     IOInterruptEventSource *vblSource;
     bool vblTick;
+    // INST21P3 P3-2, boot-arg icetp_vbl (code default 0, not built in; needs icedpu_vblirq=2 so vblCb runs): the hardware vblank
+    // edges feed the icetp period / phase estimator above. Before, only swap completions did (retireSwap), and a completion is
+    // not an edge: the log said "calibrated 0" with a panel that takes two refreshes for one frame in four. Method: UniXNU
+    // GopFramebuffer d0848aa / 530edd8 (the 64-vblank period estimate; BSD-2-Clause-Patent, its latch-up hunks GPL-derived: the
+    // method only, nothing copied), LF-07 (surv14); the estimator itself is the one above (tpEstObserve, with icedisp_tpcal's
+    // multi-refresh grid), unchanged: only its input is. vblCb (interrupt context) stores the edge's time and bumps a sequence
+    // number (no lock, no allocation, no log); the work loop (vblWork, after every armed vblank) takes the newest pair, counts
+    // edges the work loop missed (a sequence jump) and feeds the edge. While edges arrive (the last fed one is younger than 30
+    // refreshes) completions no longer feed the estimator (their phase is not an edge's); with no edge for 30 refreshes (no vsync
+    // client armed the interrupt) they feed it as before. No initializers (see validatedAt).
+    volatile uint64_t tvAt;     // the last edge's mach_absolute_time (vblCb)
+    volatile uint32_t tvSeq;    // edges the interrupt saw (vblCb)
+    uint32_t tvSeen;            // the sequence number the work loop has taken
+    uint32_t tvStat[4];         // edges fed, edges missed (sequence jumps), completions that fed because no edge was fresh, calibrations
+    uint64_t tvFed;             // the time of the last edge fed
+    bool tvOn;
+    void tvConsume() {
+        const uint32_t s1=__atomic_load_n(&tvSeq,__ATOMIC_ACQUIRE);
+        if(s1==tvSeen)return;
+        const uint64_t t=tvAt;
+        if(__atomic_load_n(&tvSeq,__ATOMIC_ACQUIRE)!=s1)return;     // an edge arrived while reading: the next call takes the pair
+        if(s1-tvSeen>1)tvStat[1]+=s1-tvSeen-1;
+        tvSeen=s1;
+        if(t<=tvFed)return;                                         // (the same edge twice: the interrupt stored the time before it counted)
+        tvFed=t;tvStat[0]++;
+        if(tvStat[0]==1)IOLog("disp: icetp_vbl=1: the first hardware vblank edge feeds the estimator (sequence %u)\n",s1);
+        const bool was=tpEstPeriod!=0;
+        tpEstObserve(t);
+        if(!was && tpEstPeriod) {
+            tvStat[3]++;
+            const uint64_t period=tpEstPeriod,phase=period?t%period:0;
+            IOLog("disp: icetp_vbl=1: calibrated 1 from the hardware vblank: period %llu us (nominal %llu us), phase %llu us (the edge at %llu us "
+                  "uptime, modulo the period); %u edges fed, %u missed, %u completions fed meanwhile\n",absToUs(period),absToUs(vsyncInterval),
+                  absToUs(phase),absToUs(t),tvStat[0],tvStat[1],tvStat[2]);
+        }
+    }
+    // retireSwap's feed: a completion feeds the estimator unless a hardware edge fed it within the last 30 refreshes (icetp_vbl=1)
+    void tpEstFromCompletion(uint64_t now) {
+        if(tvOn && tvFed && vsyncInterval && now>tvFed && now-tvFed<vsyncInterval*30){return;}
+        if(tvOn)tvStat[2]++;
+        tpEstObserve(now);
+    }
 #else
     static constexpr bool kVsyncFree=false;
 #endif
@@ -1137,16 +1191,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void zcTick() {
         const uint64_t now=mach_absolute_time();
         const uint32_t cur[8]={native_legacy_direct[0],uint32_t(native_legacy_swapstat[7]),native_legacy_direct[9],native_legacy_direct[13],
-                               native_legacy_direct[12],native_legacy_direct[5],uint32_t(native_legacy_swapstat[10]),0};
+                               native_legacy_direct[12],native_legacy_direct[5],uint32_t(native_legacy_swapstat[10]),native_legacy_fence250};
         uint64_t ns=0;
         if(zcAt)absolutetime_to_nanoseconds(now-zcAt,&ns);
         if(zcAt && ns<10000000000ull)return;
         if(zcAt) {
             uint32_t d[8],w[8];
             for(unsigned i=0;i<8;++i){d[i]=cur[i]-zcPrev[i];w[i]=zcWhy[i]-zcPrev[8+i];}
-            IOLog("disp: [ZC] %u s: direct %s; zc %u copy %u (off %u half %u bypass %u latch %u scaled %u stride %u slot %u); fence waits %u (8 ms or more %u, cut %u, longest %u us); latches %u (mean %u us, longest %u us); released with no latch %u\n",
+            IOLog("disp: [ZC] %u s: direct %s; zc %u copy %u (off %u half %u bypass %u latch %u scaled %u stride %u slot %u); fence waits %u (8 ms or more %u, cut %u, longest %u us); latches %u (mean %u us, longest %u us); released with no latch %u; 250 ms waits %u\n",
                   unsigned(ns/1000000000ull),directOn?"on":"off",d[0],d[1],w[0],w[1],w[2],w[3],w[4],w[5],w[6],d[2],d[3],d[4],
-                  uint32_t(native_legacy_direct[11]),d[6],d[6]?d[5]/d[6]:0,uint32_t(native_legacy_direct[4]),w[7]);
+                  uint32_t(native_legacy_direct[11]),d[6],d[6]?d[5]/d[6]:0,uint32_t(native_legacy_direct[4]),w[7],d[7]);
         }
         for(unsigned i=0;i<8;++i){zcPrev[i]=cur[i];zcPrev[8+i]=zcWhy[i];}
         zcAt=now;
@@ -1196,6 +1250,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!directOn)return;
         zchClose(why);   // S13-010
         directOn=false;directBoot=true;shownSlot=-1;retiringSlot=-1;
+        scanNote(-1);   // K19 icefb_latch: nothing of the slots on the screen any more
         for(auto &slot:directSlots)if(slot.surface){slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);}
     }
 #else
@@ -1359,13 +1414,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!known){fenceFor=nullptr;return true;}
         if(fenceSince) {
             uint64_t late=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&late);
-            // CHK D2, icegop_fencewait=1 (default 0: 50 ms, as before): a late fence is not taken for done at 50 ms (the frame
+            // CHK D2, icegop_fencewait=1 (code default 0: 50 ms, as before; built in =1 since kernel C, =0 on a line = 50 ms): a late fence is not taken for done at 50 ms (the frame
             // would be scanned while the GPU still draws it; UniXNU-caihong 9977d5de CH-D2); the wait goes on to 1 s, then gives up
             // as before (a stuck GPU slows the display, never stops it)
             if(late>=(fenceWait()?1000000000ull:50000000ull)) {
                 if(p2On()){p2Stat[12]++;p2Line();}   // P2: cut by the cap (the frame goes with its fence not back)
                 native_legacy_direct[12]=native_legacy_direct[12]+1;fenceFor=nullptr;
-                if(fenceWait())IOLog("icegop: icegop_fencewait=1: a fence 1 s late: the frame goes (%u so far)\n",native_legacy_direct[12]);
+                // kernel C3 (review kc2-attack-c2-kernel): [12] is raised at 250 ms (with native_legacy_fence250, same statement) and
+                // here at the cap; the difference is the frames given up at the cap, this one included (the frame count, not 2 for 1)
+                if(fenceWait())IOLog("icegop: icegop_fencewait=1: a fence 1 s late: the frame goes (%u so far)\n",
+                                     uint32_t(native_legacy_direct[12]-native_legacy_fence250));
                 return true;
             }
         }
@@ -1404,6 +1462,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(ns>=250000000ull && !fenceSlow) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
             native_legacy_direct[12]=native_legacy_direct[12]+1;
+            native_legacy_fence250=native_legacy_fence250+1;   // kernel C2 d: the 250 ms count alone
             fenceSlow=true;
         }
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -1465,6 +1524,35 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static bool qoWord() {static int64_t c=-1;return argOnce(c,"icedisp_qorder",1)!=0;}
     static bool qoSort() {static int64_t c=-1;return argOnce(c,"icedisp_qorder",1)==2;}   // =2: also re-link an interior inversion (opt-in; default 1 counts)
     static bool retfixOn() {static int64_t c=-1;return argOnce(c,"icedisp_retfix",1)!=0;}
+    // INST18WA D-RETIRE, icefb_retirefix=1 (code default 0): see finishTransfer. fixCount = failed retirements recovered, fixHead = of
+    // those, the swap was still the queue's head (the two rules above need it not to be); fixLines bounds the log.
+    static bool retirefixOn() {static int64_t c=-1;return argOnce(c,"icefb_retirefix",0)==1;}
+    uint32_t fixCount,fixHead,fixLines;   // no initializers (see validatedAt)
+    // INST21P3 P3-3, boot-arg icedmerge (code default 0, not built in; 1 counts and checks, changes no decision): the family's
+    // completion is by request already (retireSwap -> activateOnlyPendingSwap(request) takes ONLY the head and only when the head
+    // is that request; the hardware-cursor swap (curApply==2) retires itself through finishTransfer(request) while transferred is
+    // set, so a frame behind it cannot be kicked or completed until it is done). First check of the plan, done here by reading:
+    // a cursor swap that jumped to the head cannot complete a frame early, because completeCurrentSwap runs on the slot
+    // activateOnlyPendingSwap filled with that very request. The merge (a ready swap behind a cursor-only swap goes in the same
+    // kick pass) is kickSwapQueue's rekick loop. So the word counts and proves it, per boot: dmStat[0] merged = a cursor-only swap
+    // retired with a validated swap already behind it (that one is taken by the same kick pass), [1] completed by its own ID,
+    // [2] early return refused = a completion asked for a request that was not the head, refused, no other swap completed in its
+    // place, [3] a cursor-only swap completed with the swap behind it NOT the one the loop takes next (never expected).
+    // Method: yzddmr6 8521b56 / 98c9642 (a swap completes by its own swap ID, a late frame is refused not completed early).
+    // No initializers (see validatedAt).
+    static bool dmWord() {static int64_t c=-1;return argOnce(c,"icedmerge",0)==1;}
+    uint32_t dmStat[4];
+    uint32_t dmLines;
+    void dmLine(const char *why) {
+        if(dmLines++<6 || (dmStat[1]%2000)==0)
+            IOLog("disp: icedmerge=1: %s: merged %u (a cursor-only swap retired with a ready swap behind it), completed by its own ID %u, "
+                  "early return refused %u, odd %u\n",why,dmStat[0],dmStat[1],dmStat[2],dmStat[3]);
+    }
+    // retireSwap's own policy gate, so a refusal can be told from a failure: forced, or one of the two boot-args on
+    static bool retireByPolicy(bool force) {
+        static int64_t retireArg=-1,presentArg=-1;
+        return force || argOnce(retireArg,"offline-legacy-retire",0)==1 || argOnce(presentArg,"offline-legacy-cpu-present",0)==1;
+    }
     bool useOwnFence() const {return pipeOn() || p2On() || (!fake && ownOn());}
     const OriginalLegacySwapRequest *stagedFor;uint32_t stageStat[3];   // staged request; slots mapped ahead, already mapped, no slot (no initializers)
     const OriginalLegacySwapRequest *qoLast;                             // compared only, never read through
@@ -1644,6 +1732,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         orderClean(slot);                          // KIT3 G5: icevsync_order (nothing without the word)
         gl4Flip(next,slot);                        // GL4 (P2: also for icefps_pipe's flip at the latch)
         if(p2On())p2Flip(directSlots[slot].physical);   // P2: the per-surface table read (counted only)
+        scanNote(slot);                            // K19 icefb_latch: shown + this slot on the screen from here
 #endif
         if(ftOn)markWords(3,next);
         const bool pllArmed=pllOn() && latchTimer;
@@ -1678,6 +1767,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         IOLog("disp: S16-K1: icefence_own=%u icefps_stage=%u%s icedisp_qorder=%u (1 counts, 2 re-links) icedisp_retfix=%u icedisp_tpcal=%u\n",ownOn()?1:0,stageWord()?1:0,
               pipeMode==2?"":" (idle: needs icefps_pipe=1)",qoSort()?2:(qoWord()?1:0),retfixOn()?1:0,tpCalWord()?1:0);
         if(ftOn)hakios_ft_mark(7,this,pipeMode==2,0);
+        IOLog("disp: icedmerge=%u (%s)\n",dmWord()?1:0,dmWord()?"counts cursor-only swaps merged into the kick pass, swaps completed by their own ID and early returns refused; changes no decision":"as before");
+        IOLog("disp: icefb_retirefix=%u (%s)\n",retirefixOn()?1:0,retirefixOn()?"a failed retirement clears transferred and forgets the swap (D-RETIRE)":"as before");
     }
     // ---- P2 (01 Dec), boot-arg icep2=1 (default 0: p2Mode 1, and every use is behind p2On()) ----------------------------------
     // WS1: a frame is one serial chain -- ~2 ms of WindowServer CPU, then ~3.7 ms of its GPU work waited for INSIDE its commit
@@ -1717,6 +1808,27 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     uint64_t p2LineAt;
     bool p2On() const {return p2Mode==2;}
+    // INST18W4 K19, icefb_latch (code default 1, =0 off): the scanout busy / released bridge. Sheng's way first: UniXNU
+    // GopFramebuffer d564ac8a + 42386303 (BSD-2-Clause-Patent; NativeLegacyDisplay native_dpu_scanout_busy /
+    // native_dpu_scanout_released, bridged to native_adreno_scanout_busy / _released): the DPU says which surface it scans and
+    // wakes the GPU's waiting writers at each latch (after shownSlot=pendingSlot). Ours, no backend table: right before each
+    // direct flip the shown slot and the slot about to be flipped are published by their first page (the P2 key), and again
+    // whenever they change (the latch, the return to the panel memory, a fault, stop); agx_scanout_set wakes a writer whose
+    // surface left. The GPU half (iceagx_scansync, K18) holds a manifest write to either until then. d564ac8a's LatchupBroken is
+    // ours already (tpHold / tpEst take the 2-frame latch-up stamp at once, tpStat[2] / tpEstStat[2]); its relbuf notify is
+    // PERF11A's; its board DPU backend and dual-ring fences are not taken (our DPU 13 is hakios_iceland_dpu.c's one panel path,
+    // one GPU ring).
+    static bool fbLatchOn() {
+        static int64_t c=-1;const bool first=c<0;const bool on=argOnce(c,"icefb_latch",1)!=0;
+        if(first)IOLog("disp: icefb_latch=%u: the on-screen direct slots are %s (iceagx_scansync's release bridge)\n",on?1u:0u,on?"published at each flip and latch":"not published");
+        return on;
+    }
+    void scanNote(int flipping) {
+        if(!fbLatchOn())return;
+        const uint64_t shown=(directOn && !directBoot && shownSlot>=0 && shownSlot<int(kDirectSlots))?directSlots[shownSlot].physical:0;
+        const uint64_t next=(directOn && flipping>=0 && flipping<int(kDirectSlots))?directSlots[flipping].physical:0;
+        agx_scanout_set(shown,next);
+    }
     // S10G-G (14 Dec 2026) irqdone, boot-arg iceagx_irqdone (built in =1; =0 off; 2..8 = the slice in ms): the flip of a direct-path frame is made from the
     // GPU's completion interrupt (the P2 arming above, for the fence this take-up waits for; icep2 and its own-fence change are NOT needed) and the
     // backstop is a slice timer (irqSlice us, default 2000 = S11-030's 2 ms slice; the panel's refresh is 8.33 ms, so 8 = HM-08's one-refresh
@@ -1888,6 +2000,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t pllLatchUs(bool first,uint64_t now) {
         const uint32_t base=fastPoll()?200:500;
         if(!pllOn())return base;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(const uint32_t left=hakios_iceland_dpu_long_left()){pllEdge=0;return left>450?left-300:150;}   // P123-64 (icevrr): nothing latches before the long frame's end
+#endif
         if(!first){pllN[2]++;return 150;}
         if(!vsyncNext || !vsyncInterval){pllN[4]++;pllEdge=0;return base;}
         uint64_t edge=vsyncNext;
@@ -1968,6 +2083,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         shownSlot=pendingSlot;pendingSlot=-1;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        scanNote(-1);                                                        // K19 icefb_latch: the buffer before it is released
+#endif
         stat(10);note(5,shownSlot,latchRequest);
         if(ftOn)hakios_ft_mark(5,latchRequest,latchIrq?vblAt:0,latchIrq?1:0);   // FPS1: the latch's interrupt and frame counter
         hakios_ft_disp(4,latchRequest,latched?1:0);   // FT1: latched
@@ -1991,6 +2109,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(hakios_iceland_dpu_fix())retiringSlot=shownSlot;                  // gains2: icedtr_fix=1
         flip(hakios_iceland_dpu_panel_iova(),directPanelStride);
         directBoot=true;shownSlot=-1;
+        scanNote(-1);                                                        // K19 icefb_latch: the panel memory, no slot
 #else
         flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
 #endif
@@ -2078,6 +2197,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
     // the last client is removed.
     void armVsync() {
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(!fake)hakios_iceland_dpu_awake();   // P123-64 (icevrr): every kick is the first sign of a picture: 120 Hz again before it is drawn
+#endif
         if(!vsyncTimer || vsyncArmed || !(kVsyncFree || vsyncWanted()) || (fake && !fakePlugged))return;
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -2095,7 +2217,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // later as the backup), else the timer as before
     void wakeTick(uint64_t at) {
         vsyncArmed=true;
-        if(vblMode==2 && hakios_iceland_dpu_vblirq_arm()) {
+        // P123-64 (icevrr): in a long frame the next vblank is up to 33 ms away: the timer, so the first picture after a rest is drawn at once
+        if(vblMode==2 && !hakios_iceland_dpu_long_left() && hakios_iceland_dpu_vblirq_arm()) {
             uint64_t backup=0;nanoseconds_to_absolutetime(50000000ull,&backup);
             vsyncTimer->wakeAtTime(at+backup);return;
         }
@@ -2104,12 +2227,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static void vblCb(void *ctx) {      // interrupt context (hakios_iceland_dpu.c vb_irq)
         NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(ctx);
         if(self && self->ftOn)self->vblAt=mach_absolute_time();   // FPS1 probe: the interrupt's time (one store, iceft=1 only)
+        if(self && self->tvOn){self->tvAt=mach_absolute_time();__atomic_add_fetch(&self->tvSeq,1,__ATOMIC_RELEASE);}   // P3-2 icetp_vbl: edge time, then its sequence number
         if(self && self->vblSource)self->vblSource->interruptOccurred(nullptr,nullptr,0);
     }
     static void vblFired(OSObject *owner,IOInterruptEventSource *,int) {static_cast<NativeLegacyDisplay *>(owner)->vblWork();}
     // The work loop, after an armed vblank (or the fallback's wake): the direct path's latch is checked at the edge it latches
     // on; the tick runs unless this edge is before the refresh the tick wants (vsync=60: every second one), then the next edge.
     void vblWork() {
+        if(tvOn)tvConsume();                // P3-2 icetp_vbl: this edge into the estimator
         if(!vsyncTimer || !vsyncArmed)return;
         if(latchRequest) {
             // FPS1 probe: this work is the vblank interrupt's when its time is fresh (not the fallback's wake)
@@ -2123,14 +2248,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         vblTick=true;vsyncTick();vblTick=false;
     }
     void startVbl(IOWorkLoop *loop) {
-        unsigned want=0;PE_parse_boot_argn("icedpu_vblirq",&want,sizeof want);
-        if(!want)return;
+        unsigned want=0,tvWord=0;PE_parse_boot_argn("icedpu_vblirq",&want,sizeof want);PE_parse_boot_argn("icetp_vbl",&tvWord,sizeof tvWord);
+        tvOn=false;
+        if(!want) {
+            IOLog("disp: icetp_vbl=%u: %s\n",tvWord==1?1u:0u,tvWord==1?"NOT active: icedpu_vblirq is not set (the vblank interrupt is off); completions feed the estimator":"swap completions feed the icetp estimator");
+            return;
+        }
         if(want==2) {
             vblSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::vblFired);
             if(vblSource && loop->addEventSource(vblSource)!=kIOReturnSuccess)OSSafeReleaseNULL(vblSource);
         }
         vblMode=hakios_iceland_dpu_vblirq_start(vblSource?&NativeLegacyDisplay::vblCb:nullptr,this);
         if(vblMode!=2 && vblSource){loop->removeEventSource(vblSource);OSSafeReleaseNULL(vblSource);}
+        tvOn=tvWord==1 && vblMode==2;
+        IOLog("disp: icetp_vbl=%u: %s\n",tvWord==1?1u:0u,tvOn?"the hardware vblank edges (vblCb) feed the icetp period / phase estimator; completions feed it only with no edge for 30 refreshes":
+              tvWord==1?"NOT active: the vblank interrupt does not run in mode 2 (icedpu_vblirq=2 needed); completions feed the estimator":"swap completions feed the icetp estimator");
     }
     void stopVbl() {
         if(vblMode)hakios_iceland_dpu_vblirq_off(false);
@@ -2199,6 +2331,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             // The period: over every frame since the first tick (refresh starts where the phase is known, else tick times)
             const uint64_t at=start?start:now;
+            // P123-64 (icevrr): the counter takes a long frame for one: the average starts anew once the panel is back at the plain 120 Hz
+            const uint32_t epoch=hakios_iceland_dpu_rate_epoch();
+            if(epoch!=lockEpoch || (epoch&1)){lockEpoch=epoch;lockT0=0;}
             if(!lockT0){lockT0=at;lockF0=frame;}
             else if(frame-lockF0>=64 && at-lockT0>=lockSecond) {
                 lockPeriodQ16=((at-lockT0)<<16)/(frame-lockF0);
@@ -2332,6 +2467,9 @@ public:
         stopVsync();
         transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;scaledWidth[i]=0;scaledHeight[i]=0;bzero(letterRect[i],sizeof(letterRect[i]));}gpuRequest=nullptr;gpuRetired=false;
         directToBoot();latchRequest=nullptr;pendingSlot=-1;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        scanNote(-1);   // K19 icefb_latch
+#endif
         for(auto &view:views)dropView(&view);
         forgetCopyFence();
         p2Stop();                   // P2: the GPU interrupt's callback cleared before its event source goes
@@ -2713,6 +2851,11 @@ public:
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         qoLook(request);                // S16-K1 LF-05 icedisp_qorder: the queue's order, counted (read only)
         if(curArmed && curApply(request)==2) {   // S12-006: a swap that only moves / changes / hides the pointer: registers, then retired
+            if(dmWord()) {   // P3-3 icedmerge: counted only
+                const OriginalLegacySwapRequest *behind=queuedBehind(request);
+                if(behind && isValidated(behind)) {dmStat[0]++;dmLine("a cursor-only swap with a ready swap behind it");}
+                else if(behind)dmStat[3]++;
+            }
             transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,0);finishTransfer(request,true);return;
         }
         if(tpHold(request))return;      // CAIHONG1 icedisp_tp: a swap meant for a later refresh waits for it (tpHold)
@@ -2843,6 +2986,7 @@ public:
                 gl4Flip(request,slot);                     // GL4: this flip's record (and the GPU state right before it)
                 if(p2On())p2Flip(directSlots[slot].physical);   // P2: the per-surface table read (counted only)
                 orderClean(slot);                          // KIT3 G5: icevsync_order (nothing without the word)
+                scanNote(slot);                            // K19 icefb_latch: shown + this slot on the screen from here
 #endif
                 if(ftOn)markWords(3,request);  // FPS1: the words and the frame counter right before the flip
                 if(pllOn() && latchTimer){latchStart=mach_absolute_time();latchTimer->setTimeoutUS(pllLatchUs(true,latchStart));pllArmed2=true;}   // S13-013: armed before the flush
@@ -3380,7 +3524,11 @@ public:
         static int64_t retireArg=-1,presentArg=-1;   // CHK D5
         const unsigned retire=argOnce(retireArg,"offline-legacy-retire",0),cpuPresent=argOnce(presentArg,"offline-legacy-cpu-present",0);
         if(!(retire==1 || cpuPresent==1 || force))return false;
-        if(!activateOnlyPendingSwap(request))return false;
+        if(!activateOnlyPendingSwap(request)) {
+            if(dmWord()){dmStat[2]++;dmLine("a completion for a swap that is not the head was refused");}   // P3-3: nothing else completed in its place
+            return false;
+        }
+        if(dmWord()){dmStat[1]++;if(dmStat[1]==1)dmLine("first swap completed by its own ID");}   // P3-3
         stat(11);note(6,-1,request);
         hakios_ft_disp(5,request,0);   // FT1: retired
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -3390,7 +3538,7 @@ public:
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-        tpEstObserve(mach_absolute_time());   // KERNB Task3 icetp: a confirmed completion feeds the period estimator
+        tpEstFromCompletion(mach_absolute_time());   // KERNB Task3 icetp: a confirmed completion feeds the period estimator (P3-2: unless icetp_vbl=1 has a fresh hardware edge)
 #endif
         native_legacy_retirement_observed(this);
         return true;
@@ -3419,6 +3567,20 @@ public:
                 transferred=false;removeValidated(request);
                 if(retfixCount++<4)IOLog("disp: icedisp_retfix=1: a copy-path retirement refused (the swap is not the queue's head, %u so far): the next swap is not refused\n",retfixCount);
                 kickSwapQueue();
+            } else if(retirefixOn() && retireByPolicy(force) && transferred && !latchRequest && !gpuRequest) {
+                // INST18WA D-RETIRE, icefb_retirefix=1 (code default 0): UniXNU/GopFramebuffer PR #16 33e1ccb (BSD-2-Clause-Patent; method
+                // only, written here). The two rules above act only when the swap is no longer the queue's head. A retirement the family
+                // refuses while the swap still IS the head (or the queue is empty) was left `transferred` for good too: every later swap
+                // was refused. As 33e1ccb's finishTransfer / latchTick branches: the swap is forgotten, `transferred` cleared, and the head
+                // kicked only if it is another swap (kicking the same head again would run the refused retirement in a loop). Not for a
+                // refusal by policy (retirement off by boot-arg: the single-frame latch is kept) nor with a latch / GPU copy in flight.
+                // 33e1ccb's timedKickDeferred and snapshotPin endAction have no counterpart in this tree; pipeAhead's retirement (REQUEST at
+                // its latch) keeps `transferred` on purpose, NEXT being in flight, and is not touched.
+                const OriginalLegacySwapRequest *head=pendingSwapRequest();
+                transferred=false;removeValidated(request);
+                fixCount++;if(head==request)fixHead++;
+                if(fixLines++<4)IOLog("disp: icefb_retirefix=1: a failed retirement no longer holds the display (%u recovered, %u with the swap still the head)\n",fixCount,fixHead);
+                if(head && head!=request)kickSwapQueue();
             }
 #endif
             return;

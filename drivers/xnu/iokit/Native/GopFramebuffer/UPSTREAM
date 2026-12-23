@@ -62,3 +62,8 @@ EDID / maker / name / size), then hot plug 1 (dpoPlugCb); setDigitalOutMode on a
 (hakios_iceland_dpout_set_mode), and the link's change unplugs / resizes / plugs. Each copied frame is cleaned to memory
 (dpoClean). The DP-out display claims no layer scaling (RGBLayer 1/1): WindowServer scales HiDPI modes, the DPU scans 1:1.
 NativeLegacyDisplay.cpp calls hakios_iceland_dpout_start() at the panel's start (nothing without icedp_out).
+Changed here (INST18W4 K19): icefb_latch (code default 1, =0 off), the scanout busy / released bridge after GopFramebuffer d564ac8a
+and 42386303 (BSD-2-Clause-Patent; method, written for this class): scanNote publishes the shown and the flipped direct slot's first
+page to bsd/dev/hakios_iceland_gpu.c agx_scanout_set before each direct flip and at each latch / return to the panel memory / fault /
+stop, for the GPU half's iceagx_scansync (K18). d564ac8a's LatchupBroken is already here (tpHold / tpEst), its relbuf notify is
+PERF11A's; its DPU backend table and dual-ring fences are not taken.

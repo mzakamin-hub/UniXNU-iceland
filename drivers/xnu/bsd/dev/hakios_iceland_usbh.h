@@ -18,13 +18,14 @@
  *   0x20 VBUS  the OTG boost through the charger firmware, as the owner's Linux does it (qcom_battmgr OPLUS): only after
  *              the firmware's own OTG-enable notification, only with a cable in and NO charger or computer (USB online
  *              0, UCSI partner not DFP), never under 3600 mV / 15 % / outside 0..45 C, at most iceusbh_ma mA (default
- *              500, at most 2000) and iceusbh_vbus_s s (default 1200) per attach; off at once on any of these.
+ *              500, at most 2000) and iceusbh_vbus_s s (default 0 = no time limit, P123-98; 1200 = the old 20 minutes) per
+ *              attach; off at once on any of the other limits.
  *   0x40 QEMU  (QEMU only; refused on a Qualcomm CPU) the host code of 0x04 on QEMU's qemu-xhci (PCI ECAM, BAR0).
  * With 0x04: iceusbh_at=S forces the host role ONCE, S s after the device start, whatever holds the console (sheng's
  * usb-host=<s>: the unattended test; no VBUS is made by it), and iceusbh_back=S (default 120) is the time in the host
  * role before the device role (the console) comes back, for the forced and the time rule (not the cable rule).
- * VBUS: iceusbh_ma=MA (100 .. 2000, default 500) the boost current limit, iceusbh_vbus_s=S (default 1200, at most 3600)
- * the boost time an attach may have.
+ * VBUS: iceusbh_ma=MA (100 .. 2000, default 500) the boost current limit, iceusbh_vbus_s=S (default 0 = no time limit,
+ * at most 3600) the boost time an attach may have.
  * Lines start "iceusbh: ".
  *
  * USBH-B (27 Nov 2026), one more bit, default off like the rest:
@@ -327,7 +328,7 @@ iceusbh_own_bus(int apple, int fresh, int connected, int source)
  * The VBUS rule, pure (the kernel and runs/laneE/tests/t-usbh.c use this one function): VBUS out only when every reading
  * was answered, a cable is in (OPLUS CID 1), USB online is 0 (no charger, no computer), the firmware has said OTG enable
  * (0x50) since the attach, UCSI does not say DFP, the battery is >= 3600 mV, >= 15 %, 0 .. 45 C, this attach's boost time
- * is under its limit and the firmware has not refused a boost write.
+ * is under its limit (limit_s 0 = no time limit, P123-98) and the firmware has not refused a boost write.
  */
 #define ICEUSBH_VBUS_MIN_MV     3600
 #define ICEUSBH_VBUS_MIN_SOC    15
@@ -343,7 +344,7 @@ iceusbh_vbus_ok(const struct iceusbh_vbus_in *v)
 {
 	return v->have && v->cid == 1 && v->online == 0 && v->sourcing && !v->partner_dfp && !v->refused &&
 	       v->mv >= ICEUSBH_VBUS_MIN_MV && v->soc >= ICEUSBH_VBUS_MIN_SOC && v->deg_c >= 0 &&
-	       v->deg_c <= ICEUSBH_VBUS_MAX_C && v->on_s < v->limit_s;
+	       v->deg_c <= ICEUSBH_VBUS_MAX_C && (v->limit_s == 0 || v->on_s < v->limit_s);
 }
 
 /*

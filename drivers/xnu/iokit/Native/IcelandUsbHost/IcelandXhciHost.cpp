@@ -124,6 +124,23 @@ volatile uint32_t gPollIdle;                    // 1 while the poll sleeps its i
 uint64_t gBusyUntil, gHoldAbs, gDbPa;
 vm_offset_t gRegs, gRt;
 void arm_busy();                                // the poll armed at gPollMs (defined with the poll below)
+// P123-66a (22 Dec 2026), iceusb_fastpoll (code default 1; =0 on a line: the fixed gPollMs poll as before): the poll runs every
+// gFastMs (1 ms) only while there was activity within the last 100 ms (an interrupter-0 interrupt, IMAN.IP on interrupter 1 or 2,
+// a doorbell that woke an idle poll), else at gPollMs (4 ms, today's value; or the idle period with iceusb_irq=1). So an idle
+// keyboard or stick costs no more wakeups than before, and a transfer's events wait 1 ms, not 4, for their poll. Source: the
+// finding that a 1 Gbit USB adapter ran 307 / 545 / 946 Mbit/s with the sister project's 1 / 0.5 / 0.25 ms timer
+// (nwjq/Snapdragon-Hackintosh PR 66 and sqlsec PR 66; numbers only, the code is ours). Reads only, as the tiers above.
+uint32_t gFastMs, gPollsFast, gPollsSlow, gFastSaid;
+uint64_t gFastHoldAbs, gLastAct;
+enum { kTierIdle, kTierSlow, kTierFast };
+// which period the next poll gets (pure; 64-bit times, a last_act of 0 = no activity yet, one in the future counts as none)
+inline int
+poll_tier(uint64_t now, uint64_t busy_until, uint64_t last_act, uint64_t fast_hold, bool fast_on, bool idle_on)
+{
+	if (idle_on && now >= busy_until) return kTierIdle;
+	if (fast_on && last_act != 0 && now >= last_act && now - last_act < fast_hold) return kTierFast;
+	return kTierSlow;
+}
 }  // namespace
 
 // UH10: the three overrides are assembly (their generated names have no parameters: OriginalUsbXhciABI.h, gen_abi.py): a BTI
@@ -183,7 +200,8 @@ iceland_xhci_w32(void *self, uint64_t base, uint32_t offset, uint32_t value, uin
 		const uint64_t pa = kvtophys((vm_offset_t)a);
 		if (pa >= gDbPa && pa < gDbPa + 0x400 && __atomic_exchange_n(&gPollIdle, 0u, __ATOMIC_ACQ_REL)) {
 			gRearms = gRearms + 1;
-			gBusyUntil = mach_absolute_time() + gHoldAbs;
+			gLastAct = mach_absolute_time();
+			gBusyUntil = gLastAct + gHoldAbs;
 			arm_busy();
 		}
 	}
@@ -319,12 +337,17 @@ thread_call_t gPoll;
 uint32_t gPollMs;                               // the I/O interrupters' poll (4 ms)
 void poll(thread_call_param_t, thread_call_param_t);
 void
-arm_poll()
+arm_poll_ms(uint32_t ms)
 {
 	uint64_t deadline;
 	if (!gPoll || !gPollMs) return;
-	clock_interval_to_deadline(gPollMs, kMillisecondScale, &deadline);
+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	thread_call_enter_delayed(gPoll, deadline);
+}
+void
+arm_poll()
+{
+	arm_poll_ms(gPollMs);
 }
 }
 
@@ -355,7 +378,7 @@ poll(thread_call_param_t, thread_call_param_t)
 	if (!self || !self->hasSecondary()) return;
 	gPolls = gPolls + 1;
 	bool busy = false;
-	if (gIdleMs) {                                  // USB1: activity since the last poll (reads only)
+	if (gIdleMs || gFastMs) {                       // USB1 / P123-66a: activity since the last poll (reads only)
 		const uint32_t irqs = gIrqs;
 		const bool ip = gRt && ((ld32(reinterpret_cast<volatile uint32_t *>(gRt + 0x40)) |
 		    ld32(reinterpret_cast<volatile uint32_t *>(gRt + 0x60))) & 1u);     // IMAN.IP of interrupters 1 and 2
@@ -366,21 +389,35 @@ poll(thread_call_param_t, thread_call_param_t)
 	const boolean_t was = ml_set_interrupts_enabled(FALSE);
 	self->secondary();
 	ml_set_interrupts_enabled(was);
-	if (!gIdleMs) {
+	if (!gIdleMs && !gFastMs) {
 		arm_poll();
 		return;
 	}
 	const uint64_t now = mach_absolute_time();
-	if (busy) gBusyUntil = now + gHoldAbs;
-	const bool idle = now >= gBusyUntil;
+	if (busy) {
+		gLastAct = now;
+		gBusyUntil = now + gHoldAbs;
+	}
+	const int tier = poll_tier(now, gBusyUntil, gLastAct, gFastHoldAbs, gFastMs != 0, gIdleMs != 0);
+	const bool idle = tier == kTierIdle;
 	if (idle) gPollsIdle = gPollsIdle + 1;
-	__atomic_store_n(&gPollIdle, idle ? 1u : 0u, __ATOMIC_RELEASE);
+	if (tier == kTierFast) {
+		gPollsFast = gPollsFast + 1;
+		if (!gFastSaid) {
+			gFastSaid = 1;
+			IOLog("iceusbh: ipoll: first activity: the poll runs every %u ms for 100 ms after activity, else every %u ms\n", gFastMs,
+			    gPollMs);
+		}
+	} else if (tier == kTierSlow) {
+		gPollsSlow = gPollsSlow + 1;
+	}
+	if (gIdleMs) __atomic_store_n(&gPollIdle, idle ? 1u : 0u, __ATOMIC_RELEASE);
 	if (idle) {
 		uint64_t deadline;
 		clock_interval_to_deadline(gIdleMs, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(gPoll, deadline);
 	} else {
-		arm_poll();
+		arm_poll_ms(tier == kTierFast ? gFastMs : gPollMs);
 	}
 }
 
@@ -645,8 +682,21 @@ iceland_xhci_enter(void)
 	gBusyUntil = 0;
 	gSeenIrqs = gIrqs;
 	gPollsIdle = gIpHits = gRearms = 0;
-	if (gRelease && gPollMs) {
-		gIdleMs = 20;
+	{
+		// P123-66a: the 1 ms tier (built in on; iceusb_fastpoll=0 on a line = the fixed gPollMs poll as before)
+		uint32_t fp = 1;
+		PE_parse_boot_argn("iceusb_fastpoll", &fp, sizeof(fp));
+		gFastMs = fp != 0 && gPollMs ? 1 : 0;
+		gPollsFast = gPollsSlow = gFastSaid = 0;
+		gLastAct = 0;
+		nanoseconds_to_absolutetime(100ull * 1000000ull, &gFastHoldAbs);
+		if (gFastMs) {
+			IOLog("iceusbh: ipoll: iceusb_fastpoll=1: %u ms for 100 ms after activity, else %u ms%s\n", gFastMs, gPollMs,
+			    gRelease ? " (idle period below)" : "");
+		}
+	}
+	if ((gRelease || gFastMs) && gPollMs) {
+		gIdleMs = gRelease ? 20 : 0;
 		nanoseconds_to_absolutetime(250ull * 1000000ull, &gHoldAbs);
 		const uint64_t core = gBaseSet ? gBaseSet : kCore;
 		const uint32_t size = gSizeSet ? gSizeSet : 0x8000;
@@ -659,9 +709,13 @@ iceland_xhci_enter(void)
 			if (rts && rts + 0x80 <= size) gRt = gRegs + rts;
 			if (dbo && dbo + 0x400 <= size) gDbPa = core + dbo;
 		}
-		IOLog("iceusbh: ipoll: iceusb_irq=1: the I/O interrupters' poll %u ms, %u ms after 250 ms with no activity; RTSOFF %s, "
-		    "doorbells %s; INTID %u goes back to the device role at the leave\n", gPollMs, gIdleMs, gRt ? "read" : "NOT read",
-		    gDbPa ? "found" : "NOT found", intid());
+		if (gRelease) {
+			IOLog("iceusbh: ipoll: iceusb_irq=1: the I/O interrupters' poll %u ms, %u ms after 250 ms with no activity; RTSOFF %s, "
+			    "doorbells %s; INTID %u goes back to the device role at the leave\n", gPollMs, gIdleMs, gRt ? "read" : "NOT read",
+			    gDbPa ? "found" : "NOT found", intid());
+		} else if (!gRt) {
+			IOLog("iceusbh: ipoll: iceusb_fastpoll: RTSOFF NOT read, the tier sees interrupter-0 interrupts only\n");
+		}
 	}
 	IcelandUsbHostNub *nub = OSTypeAlloc(IcelandUsbHostNub);
 	IODeviceMemory *range = IODeviceMemory::withRange(gBaseSet ? gBaseSet : kCore, gSizeSet ? gSizeSet : 0x8000);
@@ -743,6 +797,11 @@ iceland_xhci_leave(void)
 	if (gIdleMs) {
 		IOLog("iceusbh: ipoll: %u polls this boot; this entry %u at the idle %u ms, IMAN.IP seen %u, doorbell wakes %u\n", gPolls,
 		    gPollsIdle, gIdleMs, gIpHits, gRearms);
+	}
+	if (gFastMs) {
+		// P123-66a: the proof of the switching: polls at 1 ms and at the slow period this entry (time = count x period), IMAN.IP seen
+		IOLog("iceusbh: ipoll: fast tier this entry: %u polls at %u ms (%u ms), %u at %u ms (%u ms), %u idle; IMAN.IP seen %u\n",
+		    gPollsFast, gFastMs, gPollsFast * gFastMs, gPollsSlow, gPollMs, gPollsSlow * gPollMs, gPollsIdle, gIpHits);
 	}
 	if (gRelease && gLineAttached) {
 		// USB1 (iceusb_irq=1): no handler of ours runs after this; the device role attaches INTID 165 through iceirq next

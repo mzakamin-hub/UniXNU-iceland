@@ -205,6 +205,29 @@ NW_VOID(nw_wifi_phy_get)        /* WIFIRACE W1 icewifi_phy: nothing filled in = 
 NW_NONE(nw_wifi_txq_taken)      /* WIFIRACE icewifi_spin: a constant = no frame taken from en0's queue */
 NW_NONE(nw_wifi_scan_chan)      /* SURV10G W1 icewifi_fj: -1 = no channel call here: the menu sends the plain scan */
 
+/* INST17R7D (icewifi_eapol): the two calls eapolclient's keys need (hakios_iceland_wifimenu.c states them). A kernel whose object lacks them
+ * gets these stubs: -4096, which wifimenu.c reads as "absent" (a real object refuses the probe's invalid cipher with another value). */
+NW_WEAK int nw_wifi_connect_eapol(const uint8_t *ssid, size_t len, const uint8_t *bssid, uint32_t akm_mask);
+NW_WEAK int
+nw_wifi_connect_eapol(__unused const uint8_t *ssid, __unused size_t len, __unused const uint8_t *bssid, __unused uint32_t akm_mask)
+{
+	return -4096;
+}
+NW_WEAK int nw_wifi_regdomain(uint8_t cc[2]);   /* INST17R7D: the firmware's confirmed country: 0 = not known (no object) */
+NW_WEAK int
+nw_wifi_regdomain(__unused uint8_t cc[2])
+{
+	return 0;
+}
+NW_WEAK int nw_wifi_install_key(uint32_t cipher, uint32_t index, const uint8_t *mac, const uint8_t *key, size_t key_len, const uint8_t *rsc,
+    size_t rsc_len);
+NW_WEAK int
+nw_wifi_install_key(__unused uint32_t cipher, __unused uint32_t index, __unused const uint8_t *mac, __unused const uint8_t *key,
+    __unused size_t key_len, __unused const uint8_t *rsc, __unused size_t rsc_len)
+{
+	return -4096;
+}
+
 /* ---- the board layer's getters (hakios_iceland_ath12k.c) ---- */
 vm_offset_t iceland_ath12k_bar;      /* the endpoint's MHI BAR */
 vm_offset_t iceland_ath12k_conf;     /* the endpoint's config space */
@@ -823,9 +846,14 @@ pcie_power(void)
 	}
 	done |= D_CLK;
 	pw(tcsr, "clkref", 0x44, f.t0 | 1u);
-	pw(gcc, "gcc", 0x52008, f.v8 | 0x6fu);
-	pw(gcc, "gcc", 0x52000, f.v0 | (1u << 12) | (1u << 19) | (1u << 22));
-	pw(gcc, "gcc", 0x52018, f.v18 | (1u << 31));
+	/*
+	 * KERNEL-C4-FIX (22 Dec 2026, storagestart review RM-3): the three vote registers are shared with the GPU driver
+	 * (hakios_iceland_gpu.c sets GCC_GPLL0_VOTE bit 16 at about the same moment). Read each again at its write, so a vote
+	 * made while the supplies and GDSCs above came up is kept; f.v0 / f.v8 / f.v18 stay the values as found, for the undo.
+	 */
+	pw(gcc, "gcc", 0x52008, rd(gcc, 0x52008) | 0x6fu);
+	pw(gcc, "gcc", 0x52000, rd(gcc, 0x52000) | (1u << 12) | (1u << 19) | (1u << 22));
+	pw(gcc, "gcc", 0x52018, rd(gcc, 0x52018) | (1u << 31));
 	delay(1000);
 	/* cfg_ahb, aux, phy_aux, phy_rchng running and the PHY's GDSC on, or the PHY's registers are not touched */
 	if ((rd(gcc, 0x6b040) >> 31) || (rd(gcc, 0x6b044) >> 31) || (rd(gcc, 0x6b054) >> 31) || (rd(gcc, 0x6b074) >> 31) ||

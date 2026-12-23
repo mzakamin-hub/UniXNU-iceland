@@ -218,6 +218,7 @@ struct ft {
 	struct ft_stats s;
 	struct ft_frame f[FT_FLIGHT];
 	uint64_t last_v, last_r, last_l, last_cpu, last_th, last_tid;
+	uint64_t prev_v;                        /* icegap: the swap before last_v (0: none / a new process) */
 	uint64_t last_tick;                     /* S10G-K1 stut: when the last vsync notification went (mach time), and how many since the last swap arrival */
 	uint32_t ticks_since;
 	uint32_t last_fence;
@@ -658,6 +659,7 @@ hakios_ft_disp(unsigned event, const void *request, unsigned arg)
 			fresh = true;
 			t->last_pid = pid;
 			t->last_v = t->last_r = 0;
+			t->prev_v = 0;
 		}
 		const bool near = t->last_v != 0 && ft_us(now - t->last_v) < FT_IDLE_US;
 		if (t->last_tick != 0 && now >= t->last_tick) {
@@ -720,6 +722,7 @@ hakios_ft_disp(unsigned event, const void *request, unsigned arg)
 		f->d0 = (uint16_t)(wd0 < 0xffff ? wd0 : 0xffff);
 		f->d1 = (uint16_t)(wd1 < 0xffff ? wd1 : 0xffff);
 		f->gmhz = (uint16_t)(wg < 0xffff ? wg : 0xffff);
+		t->prev_v = t->last_v;
 		t->last_v = now;
 		t->ticks_since = 0;
 		t->last_cpu = cpu;
@@ -821,6 +824,30 @@ hakios_ft_input(unsigned kind)
 		t->ever_marked = 1;
 	}
 	ft_unlock(t);
+}
+
+/* icegap (hakios_icegap.c, read only): the mach time of WindowServer's last swap (validateSwap) and of the one before it; false while
+ * iceft=1 has not made the block or no swap came yet. Two loads of each, retried when a swap came in between. */
+bool
+hakios_ft_last_swaps(uint64_t *last, uint64_t *prev)
+{
+	struct ft *t = os_atomic_load(&ft, acquire);
+	uint64_t a = 0, b = 0, c = 0;
+
+	if (t == NULL) {
+		return false;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		a = os_atomic_load(&t->last_v, relaxed);
+		b = os_atomic_load(&t->prev_v, relaxed);
+		c = os_atomic_load(&t->last_v, relaxed);
+		if (a == c) {
+			break;
+		}
+	}
+	*last = c;
+	*prev = a == c ? b : 0;
+	return c != 0;
 }
 
 /* FPS1: true once iceft=1 made the block (NativeLegacyDisplay asks before it reads anything for hakios_ft_mark) */

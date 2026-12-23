@@ -374,6 +374,53 @@ spi_byte(uint8_t out, bool want)
 	return in;
 }
 
+/*
+ * INST18WA U1, boot-arg icetouch_spirx=1 (code default 0: every byte through spi_byte as before). Method: OnePlus Pad 2 Pro PR #379
+ * "split NT36536 GPIO SPI RX/TX paths" (Nt36536.cpp; their touch files are GPL-2.0-only: the method only, written here). A byte
+ * the driver only reads does not need MOSI driven: spi_byte writes MOSI and reads it back before every clock, 2 of its 7 pin
+ * accesses a bit, to send a 0 that is already on the line. With the word, the data bytes of ctp_read (the len - 1 bytes after
+ * the address and the dummy byte) go through spi_byte_rx: MOSI is left where the dummy byte put it (0, which is what the data
+ * bytes sent before), the clock is raised and read back (the edge reaches the pin before the sample, as before), MISO is
+ * loaded, the clock lowered and read back. 5 pin accesses a bit instead of 7, the same clock edges in the same order.
+ * The address and dummy bytes, ctp_write and the firmware download are untouched (the TX side of the PR is not taken: the
+ * download's 215 KB is a once-per-boot cost and its MISO load is not read by it). The PR's MISO-anchored pacing (dropping the
+ * clock read-back) is NOT taken: that changes the edge timing, which has to be measured on this bus first; the counters below
+ * (bytes read the RX way, ctp_read count and time) are the measurement. Values: this file's own pins (PIN_MOSI / PIN_CLK /
+ * PIN_MISO), no timing constant added. Line "icetouch_spirx: <0|1>" once, and every 30 s with the status
+ * "icetouch_spirx: <0|1> ctp_reads N rx_bytes N mean_ctp_read_us N".
+ */
+static int spirx_word = -1;
+static uint64_t spirx_bytes, spirx_reads, spirx_us;
+
+static bool
+spirx_on(void)
+{
+	if (spirx_word < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icetouch_spirx", &v, sizeof(v));
+		spirx_word = v == 1;
+		say("icetouch_spirx: %d (%s)\n", spirx_word,
+		    spirx_word ? "read bytes by a pure-RX loop: MOSI not driven or read back per bit (U1)" : "every byte through spi_byte");
+	}
+	return spirx_word != 0;
+}
+
+static uint8_t
+spi_byte_rx(void)
+{
+	uint8_t in = 0;
+
+	for (int bit = 7; bit >= 0; bit--) {
+		pin_set(PIN_CLK, true);
+		(void)rd(PIN_IO(PIN_CLK));
+		in = (uint8_t)(in << 1 | pin_get(PIN_MISO));
+		pin_set(PIN_CLK, false);
+		(void)rd(PIN_IO(PIN_CLK));
+	}
+	return in;
+}
+
 /* ---- the chip's SPI protocol (nt36xxx.c) ----------------------------------------------------------------------- */
 
 /*
@@ -394,13 +441,24 @@ ctp_write(const uint8_t *buf, uint32_t len)
 static void
 ctp_read(uint8_t *buf, uint32_t len)
 {
+	const bool rx = spirx_on();
+	uint64_t t0 = now_us();
+
 	spi_select(true);
 	spi_byte(buf[0] & 0x7f, false);
 	spi_byte(0, false);
 	for (uint32_t i = 1; i < len; i++) {
-		buf[i] = spi_byte(0, true);
+		buf[i] = rx ? spi_byte_rx() : spi_byte(0, true);
 	}
 	spi_select(false);
+	spirx_reads++;
+	spirx_us += now_us() - t0;
+	if (rx && len > 1) {
+		if (spirx_bytes == 0) {
+			say("icetouch_spirx: first pure-RX read of %u bytes\n", len - 1);
+		}
+		spirx_bytes += len - 1;
+	}
 }
 
 static void
@@ -876,6 +934,25 @@ static struct tnoise noise;	/* HM-17 icetouch_noise: report-level noise isolatio
 static uint32_t noise_on;	/* icetouch_noise=1, read once in the thread (default 0 in code) */
 static unsigned noise_iso_lines, noise_clean_lines;	/* HM-17: the first 12 lines of each transition kind */
 static unsigned noise_shown;	/* HM-17: frames_fing of the last noise statistics line */
+/*
+ * INST18W12 K08 (port plan pr-port-2026-12-18), ShengNovatekTouch 6c307268 (lmj, Apache-2.0: methods with credit, no code
+ * copied), taken to our NT36536 finger report (event layout, 10 slots, 60 x 40 nodes: Linux a2e1ea44
+ * drivers/input/touchscreen/nt36536/nt36xxx.{c,h}, GPL facts only):
+ *   icetouch_cm (code default 1; =0: HM-17's count test only): the noise isolation also needs a panel-wide span (see
+ *     hakios_iceland_touch_noise.h tnoise_frame).
+ *   icetouch_heal (code default 1; =0 off; =2 TEST: one heal forced after 10 s idle, like icetouchrl=2): sheng's auto-heal.
+ *     An abnormal report is one no hand makes: all TOUCH_MAX_FINGER_NUM slots carry a contact (sheng's "all slots full";
+ *     his node-delta criteria need the raw matrix our driver never reads). HEAL_FRAMES (sheng's NVT_HEAL_FRAMES 60) in a row
+ *     lift every contact and rebuild the reference -- on our chip the reference lives in its firmware, so the rebuild is
+ *     the proven icetouchrl recovery (ENG reset, identify, firmware download, REK wait), done in the thread.
+ *   Not taken: the 64-byte THP peek and the 0x1d stylus-frame filter (no THP frames in report mode; the owner has no pen).
+ */
+#define HEAL_FRAMES 60u
+static uint32_t heal_on;		/* icetouch_heal, read once in the thread */
+static uint32_t cm_on;			/* icetouch_cm, read once in the thread */
+static unsigned heal_run;		/* consecutive abnormal reports */
+static bool heal_due;			/* read_report -> the thread: rebuild now */
+static uint64_t heal_first_us;		/* the first abnormal report of the run */
 static bool down[TOUCH_MAX_FINGER_NUM + 1];
 static uint32_t last_x[TOUCH_MAX_FINGER_NUM + 1], last_y[TOUCH_MAX_FINGER_NUM + 1];
 static struct {
@@ -1411,9 +1488,9 @@ read_report(struct touch_rep *rep)
 			rep->down = true;	/* a pen in range is never a stale read */
 		}
 	}
-	if (noise_on) {
+	if (noise_on || heal_on) {
 		/* HM-17: count the valid fingers first (the decode loop's validity test, no side effects) */
-		unsigned n = 0;
+		unsigned n = 0, rows = 0, cols = 0;
 		bool held = false, was = noise.isolated;
 		int r;
 
@@ -1430,11 +1507,34 @@ read_report(struct touch_rep *rep)
 				continue;
 			}
 			n++;
+			rows |= 1u << (ly * 4u / abs_y_max);                    /* K08 icetouch_cm: 4 row bands (40 nodes / 10) */
+			cols |= 1u << (lx * 6u / ((uint32_t)abs_x_max + 1u));   /* ... and 6 column bands (60 nodes / 10) */
+		}
+		/* K08 icetouch_heal: every slot full, HEAL_FRAMES reports in a row: lift all, the thread rebuilds the chip */
+		if (heal_on) {
+			if (n == TOUCH_MAX_FINGER_NUM) {
+				if (heal_run++ == 0) {
+					heal_first_us = now_us();
+				}
+				if (heal_run == HEAL_FRAMES && !heal_due) {
+					heal_due = true;
+					release_all();
+					return true;	/* rep->down stays false */
+				}
+			} else {
+				heal_run = 0;
+			}
+			if (heal_due) {
+				return true;	/* until the thread has rebuilt: nothing posted */
+			}
+		}
+		if (!noise_on) {
+			goto decode;
 		}
 		for (unsigned i = 0; i <= TOUCH_MAX_FINGER_NUM; i++) {
 			held |= down[i];
 		}
-		r = tnoise_frame(&noise, n, held);
+		r = tnoise_frame(&noise, n, held, !cm_on || (rows == 0xfu && cols == 0x3fu));
 		if (!was && noise.isolated) {
 			if (noise_iso_lines < 12) {
 				noise_iso_lines++;
@@ -1448,9 +1548,9 @@ read_report(struct touch_rep *rep)
 		}
 		/* frames_fing stands still on n == 0 reports: do not repeat the same line until it moves (a state change still prints) */
 		if (tnoise_print_due(&noise) && (noise.changed || noise.frames_fing != noise_shown)) {
-			say("noise: reports=%u fingerframes=%u n1=%u n2=%u n3-4=%u n5-6=%u n7+=%u wide=%u dropped=%u isolations=%u lifts=%u isolated=%u\n",
-			    seen.reports, noise.frames_fing, noise.hist[0], noise.hist[1], noise.hist[2], noise.hist[3],
-			    noise.hist[4], noise.wide, noise.dropped, noise.isolations, noise.lifts, noise.isolated ? 1 : 0);
+			say("noise: reports=%u fingerframes=%u n1=%u n2=%u n3-4=%u n5-6=%u n7+=%u wide=%u dropped=%u isolations=%u lifts=%u isolated=%u "
+			    "narrow=%u\n", seen.reports, noise.frames_fing, noise.hist[0], noise.hist[1], noise.hist[2], noise.hist[3],
+			    noise.hist[4], noise.wide, noise.dropped, noise.isolations, noise.lifts, noise.isolated ? 1 : 0, noise.narrow);
 			noise_shown = noise.frames_fing;
 		}
 		noise.changed = false;
@@ -1462,6 +1562,7 @@ read_report(struct touch_rep *rep)
 			return true;
 		}
 	}
+decode:
 	for (unsigned i = 0; i < TOUCH_MAX_FINGER_NUM; i++) {
 		unsigned pos = 1 + 6 * i, id = p[pos] >> 3, status = p[pos] & 7;
 		uint32_t lx, ly;
@@ -1642,6 +1743,10 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	uint64_t next_status, last_read = 0, idle_since;
 	unsigned downloads = 1;
 	uint32_t rebase_s = 0;
+	/* INST18W12 K08 icetouch_heal: the heals done / failed, the test's force, the last heal's time (stack, no __DATA) */
+	uint32_t heals = 0, heals_failed = 0;
+	bool heal_forced = false;
+	uint64_t heal_idle_since = 0;
 	/* icetouch_doze: all state on the thread's stack, so the driver adds no __DATA */
 	uint32_t doze_s = 0, doze_reqs = 0, doze_refused = 0;
 	uint64_t doze_wakes = 0;
@@ -1695,6 +1800,24 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	if (noise_on) {
 		say("icetouch_noise=1: a burst of 7+ fingers out of <= 3 twice in a row isolates (one clean lift of held "
 		    "fingers), frames dropped until 4 clean in a row (method of ShengNovatekTouch c5987b8, Apache-2.0)\n");
+	}
+	cm_on = 1;	/* INST18W12 K08: code default 1 */
+	PE_parse_boot_argn("icetouch_cm", &cm_on, sizeof(cm_on));
+	cm_on = cm_on == 1;
+	heal_on = 1;	/* INST18W12 K08: code default 1; 2 = TEST */
+	PE_parse_boot_argn("icetouch_heal", &heal_on, sizeof(heal_on));
+	if (heal_on > 2) {
+		heal_on = 1;
+	}
+	if (noise_on) {
+		say("icetouch_cm=%u: %s (ShengNovatekTouch 6c307268 method); icetouch_cm=0 turns it off\n", cm_on,
+		    cm_on ? "a 7+ burst is noise only when its contacts span all 4 row and 6 column bands of the panel" :
+		    "HM-17's count test alone");
+	}
+	if (heal_on) {
+		say("icetouch_heal=%u: %u reports in a row with all %u slots full lift every contact and rebuild the chip (reset, "
+		    "identify, download: the icetouchrl steps; ShengNovatekTouch 6c307268 auto-heal method)%s; icetouch_heal=0 turns it "
+		    "off\n", heal_on, HEAL_FRAMES, TOUCH_MAX_FINGER_NUM, heal_on == 2 ? " (TEST: one heal forced after 10 s idle)" : "");
 	}
 	{
 		uint32_t sh = 0;
@@ -1922,6 +2045,50 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 			}
 		}
 		/*
+		 * INST18W12 K08 icetouch_heal: read_report saw HEAL_FRAMES reports in a row with every slot full and lifted all
+		 * contacts; the reference is rebuilt the way icetouchrl does it (ENG reset, identify, firmware download). =2: one
+		 * forced heal after 10 s with no finger down, to prove the path on the tablet.
+		 */
+		if (heal_on) {
+			bool forced = false;
+
+			if (any_down || heal_idle_since == 0) {
+				heal_idle_since = now;
+			}
+			if (heal_on == 2 && !heal_forced && !heal_due && now - heal_idle_since >= 10000000u) {
+				heal_forced = true;
+				forced = true;
+				heal_due = true;
+				heal_first_us = now;
+				release_all();
+				say("icetouch_heal: TEST, a heal forced after 10 s idle\n");
+			}
+			if (heal_due) {
+				nvt_write_addr(ENG_RST_ADDR, 0x5a);
+				sleep_ms(11);
+				if (nvt_identify() && nvt_download()) {
+					nvt_fw_info();
+					nvt_set_page(EVENT_BUF_ADDR);
+					release_all();
+					pen_release();
+					pen_rearm();
+					doze_asked = false;
+					doze_retry_k = 0;
+					heals++;
+					say("icetouch_heal: %s: chip reset, identified, firmware downloaded again in %llu ms from the first abnormal "
+					    "report (%u heals, %u failed)\n", forced ? "TEST" : "all slots full", (now_us() - heal_first_us) / 1000u,
+					    heals, heals_failed);
+				} else {
+					heals_failed++;
+					nvt_set_page(EVENT_BUF_ADDR);
+					say("icetouch_heal: the rebuild FAILED (%u heals, %u failed)\n", heals, heals_failed);
+				}
+				heal_run = 0;
+				heal_due = false;
+				heal_idle_since = now_us();
+			}
+		}
+		/*
 		 * PEER1 3.4 icetouch_drain (sheng 0b165bd / huanmeng 22e2e6d method, adapted to this driver):
 		 * a stale read is an edge-triggered read that brought nothing new while no finger is down --
 		 * a handshake, or a report byte-identical to the previous one (rep.fresh / rep.kind above;
@@ -2076,12 +2243,20 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 				    short_on ? "on" : "off", seen.shorts, seen.tails, seen.tailchk, seen.tailmiss, seen.rd_us / seen.reads,
 				    seen.reads);
 			}
+			if (spirx_reads != 0) {	/* INST18WA U1: the same line with the word off is the A/B baseline */
+				icequiet_stat(say, "icetouch_spirx: %d ctp_reads %llu rx_bytes %llu mean_ctp_read_us %llu\n", spirx_word,
+				    spirx_reads, spirx_bytes, spirx_us / spirx_reads);
+			}
 			if (pen_on) {	/* S18-PEN: the self-test counters (also kern.icepen) */
 				icequiet_stat(say, "pen: %u blocks, %u samples, %u tip downs, %u lifts, %u id blocks, %u unknown, %u bad sums "
 				    "(%u good), %u out of range, %u fingers dropped by palm, %u to HID; in %u, tip %u, last chip %u, %u pressure %u "
 				    "(max %u); scan %u ok %u failed\n", pen.blocks, pen.samples, pen.tips, pen.releases, pen.idblocks,
 				    pen.unknown, pen.badsum, pen.goodsum, pen.range, pen.palmed, pen.hidsent, pen.in, pen.tip, pen.x, pen.y,
 				    pen.pressure, pen.pmax, pen.scan_ok, pen.scan_fail);
+			}
+			if (heal_on) {	/* INST18W12 K08 */
+				icequiet_stat(say, "icetouch_heal: %u heals, %u failed, %u abnormal reports in the current run\n", heals,
+				    heals_failed, heal_run);
 			}
 			if (rl_mode) {	/* S12-017 */
 				icequiet_stat(say, "icetouchrl: %u display wakes seen, %u checks, %u broken, %u recovered, %u failed\n", rl_seen,

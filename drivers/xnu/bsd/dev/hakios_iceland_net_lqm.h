@@ -29,4 +29,28 @@ hakios_net_lqm_should_write(int current, bool authorized)
 	return current != hakios_net_lqm_target(authorized);
 }
 
+/*
+ * INST17R7A W-10 (icewifi_rssi5): the quality follows the signal of the authorized link. Off (-2) while unauthorized; 100 (good)
+ * from -75 dBm or when no signal is known (0), 50 (poor) from -82 dBm, 20 (minimally viable) below: the stages of yzddmr6/
+ * onepluspad-2pro-macos WifiApple80211.h linkQuality() (BSD-2-Clause-Patent; -75 dBm is where macOS roams, -82 dBm the 802.11
+ * minimum at MCS 0 in 20 MHz). 3 dB of hysteresis on the way up so a signal on a stage's edge does not flap the value.
+ */
+static inline int
+hakios_net_lqm_quality(bool authorized, int dbm, int current)
+{
+	int q, up = 0;
+
+	if (!authorized) {
+		return kNetLqmOff;
+	}
+	if (dbm == 0) {
+		return kNetLqmGood;
+	}
+	if (current == 50 || current == 20 || current == kNetLqmGood) {
+		up = current == kNetLqmGood ? 0 : 3;     /* the stages below good come back 3 dB later */
+	}
+	q = dbm >= -75 + up ? kNetLqmGood : dbm >= -82 + (current == 20 ? 3 : 0) ? 50 : 20;
+	return q;
+}
+
 #endif /* HAKIOS_ICELAND_NET_LQM_H */

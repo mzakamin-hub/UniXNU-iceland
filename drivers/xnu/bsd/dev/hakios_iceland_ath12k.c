@@ -30,6 +30,8 @@
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <sys/sysctl.h>             /* FIX43: kern.icewifi_rxfill, kern.icewifi_rxfail */
+#include <kern/startup.h>           /* FIX43: their boot words read at TUNABLES */
 
 /*
  * ---- 46cn4e (kernel scan239): the Wi-Fi log buffer. 46cn4a's 8 MB kernel ring kept only 160-300 s (userland os_log and a
@@ -246,6 +248,9 @@ extern void hakios_iceland_net_joined(const uint8_t *mac);
 extern void hakios_iceland_net_lost(void);
 extern void hakios_iceland_net_poll(void);
 extern void hakios_iceland_net_stop(void);
+extern void hakios_iceland_net_dhcp(uint32_t *questions, uint32_t *answers, uint64_t *frames_out, uint64_t *frames_in, uint64_t *up_ms);
+extern int hakios_iceland_net_has_address(void);
+extern void hakios_iceland_net_dhcp_eat(int on);
 extern uint32_t hakios_iceland_net_leases(void);        /* WIFI3: DHCP ACKs en0 received for the station's address */
 
 /*
@@ -749,6 +754,151 @@ hakios_iceland_wifi_rxring(void)
 		    ice_rxring, ice_rxring * 4, v == 0 ? ": as before" : "");
 	}
 	return (int)ice_rxring;
+}
+
+/*
+ * FIX43 (22 Dec 2026; survey 2026-12-22 item 43): radio memory and the receive refill, asked by the driver object
+ * (hakios fix43-ath12k tools/ath12k-rxfill.py, mk-ath12k.sh step 79). Every word at its code default = as before.
+ *
+ * icewifi_monring (boot only: the ring is made once, at the driver's start): the monitor status ring's buffers,
+ * 1024 (default, as before), 512, 256 or 128. 1024 x 2 rings x 4096 B = 8.4 MB of the 54525952 B arena hold packet
+ * sniffing buffers macOS cannot ask for here; 128 gives back 7.3 MB (nx789j runs 128 on this chip; method only).
+ */
+static uint32_t ice_monring;
+int hakios_iceland_wifi_monring(void);
+
+int
+hakios_iceland_wifi_monring(void)
+{
+	if (ice_monring == 0) {
+		uint32_t v = 1024;
+
+		(void)PE_parse_boot_argn("icewifi_monring", &v, sizeof(v));
+		ice_monring = (v == 128 || v == 256 || v == 512) ? v : 1024;
+		printf("icepcie: ath12k: icewifi_monring=%u: the monitor status ring holds %u buffers per ring%s\n", v, ice_monring,
+		    ice_monring == 1024 ? " (as before)" : "");
+	}
+	return (int)ice_monring;
+}
+
+/*
+ * icewifi_rxfill (code default 0 = as before; built in =3 since kernel C, pexpert/arm/pe_builtin_args.c, icewifi_rxfill=0 on a
+ * line = as before; also kern.icewifi_rxfill, read-write, root): bit 1 = the RX refill ring's
+ * shortfall (allocations that failed in ath12k_dp_rx_bufs_replenish, kept as refill_pending) is topped up after each
+ * driver-loop pass, at most 64 buffers a pass, before the station sends (not on a ring that is gone, not during a firmware
+ * restart; a new ring owes nothing); bit 2 = the send limit, on an open link only: send_queued stops taking frames while
+ * fewer than 512 blocks of the arena are free (one receive round alone can ask for 4 rings x 64) or 1024 frames are in
+ * flight, but never while fewer than 64 are in flight (num_tx_pending can be stale), and after 2 s held with no completion
+ * it lets 32 through; EAPOL frames always pass (review list 1, 22 Dec 2026); bit 4 = the refill ring's level check, once a
+ * second: when more than half of the ring is free although the shortfall is 0 (buffers the hardware keeps are no refused
+ * refill), (free - 286) more buffers are posted and one line "wifi: icewifi_rxfill: refill ring F of 1024 free with no
+ * shortfall ..." says so (review list 2, Q). The driver loop reaches the ring and the frames in flight through pointers of
+ * its own, never through the freed hw after a failed firmware restart (review list 2, M; tools/ath12k-rxfill.py).
+ * The driver object counts the frames it could not make a buffer for ("sends lost" in the rx rings line) and, with either
+ * word set, prints "wifi: icewifi_rxfill: rx refused ..." when a counter changed, at most every 2 s.
+ * icewifi_rxfail=N (default 0 = off; also kern.icewifi_rxfail): a TEST: every Nth receive-buffer allocation of the refill
+ * is refused on purpose, so a boot can show the shortfall coming back to 0 ("wifi: rx rings ... refill free F pending P
+ * refused R"); never during the ring's first fill, so N on the boot line does not empty the ring from the start. The driver object reads each once per refill pass / send_queued call, so both may change while traffic
+ * runs: a 32-bit load, no lock.
+ */
+static uint32_t ice_rxfill;
+static uint32_t ice_rxfail;
+SYSCTL_UINT(_kern, OID_AUTO, icewifi_rxfill, CTLFLAG_RW | CTLFLAG_LOCKED, &ice_rxfill, 0,
+    "icewifi_rxfill: bit 1 RX refill retry, bit 2 send limit, bit 4 refill level check (0 = as before)");
+SYSCTL_UINT(_kern, OID_AUTO, icewifi_rxfail, CTLFLAG_RW | CTLFLAG_LOCKED, &ice_rxfail, 0,
+    "icewifi_rxfail: TEST, refuse every Nth receive-buffer allocation (0 = off)");
+int hakios_iceland_wifi_rxfill(void);
+int hakios_iceland_wifi_rxfail(void);
+
+static void
+ice_rxfill_init(void)
+{
+	uint32_t v = 0;
+
+	(void)PE_parse_boot_argn("icewifi_rxfill", &v, sizeof(v));
+	ice_rxfill = v & 7u;
+	v = 0;
+	(void)PE_parse_boot_argn("icewifi_rxfail", &v, sizeof(v));
+	ice_rxfail = v;
+}
+STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, ice_rxfill_init);
+
+/*
+ * The words are parsed at TUNABLES, but printf takes the log lock, which exists only from LOCKS on: a print in
+ * ice_rxfill_init panics a DEVELOPMENT kernel ("Invalid ticket lock") as soon as either word is on the line. The line
+ * is printed at EARLY_BOOT, as csr_ice_log does (review list 2, item L).
+ */
+static void
+ice_rxfill_log(void)
+{
+	if (ice_rxfill != 0 || ice_rxfail != 0) {
+		printf("icepcie: ath12k: icewifi_rxfill=%u (bit 1 refill retry, bit 2 send limit, bit 4 level check), icewifi_rxfail=%u (test: every "
+		    "Nth receive buffer refused; 0 = off); kern.icewifi_rxfill / kern.icewifi_rxfail change them at run time\n",
+		    ice_rxfill, ice_rxfail);
+	}
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, ice_rxfill_log);
+
+int
+hakios_iceland_wifi_rxfill(void)
+{
+	return (int)(*(volatile uint32_t *)&ice_rxfill & 7u);
+}
+
+int
+hakios_iceland_wifi_rxfail(void)
+{
+	const uint32_t v = *(volatile uint32_t *)&ice_rxfail;
+
+	return v > 0x7fffffffu ? 0x7fffffff : (int)v;
+}
+
+/*
+ * FIX44 (22 Dec 2026; survey 2026-12-22 item 44), asked by the driver object (hakios fix43-ath12k tools/ath12k-wmm.py,
+ * mk-ath12k.sh step 80). Both boot only, code default 0 = as before; both built in =1 since kernel C
+ * (pexpert/arm/pe_builtin_args.c), =0 on a line = as before:
+ * icewifi_wmm=1: the association request ends with the WMM Information Element (dd 07 00 50 f2 02 00 01 00) when the
+ *   access point's beacon has WMM, and its WMM parameters (four queue settings) go to the driver through conf_tx. The
+ *   home router sent no block-ack request in 185 joins without it (hostapd strips HT / VHT from a station without WMM).
+ *   Review list 2 (N, O, P; the driver object): all four queue classes at every join (the beacon's values, or the standard
+ *   BE 3/15/1023/0, BK 7/15/1023/0, VI 2/7/15/94, VO 2/3/7/47); the association response's set only when it differs and
+ *   only once the keys are in; "the router took us as a WMM station: yes / no" is logged with icewifi_wmm=0 too; after a
+ *   refused association whose request carried the element, later requests of the boot leave it out.
+ * icewifi_rts=1: the radio's RTS threshold is off ((u32)-1, mac80211's default) instead of 0 (an RTS before every frame;
+ *   every boot logs "WMI vdev id 0x0 set param 1 value 0").
+ */
+static uint32_t ice_wmm = 0xffffffffu;
+static uint32_t ice_rts = 0xffffffffu;
+int hakios_iceland_wifi_wmm(void);
+int hakios_iceland_wifi_rts(void);
+
+int
+hakios_iceland_wifi_wmm(void)
+{
+	if (ice_wmm == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_wmm", &v, sizeof(v));
+		ice_wmm = v != 0;
+		printf("icepcie: ath12k: icewifi_wmm=%u: %s\n", ice_wmm, ice_wmm ?
+		    "the association request carries the WMM element when the access point has WMM; its queue settings go to the driver" :
+		    "as before: no WMM element in the association request");
+	}
+	return (int)ice_wmm;
+}
+
+int
+hakios_iceland_wifi_rts(void)
+{
+	if (ice_rts == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_rts", &v, sizeof(v));
+		ice_rts = v != 0;
+		printf("icepcie: ath12k: icewifi_rts=%u: %s\n", ice_rts, ice_rts ? "RTS threshold off ((u32)-1)" :
+		    "as before: RTS threshold 0");
+	}
+	return (int)ice_rts;
 }
 
 /*
@@ -1304,6 +1454,35 @@ om_dc_flush(void)
 		    "(%u times)\n", given, om_dc_flushes);
 	}
 	return given != 0;
+}
+
+/*
+ * FIX43 icewifi_rxfill bit 2 (the send limit in the driver object's send_queued): the arena's free blocks of the small
+ * alignment (4096 B by default; one transmit frame or receive buffer each): the part never handed out, the free list
+ * and the icewifi_dmacache stacks. Called from the driver loop, the thread that allocates, once per send_queued call.
+ */
+unsigned int hakios_iceland_wifi_dma_free_blocks(void);
+
+unsigned int
+hakios_iceland_wifi_dma_free_blocks(void)
+{
+	uint64_t freeb = 0;
+
+	if (iceland_ath12k_dma_va == 0) {
+		return 0;
+	}
+	if (lx_dma_used < iceland_ath12k_dma_size) {
+		freeb = iceland_ath12k_dma_size - lx_dma_used;
+	}
+	for (int i = 0; i < lx_dma_free_n; i++) {
+		freeb += lx_freelist[i].len;
+	}
+	if (om_dc != NULL) {
+		for (uint32_t c = 0; c < OM_DC_CLASSES; c++) {
+			freeb += (uint64_t)om_dc_n[c] * (c + 1) * om_small_align();
+		}
+	}
+	return (unsigned int)(freeb / om_small_align());
 }
 
 static void *
@@ -2567,10 +2746,15 @@ lx_log(int level __unused, const char *line)
 		 * QUIET8: the station's once-a-second and ten-second statistics, the firmware's statistics answers and the link
 		 * report (int3a: 33 % of the steady log bytes). A driver object built before tools/ath12k-quiet.py still makes
 		 * them, so they are dropped here by shape; errors, the stage lines and the join / leave lines are not in the list.
+		 * Kernel C2 a: the two icewifi_rxfill counter lines (built in since kernel C) join it, "rx refused ..." (at most every
+		 * 2 s) and "send limit held the queue ..." (at most every 10 s), or an install logs them all through a long upload. They
+		 * print whenever the family is on (icequiet=0, or a mask without 0x04 such as the RAM boots' 0xf8). Not in the list:
+		 * "send limit held N ms with no completion" (a fault) and "refill ring ... with no shortfall" (bit 4).
 		 */
 		static const char *const stats[] = { "wifi: firmware stat", "wifi: last second ", "wifi: rx rings", "wifi: tx src ",
 			                             "wifi: rings exc ", "wifi: rings free ", "wifi: 46cn4g rx pdev fw", "dp_htt rx msg type",
-			                             "wifi: icewifi_phy: " };
+			                             "wifi: icewifi_phy: ", "wifi: icewifi_rxfill: rx refused ",
+			                             "wifi: icewifi_rxfill: send limit held the queue " };
 
 		for (size_t k = 0; k < sizeof(stats) / sizeof(stats[0]); k++) {
 			if (strncmp(line, stats[k], strlen(stats[k])) == 0) {
@@ -2648,7 +2832,22 @@ static struct {
 	int join_base;                  /* WIFI3: the joins counted when en0 last got a DHCP lease: the budget counts from here */
 	uint32_t lease_mark;            /* WIFI3: en0's DHCP leases when the last join ended */
 	int wd_asked;                   /* WIFI3: icewifi_rxwd asked the station to leave; the loss is said once it has */
+	uint64_t dh_ms;                 /* P123-101: when the station was handed to en0 */
+	uint32_t dh_q, dh_a;            /* P123-101: en0's DHCP questions out / answers in at that moment */
+	uint32_t band_pick;             /* P123-5G: the band chosen for the join (2 or 5), when icewifi_5g decides */
+	uint32_t cur_band;              /* P123-5G: the band of the last join that succeeded (0: none yet) */
+	uint64_t cur_ms;                /* P123-5G: when that join ended */
+	uint32_t join_mhz;              /* P123-5G: the frequency of the join in flight */
+	uint32_t b5_said;               /* P123-5G: the band named in the last decision line */
+	int b5_failed;                  /* P123-5G: a join on 5 GHz failed: 2.4 GHz for the rest of the start */
+	int dh_skip;                    /* P123-101: this join was found to have a working address: no repair for it */
+	uint32_t b5_losses;             /* P123-5G: links lost on 5 GHz */
+	uint32_t b5_low;                /* P123-5G: checks in a row (every 10 s) with the joined 5 GHz access point below -76 dBm */
+	int b5_left;                    /* P123-5G: the station has left 5 GHz once for a weak signal (once a start) */
+	int b5_leaving;                 /* P123-5G: that leave is in flight: its loss is not a failed link */
+	int b5_have24;                  /* P123-5G: the last decision knew a 2.4 GHz access point of the list */
 } w2;
+static bool w2_b5_auto;                   /* P123-5G: icewifi_5g decides the band of each join (set by w2_band) */
 
 /*
  * w3-net (icewifi_net=1, macOS only): after the join the station is en0's. State 8, "handed over": the frames go to
@@ -3158,13 +3357,51 @@ ice_rxwd_step(int joined, uint32_t frames, uint64_t now)
 }
 /* ICE_RXWD_END */
 
+/*
+ * P123-101, boot-arg icewifi_dhcpfix (built in =1; 0 = as before; 2 = test: the router's DHCP answers of the first join are
+ * thrown away, so the repair has to act). One start in 170 joined with full bars and never got an address (it7b, 22 Dec: "DHCP
+ * out D60 R0 in O0" after 762 s, 17,704 frames in, the access point acknowledged every frame): icewifi_rxwd keeps quiet
+ * because other devices' broadcasts move the received-frame count. So: handed to en0 for 15 s, at least 4 DHCP questions
+ * out and no DHCP answer in = the station leaves and joins again, at most 3 times per start, one line with the counters.
+ * A network with a fixed address sends no DHCP question and is not touched. Method: Linux's connection monitor idea only
+ * (a link is judged by an answer, not by traffic); the numbers are this tablet's.
+ */
+static int
+w2_dhfix(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_dhcpfix", &v, sizeof(v));   /* default 0 here; built in =1 */
+		on = (int)(v > 2 ? 1 : v);
+		printf("icepcie: ath12k: icewifi_dhcpfix=%d: %s\n", on, on == 0 ? "no repair when a join gets no DHCP answer, as before" :
+		    "15 s joined, 4 DHCP questions out, no answer in: the station leaves and joins again (3 times at most)");
+	}
+	return on;
+}
+
+/* ICE_DH_BEGIN (the decision alone, no kernel call: compiled by the host test) */
+#define ICE_DH_AFTER_MS 15000u  /* joined this long (en0 has asked for an address by then: the offer comes after 2 s) */
+#define ICE_DH_QUESTIONS 4u     /* DHCP questions out since the join (configd asks again after 1, 2, 4 ... s) */
+#define ICE_DH_MAX      3u      /* repairs per start: a network without DHCP service is left alone after these */
+static uint32_t ice_dh_done;
+
+static int
+ice_dh_step(int joined, uint64_t since_ms, uint32_t questions, uint32_t answers, uint32_t done)
+{
+	return joined && since_ms >= ICE_DH_AFTER_MS && questions >= ICE_DH_QUESTIONS && answers == 0 && done < ICE_DH_MAX;
+}
+/* ICE_DH_END */
+
 static void w2_link_lost(int reason);
 
 /* icewifi_rxwd in w2_poll, a pass with nothing from the menu: the watchdog (part 1) and the join budget (part 2) */
 static void
 w2_rxwd_poll(uint64_t now)
 {
-	if (!w2_rxwd() || nw_wifi_disconnect == NULL || nw_wifi_status_get == NULL) {
+	if ((!w2_rxwd() && !w2_dhfix()) || nw_wifi_disconnect == NULL || nw_wifi_status_get == NULL) {
 		return;
 	}
 	if (w2.wd_asked) {
@@ -3178,17 +3415,135 @@ w2_rxwd_poll(uint64_t now)
 			w2_link_lost(0);
 		}
 	}
-	if (ice_rxwd_step(w2.connected && w2.st == W2_NET, nw_wifi_stats.frames, now)) {
+	if (w2_dhfix() && !w2.wd_asked) {
+		uint32_t q, a;
+		uint64_t fo, fi, up;
+
+		hakios_iceland_net_dhcp(&q, &a, &fo, &fi, &up);
+		if (a != w2.dh_a) {
+			ice_dh_done = 0;        /* an answer came in for this join: the three repairs are given back */
+		}
+		/* the 15 s count from the later of the join and en0's link going up (en0 appears 8 to 10 s after the join) */
+		if (!w2.dh_skip && ice_dh_step(w2.connected && w2.st == W2_NET && up != 0, now - (up > w2.dh_ms ? up : w2.dh_ms),
+		    q - w2.dh_q, a - w2.dh_a, ice_dh_done)) {
+			if (hakios_iceland_net_has_address()) {
+				w2.dh_skip = 1;         /* IPv6 only, or a fixed address: a working connection is not cut */
+				printf("icepcie: ath12k: icewifi_dhcpfix=%d: no DHCP answer, but en0 holds a working address: no repair "
+				    "for this join\n", w2_dhfix());
+				return;
+			}
+			ice_dh_done++;
+			if (w2.cur_band == 5) {
+				w2.b5_failed = 1;       /* P123-5G: a 5 GHz join without an answer counts as a failed 5 GHz join */
+			}
+			printf("icepcie: ath12k: icewifi_dhcpfix=%d: joined for %llu s, %u DHCP questions out, %u answers in (en0 frames "
+			    "out %llu, in %llu; radio frames in %u, beacons %u): the station leaves and joins again (%u of %u) at %llu ms\n",
+			    w2_dhfix(), (now - (up > w2.dh_ms ? up : w2.dh_ms)) / 1000, q - w2.dh_q, a - w2.dh_a, fo, fi, nw_wifi_stats.frames,
+			    nw_wifi_stats.beacons, ice_dh_done, ICE_DH_MAX, now);
+			hakios_iceland_net_dhcp_eat(0);
+			nw_wifi_disconnect();
+			w2.wd_asked = 1;
+		}
+	}
+	if (w2_rxwd() && ice_rxwd_step(w2.connected && w2.st == W2_NET, nw_wifi_stats.frames, now)) {
 		printf("icepcie: ath12k: icewifi_rxwd=1: nothing received for %u s while joined (frames %u, beacons %u): the link "
 		    "is lost, the station leaves and joins again (%u so far) at %llu ms\n", ICE_RXWD_MS / 1000, nw_wifi_stats.frames,
 		    nw_wifi_stats.beacons, ice_rw.hits, now);
 		nw_wifi_disconnect();
 		w2.wd_asked = 1;
 	}
-	if (w2.connected && w2.st == W2_NET && w2.joins != w2.join_base && hakios_iceland_net_leases() != w2.lease_mark) {
+	if (w2_rxwd() && w2.connected && w2.st == W2_NET && w2.joins != w2.join_base && hakios_iceland_net_leases() != w2.lease_mark) {
 		printf("icepcie: ath12k: icewifi_rxwd=1: a DHCP lease after join %d: the next loss has 12 joins again (%d used "
 		    "since the lease before)\n", w2.joins, w2.joins - w2.join_base);
 		w2.join_base = w2.joins;
+	}
+}
+
+/* ICE_B5_BEGIN (the decision alone, no kernel call: compiled by the host test) */
+#define ICE_B5_ON_DBM  (-72)   /* 5 GHz at this signal or better: taken (this tablet heard it at -73 to -78 dBm at its usual place) */
+#define ICE_B5_OFF_DBM (-76)   /* once on 5 GHz: left only below this (4 dB of hysteresis) */
+#define ICE_B5_HOLD_MS 30000u  /* after a join the band is kept this long */
+#define ICE_B5_MARGIN  20      /* 5 GHz only if it is not more than this many dB weaker than the 2.4 GHz access point of the list */
+/* the radar channels (DFS, 5260 to 5720 MHz): the station's scans are active there only after the access point was heard */
+static int
+ice_b5_radar(uint32_t mhz)
+{
+	return mhz >= 5260 && mhz <= 5720;
+}
+
+/* the band of a link that came up: the link's own frequency, else the one the join asked for (0: unknown = 2.4 GHz) */
+static uint32_t
+ice_b5_band_of(uint32_t status_mhz, uint32_t join_mhz)
+{
+	uint32_t f = status_mhz != 0 ? status_mhz : join_mhz;
+
+	return f >= 4900 ? 5 : 2;
+}
+
+/* a 5 GHz link was lost: failed if it was not up yet, or it is the second loss, or it lived under 60 s */
+static int
+ice_b5_lost_fails(int was_up, uint32_t losses_so_far, uint64_t lived_ms)
+{
+	return !was_up || losses_so_far >= 2 || lived_ms < 60000;
+}
+
+static uint32_t
+ice_b5_pick(uint32_t word, int have5, int sig5, int have24, int sig24, uint32_t cur, uint64_t since_ms, int failed5)
+{
+	if (word == 0 || !have5 || failed5) {
+		return 2;
+	}
+	if (cur != 0 && since_ms < ICE_B5_HOLD_MS) {
+		return cur;
+	}
+	if (have24 && sig5 + ICE_B5_MARGIN < sig24) {
+		return 2;       /* the near 2.4 GHz access point beats a far 5 GHz one */
+	}
+	return sig5 >= (cur == 5 ? ICE_B5_OFF_DBM : ICE_B5_ON_DBM) ? 5 : 2;
+}
+/* ICE_B5_END */
+
+/*
+ * P123-5G: a join on 5 GHz that has become weak is left once. Every 10 s, 30 s after the join, the joined access point's scan
+ * entry (fresh: under 15 s old) is read; below -76 dBm three times in a row and a 2.4 GHz access point of the list known at the
+ * decision: the station leaves and the next join chooses again (once a start; the loss is not counted as a failed link).
+ */
+static void
+w2_b5_poll(uint64_t now)
+{
+	static uint64_t next;
+	struct nw_wifi_status s;
+	struct nw_bss_info *bp;
+	int sig = 0, have = 0;
+
+	if (!w2_b5_auto || w2.cur_band != 5 || !w2.connected || w2.st != W2_NET || w2.b5_left || !w2.b5_have24 || w2.wd_asked ||
+	    nw_wifi_status_get == NULL || nw_wifi_disconnect == NULL || now < next) {
+		return;
+	}
+	next = now + 10000;
+	if (now - w2.cur_ms < ICE_B5_HOLD_MS || (bp = kalloc_data(sizeof(*bp), Z_WAITOK | Z_ZERO)) == NULL) {
+		return;
+	}
+	nw_wifi_status_get(&s);
+	for (int i = 0, n = nw_wifi_bss_count(); i < n; i++) {
+		if (nw_wifi_bss_get(i, bp) == 0 && memcmp(bp->bssid, s.bssid, 6) == 0 && bp->age_ms < 15000) {
+			have = 1;
+			sig = bp->signal_dbm;
+			break;
+		}
+	}
+	kfree_data(bp, sizeof(*bp));
+	if (!have || sig >= ICE_B5_OFF_DBM) {
+		w2.b5_low = 0;
+		return;
+	}
+	if (++w2.b5_low >= 3) {
+		w2.b5_left = 1;
+		w2.b5_leaving = 1;
+		w2.wd_asked = 1;
+		printf("icepcie: ath12k: icewifi_5g: the 5 GHz access point is heard at %d dBm (below %d for 30 s): the station leaves "
+		    "and the next join chooses again (once a start)\n", sig, ICE_B5_OFF_DBM);
+		nw_wifi_disconnect();
 	}
 }
 
@@ -3220,11 +3575,25 @@ w2_connect_done(int result)
 		nw_wifi_status_get(&s);
 		memcpy(w2.mac, s.mac, 6);
 		w2.connected = 1;
+		if (s.freq_mhz != 0) {
+			w2.join_mhz = s.freq_mhz;       /* the link's own frequency (also for a join airportd asked for) */
+		}
+		w2.cur_band = ice_b5_band_of(s.freq_mhz, w2.join_mhz);     /* P123-5G: the hold and the hysteresis count from here */
+		w2.cur_ms = lx_now_ms();
+		w2.b5_low = 0;
 		w2_stage(6);
 		if (w2_net()) {
 			w2.st = W2_NET;
 			hakios_iceland_net_joined(s.mac);
 			w2.lease_mark = hakios_iceland_net_leases();    /* WIFI3: a lease after this join makes the budget whole */
+			if (w2_dhfix()) {
+				uint64_t fo, fi, up;
+
+				w2.dh_ms = lx_now_ms();             /* P123-101: the count of the DHCP questions starts here */
+				w2.dh_skip = 0;
+				hakios_iceland_net_dhcp(&w2.dh_q, &w2.dh_a, &fo, &fi, &up);
+				hakios_iceland_net_dhcp_eat(w2_dhfix() == 2 && ice_dh_done == 0);
+			}
 			printf("icepcie: ath12k: w3-net W2 the station is handed to en0 (icewifi_net=1): no in-kernel DHCP at %llu ms\n",
 			    lx_now_ms());
 			return;
@@ -3234,6 +3603,9 @@ w2_connect_done(int result)
 		w2.tries = 0;
 		w2.xid = (uint32_t)mach_absolute_time() ^ 0x4e3a0001u;
 	} else {
+		if (w2_b5_auto && w2.join_mhz >= 4900) {
+			w2.b5_failed = 1;       /* P123-5G: 2.4 GHz for the rest of the start */
+		}
 		w2.st = 0;                      /* scan again, then try again (at most 3 joins) */
 		w2.t = lx_now_ms();
 		w2.scan_mark = nw_wifi_stats.scans;
@@ -3249,6 +3621,14 @@ w2_link_lost(int reason)
 	}
 	hakios_iceland_wifimenu_event(2, reason);
 	printf("icepcie: ath12k: 46cn3a W2 link lost (reason %d) at %llu ms\n", reason, lx_now_ms());
+	if (w2_b5_auto && w2.join_mhz >= 4900 && !w2.b5_leaving) {
+		/* P123-5G: a 5 GHz link that is lost counts as failed: on the second loss, within 60 s of its join, or before it was up */
+		w2.b5_losses++;
+		if (ice_b5_lost_fails(w2.connected, w2.b5_losses, lx_now_ms() - w2.cur_ms)) {
+			w2.b5_failed = 1;
+		}
+	}
+	w2.b5_leaving = 0;
 	w2.connected = 0;
 	if (w2.st == W2_NET) {
 		hakios_iceland_net_lost();      /* w3-net: en0's link down; then a scan and the join again (w2_poll, case 0) */
@@ -3269,11 +3649,97 @@ w2_scan_done(void)
 }
 
 /*
- * w3-net, boot-arg icewifi_band=2 (2.4 GHz), 5 (5 GHz) or 0 (any band, the strongest): which band W2 prefers. Absent:
- * 2 with icewifi_net=1 (run w3-net-3: 2462 MHz, DNS answers and TCP to the internet), else 0. Run w3-net-2 joined 5180 MHz (VHT, 80 MHz, -75 dBm) and its unicast frames were never acknowledged (TQM release
- * reason CMD_REMOVE_TX 45, 0 on 2462 MHz in wifi-2 and w3-net-1): no DNS answer, while 2462 MHz worked. With the
- * preference, three scans look for the asked band before any band is taken.
+ * w3-net, boot-arg icewifi_band=2 (2.4 GHz), 5 (5 GHz) or 0 (any band, the strongest): which band W2 prefers. With the
+ * word on the line, that is the owner's choice and nothing below it decides. Absent: icewifi_5g=1 (P123-5G; built in =0 until
+ * one RAM start has shown 5 GHz) chooses the band for each join by the signal (ice_b5_pick); icewifi_5g=0 = 2.4 GHz only with
+ * icewifi_net=1, else any band, with the same radio calls at the same times as before this word existed.
+ * With the preference, three scans look for the asked band before any band is taken.
+ * Why 2.4 GHz was the default: run w3-net-2 (15 Nov) joined 5180 MHz (VHT, 80 MHz, -75 dBm) and its unicast frames were
+ * never acknowledged (TQM release reason CMD_REMOVE_TX 45; none on 2462 MHz): no DNS answer. That was blamed on the 5 GHz
+ * band and the default was set "until 5 GHz transmission is understood". Run cwifi6 (16 Dec) joined 5180 MHz (VHT, 80 MHz,
+ * -74 dBm) with icewifi_band=5: DHCP ACK, 30 of 30 pings, 17 / 31 Mbit/s. That run was before the join change of 16 Dec and had
+ * icewifi_cc on the line, and 17 / 31 Mbit/s is slower than 2.4 GHz is today: it shows that a 5 GHz join was possible with the
+ * power repair, not that today's driver joins 5 GHz. It never has since: icewifi_5g stays 0 until one RAM start has shown it.
  */
+static uint32_t
+w2_b5_word(void)
+{
+	uint32_t v = 0;
+
+	(void)PE_parse_boot_argn("icewifi_5g", &v, sizeof(v));     /* built in =0 until one RAM start has shown 5 GHz; 1 = on */
+	return v != 0;
+}
+
+/*
+ * P123-5G-air: airportd's join names the network only (name, "access point any": p2 of 22 Dec, "join (airportd's): ... access point
+ * any"), and the driver then takes the strongest access point of that name, which is the 2.4 GHz one when it is the nearer. With
+ * icewifi_5g=1 (and no icewifi_band) the same band choice as W2's own join (ice_b5_pick) decides for it: when it says 5 GHz the
+ * strongest 5 GHz access point of that name is returned and the join is made with its address. Returns 1 and the address, else 0
+ * (the join stays as airportd asked). One line at each change; no name, no address in it.
+ */
+int hakios_iceland_b5_pick_ap(const uint8_t *ssid, size_t len, uint8_t *bssid_out, uint32_t *mhz_out, struct nw_bss_info *bp);
+void hakios_iceland_b5_air_failed(void);
+static uint32_t w2_band(void);
+
+int
+hakios_iceland_b5_pick_ap(const uint8_t *ssid, size_t len, uint8_t *bssid_out, uint32_t *mhz_out, struct nw_bss_info *bp)
+{
+	static uint32_t said;
+	uint32_t bandarg = 0, pick, f5 = 0;
+	int have5 = 0, sig5 = -128, have24 = 0, sig24 = -128, n;
+	uint8_t a5[6] = { 0 };
+
+	if (!w2_b5_word() || PE_parse_boot_argn("icewifi_band", &bandarg, sizeof(bandarg)) || len == 0 || len > 32 ||
+	    nw_wifi_bss_count == NULL || nw_wifi_bss_get == NULL) {
+		return 0;
+	}
+	(void)w2_band();              /* says the icewifi_5g=1 line once, also when W2 never joins */
+	n = nw_wifi_bss_count();      /* bp: the caller's scratch record (wm_join holds a lock: no allocation here) */
+	for (int i = 0; i < n; i++) {
+		if (nw_wifi_bss_get(i, bp) != 0 || bp->ssid_len != len || memcmp(bp->ssid, ssid, len) != 0) {
+			continue;
+		}
+		if (bp->freq_mhz >= 4900 && bp->freq_mhz < 5900 && !ice_b5_radar(bp->freq_mhz)) {
+			if (!have5 || bp->signal_dbm > sig5) {
+				have5 = 1;
+				sig5 = bp->signal_dbm;
+				f5 = bp->freq_mhz;
+				memcpy(a5, bp->bssid, 6);
+			}
+		} else if (bp->freq_mhz >= 2400 && bp->freq_mhz < 2500 && (!have24 || bp->signal_dbm > sig24)) {
+			have24 = 1;
+			sig24 = bp->signal_dbm;
+		}
+	}
+	pick = ice_b5_pick(1, have5, sig5, have24, sig24, 0, 0, w2.b5_failed);
+	if (said != pick + 1) {
+		said = pick + 1;
+		printf("icepcie: ath12k: icewifi_5g: airportd's join names the network only: %s (5 GHz %s%s; 2.4 GHz %s)\n",
+		    pick == 5 ? "the 5 GHz access point is chosen" : "the strongest access point stays (2.4 GHz)",
+		    have5 ? "heard" : "not heard", w2.b5_failed ? ", a 5 GHz join failed before" : "", have24 ? "heard" : "not heard");
+		if (have5) {
+			printf("icepcie: ath12k: icewifi_5g: airportd's join: 5 GHz at %d dBm, 2.4 GHz at %d dBm (needs %d, within %d dB)\n", sig5,
+			    have24 ? sig24 : -128, ICE_B5_ON_DBM, ICE_B5_MARGIN);
+		}
+	}
+	if (pick != 5) {
+		return 0;
+	}
+	memcpy(bssid_out, a5, 6);
+	*mhz_out = f5;
+	return 1;
+}
+
+/* a join made with the 5 GHz choice above failed, or airportd had to join again within 60 s: 2.4 GHz for the rest of the start */
+void
+hakios_iceland_b5_air_failed(void)
+{
+	if (!w2.b5_failed) {
+		w2.b5_failed = 1;
+		printf("icepcie: ath12k: icewifi_5g: airportd's 5 GHz join failed or was repeated within 60 s: 2.4 GHz for the rest of the start\n");
+	}
+}
+
 static uint32_t
 w2_band(void)
 {
@@ -3283,22 +3749,31 @@ w2_band(void)
 	if (!read) {
 		read = true;
 		if (!PE_parse_boot_argn("icewifi_band", &band, sizeof(band))) {
-			/* until 5 GHz transmission is understood, icewifi_net's join prefers 2.4 GHz (icewifi_band=0: any band) */
 			band = w2_net() ? 2 : 0;
+			if (band == 2 && w2_b5_word()) {
+				w2_b5_auto = true;
+				w2.band_pick = 2;
+				printf("icepcie: ath12k: icewifi_5g=1: the join takes 5 GHz at %d dBm or better (kept down to %d dBm, %u s hold), "
+				    "else 2.4 GHz; one failed 5 GHz join = 2.4 GHz for the rest of the start\n", ICE_B5_ON_DBM, ICE_B5_OFF_DBM,
+				    ICE_B5_HOLD_MS / 1000);
+			} else if (band == 2) {
+				printf("icepcie: ath12k: icewifi_5g=0: the join prefers 2.4 GHz only, as before\n");
+			}
 		} else if (band != 2 && band != 5) {
 			band = 0;
 		}
-		if (band != 0) {
+		if (band != 0 && !w2_b5_auto) {
 			printf("icepcie: ath12k: w3-net W2 icewifi_band=%u: the join prefers %s\n", band, band == 2 ? "2.4 GHz" : "5 GHz");
 		}
 	}
-	return band;
+	return w2_b5_auto ? w2.band_pick : band;
 }
 
 static bool
 w2_band_ok(uint32_t mhz)
 {
-	return w2_band() == 2 ? mhz >= 2400 && mhz < 2500 : w2_band() == 5 ? mhz >= 4900 && mhz < 5900 : true;
+	return w2_band() == 2 ? mhz >= 2400 && mhz < 2500 :
+	    w2_band() == 5 ? mhz >= 4900 && mhz < 5900 && !(w2_b5_auto && ice_b5_radar(mhz)) : true;
 }
 
 /*
@@ -3365,6 +3840,7 @@ w2_join_b(struct nw_bss_info *bp)
 	uint64_t size = 0;
 	int disk = -1, best = -1, n = nw_wifi_bss_count(), rec = -1;
 	int8_t best_sig = -128;
+	int8_t recsig[8] = { -128, -128, -128, -128, -128, -128, -128, -128 };     /* P123-100: each record's strongest access point */
 #if defined(XNU_TARGET_OS_OSX)
 	/* macOS has no md1: the same records come from the private build's pack (hakios_iceland_pcie.c), or not at all */
 	const uint8_t *d = hakios_iceland_wifi_blob("wifi-pmk.bin", &size);
@@ -3399,6 +3875,58 @@ w2_join_b(struct nw_bss_info *bp)
 			}
 		}
 	}
+	(void)w2_band();
+	if (w2_b5_auto) {
+		/* P123-5G: the strongest access point of the private list on each band decides the band of this join */
+		int have5 = 0, sig5 = -128, have24 = 0, sig24 = -128;
+		uint32_t pick;
+		uint64_t since = lx_now_ms() - w2.cur_ms;
+
+		for (int i = 0; i < n; i++) {
+			int is5, is24;
+
+			if (nw_wifi_bss_get(i, bp) != 0 || bp->ssid_len == 0 || bp->ssid_len > 32) {
+				continue;
+			}
+			is5 = bp->freq_mhz >= 4900 && bp->freq_mhz < 5900 && !ice_b5_radar(bp->freq_mhz);
+			is24 = bp->freq_mhz >= 2400 && bp->freq_mhz < 2500;
+			if (!is5 && !is24) {
+				continue;
+			}
+			uint32_t h = w2_fnv(bp->ssid, bp->ssid_len);
+
+			for (uint64_t o = 0; o + 36 <= size; o += 36) {
+				uint32_t r = d[o] | (uint32_t)d[o + 1] << 8 | (uint32_t)d[o + 2] << 16 | (uint32_t)d[o + 3] << 24;
+
+				if (r != h) {
+					continue;
+				}
+				if (is5 && (!have5 || bp->signal_dbm > sig5)) {
+					have5 = 1;
+					sig5 = bp->signal_dbm;
+				}
+				if (is24 && (!have24 || bp->signal_dbm > sig24)) {
+					have24 = 1;
+					sig24 = bp->signal_dbm;
+				}
+			}
+		}
+		pick = ice_b5_pick(1, have5, sig5, have24, sig24, w2.cur_band, since, w2.b5_failed);
+		w2.b5_have24 = have24;
+		if (pick != w2.b5_said) {
+			w2.b5_said = pick;
+			if (w2.b5_failed) {
+				printf("icepcie: ath12k: icewifi_5g: join band 2.4 GHz (a 5 GHz join failed before)\n");
+			} else if (!have5) {
+				printf("icepcie: ath12k: icewifi_5g: join band 2.4 GHz (5 GHz not heard)\n");
+			} else {
+				printf("icepcie: ath12k: icewifi_5g: join band %s (5 GHz heard at %d dBm; needs %d, kept to %d, and within %d dB of 2.4 GHz%s)\n",
+				    pick == 5 ? "5 GHz" : "2.4 GHz", sig5, ICE_B5_ON_DBM, ICE_B5_OFF_DBM, ICE_B5_MARGIN,
+				    have24 ? "" : " (none heard)");
+			}
+		}
+		w2.band_pick = pick;
+	}
 	for (int pass = w2_band() ? 0 : 1; pass < 2 && best < 0; pass++) {
 		/* icewifi_band: pass 0 takes only the asked band; pass 1 (or no icewifi_band) any band */
 		for (int i = 0; i < n; i++) {
@@ -3411,6 +3939,9 @@ w2_join_b(struct nw_bss_info *bp)
 			for (uint64_t o = 0; o + 36 <= size; o += 36) {
 				uint32_t r = d[o] | (uint32_t)d[o + 1] << 8 | (uint32_t)d[o + 2] << 16 | (uint32_t)d[o + 3] << 24;
 
+				if (r == h && o / 36 < 8 && bp->signal_dbm > recsig[o / 36]) {
+					recsig[o / 36] = bp->signal_dbm;
+				}
 				if (r == h && (best < 0 || bp->signal_dbm > best_sig)) {
 					best = i;
 					best_sig = bp->signal_dbm;
@@ -3452,6 +3983,26 @@ w2_join_b(struct nw_bss_info *bp)
 	w2_stage(5);
 	printf("icepcie: ath12k: 46cn3a W2 joining network %d of the private list: %u MHz, signal %d dBm, %u networks seen (join %d)\n",
 	    rec + 1, bp->freq_mhz, bp->signal_dbm, n, w2.joins + 1);
+	if (size / 36 > 1) {
+		/*
+		 * P123-100: with more than one network in the private list the strongest access point of any of them is joined (the
+		 * near one, not the far one). One line a join, only then, in one printf: how many networks, the band, and how each was
+		 * heard on that band. Numbers only, no name.
+		 */
+		char nl[160];
+		size_t o = 0;
+
+		nl[0] = 0;
+		for (uint64_t k = 0; k < size / 36 && k < 8 && o < sizeof(nl); k++) {
+			if (recsig[k] == -128) {
+				o += (size_t)snprintf(nl + o, sizeof(nl) - o, " network %llu not heard;", k + 1);
+			} else {
+				o += (size_t)snprintf(nl + o, sizeof(nl) - o, " network %llu %d dBm;", k + 1, recsig[k]);
+			}
+		}
+		printf("icepcie: ath12k: icewifi_nets: %llu networks in the private list; network %d chosen on %s (%u MHz); "
+		    "strongest heard there:%s\n", size / 36, rec + 1, bp->freq_mhz >= 4900 ? "5 GHz" : "2.4 GHz", bp->freq_mhz, nl);
+	}
 	{
 		uint8_t ccv[2];
 
@@ -3466,6 +4017,7 @@ w2_join_b(struct nw_bss_info *bp)
 	w2.st = 1;
 	w2.t = lx_now_ms();
 	w2.left = 0;                            /* WIFIRACE: a new join: a leave before it is not this join's */
+	w2.join_mhz = bp->freq_mhz;
 	/* icewifi_band: the access point chosen here, not the driver's own pick of the strongest of that name (any band) */
 	(void)nw_wifi_connect(bp->ssid, bp->ssid_len, w2_band() ? bp->bssid : NULL, hex, 64);
 	bzero(hex, sizeof(hex));
@@ -3521,15 +4073,20 @@ w2_poll(void)
 		w2.left = 1;                    /* WIFIRACE: until the next join is handed to the station */
 	}
 	if (menu & 1) {
+		if (w2.st == W2_NET) {
+			hakios_iceland_net_lost();      /* airportd's own join after our repair's leave: en0's link goes down first */
+		}
 		w2.st = 1;
 		w2.t = now;
 		w2.left = 0;
+		w2.join_mhz = 0;                /* P123-5G: airportd's join: the frequency is read when it ends */
 		if (w2_race()) {
 			w2.connected = 0;       /* WIFIRACE: airportd's join begins: the old association is gone */
 		}
 	}
 	if (menu == 0) {
 		w2_rxwd_poll(now);              /* WIFI3: before WIFIRACE 2, which would say the station's leave its own way */
+		w2_b5_poll(now);
 	}
 	if (w2_race() && menu == 0 && w2.connected && nw_wifi_status_get != NULL) {
 		/* WIFIRACE 2: joined here, but the station is not up (6 = NW_STA_UP): a link lost without its event */
@@ -3581,6 +4138,9 @@ w2_poll(void)
 	case 1:         /* the station joins; connect_done moves on */
 		if (now - w2.t > 30000) {
 			printf("icepcie: ath12k: 46cn3a W2 join gave no result in 30 s\n");
+			if (w2_b5_auto && w2.join_mhz >= 4900) {
+				w2.b5_failed = 1;       /* P123-5G: 2.4 GHz for the rest of the start */
+			}
 			w2.st = 0;
 			w2.t = now;
 			w2.scan_mark = nw_wifi_stats.scans;

@@ -89,6 +89,9 @@ void hakios_iceland_net_lost(void);
 void hakios_iceland_net_poll(void);
 void hakios_iceland_net_stop(void);
 uint32_t hakios_iceland_net_leases(void);
+void hakios_iceland_net_dhcp(uint32_t *questions, uint32_t *answers, uint64_t *frames_out, uint64_t *frames_in, uint64_t *up_ms);
+int hakios_iceland_net_has_address(void);
+void hakios_iceland_net_dhcp_eat(int on);
 
 static LCK_GRP_DECLARE(net_grp, "icenet");
 static LCK_MTX_DECLARE(net_tx_lock, &net_grp);
@@ -100,8 +103,10 @@ static bool net_pending;                /* the link is to go up as soon as macOS
 static uint8_t net_mac[6];
 static uint32_t net_leases;             /* WIFI3: DHCP ACKs that came in for net_mac (hakios_iceland_net_leases) */
 static bool net_have_mac;
+static bool net_dhcp_eat;               /* P123-101 test (icewifi_dhcpfix=2): the router's DHCP answers are thrown away */
 static char net_name[IFNAMSIZ] = "en?";
 static uint64_t net_up_ms, net_try_ms, net_said_ms, net_asked_ms;
+static uint64_t net_ref_ms;             /* P123-101-fix: when en0's address was first refused after a join (0: not yet) */
 /* the frame buffers are allocated by hakios_iceland_net_init() only when icewifi_net asks for them: the kernel's __DATA
  * has little room left before the collection's retained segments (orchestrator, 15 Nov) */
 static uint8_t *net_tx_frame;           /* NET_FRAME_MAX bytes, under net_tx_lock */
@@ -359,6 +364,7 @@ static struct {
 	uint32_t out_txq_parked, out_txq_stalls, out_txq_lost;   /* icewifi_txq: parked, drains that hit a full driver, lost there */
 	uint32_t eapol, ups, downs;
 	uint32_t dhcp_disc, dhcp_req, dhcp_offer, dhcp_ack, dhcp_nak;
+	uint32_t dhcp_own;              /* P123-101: answers (offer, ack, nak) that carry the station's own client address */
 	uint32_t arp_out, arp_in, arp_gw;
 	uint32_t dns_q, dns_a, ntp_out, ntp_in;
 	uint32_t syn_out, syn_far, synack_in, synack_far;
@@ -586,6 +592,9 @@ note_dhcp(const uint8_t *bp, uint32_t blen, bool out)
 		}
 		return;
 	}
+	if ((t[0] == 2 || t[0] == 5 || t[0] == 6) && memcmp(bp + 28, net_mac, 6) == 0) {
+		nc.dhcp_own++;          /* P123-101: not another device's answer, which the router sends to everyone */
+	}
 	if (t[0] == 2) {
 		if (++nc.dhcp_offer <= 2) {
 			say("DHCP OFFER in: address x.x.x.%u at %llu ms\n", bp[19], net_ms());
@@ -628,7 +637,7 @@ note_dhcp(const uint8_t *bp, uint32_t blen, bool out)
 }
 
 /* one frame, Ethernet header first, `n` bytes of it in `f` */
-static void
+static bool
 net_note(const uint8_t *f, size_t n, bool out)
 {
 	uint16_t type = (uint16_t)(f[12] << 8 | f[13]);
@@ -644,7 +653,7 @@ net_note(const uint8_t *f, size_t n, bool out)
 				say("the gateway x.x.x.%u answered ARP at %llu ms\n", net_gw & 0xff, net_ms());
 			}
 		}
-		return;
+		return false;
 	}
 	if (type == 0x86dd) {
 		if (out) {
@@ -652,7 +661,7 @@ net_note(const uint8_t *f, size_t n, bool out)
 		} else {
 			nc.v6_in++;
 		}
-		return;
+		return false;
 	}
 	if (type != 0x0800 || n < 14 + 20 || (ihl = (ip[0] & 15) * 4u) < 20 || n < 14 + ihl + 8) {
 		if (out) {
@@ -660,13 +669,16 @@ net_note(const uint8_t *f, size_t n, bool out)
 		} else {
 			nc.other_in++;
 		}
-		return;
+		return false;
 	}
 	l4 = ip + ihl;
 	peer = get32(ip + (out ? 16 : 12));
 	if (ip[9] == 17) {
 		uint16_t sport = (uint16_t)(l4[0] << 8 | l4[1]), dport = (uint16_t)(l4[2] << 8 | l4[3]);
 
+		if (!out && dport == 68 && net_dhcp_eat) {
+			return true;           /* P123-101 test: not counted, not delivered */
+		}
 		if ((out && dport == 67) || (!out && dport == 68)) {
 			note_dhcp(l4 + 8, (uint32_t)(end - (l4 + 8)), out);
 		} else if (out && dport == 53 && l4 + 8 + 12 < end) {
@@ -721,6 +733,7 @@ net_note(const uint8_t *f, size_t n, bool out)
 			}
 		}
 	}
+	return false;
 }
 
 /* ---- the self-test's network (icewifi_net=2): a DHCP server and a gateway at 192.0.2.1, one client address ---- */
@@ -877,20 +890,29 @@ net_leaves(const uint8_t *f, size_t n)
  * ENETDOWN (no link), EMSGSIZE, ENOBUFS (the station's queue of 128 is full: nw_wifi_tx -2, or no copy), or -1 for a frame
  * icewifi_net_lan held back. With icewifi_txerr=1 the controller hands the errno to the stack (w5-wifi, piano's 8164c23).
  */
+extern int hakios_iceland_wifimenu_eapol_blocked(void);   /* hakios_iceland_wifimenu.c: INST17R7D */
+extern int hakios_iceland_wifimenu_eapol_owned(void);
+
 int
 hakios_iceland_net_output(mbuf_t packet)
 {
 	size_t length = mbuf_pkthdr_len(packet);
 	int r = -1;
 	bool held = false;
+	bool eap = false;       /* INST17R7D: eapolclient's frame while it owns the association passes before the link is up */
 
-	if (!net_up || net_tx_frame == NULL || length < 14 || length > NET_FRAME_MAX) {
+	if (length >= 14 && length <= NET_FRAME_MAX && net_tx_frame != NULL && hakios_iceland_wifimenu_eapol_owned()) {
+		uint8_t h[14];
+
+		eap = mbuf_copydata(packet, 0, 14, h) == 0 && h[12] == 0x88 && h[13] == 0x8e;
+	}
+	if ((!net_up && !eap) || net_tx_frame == NULL || length < 14 || length > NET_FRAME_MAX) {
 		nc.out_drop++;
 		net_txerr_count();
 		return !net_up || net_tx_frame == NULL ? ENETDOWN : EMSGSIZE;
 	}
 	lck_mtx_lock(&net_tx_lock);
-	if (!net_up) {
+	if (!net_up && !eap) {
 		/* WIFI1: the link went down while this send waited for the lock (the run's end: the station goes next) */
 		lck_mtx_unlock(&net_tx_lock);
 		nc.out_drop++;
@@ -898,7 +920,12 @@ hakios_iceland_net_output(mbuf_t packet)
 		return ENETDOWN;
 	}
 	if (mbuf_copydata(packet, 0, length, net_tx_frame) == 0) {
-		net_note(net_tx_frame, length, true);
+		(void)net_note(net_tx_frame, length, true);
+		if (net_tx_frame[12] == 0x88 && net_tx_frame[13] == 0x8e && hakios_iceland_wifimenu_eapol_blocked()) {
+			/* INST17R7D: the interlock: eapolclient's frame while our supplicant owns the association: dropped, said as sent */
+			lck_mtx_unlock(&net_tx_lock);
+			return 0;
+		}
 		if (net_lan && net_leaves(net_tx_frame, length)) {
 			held = true;
 			if (nc.held++ == 0) {
@@ -1092,7 +1119,10 @@ net_input(const uint8_t *eth, size_t len)
 			}
 		}
 	}
-	net_note(eth, len, false);
+	if (net_note(eth, len, false)) {
+		nc.in_drop++;
+		return;
+	}
 	if ((marks != 0 ? native_null_ethernet_input_csum(eth, (uint32_t)len, marks, 0xffffu) :
 	    native_null_ethernet_input(eth, (uint32_t)len)) == 0) {
 		nc.in++;
@@ -1109,6 +1139,10 @@ net_input(const uint8_t *eth, size_t len)
 void
 hakios_iceland_net_rx(const uint8_t *eth, size_t len)
 {
+	if (len >= 14 && len <= NET_FRAME_MAX && eth[12] == 0x88 && eth[13] == 0x8e && hakios_iceland_wifimenu_eapol_owned()) {
+		net_input(eth, len);    /* INST17R7D: the access point's EAPOL for eapolclient: en0's input, link up or not */
+		return;
+	}
 	if (!net_up || len < 14 || len > NET_FRAME_MAX) {
 		nc.in_drop++;
 		return;
@@ -1238,6 +1272,76 @@ hakios_iceland_net_leases(void)
 }
 
 /*
+ * P123-101 (hakios_iceland_ath12k.c, icewifi_dhcpfix): what en0 has sent and received, since boot: DHCP questions out
+ * (DISCOVER + REQUEST), DHCP answers in (OFFER + ACK + NAK), frames given to the radio and frames given up to macOS. Only the
+ * driver's thread reads it; the caller takes the difference against its own mark.
+ */
+void
+hakios_iceland_net_dhcp(uint32_t *questions, uint32_t *answers, uint64_t *frames_out, uint64_t *frames_in, uint64_t *up_ms)
+{
+	*questions = nc.dhcp_disc + nc.dhcp_req;
+	*answers = nc.dhcp_own;         /* only answers for the station's own client address */
+	*up_ms = net_up ? net_up_ms : 0;        /* when en0's link went up for this join (0: it is not up) */
+	*frames_out = nc.out;
+	*frames_in = nc.in;
+}
+
+/*
+ * P123-101: does en0 hold an address that works: an IPv4 address outside 169.254/16, or an IPv6 address that is not link-local
+ * (fe80::/10) or loopback? A network without IPv4 DHCP service, or a fixed address, is then not a failed join. Asked once per
+ * join, only when the DHCP rule says yes.
+ */
+int
+hakios_iceland_net_has_address(void)
+{
+	ifnet_t ifp = NULL;
+	ifaddr_t *list = NULL;
+	int ok = 0;
+
+	if (ifnet_find_by_name(net_name, &ifp) != 0 || ifp == NULL) {
+		return 0;
+	}
+	if (ifnet_get_address_list_family(ifp, &list, AF_INET) == 0 && list != NULL) {
+		for (int i = 0; list[i] != NULL && !ok; i++) {
+			struct sockaddr_in a = { 0 };
+
+			if (ifaddr_address(list[i], (struct sockaddr *)&a, sizeof(a)) == 0) {
+				const uint8_t *b = (const uint8_t *)&a.sin_addr;
+
+				ok = !(b[0] == 169 && b[1] == 254) && get32(b) != 0;
+			}
+		}
+		ifnet_free_address_list(list);
+		list = NULL;
+	}
+	if (!ok && ifnet_get_address_list_family(ifp, &list, AF_INET6) == 0 && list != NULL) {
+		for (int i = 0; list[i] != NULL && !ok; i++) {
+			struct sockaddr_in6 a = { 0 };
+
+			if (ifaddr_address(list[i], (struct sockaddr *)&a, sizeof(a)) == 0) {
+				const uint8_t *b = a.sin6_addr.s6_addr;
+				bool ll = b[0] == 0xfe && (b[1] & 0xc0) == 0x80, lo = true;
+
+				for (int k = 0; k < 15; k++) {
+					lo = lo && b[k] == 0;
+				}
+				ok = !ll && !(lo && b[15] <= 1) && b[0] != 0xff;
+			}
+		}
+		ifnet_free_address_list(list);
+	}
+	ifnet_release(ifp);
+	return ok;
+}
+
+/* icewifi_dhcpfix=2 (a test): the DHCP answers of the first join are thrown away until the station has left once */
+void
+hakios_iceland_net_dhcp_eat(int on)
+{
+	net_dhcp_eat = on != 0;
+}
+
+/*
  * CHK W2 / KERNWA #3 (yzddmr6 PR190 7a02ceffd, BSD-2-Clause-Patent; method re-implemented in our terms):
  * en0's BSD link quality metric with its authorized link, 100 (IFNET_LQM_THRESH_GOOD, bsd/net/if_private.h:484) at
  * up and -2 (IFNET_LQM_THRESH_OFF, :479) at down, as UniXNU-caihong 9977d5de patches/wifi/ShengEthernet.patch:369
@@ -1264,16 +1368,45 @@ net_lqm_on(void)
 	return v != 0;
 }
 
+/* INST17R7A W-10: icewifi_rssi5 (code default 1; =0 = the quality is 100 / -2 only, as before); the signal comes from the 5 s tick of
+ * hakios_iceland_wifimenu_poll (hakios_iceland_wifimenu.c) */
+static volatile int net_sig_dbm;
+static bool
+net_rssi5_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t v = 1;
+
+		(void)PE_parse_boot_argn("icewifi_rssi5", &v, sizeof(v));
+		on = v != 0;
+	}
+	return on;
+}
+
+void hakios_iceland_net_signal(int dbm);
+void
+hakios_iceland_net_signal(int dbm)
+{
+	if (net_rssi5_on()) {
+		net_sig_dbm = dbm;
+	}
+}
+
 static void
 net_lqm(bool authorized)
 {
 	ifnet_t ifp = NULL;
-	const int quality = hakios_net_lqm_target(authorized);
+	int quality = hakios_net_lqm_target(authorized);
 
 	if (!net_lqm_on() || ifnet_find_by_name(net_name, &ifp) != 0 || ifp == NULL) {
 		return;
 	}
-	if (hakios_net_lqm_should_write(ifnet_link_quality(ifp), authorized)) {
+	if (net_rssi5_on()) {
+		quality = hakios_net_lqm_quality(authorized, net_sig_dbm, ifnet_link_quality(ifp));
+	}
+	if (ifnet_link_quality(ifp) != quality) {
 		const errno_t e = ifnet_set_link_quality(ifp, quality);
 
 		say("%s: icewifi_lqm: link quality %d (errno %d)\n", net_name, quality, e);
@@ -1307,11 +1440,17 @@ net_try_up(void)
 		/* 20 Nov (macos-diag-1): the set can be refused right after macOS names the interface; with the made-up
 		 * address kept, the router's DHCP answers never reach en0 (169.254 self-assigned, no SSH). Not up yet:
 		 * net_step() asks again every 100 ms for 10 s before the link goes up on the made-up address. No new
-		 * state (the kernel's __DATA has no room): the window is measured from net_asked_ms. */
-		if (e != 0 && net_ms() - net_asked_ms < 10000) {
-			if ((net_ms() - net_asked_ms) % 2000 < 100) {
+		 * state (the kernel's __DATA has no room): the window is measured from net_ref_ms.
+		 * P123-101-fix: the 10 s count from the FIRST refusal, not from the join. en0 is named only 8 to 10 s after the join and
+		 * refuses its first 0.3 s (errno 6): counted from the join, the window had run out on 3 of the 10 newest starts, and the
+		 * start of 22 Dec 09:31 went up on the made-up address and never got a DHCP answer. */
+		if (e != 0 && net_ref_ms == 0) {
+			net_ref_ms = net_ms();
+		}
+		if (e != 0 && net_ms() - net_ref_ms < 10000) {
+			if ((net_ms() - net_ref_ms) % 2000 < 100) {
 				say("%s: the radio's address refused (errno %d) at %llu ms: asked again every 100 ms for 10 s\n",
-				    net_name, e, net_ms() - net_asked_ms);
+				    net_name, e, net_ms() - net_ref_ms);
 			}
 			ifnet_release(ifp);
 			return false;
@@ -1388,6 +1527,7 @@ net_step(void)
 			}
 			net_pending = true;
 			net_asked_ms = now;
+			net_ref_ms = 0;         /* P123-101-fix: the 10 s of refusals count again from this join's first one */
 			net_try_ms = 0;
 		} else {
 			net_down("the station lost the network");

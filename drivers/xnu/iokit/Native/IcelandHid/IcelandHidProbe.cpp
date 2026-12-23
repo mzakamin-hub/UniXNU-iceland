@@ -68,6 +68,21 @@
 //                       short press while the light is still off puts it back on and types nothing (the lock screen shows).
 //                       macOS's own display sleep does not reach the backlight on this display stack, so this is the
 //                       kernel's. Without icebl=2 it is =2.
+//   icehid_power=5      INST17R8 N-11 (17 Dec 2026), the default since (built in, pexpert/arm/pe_builtin_args.c;
+//                       icehid_power=2 on a line goes back): a MacBook's key. A tap (released before icehid_power_long)
+//                       with the display lit locks (Control-Command-Q, as =2) and puts the display to sleep (the backlight
+//                       off, as =4: macOS's own display sleep does not reach it here); the next tap wakes it: the backlight
+//                       on and the root domain's user-active request (IOPMrootDomain::requestUserActive: powerd's display
+//                       wake, a DarkWake made FullWake), nothing typed. A long press is only logged (the shutdown request):
+//                       no dialog, nothing typed. The brightness chord is =2's. Method: UniXNU-sheng ButtonProbe.cpp:193-196
+//                       and caihong PadPowerButton.cpp:141-143 (both BSD-2-Clause-Patent: the power key's root domain
+//                       requestUserActive), opp ErhaiButtons PowerKey.h (BSD-2-Clause-Patent: the press judged at its
+//                       release, short = sleep or display wake, long = its own); xnu-12377's receivePowerNotification
+//                       (kIOPMPowerButton) only takes a stackshot (IOPMrootDomain.cpp:8866-8887), so it is not sent.
+//                       Ours: our side key (bsd/dev/hakios_iceland_buttons.c), our KTZ8869 backlight (icebl=2).
+//                       P123-105 (22 Dec 2026): a tap now only darkens the screen, built in (icehid_power_lock=0, pe_builtin_args.c):
+//                       Control-Command-Q is not typed, because the lock screen cannot be left on this tablet (no screen keyboard)
+//                       and our nolock helper ended the session about 30 s after the next touch. icehid_power_lock=1 types it again.
 //   icehid_power_dialog=1   the long press is Control-Eject (consumer 0xB8, held 300 ms) instead: keys-1 typed it three
 //                       times (80 ms) and no dialog came; =2 the keyboard page's Power key (page 7, 0x66) alone.
 //   icebl_keys=1        the display brightness usages (consumer 0x6F up, 0x70 down: a "C 6f" command) step the backlight
@@ -124,6 +139,7 @@
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSArray.h>
@@ -131,8 +147,10 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <IOKit/IOMessage.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include "IcelandHidReports.h"
@@ -234,6 +252,7 @@ IOService *gDevice;
 Counts gC;
 uint32_t gHoldMs = 3000, gPower, gTest;
 uint32_t gPowerLongMs = 1200, gPowerDialog, gBlKeys, gTestHoldMs = 3000;   // w3-keys
+uint32_t gPowerLock = 1;                   // P123-105, icehid_power=5: 1 = a tap also types Control-Command-Q, 0 = it only darkens
 bool gDarkened;                            // icehid_power=4: the power key put the backlight out (the report thread's)
 volatile bool gDriverSeen;
 IONotifier *gPublished;
@@ -250,6 +269,15 @@ uint32_t gDig, gTouchTest, gTouchWait = 300;
 uint32_t gTouchDelay, gTouchGap = 60;
 volatile bool gTouchDriverSeen;
 char gTouchDisplay[40];                    // the display's UUID the device was given; empty: none found
+// UP-touchpair, icetouch_pair=1 (default 0, not built in): the digitizer (and stylus) follow the display by a publish
+// notification plus a property-change interest instead of the bounded 30 s wait + 50-try poll, so a late display still pairs
+uint32_t gPair;
+uint32_t gPairClaim, gPairReady;           // the first thread to read a UUID claims it; ready once gTouchDisplay is written
+uint32_t gPairHow;                         // 1 display already there at probe, 2 publish notification, 3 property change
+uint32_t gPairPublishes, gPairChanges, gPairEmpty;   // counters
+uint64_t gPairProbeMs, gPairMs;
+IONotifier *gPairPublish, *gPairInterest;
+thread_call_t gPairWatchdog;
 // w4-sensors: the motion sensor (icehid_sns=1), its samples (under gLock) and its self-test
 IOService *gSensor;                        // once started (read with __atomic_load_n)
 SensorFrame *gSensorRing;
@@ -571,10 +599,48 @@ chord(uint8_t mods, uint8_t key, uint16_t consumer, uint16_t pc, uint32_t shown,
 	}
 }
 
+// INST17R8 N-11, icehid_power=5: a tap sleeps the lit display (the lock, the backlight off) or wakes the dark one (the backlight
+// on, the root domain's user-active request: powerd's display wake, sheng / caihong's way); nothing typed on the wake
+void
+powerTap(uint64_t heldMs, uint16_t pc, uint32_t shown)
+{
+	if (gDarkened && hakios_iceland_backlight_level() == 0) {
+		const int error = hakios_iceland_backlight_power(1);
+		IOPMrootDomain *root = IOService::getPMRootDomain();
+		gDarkened = false;
+		gC.powerLight++;
+		if (root && gDevice) {
+			root->requestUserActive(gDevice, "icehid power key");
+		}
+		if (gC.powerShort <= 20) {
+			IOLog("icehid: power key: tap %u (%llu ms): display wake: the backlight on (%d), root domain user active (%s)\n",
+			    gC.powerShort, heldMs, error, root ? "asked" : "no root domain");
+		}
+		return;
+	}
+	if (gPowerLock) {
+		chord(kModControl | kModCommand, kKeyQ, 0, pc, shown);
+	}
+	const int dark = hakios_iceland_backlight_power(0);
+	if (dark == 0) {
+		gDarkened = true;
+		gC.powerDark++;
+	}
+	if (gC.powerShort <= 20) {
+		IOLog("icehid: power key: tap %u (%llu ms): display sleep: %s, %s\n", gC.powerShort, heldMs,
+		    gPowerLock ? "Control-Command-Q typed" : "nothing typed (icehid_power_lock=0)",
+		    dark == 0 ? "the backlight off" : "the backlight NOT switched off (no icebl=2?)");
+	}
+}
+
 void
 powerShort(uint64_t heldMs, uint16_t pc, uint32_t shown)
 {
 	gC.powerShort++;
+	if (gPower == 5) {
+		powerTap(heldMs, pc, shown);
+		return;
+	}
 	if (gPower == 4 && gDarkened && hakios_iceland_backlight_level() == 0) {
 		// the light this key put out comes back (a brightness step that lit it meanwhile ends this: the next press locks)
 		const int error = hakios_iceland_backlight_power(1);
@@ -610,6 +676,13 @@ void
 powerLong(uint64_t heldMs, uint16_t pc, uint32_t shown)
 {
 	gC.powerLong++;
+	if (gPower == 5) {                              // INST17R8 N-11: the shutdown request is only logged
+		if (gC.powerLong <= 20) {
+			IOLog("icehid: power key: long press %u (held %llu ms): shutdown requested: logged only (icehid_power=5: no "
+			    "dialog, nothing typed)\n", gC.powerLong, heldMs);
+		}
+		return;
+	}
 	const char *what = "Control + consumer Power";
 	if (gPowerDialog == 1) {
 		chord(kModControl, 0, kUsageEject, pc, shown, 300);
@@ -1154,7 +1227,7 @@ testThread(void *, wait_result_t)
 				IOSleep(60);
 				iceland_hid_line("K 0");
 				IOSleep(1000);
-				for (unsigned n = 0; n < (gPower == 4 ? 2u : 1u); n++) {   // a short press: the lock (=4: the light off, on)
+				for (unsigned n = 0; n < (gPower >= 4 ? 2u : 1u); n++) {   // a short press: the lock (=4, =5: the light off, on)
 					iceland_hid_button(kButtonPower, 1);
 					IOSleep(150);
 					iceland_hid_button(kButtonPower, 0);
@@ -1170,8 +1243,8 @@ testThread(void *, wait_result_t)
 			const bool once = gPower >= 2 && round == 1;
 			IOLog("icehid: self-test round %u: power key %u short (%u expected; light off %u, on %u: %u each expected), %u long "
 			    "(%u), %u as the brightness shift (%u); brightness steps %u, refused %u (%u asked); %u send errors\n", round,
-			    gC.powerShort - before.powerShort, once ? (gPower == 4 ? 2 : 1) : 0, gC.powerDark - before.powerDark,
-			    gC.powerLight - before.powerLight, once && gPower == 4 ? 1 : 0, gC.powerLong - before.powerLong, once ? 1 : 0,
+			    gC.powerShort - before.powerShort, once ? (gPower >= 4 ? 2 : 1) : 0, gC.powerDark - before.powerDark,
+			    gC.powerLight - before.powerLight, once && gPower >= 4 ? 1 : 0, gC.powerLong - before.powerLong, once ? 1 : 0,
 			    gC.powerChordKeys - before.powerChordKeys, gPower >= 2 && gBlKeys ? 2 : 0,
 			    gC.brightnessSteps - before.brightnessSteps, gC.brightnessRefused - before.brightnessRefused,
 			    gBlKeys ? (gPower >= 2 ? 5 : 2) : 0, gC.sendErrors - before.sendErrors);
@@ -1690,6 +1763,158 @@ startPointer(void)
 	}
 }
 
+// ---- icetouch_pair=1: follow the display instead of waiting for it ---------------------------------------------------------
+uint64_t
+pairNowMs(void)
+{
+	uint64_t abs = 0, ns = 0;
+	clock_get_uptime(&abs);
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns / 1000000ull;
+}
+
+// The IOMFBUUID the display publishes (same 36-character test as displayUUID below), once.
+bool
+pairReadUuid(IOService *display, char *text, size_t size)
+{
+	bool found = false;
+	OSObject *value = display->copyProperty("IOMFBUUID");
+	if (OSString *uuid = OSDynamicCast(OSString, value)) {
+		found = uuid->getLength() == 36 && strlcpy(text, uuid->getCStringNoCopy(), size) < size;
+	}
+	OSSafeReleaseNULL(value);
+	return found;
+}
+
+void
+pairApplyTo(IOService *device)
+{
+	if (!device) {
+		return;
+	}
+	device->setProperty("displayUUID", gTouchDisplay);
+	device->setProperty("kUSBContainerID", gTouchDisplay);
+	if (OSIterator *children = device->getChildIterator(gIOServicePlane)) {   // the event service, which copied them at its start
+		while (OSObject *child = children->getNextObject()) {
+			if (IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child)) {
+				entry->setProperty("displayUUID", gTouchDisplay);
+				entry->setProperty("kUSBContainerID", gTouchDisplay);
+			}
+		}
+		children->release();
+	}
+}
+
+// The devices that exist now get the UUID (those started later read gPairReady themselves; startTouch and startPen call this
+// again after their start for a pairing that landed between their check and their start).
+void
+pairApply(void)
+{
+	if (!__atomic_load_n(&gPairReady, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	pairApplyTo(__atomic_load_n(&gTouch, __ATOMIC_ACQUIRE));
+	pairApplyTo(__atomic_load_n(&gPen, __ATOMIC_ACQUIRE));
+}
+
+void
+pairTry(IOService *display, uint32_t how)
+{
+	char text[sizeof(gTouchDisplay)];
+	if (__atomic_load_n(&gPairClaim, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (!pairReadUuid(display, text, sizeof(text))) {
+		__atomic_add_fetch(&gPairEmpty, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	uint32_t zero = 0;
+	if (!__atomic_compare_exchange_n(&gPairClaim, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	strlcpy(gTouchDisplay, text, sizeof(gTouchDisplay));
+	gPairHow = how;
+	gPairMs = pairNowMs() - gPairProbeMs;
+	__atomic_store_n(&gPairReady, 1, __ATOMIC_RELEASE);
+	IOLog("icehid: touch pair: paired %s after %llu ms (publish callbacks %u, property changes %u, empty reads %u), "
+	    "displayUUID %s\n", how == 1 ? "at once (display already there)" : how == 2 ? "by the publish notification" :
+	    "by a property change", gPairMs, gPairPublishes, gPairChanges, gPairEmpty, gTouchDisplay);
+	pairApply();
+}
+
+IOReturn
+pairInterest(void *, void *, UInt32 type, IOService *display, void *, vm_size_t)
+{
+	if (type == kIOMessageServicePropertyChange) {
+		__atomic_add_fetch(&gPairChanges, 1, __ATOMIC_RELAXED);
+		pairTry(display, 3);
+	}
+	return kIOReturnSuccess;
+}
+
+// Hold the interest on the display (once): a display that publishes before it has set IOMFBUUID pairs at the change.
+void
+pairWatch(IOService *display)
+{
+	if (!gPairInterest && !__atomic_load_n(&gPairClaim, __ATOMIC_ACQUIRE)) {
+		gPairInterest = display->registerInterest(gIOGeneralInterest, pairInterest, nullptr, nullptr);   // held for the life of the system
+	}
+}
+
+bool
+pairPublished(void *, void *, IOService *display, IONotifier *)
+{
+	__atomic_add_fetch(&gPairPublishes, 1, __ATOMIC_RELAXED);
+	pairTry(display, 2);
+	if (!__atomic_load_n(&gPairClaim, __ATOMIC_ACQUIRE)) {
+		pairWatch(display);
+		pairTry(display, 3);   // set between the first read and the interest
+	}
+	return true;
+}
+
+void
+pairWatchdog(thread_call_param_t, thread_call_param_t)
+{
+	if (!__atomic_load_n(&gPairReady, __ATOMIC_ACQUIRE)) {
+		IOLog("icehid: touch pair: still unpaired after 60 s (publish callbacks %u, property changes %u, empty reads %u): "
+		    "no NativeLegacyDisplay with an IOMFBUUID yet, still following it\n", gPairPublishes, gPairChanges, gPairEmpty);
+	}
+}
+
+// Start following; returns true when the display was there with its UUID already. Never blocks.
+bool
+pairStart(void)
+{
+	gPairProbeMs = pairNowMs();
+	gPairWatchdog = thread_call_allocate(pairWatchdog, nullptr);
+	if (gPairWatchdog) {
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(gPairWatchdog, deadline);
+	}
+	if (OSDictionary *matching = IOService::serviceMatching("NativeLegacyDisplay")) {
+		IOService *display = IOService::copyMatchingService(matching);
+		if (display) {
+			pairTry(display, 1);
+			if (!__atomic_load_n(&gPairClaim, __ATOMIC_ACQUIRE)) {
+				pairWatch(display);   // there, but no UUID yet
+			}
+			display->release();
+		}
+		if (!__atomic_load_n(&gPairClaim, __ATOMIC_ACQUIRE)) {
+			// a display not there yet (or still without its UUID) publishes into this; one already there fires it at once
+			gPairPublish = IOService::addMatchingNotification(gIOPublishNotification, matching, pairPublished, nullptr, nullptr);
+		}
+		matching->release();
+	}
+	const bool ready = __atomic_load_n(&gPairReady, __ATOMIC_ACQUIRE) != 0;
+	if (!ready) {
+		IOLog("icehid: touch pair: NativeLegacyDisplay not paired yet; following it (icetouch_pair=1, no bounded wait)\n");
+	}
+	return ready;
+}
+
 // The display's UUID for the digitizer: the string the display itself publishes as IOMFBUUID (iokit/Native/GopFramebuffer/
 // NativeLegacyDisplay.cpp publishDisplayContainer; the tablet's line "disp: NativeLegacyDisplay started ... IOMFBUUID ..."),
 // read from that service rather than made again here. The display starts beside this worker, so it is waited for.
@@ -1725,9 +1950,14 @@ void
 startTouch(void)
 {
 	const bool personality = addPersonality(kVendorId, kTouchProductId);
-	const bool paired = displayUUID(gTouchDisplay, sizeof(gTouchDisplay));
-	if (!paired) {
-		gTouchDisplay[0] = 0;
+	bool paired;
+	if (gPair) {
+		paired = pairStart();
+	} else {
+		paired = displayUUID(gTouchDisplay, sizeof(gTouchDisplay));
+		if (!paired) {
+			gTouchDisplay[0] = 0;
+		}
 	}
 	IOService *device = native_iceland_hid_allocate_touch();
 	IOService *parent = IOService::getResourceService();
@@ -1760,7 +1990,11 @@ startTouch(void)
 	IOLog("icehid: touch digitizer started: product %#x, %u-byte descriptor, %u fingers, registry ID %#llx, personality %s, "
 	    "displayUUID %s\n", kTouchProductId, (unsigned)sizeof(kTouchDescriptor), (unsigned)kTouchFingers,
 	    device->getRegistryEntryID(), personality ? "added" : "NOT added",
-	    paired ? gTouchDisplay : "NOT set (no NativeLegacyDisplay with an IOMFBUUID in 30 s): WindowServer will not take it");
+	    paired ? gTouchDisplay : gPair ? "NOT set yet (icetouch_pair=1: set when the display publishes its IOMFBUUID)" :
+	    "NOT set (no NativeLegacyDisplay with an IOMFBUUID in 30 s): WindowServer will not take it");
+	if (gPair) {
+		pairApply();   // a pairing between the check above and the store of gTouch
+	}
 	if (gTouchTest) {
 		thread_t thread = nullptr;
 		if (kernel_thread_start(touchTestThread, nullptr, &thread) == KERN_SUCCESS) {
@@ -1813,7 +2047,7 @@ startPen(void)
 	} else {
 		device->setProperty("Built-In", true);
 		device->setProperty("DisplayIntegrated", true);
-		if (gTouchDisplay[0]) {
+		if (gPair ? __atomic_load_n(&gPairReady, __ATOMIC_ACQUIRE) != 0 : gTouchDisplay[0] != 0) {
 			device->setProperty("displayUUID", gTouchDisplay);
 			device->setProperty("kUSBContainerID", gTouchDisplay);
 		}
@@ -1833,6 +2067,9 @@ startPen(void)
 	IOLog("icehid: stylus started: product %#x, %u-byte descriptor, registry ID %#llx, personality %s, displayUUID %s\n",
 	    kPenProductId, (unsigned)sizeof(kPenDescriptor), device->getRegistryEntryID(), personality ? "added" : "NOT added",
 	    gTouchDisplay[0] ? gTouchDisplay : "NOT set");
+	if (gPair) {
+		pairApply();
+	}
 	if (gPenTest) {
 		thread_t thread = nullptr;
 		if (kernel_thread_start(penTestThread, nullptr, &thread) == KERN_SUCCESS) {
@@ -1929,10 +2166,11 @@ worker(void *, wait_result_t)
 	    "%s; hold %u ms, power key %s\n", keyboardVendorId(), kProductId, (unsigned)sizeof(kDescriptor), device->getRegistryEntryID(),
 	    personality ? "added" : "NOT added", gHoldMs, gPower == 1 ? "consumer Power" : gPower == 2 ? "short = lock, long = dialog" :
 	    gPower == 3 ? "short = displays to sleep, long = dialog" : gPower == 4 ? "short = lock + light off / light on, long = dialog" :
-	    "left out");
+	    gPower == 5 ? "tap = display sleep / wake (root domain user active), long = logged only" : "left out");
 	if (gPower >= 2 || gBlKeys) {
-		IOLog("icehid: power key long press %u ms, dialog shortcut %u; brightness keys %s\n", gPowerLongMs, gPowerDialog,
-		    gBlKeys ? "step the backlight (icebl_keys=1)" : "off");
+		IOLog("icehid: power key long press %u ms, dialog shortcut %u; brightness keys %s; tap %s\n", gPowerLongMs, gPowerDialog,
+		    gBlKeys ? "step the backlight (icebl_keys=1)" : "off",
+		    gPower != 5 ? "n/a" : gPowerLock ? "types the lock chord (icehid_power_lock=1)" : "only darkens (icehid_power_lock=0)");
 	}
 	{
 		/* render1 r4g: icegst=1 (from 480 s) or icegst=<s> (from s seconds after boot, 2..3600): the gesture player */
@@ -2179,7 +2417,7 @@ native_iceland_hid_probe(void)
 		gTest = 8;
 	}
 	/* w3-keys */
-	if (gPower > 4) {
+	if (gPower > 5) {
 		gPower = 0;
 	}
 	PE_parse_boot_argn("icehid_test_hold", &gTestHoldMs, sizeof(gTestHoldMs));
@@ -2187,6 +2425,8 @@ native_iceland_hid_probe(void)
 	PE_parse_boot_argn("icehid_power_long", &gPowerLongMs, sizeof(gPowerLongMs));
 	gPowerLongMs = gPowerLongMs < 400 ? 400 : gPowerLongMs > 5000 ? 5000 : gPowerLongMs;
 	PE_parse_boot_argn("icehid_power_dialog", &gPowerDialog, sizeof(gPowerDialog));
+	PE_parse_boot_argn("icehid_power_lock", &gPowerLock, sizeof(gPowerLock));
+	gPowerLock = gPowerLock != 0;
 	PE_parse_boot_argn("icebl_keys", &gBlKeys, sizeof(gBlKeys));
 	gBlKeys = gBlKeys == 1;
 	/* input step 3: the pointer device, asked for by name or by the touch screen's reports (icetouch=3) */
@@ -2202,6 +2442,8 @@ native_iceland_hid_probe(void)
 	/* input step 4: the digitizer in the pointer's place (icetouch_dig=1): then no pointer device at all */
 	PE_parse_boot_argn("icetouch_dig", &gDig, sizeof(gDig));
 	gDig = gDig == 1;
+	PE_parse_boot_argn("icetouch_pair", &gPair, sizeof(gPair));   // UP-touchpair: default 0 (the bounded wait), not built in
+	gPair = gPair == 1 && gDig;
 	PE_parse_boot_argn("icetouch_mtp", &gMtpOn, sizeof(gMtpOn));	// HM-15: default 0 here; the built-in boot string sets 1
 	gMtpOn = gMtpOn != 0;
 	if (gDig) {

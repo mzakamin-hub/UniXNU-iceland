@@ -30,6 +30,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <libkern/crypto/sha2.h>
 #include <mach/mach_types.h>
 #include <net/if.h>
 #include <net/kpi_interface.h>
@@ -96,10 +97,14 @@ extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
 #define ICEWLAN_EVENT_LEGACY    8u
 #define ICEWLAN_EVENT_EMPTY     0x10u   /* 46cn4h: force the join-done event without data */
 extern int redwood_apple80211_assoc_event_form;         /* redwood_apple80211.c */
+extern bool hakios_iceland_unit_id(char *id, size_t n);      /* hakios_iceland_bt.c (P123-102) */
+#if defined(XNU_TARGET_OS_OSX)
+extern const uint8_t *hakios_iceland_wifi_blob(const char *name, uint64_t *size);   /* hakios_iceland_pcie.c: the private pack */
+#endif
 static uint32_t wlan_args;
 static bool wlan_args_read;
 static uint8_t wlan_address[6];
-static bool wlan_have_address, wlan_early_done, wlan_station_up, wlan_stopped;
+static bool wlan_have_address, wlan_early_done, wlan_station_up, wlan_stopped, wlan_address_none;
 
 static uint32_t
 args(void)
@@ -162,6 +167,64 @@ address_from_file(uint8_t *a)
 }
 
 /*
+ * P123-102, boot-arg icewifi_mac (built in =1; 0 = as before: the driver makes a random address at every start). On macOS
+ * hakios_iceland_wlan_owns() is false (icewifi_ios is the iPadOS route), so the driver asked for wlan_mac.bin, got "not
+ * present" and said "the firmware and the board give no address: a made-up one is used": the router saw a new device at
+ * every start (5 starts, 5 addresses). Now the driver gets one address, the same every time: wifi_mac= if given, else the
+ * file, else sha256("iceland-wifi:" unit id), the first 6 bytes, locally administered, not multicast; the unit id is the SoC
+ * serial in SMEM that icebt_bdaddr uses (labelled apart, so the two addresses are unrelated). The log shows a 4-digit tag
+ * of the address, never the address or the id. Without a unit id the driver keeps its random address.
+ */
+static bool
+wlan_mac_fix(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_mac", &v, sizeof(v));   /* default 0 here; built in =1 */
+		on = v != 0;
+	}
+	return on;
+}
+
+/*
+ * P123-102 (review RW-9): the id is 32 bits, so an address made from it alone gives the serial back to anyone who knows the
+ * recipe. When the private Wi-Fi pack carries wlan_salt.bin (16 random bytes the owner's add-network-key.sh put there, never
+ * written by the kernel), they are mixed into the hash: nobody can get the serial back from the address, and it stays the same
+ * every start. A pack without that entry gives today's address (the id alone).
+ */
+static bool
+address_from_unit(uint8_t *a)
+{
+	char id[48];
+	SHA256_CTX c;
+	uint8_t d[32];
+	const uint8_t *salt = NULL;
+	uint64_t salt_size = 0;
+
+	if (!hakios_iceland_unit_id(id, sizeof(id))) {
+		return false;
+	}
+#if defined(XNU_TARGET_OS_OSX)
+	salt = hakios_iceland_wifi_blob("wlan_salt.bin", &salt_size);
+#endif
+	SHA256_Init(&c);
+	SHA256_Update(&c, "iceland-wifi:", 13);
+	SHA256_Update(&c, id, strlen(id));
+	if (salt != NULL && salt_size == 16) {
+		SHA256_Update(&c, salt, 16);
+	}
+	SHA256_Final(d, &c);
+	memcpy(a, d, 6);
+	a[0] = (uint8_t)((a[0] | 0x02) & ~0x01);
+	memset(id, 0, sizeof(id));
+	memset(d, 0, sizeof(d));
+	return true;
+}
+
+/*
  * The radio's own address from boot-arg wifi_mac (six bytes in hexadecimal with colons between), if one was given and it is
  * a station's (not multicast, not zero). The log says that one was given and how long it was, not which. K4b (R34): moved
  * here from redwood_wifi.c's redwood_wifi_radio_address (gone with that file); its lines were "wifi: N: ...".
@@ -214,6 +277,11 @@ address(uint8_t *out)
 			say("the radio's address: given (wifi_mac)\n");
 		} else if (address_from_file(wlan_address)) {
 			say("the radio's address: the tablet's own (fw/wlan_mac.bin)\n");
+		} else if (wlan_mac_fix() && address_from_unit(wlan_address)) {
+			say("the radio's address: made from the unit's id (icewifi_mac)\n");   /* no tag: with the Bluetooth tag it gave the serial away */
+		} else if (!hakios_iceland_wlan_owns()) {
+			wlan_address_none = true;       /* macOS without a unit id: no file, the driver keeps its random address */
+			say("the radio's address: no unit id (icewifi_mac): the driver makes its own\n");
 		} else {
 			static const uint8_t made[6] = { 0x02, 0x1c, 0xe1, 0x00, 0x00, 0x01 };
 
@@ -232,10 +300,13 @@ hakios_iceland_wlan_fw_mac(const uint8_t **data, size_t *size)
 	static char text[40];
 	uint8_t a[6];
 
-	if (!hakios_iceland_wlan_owns()) {
+	if (!hakios_iceland_wlan_owns() && !wlan_mac_fix()) {
 		return false;
 	}
 	address(a);
+	if (wlan_address_none) {
+		return false;
+	}
 	snprintf(text, sizeof(text), "Intf0MacAddress=%02X%02X%02X%02X%02X%02X\n", a[0], a[1], a[2], a[3], a[4], a[5]);
 	*data = (const uint8_t *)text;
 	*size = strlen(text);

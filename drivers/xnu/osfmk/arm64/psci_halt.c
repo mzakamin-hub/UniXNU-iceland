@@ -73,10 +73,13 @@
 static TUNABLE(uint32_t, psci_panic_reset, "psci-panic-reset", 0);
 /* K2: an orderly reset this many seconds after early boot (0: never) */
 static TUNABLE(uint32_t, psci_reset_after, "reset-after", 0);
+/* P123-109: a panic's text goes to the storage log before the wait (1, built in; 0: as before, the text stays in memory) */
+static TUNABLE(uint32_t, psci_panic_flush, "psci-panic-flush", 1);
 
 extern uint64_t loader_stub_slot[4];    /* start.s: [1] is the loader's return stub, 0 when no loader listens */
 extern void redwood_adreno_stop(void);
 void psci_panic_reset_wait(void);
+extern const char *hakios_iceland_ufs_close_panic(const char *text);   /* bsd/dev/hakios_iceland_ufs.c (P123-109) */
 #if defined(XNU_TARGET_OS_OSX)
 extern void hakios_iceland_dpu_panic_show(void);        /* bsd/dev/hakios_iceland_dpu.c (dpu-direct=1) */
 #endif
@@ -460,30 +463,34 @@ psci_halt_restart(unsigned int type)
 	return -1;      /* only if the firmware refused; halt_all_cpus() falls back to the loader */
 }
 
-/* K2: the panic's own line ("panic(cpu N caller ...): ...") once more, last on the screen for the photo */
-static void
+/* K2: the panic's own line ("panic(cpu N caller ...): ...") once more, last on the screen for the photo; the line, or NULL */
+static char psci_panic_line[200];
+static volatile uint32_t psci_panic_flushing;   /* P123-109-fix2 (CP-1): the log round of psci_panic_reset_wait is running */
+
+static const char *
 psci_panic_reset_reason(void)
 {
-	char line[200];
+	char *line = psci_panic_line;
 	const char *p, *end;
 	size_t n = 0;
 
 	if (debug_buf_base == NULL || debug_buf_ptr <= debug_buf_base) {
-		return;
+		return NULL;
 	}
 	end = debug_buf_ptr - debug_buf_base > 64 * 1024 ? debug_buf_base + 64 * 1024 : debug_buf_ptr;
 	for (p = debug_buf_base; p + 9 <= end && strncmp(p, "panic(cpu", 9) != 0; p++) {
 		;
 	}
 	if (p + 9 > end) {
-		return;
+		return NULL;
 	}
-	while (p < end && *p != '\n' && n < sizeof(line) - 1) {
+	while (p < end && *p != '\n' && n < sizeof(psci_panic_line) - 1) {
 		line[n++] = (*p >= 32 && *p < 127) ? *p : '?';
 		p++;
 	}
 	line[n] = '\0';
 	printf("psci-panic-reset: %s\n", line);
+	return line;
 }
 
 /*
@@ -510,6 +517,27 @@ psci_panic_reset_spin(uint64_t ms)
  * interrupts off, before the panic would go back to the loader. Unset, or with no PSCI conduit, it returns at once
  * and the panic ends as before. It returns only if the firmware does not reset.
  */
+/* the wait after the text is shown (and after the log round): the panic stays on the screen, then the reset */
+static void
+psci_panic_reset_tail(bool a3)
+{
+	printf("psci-panic-reset: the panic stays on the screen for %u s, then %s\n", psci_panic_reset,
+	    a3 ? "reenter-uboot" : "PSCI SYSTEM_RESET");
+	psci_panic_reset_spin((uint64_t)psci_panic_reset * 1000);
+	if (a3) {
+		/* A3: the caller (osfmk/kern/debug.c) goes on to loader_return(), which ends in reenter_uboot_now() */
+		printf("psci-panic-reset: firing (reenter-uboot)\n");
+		reenter_uboot_reason(REENTER_UBOOT_REASON_PANIC);
+		psci_panic_reset_spin(PSCI_LAST_LINE_MS);
+		return;
+	}
+	printf("psci-panic-reset: firing (PSCI SYSTEM_RESET)\n");
+	psci_panic_reset_spin(PSCI_LAST_LINE_MS);
+	PE_sync_panic_buffers();        /* the panic region written back first, as XNU's own panic restart does */
+	(void)psci_halt_restart(kPEPanicRestartCPU);
+	printf("psci-panic-reset: the firmware did not reset; the panic ends as before\n");
+}
+
 void
 psci_panic_reset_wait(void)
 {
@@ -532,27 +560,39 @@ psci_panic_reset_wait(void)
 		return;
 	}
 	if (__atomic_fetch_add(&entered, 1, __ATOMIC_RELAXED) != 0) {
+		if (psci_panic_flushing != 0) {
+			/* P123-109-fix2 (CP-1): the panic came from inside the storage log round: no text saved, but the 20 s stay */
+			psci_panic_flushing = 0;
+			printf("psci-panic-reset: the storage log round panicked: the panic text is NOT saved\n");
+			psci_panic_reset_tail(a3);
+			return;
+		}
 		/* a panic during the wait, or a nested panic's bailout: no second wait */
 		printf("psci-panic-reset: firing again (PSCI SYSTEM_RESET)\n");
 		(void)psci_halt_call(PSCI_SYSTEM_RESET);
 		return;
 	}
-	psci_panic_reset_reason();
-	printf("psci-panic-reset: the panic stays on the screen for %u s, then %s\n", psci_panic_reset,
-	    a3 ? "reenter-uboot" : "PSCI SYSTEM_RESET");
-	psci_panic_reset_spin((uint64_t)psci_panic_reset * 1000);
-	if (a3) {
-		/* A3: the caller (osfmk/kern/debug.c) goes on to loader_return(), which ends in reenter_uboot_now() */
-		printf("psci-panic-reset: firing (reenter-uboot)\n");
-		reenter_uboot_reason(REENTER_UBOOT_REASON_PANIC);
-		psci_panic_reset_spin(PSCI_LAST_LINE_MS);
-		return;
+	const char *reason = psci_panic_reset_reason();
+
+	if (psci_panic_flush != 0) {
+		/*
+		 * P123-109: the panic text is printed after the panic began, which the kernel's message buffer (what the storage
+		 * log copies) does not take any more; the storage log gets the line and its last round now, before the wait.
+		 * Only that round, polled, only when the storage lock is free. Every command waits at most 1 s and the first
+		 * that fails ends the round: a dead unit costs about 1.1 s, a slow one that still answers the sum of its
+		 * commands (a round has a few). Nothing is saved while another processor holds the storage lock.
+		 */
+		const char *why;
+
+		psci_panic_flushing = 1;        /* (a panic inside the round comes back here: see the nested entry above) */
+		why = hakios_iceland_ufs_close_panic(reason);
+		psci_panic_flushing = 0;
+		printf("psci-panic-reset: the panic text is %s\n", why == NULL ? "saved to the storage log" : "NOT saved");
+		if (why != NULL) {
+			printf("psci-panic-reset: not saved: %s\n", why);
+		}
 	}
-	printf("psci-panic-reset: firing (PSCI SYSTEM_RESET)\n");
-	psci_panic_reset_spin(PSCI_LAST_LINE_MS);
-	PE_sync_panic_buffers();        /* the panic region written back first, as XNU's own panic restart does */
-	(void)psci_halt_restart(kPEPanicRestartCPU);
-	printf("psci-panic-reset: the firmware did not reset; the panic ends as before\n");
+	psci_panic_reset_tail(a3);
 }
 
 /* A3: PSCI SYSTEM_RESET from a context that may not print (interrupts off); returns only if there is none */

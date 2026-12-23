@@ -1672,6 +1672,10 @@ static struct {
 	/* UH10 0x4000000: resumes this entry, the window (3000 ms), each port's last time in reset (PR) */
 	uint32_t u3_n, u3ms;
 	uint64_t pr_at[8];
+	/* UP-usbdr (iceusb_drswap=1, default 0, not built in): a same-connection data-role swap and a refused host start; counters */
+	bool drswap, dr_open, dr_away;
+	uint32_t dr_gen, dr_swaps, dr_restarts, dr_refused, dr_clears, dr_spins, dr_said, dr_lines;
+	uint64_t dr_loop_us;
 } h;
 
 void
@@ -3516,11 +3520,43 @@ usb1_wait(uint32_t events, uint32_t moved)
 	}
 }
 
+/* UP-usbdr: one line when a counter changed, at most 48 lines a boot (iceusb_drswap=1 only) */
+static void
+dr_say(const char *why)
+{
+	uint32_t sum = h.dr_swaps + h.dr_restarts * 3 + h.dr_refused * 7 + h.dr_clears * 11 + h.dr_spins * 13;
+
+	if (!h.drswap || sum == h.dr_said || h.dr_lines >= 48) {
+		return;
+	}
+	h.dr_said = sum;
+	h.dr_lines++;
+	note("iceusbh: drswap (%s): role swaps seen %u, host restarts allowed after a swap %u, refused host starts %u, debounce clears "
+	    "%u, port-thread loops without sleep %u (gen %u)\n", why, h.dr_swaps, h.dr_restarts, h.dr_refused, h.dr_clears,
+	    h.dr_spins, h.cable_gen);
+}
+
+/* UP-usbdr: a host start was refused: the gate's debounce clock is cleared at once (no stale deadline for the thread to chase) */
+static void
+dr_refuse(uint64_t at_us)
+{
+	h.dr_refused++;
+	h.gate.wanted = 0;
+	h.gate.since_ms = at_us / 1000;
+	h.dr_clears++;
+	dr_say("host start refused");
+}
+
 static void
 enter_host(const char *why)
 {
 	int r;
 
+	if (h.drswap && h.dr_away && h.dr_gen == h.cable_gen) {
+		h.dr_restarts++;                        /* same connection, the partner is a UFP again: no replug needed */
+		h.dr_away = false;
+		dr_say("host again after a swap");
+	}
 	usb1_detach("the host role takes the port");   /* USB1: INTID 165 is the xHCI's while the host role lasts */
 	h.enters++;
 	note("iceusbh: host in (%s) #%u\n", why, h.enters);
@@ -3583,12 +3619,19 @@ enter_host(const char *why)
 			h.apple_fails++;
 			iceusbh_gate_failed(&h.gate, h.cable_gen);
 			h.since = 0;                    /* leave at the next look; not again on this plug */
+			if (h.drswap) {
+				dr_refuse(now_us());
+			}
 		}
 		return;
 	}
 	if (h.x == 0 || !xhci_start()) {
 		note("iceusbh: host failed\n");
 		h.since = 0;                            /* leave at the next look */
+		if (h.drswap) {
+			iceusbh_gate_failed(&h.gate, h.cable_gen);      /* the cable rule does not retry on this plug */
+			dr_refuse(now_us());
+		}
 	}
 }
 
@@ -3675,6 +3718,17 @@ apple_role(int cable, uint64_t now)
 		}
 	}
 	open = iceusbh_gate_open(fresh, connected, h.partner, src, h.sinkhost);
+	if (h.drswap && fresh) {
+		if (!connected || h.cable_gen != h.dr_gen) {
+			h.dr_away = false;              /* an unplug / a new connection: nothing carries over */
+			h.dr_gen = h.cable_gen;
+		} else if (h.dr_open && !open) {
+			h.dr_swaps++;                   /* same connection, the partner is no UFP now: a data-role swap away */
+			h.dr_away = true;
+			dr_say("role swap seen");
+		}
+		h.dr_open = connected && open;
+	}
 	{
 		uint32_t budget = h.gate.failed_gen;
 
@@ -3735,6 +3789,15 @@ role_check(void)
 	go = iceusbh_role(h.in_host, otg, cable, h.partner, h.in_host && h.since == 0, (unsigned)((now - u.run_at) / 1000000),
 	    (unsigned)((now - h.unconf) / 1000000), (unsigned)((now - h.left) / 1000000),
 	    h.in_host && h.since ? (unsigned)((now - h.since) / 1000000) : 0, h.back_s);
+	if (h.drswap && otg) {
+		/* UP-usbdr: iceusbh_role has no memory of a refused start (cable == 1 asks again at once); this plug's start is not repeated */
+		if (h.source < 0) {
+			h.gate.failed_gen = 0;          /* the cable is out: the budget is back */
+		}
+		if (go > 0 && h.gate.failed_gen != 0 && h.gate.failed_gen == h.cable_gen + 1) {
+			go = 0;
+		}
+	}
 	if (go > 0) {
 		enter_host(otg ? "cable" : "time");
 	} else if (go < 0) {
@@ -3877,6 +3940,16 @@ usb_thread(__unused void *arg, __unused wait_result_t wr_)
 		if (u.state != S_RUN) {
 			os_atomic_store(&in_op, 0, release);
 			break;
+		}
+		if (h.drswap) {
+			/* UP-usbdr spin guard: a pass that begins under 50 us after the last one began slept nowhere */
+			uint64_t t_us = now_us();
+
+			if (h.dr_loop_us != 0 && t_us - h.dr_loop_us < 50) {
+				h.dr_spins++;
+				dr_say("thread loop without sleep");
+			}
+			h.dr_loop_us = t_us;
 		}
 		if (h.bits & ICEUSBH_HOST) {
 			role_check();           /* lane E (iceusbh 0x04): may take the port into the host role and back */
@@ -4192,6 +4265,16 @@ hakios_iceland_usbcon_init(void)
 		h.back_s = 120;
 		PE_parse_boot_argn("iceusbh_back", &h.back_s, sizeof(h.back_s));
 		PE_parse_boot_argn("iceusbh_at", &h.at_s, sizeof(h.at_s));
+		{
+			uint32_t dr = 0;        /* UP-usbdr: iceusb_drswap=1 (default 0, not built in) */
+
+			(void)PE_parse_boot_argn("iceusb_drswap", &dr, sizeof(dr));
+			h.drswap = dr == 1;
+			if (h.drswap) {
+				note("iceusbh: drswap: iceusb_drswap 1 (a data-role swap on the same connection allows the host role again; a refused "
+				    "host start clears the debounce and is not repeated on the plug; counters on change)\n");
+			}
+		}
 		h.u3ms = 3000;                          /* UH10 0x4000000: the window after an entry or a reset */
 		if ((h.bits & ICEUSBH_QEMU) && ((__builtin_arm_rsr64("MIDR_EL1") >> 24) & 0xff) != 0x51 && h.mem == NULL) {
 			h.qemu = true;
