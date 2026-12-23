@@ -1,10 +1,7 @@
-# GPU user-space add-on pins of install 7.16r5e (16 Dec 2026). The files are NOT in this repository: the NativeMetal bundle
-# is built by the public CI repository mzakamin-hub/iceland-gpu-userland (CI run 49509494146, bundle tag 6000dd666e98, built from
-# commit 9a11129d, which is in that repository's branch s16-k9: NativeMetal for the Adreno 840 with the patches 0120-0128), packed
-# by tools/host/mk-gpu-addon.py and tools/host/mk-trustcache-bundle.py on the fast-1 / allk base add-on, then with the
-# launch-daemon plists of the quiet system (allk-24d2: org.iceland.sysquiet.plist; allk-25r5: sysquiet v2 and
-# org.iceland.noatime.plist). 67 members. The install kit refuses anything that does not match a line below.
+# GPU user-space add-on pins of install-7.20-sipoff (23 Dec 2026, INSTALLCAND-720b). The files are NOT in this repository:
+# base INSTALLCAND-36i1 (67 members) with four updated helper plists (SoftwareUpdate, noupdate v4, guiquiet v3, sysquiet v4);
+# trustcache.bin is unchanged from 36i1. The install kit refuses anything that does not match a line below.
 #
 # <sha256>                                                            <bytes>   <name>
-c333e4145ca331ac58d09fe5882bc8382f234e070c247013fd6428dade18f381  20672472  gpu.addon
-3a9bfa85784db644a06509e88700355cc4367e3490eb72effef13e45f14eb69e  451748  trustcache.bin
+c4ff8a37202dd67daf57ff8487d022eb5ec6c94c54b8ae0e45adc61aa58984f7  20656984  gpu.addon
+65b5656391c130eed494913615dd877dc30f98940be14a2456f690a845656961  451700  trustcache.bin
