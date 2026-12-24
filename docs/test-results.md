@@ -7,6 +7,14 @@ no panic, no SMMU fault and no unexpected exit, and the case's own rules (`scrip
 "Known artifacts" below are rule rows that fail for reasons outside the kernel (a word the line no longer carries,
 a log line split by another print, the short schedule).
 
+## 24 December 2026 (`kernel-c6-721` `97e42576` — RAM-boot `GO`)
+
+| Run | Kernel | Verdict | Key Results |
+| --- | --- | --- | --- |
+| `c6perf`, `c721a`, `c721b` | `kernel-c6-721` (`97e42576`) | **GO** | 0 panics / faults / alarms / underruns; picture `17.85 s`; Finder `19.80 s`; `hw.memsize=11433934848` (`+425.4 MiB` via `iceram_more=1`); `3604 MB` 4K free RAM at 480 s; `icevrr=60` (0 underruns, 0 FIFO errors); `icevideo=1` (stage 6); `iceusbh_t8=1`; `icecpu_gearoff=4`; `icebatt_weak/halt/haltthr=1`; `icecsync_addr=1`; `icepanel_hz=144` and `icewifi_sae=2` safely fall back until display-clock/SAE driver hook (`SSV=p123sd2`, `LXV=w5g`). |
+
+Currently on tablet storage: `install-7.20-sipoff` (`65d9e954`). The `install-7.21-sipoff` kit is built awaiting owner write approval.
+
 ## 8 - 16 December 2026 (install 7.7 to install 7.16r5e)
 
 The install writes of this span are 7.7, 7.14, 7.15, 7.16r3c-sipoff and 7.16r5e (each written and read back, the

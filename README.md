@@ -8,13 +8,24 @@ an ordered xnu patch series, tools, scripts and documentation.
 The port runs from the tablet's own storage beside Linux (dual boot). It boots Apple's unmodified macOS 27.3 user
 space with an xnu kernel built from Apple's open source release plus the changes in this repository.
 
-## Status (23 December 2026)
+## Status (24 December 2026)
 
-Current staged release candidate: **install-7.20-sipoff** (rebuilt 23 Dec 2026 with microphone capture enabled):
-the kernel of `patches/xnu-12377/` (source commit `65d9e954`, branch `kernel-c5-d1-micfix`), the GPU user-space
-add-on `INSTALLCAND-720b` (hashes in `configs/gpu-addon.pins`), the storage drivers of `drivers/storage/` and the
-boot line in `configs/install-7.20-sipoff-kernel-args.toml` (63 words, 904 bytes). Install 7.16r5e remains in git
-history at commit `a059578f`.
+Published kernel: **`kernel-c6-721` (`97e42576`)** — 94 commits on top of `65d9e954`, **RAM-boot verified** (`c6perf`,
+`c721a`, `c721b`: **GO**, zero panics, zero faults, zero alarms, zero underruns). Currently on tablet storage:
+`install-7.20-sipoff` (`65d9e954`, configs in `configs/install-7.20-sipoff-*.toml` and `configs/gpu-addon.pins`);
+the `install-7.21-sipoff` kit is built awaiting owner write approval. Earlier `install-7.20-sipoff` sources remain
+in git history at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Verified `kernel-c6-721` (`97e42576`) RAM-boot results (`c6perf`, `c721a`, `c721b`; `SSV=p123sd2`, `LXV=w5g`):
+
+- **Boot speed**: picture `17.85 s`, Finder `19.80 s` (sub-20 s), 0 panics / faults / alarms / underruns.
+- **Memory (`iceram_more=1`)**: `hw.memsize=11433934848` (`+425.4 MiB` live reclaimed RAM), `3604 MB` 4K free RAM at 480 s.
+- **Display & video**: `icevrr=60` (`0` underruns, `0` FIFO errors), `icevideo=1` (stage 6 verified), `icedpo_direct=1`.
+- **Platform & power**: `iceusbh_t8=1`, `icecpu_gearoff=4`, `icecpu_ceil=2`, `icebatt_weak=1`, `icebatt_halt=1`,
+  `icebatt_haltthr=1`, `icecsync_addr=1`.
+- **Safe fallbacks**: `icepanel_hz=144` and `icewifi_sae=2` are built in and fall back safely until the matching
+  display-clock / SAE driver hooks are present (the radio object `ath12k-w5g` carries the `LXV=w5g` regulatory tables).
+- **Preserved from 7.20**: `iceufs_late=1`, `icemic_od=1`, `icesnd_tone=1` (and 56-byte SPF V2 micfix).
 
 Highlights since install 7.16r5e (`0bb87668`..`65d9e954`, 178 commits):
 

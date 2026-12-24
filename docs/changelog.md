@@ -1,5 +1,21 @@
 # Changelog
 
+## kernel-c6-721 (24 December 2026) — commit `97e42576` (RAM-boot verified: `c6perf`, `c721a`, `c721b`)
+
+- **RAM-boot verdict (`GO`)**: zero panics, faults, alarms, or underruns across `c6perf`, `c721a`, and `c721b`;
+  picture `17.85 s`, Finder `19.80 s` (sub-20 s). (`install-7.20-sipoff` remains on storage while the
+  `install-7.21-sipoff` kit awaits owner write approval.)
+- **Memory (`iceram_more=1`)**: `hw.memsize=11433934848` (`+425.4 MiB` live reclaimed outside RAM runs);
+  `3604 MB` 4K free RAM at 480 s.
+- **Display & video**: `icevrr=60` built in (`0` underruns, `0` FIFO errors), `icedpo_direct=1` built in,
+  `icevideo=1` verified at stage 6 (line-controlled).
+- **Platform & power built-ins (`97e42576`)**: `icecpu_gearoff=4`, `icecpu_ceil=2`, `icebatt_weak=1`,
+  `icebatt_halt=1`, `icebatt_haltthr=1`, `icecsync_addr=1`; `iceusbh_t8=1` verified on line (kept off in built-in
+  defaults). `iceufs_late=1`, `icemic_od=1`, and `icesnd_tone=1` preserved.
+- **Safe fallbacks**: `icepanel_hz=144` and `icewifi_sae=2` are built in and fall back safely until the
+  display-clock and SAE driver hooks are wired (`SSV=p123sd2`, `LXV=w5g` / `ath12k-w5g`).
+- **Source delta**: 94 commits (`65d9e954..97e42576`), 25 modified files, 0 added, 0 deleted.
+
 ## install-7.20-sipoff (23 December 2026) — kernel `65d9e954` (`kernel-c5-d1-micfix`)
 
 - **Audio capture (`P123-96`)**: `bsd/dev/hakios_iceland_adsp.c` dispatches `DATA_RSP_RD_DONE_V2` on payload length

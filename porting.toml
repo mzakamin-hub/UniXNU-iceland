@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install 7.16r5e (written 16 Dec 2026): this repository's kernel (inst17r5e 0bb87668), the GPU add-on addon-kit2-allk-25r5 (NativeMetal for the Adreno 840) and the 938-byte line. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Published kernel: kernel-c6-721 (97e42576, 24 Dec 2026, RAM-boot GO: c6perf/c721a/c721b; SSV=p123sd2, LXV=w5g). Currently on storage: install-7.20-sipoff (65d9e954); install-7.21-sipoff kit awaits owner write approval. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
@@ -30,7 +30,7 @@ features = [
 [[area.evidence]]
 kind = "device"
 feature = "boot-ram"
-result = "40+ tablet boots 17-23 Nov, Fedora back each time, 0 panics except the QcomIris smoke (0z132, 0z169, 0z188); twice the tablet hung in ABL fastboot before our code and needed a power-key hold (0z93, 0z101)"
+result = "kernel-c6-721 (97e42576) RAM-boot GO (c6perf, c721a, c721b, 24 Dec 2026): 0 panics/faults/alarms/underruns, picture 17.85 s, Finder 19.80 s, hw.memsize=11433934848 (+425.4 MiB via iceram_more=1), 3604 MB 4K free RAM at 480 s, icevrr=60 (0 underruns/FIFO errors), icevideo=1 (stage 6), iceusbh_t8=1, icecpu_gearoff=4, icebatt_weak/halt/haltthr=1, icecsync_addr=1; icepanel_hz=144 and icewifi_sae=2 safely fall back pending display-clock/SAE driver hook (SSV=p123sd2, LXV=w5g). Prior: 40+ tablet boots 17-23 Nov."
 next_action = "Find the flaky ABL fastboot hang"
 
 [[area.evidence]]
