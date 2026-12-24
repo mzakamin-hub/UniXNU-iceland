@@ -17,7 +17,7 @@
  *   - joins: airportd's ASSOCIATE carries the passphrase (cipher 10) or a PMK (cipher 6). The PMK of a passphrase is made
  *     here (hakios_iceland_pbkdf2.h, PBKDF2-HMAC-SHA1 4096, host-tested) and goes to the station as 64 hex digits, as the
  *     private-record join (W2) does; a PMK passes through. WPA2-PSK and open networks only: the access point's RSN element
- *     is read and any other security is refused with a log line.
+ *     is read and any other security is refused with a log line (WPA3-Personal: icewifi_sae, below).
  *   - the fallback (sheng's wifi-aj=2): W2's join from the private records stays. airportd's join always wins (W2's
  *     association is left first); while airportd joins, holds a network or left one less than 60 s ago, and while the
  *     radio is off from the menu, W2 does not join. airportd's request to leave W2's network (it did not make it) is not
@@ -103,8 +103,25 @@ extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
  */
 extern int nw_wifi_connect_eapol(const uint8_t *ssid, size_t len, const uint8_t *bssid, uint32_t akm_mask) __attribute__((weak));
 extern int nw_wifi_regdomain(uint8_t cc[2]) __attribute__((weak));
+/* P123-K5 (the driver object ath12k-w5g): the radio's own channels; flags 1 radar, 2 listen only, 4 not allowed here; width in 20 MHz units */
+struct nw_wifi_chan { uint16_t mhz; uint8_t flags, width; };
+extern int nw_wifi_chan_list(struct nw_wifi_chan *o, int max) __attribute__((weak));
 extern int nw_wifi_install_key(uint32_t cipher, uint32_t index, const uint8_t *mac, const uint8_t *key, size_t key_len,
     const uint8_t *rsc, size_t rsc_len) __attribute__((weak));
+/*
+ * P123-WPA3 icewifi_sae (built in =0: nothing below happens, as before): networks with WPA3-Personal, by the driver object's
+ * nw_wifi_connect_sae() (hakios base/tools/ath12k-sae.py: SAE, the keys of AKM 8, protected management frames).
+ *   1  networks that offer WPA3 only (without the word macOS shows them and cannot join them)
+ *   2  also networks that offer WPA2 and WPA3 under one name: WPA3 first, and when that fails the same join once more by WPA2
+ * macOS asks a driver for WPA3 only when its card says two things (26C5035r IO80211 Apple80211IsAuthSelAllowed, second source
+ * yzddmr6/onepluspad-2pro-macos 58e912b, BSD-2-Clause-Patent): bit 48 protected management frames, bit 75 WPA3-SAE. Then the join
+ * request carries the password itself (cipher 10) and the authentication 0x1000; the 32-octet key of WPA2 cannot do SAE. With the bits
+ * a WPA2 network's request carries the password too; the key is made from it here, as it already was for such requests.
+ * The password: macOS keeps it (its keychain); here it lies in w->key from the request until the driver's thread hands it to the
+ * station, which overwrites its copy as soon as its first frame is made. It is in no log line, no file and no boot word. The private-record
+ * join (W2) holds such a 32-octet key only: it stays WPA2.
+ */
+extern int nw_wifi_connect_sae(const uint8_t *ssid, size_t len, const uint8_t *bssid, const uint8_t *pass, size_t plen) __attribute__((weak));
 /*
  * WIFIRACE W1 icewifi_phy (built in =1; 0 = the fixed answers below, as sheng's WifiNet.cpp:682): the station's own
  * snapshot of its link (hakios wifirace tools/ath12k-phy.py, a new call: struct nw_wifi_status cannot grow). mode: 0 none,
@@ -112,7 +129,8 @@ extern int nw_wifi_install_key(uint32_t cipher, uint32_t index, const uint8_t *m
  * Apple80211's PHY mode bits (apple80211_var.h as itlwm and piano carry it): 0x1 auto, 0x2 11a, 0x4 11b, 0x8 11g,
  * 0x10 11n, 0x80 11ac, 0x100 11ax (itlwm's apple80211_var.h). Supported = what this station negotiates: 11ax
  * with icewifi_he (the driver object sends its HE element to an HE access point). 802.11be has no bit of its own
- * in that header: an EHT link (icewifi_eht) is answered 0x100 and named 802.11be in the log.
+ * in that header; sheng's WifiLink.h (BSD-2-Clause-Patent) gives it 0x200: an EHT link (icewifi_eht) is answered 0x200 and named
+ * 802.11be in the log (P123-5G-adv K1; icewifi_phy=0 = the fixed answers as before).
  */
 struct nw_wifi_phy {
 	uint32_t size; uint8_t mode, nss, mcs, gi; uint16_t width_mhz; uint8_t rate_from, pad;
@@ -123,6 +141,7 @@ extern int hakios_iceland_wifi_phy(void);
 extern int hakios_iceland_b5_pick_ap(const uint8_t *ssid, size_t len, uint8_t *bssid_out, uint32_t *mhz_out, struct nw_bss_info *scratch);   /* P123-5G-air */
 extern void hakios_iceland_b5_air_failed(void);
 extern int hakios_iceland_wifi_he(void);
+extern int hakios_iceland_wifi_eht(void);
 extern int hakios_iceland_wifi_fj(void);
 extern int hakios_iceland_wifi_cc(uint8_t cc[2]);       /* hakios_iceland_ath12k.c: icewifi_cc, 1 = the line names the country */
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
@@ -157,10 +176,11 @@ enum {
 	kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29,
 	kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90,
 	kCurrentNetwork = 103, kPowerDebugInfo = 115, kChannelsInfo = 207, kHwSupportedChannels = 254, kAbortScan = 382,
+	kMcsVht = 195, kMcsHe = 588, kMcsBe = 589, kGuardInt = 55, kStreams = 353,   /* P123-K3: the details of a 5 GHz / 6 / 7 link */
 };
 enum { kEvPower = 1, kEvSsid = 2, kEvBssid = 3, kEvLink = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55 };
 /* icewifi_menu_gaps (the top of the file) */
-enum { GAP_CAPS = 0x1, GAP_CHANINFO = 0x2, GAP_AVAILABLE = 0x4, GAP_RSNIE = 0x8, GAP_ALL = 0xf };
+enum { GAP_CAPS = 0x1, GAP_CHANINFO = 0x2, GAP_AVAILABLE = 0x4, GAP_RSNIE = 0x8, GAP_BANDS = 0x10, GAP_CHANLIST = 0x20, GAP_ALL = 0x1f };   /* P123: 0x10 card bits 18 and 29; 0x20 (off unless set) the radio's channel list */
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
 struct wm_chan { uint32_t version, channel, flags; };
@@ -264,19 +284,26 @@ struct wm_state {
 	bool ext_said;                  /* the association-done event of a host-supplicant join was sent at the association */
 	uint32_t keys_ignored, keys_taken, eapol_dropped;
 	bool rssi5;                     /* INST17R7A W-10: icewifi_rssi5 (code default 1; =0 off) */
+	bool live;                      /* P123-K8: icewifi_live (default 0): the joined access point's fresh scan entry gives the signal, noise -96 */
+	int live_dbm;
+	uint8_t live_bssid[6];          /* P123-MA-7: the access point the remembered signal belongs to */
+	uint64_t live_ms;
 	uint64_t tick_ms;
 	int tick_class;
 	bool gets_on;                   /* INST17R7A: icewifi_gets (code default 1; =0 refuses LOCALE / COUNTRY_CODE / MCS gets as before) */
 	int result;
-	uint32_t cursor, scanning, tc_mode, shown, logged[8], refused_leaves;
-	uint32_t scan_mhz[8], scan_nmhz, fj_phase;   /* icewifi_fj bit 1: 0 none, 1 channel-first running, 2 full fallback */
+	uint32_t cursor, scanning, tc_mode, shown, logged[20], refused_leaves;
+	uint32_t scan_mhz[8], scan_nmhz, fj_phase;   /* icewifi_fj bit 1: 0 none, 1 channel-first running, 2 full fallback; 3 icewifi_scanask: the asked channels only */
+	bool scanask;                   /* P123-MA-5: icewifi_scanask (default 0) */
 	uint64_t done_ms, up_ms, menu_ms, issued_ms, drain_ms;
 	/* the driver thread's mailbox */
 	uint32_t job;
 	uint8_t ssid[32], ssid_len, bssid[6], has_bssid, key_len, scan_ssid[32], scan_ssid_len;
 	uint8_t b5_air;                 /* P123-5G-air: the pending airportd join got a 5 GHz access point from icewifi_5g */
-	uint64_t b5_ms;                 /* when */
 	char key[65];
+	uint8_t sae;                    /* P123-WPA3: icewifi_sae, 0 when the driver object has no such call */
+	bool use_sae, by_sae;           /* the join under way is by WPA3; the link that is up was made by it */
+	char alt[65];                   /* icewifi_sae=2: the WPA2 key of a mixed network, for the second try; empty = none */
 	thread_call_t tc;
 };
 
@@ -365,6 +392,9 @@ wm_post(uint32_t code, const void *data, uint32_t len)
 	}
 }
 
+static bool wm_phy(struct nw_wifi_phy *p);
+static void wm_chan_fillw(struct wm_chan *c, uint32_t mhz, uint32_t width, bool above);
+
 static void
 wm_post_link(bool up, bool involuntary, int reason, int rssi)
 {
@@ -379,7 +409,28 @@ wm_post_link(bool up, bool involuntary, int reason, int rssi)
 	ev.snr = up && rssi > -95 ? (uint16_t)(rssi + 95) : 0;
 	wm_post(kEvLink, &ev, sizeof(ev));
 	wm_post(kEvSsid, NULL, 0);
-	wm_post(kEvBssid, NULL, 0);
+	if (wm != NULL && wm->gets_on) {        /* P123-K9: "access point changed" with its 28-byte record (macOS refused the empty one: expected 28, actual 0) */
+		static const uint16_t phybit[8] = { 0, 0x2, 0x4, 0x8, 0x10, 0x80, 0x100, 0x200 };
+		struct { uint8_t bssid[6], pad[2]; struct wm_chan ch; uint32_t phy, reason; } r;
+		union wm_status u;
+		struct nw_wifi_phy ph;
+
+		_Static_assert(sizeof(r) == 28, "the access point changed record");
+		bzero(&r, sizeof(r));
+		r.reason = up ? 3 : 2;           /* 3 joined, 2 link down (the address is zero then) */
+		if (up) {
+			wm_status(&u);
+			memcpy(r.bssid, u.s.bssid, 6);
+			wm_chan_fillw(&r.ch, u.s.freq_mhz, 20, false);
+			if (wm_phy(&ph) && ph.mode < 8) {
+				r.phy = phybit[ph.mode];
+				wm_chan_fillw(&r.ch, u.s.freq_mhz, ph.width_mhz, false);
+			}
+		}
+		wm_post(kEvBssid, &r, sizeof(r));
+	} else {
+		wm_post(kEvBssid, NULL, 0);
+	}
 }
 
 static void wm_w2_sync(struct wm_state *w);
@@ -549,6 +600,9 @@ wm_value(struct wm_req *rq, uint32_t value)
 		rq->val = (int32_t)value;
 		return 0;
 	}
+	if (rq->len == 4 && wm != NULL && wm->gets_on) {       /* P123-K3: a 4-byte buffer takes the bare value, not the version */
+		return wm_out(rq, &value, sizeof(value));
+	}
 	return wm_out(rq, v, sizeof(v));
 }
 
@@ -605,6 +659,45 @@ wm_chan_fill(struct wm_chan *c, uint32_t mhz)
 	}
 }
 
+/* P123-K2 (icewifi_phy): the width a network runs, from its own elements: 20, 40, 80, 160 MHz; *above: the second 20 MHz lies above the
+ * first (40 MHz only). HT Operation (61), VHT Operation (192, both 160 MHz forms). Host-checked as wifi5/plan-work/snippets.h. */
+static uint32_t
+wm_ie_width(const uint8_t *ie, uint32_t len, uint32_t mhz, bool *above)
+{
+	uint32_t w = 20;
+
+	*above = false;
+	for (uint32_t o = 0; o + 2 <= len && o + 2u + ie[o + 1] <= len; o += 2u + ie[o + 1]) {
+		const uint8_t *d = ie + o + 2;
+		uint32_t l = ie[o + 1];
+
+		if (ie[o] == 61 && l >= 2 && (d[1] & 4) && ((d[1] & 3) == 1 || (d[1] & 3) == 3)) {
+			w = w < 40 ? 40 : w;
+			*above = (d[1] & 3) == 1;
+		} else if (ie[o] == 192 && l >= 3 && mhz >= 4900 && d[0] != 0) {
+			w = d[0] >= 2 || (d[2] != 0 && (d[2] == d[1] + 8 || d[1] == d[2] + 8)) ? 160 : 80;
+		}
+	}
+	return w;
+}
+
+/* Apple80211 channel flags of a width (27.3 ChanSpecConvToApple80211Channel): 0x2 20, 0x4 40 (0x204 the second half above), 0x400 80, 0x800 160 */
+static void
+wm_chan_fillw(struct wm_chan *c, uint32_t mhz, uint32_t width, bool above)
+{
+	wm_chan_fill(c, mhz);
+	if (width > 20 && hakios_iceland_wifi_phy()) {
+		c->flags = (c->flags & ~0x2u) | (width >= 160 ? 0x800u : width == 80 ? 0x400u : width == 40 ? (above ? 0x204u : 0x4u) : 0x2u);
+	}
+}
+
+/* the guard interval in ns: HT and VHT 800 or 400; HE and EHT 800 << gi */
+static uint32_t
+wm_gi_ns(const struct nw_wifi_phy *p)
+{
+	return p->mode >= 6 ? 800u << (p->gi & 3) : p->gi ? 400u : 800u;
+}
+
 static void
 wm_result_fill(struct wm_result *r, const struct nw_bss_info *b, uint32_t room)
 {
@@ -613,7 +706,13 @@ wm_result_fill(struct wm_result *r, const struct nw_bss_info *b, uint32_t room)
 
 	bzero(r, sizeof(*r));
 	r->version = 1;
-	wm_chan_fill(&r->ch, b->freq_mhz);
+	{
+		bool above = false;
+		uint32_t wd = hakios_iceland_wifi_phy() ?
+		    wm_ie_width(b->ie, b->ie_len < sizeof(b->ie) ? b->ie_len : sizeof(b->ie), b->freq_mhz, &above) : 20;
+
+		wm_chan_fillw(&r->ch, b->freq_mhz, wd, above);
+	}
 	r->noise_known = 1;
 	r->noise = -95;
 	r->rssi = b->signal_dbm;
@@ -780,6 +879,8 @@ struct wm_work {
 	uint8_t pmk[32];
 	char pass[64];
 	uint16_t mhz[WM_CHANS_MAX];
+	uint8_t cfl[WM_CHANS_MAX];      /* P123-K5: the radio's flags of each channel when the list comes from it */
+	bool from_radio;
 };
 _Static_assert(sizeof(((struct wm_work *)0)->o) == 0x2720, "the largest answer");
 
@@ -789,17 +890,44 @@ wm_radar(uint32_t mhz)
 	return mhz >= 5260 && mhz <= 5720;       /* 5 GHz channels 52-144 */
 }
 
+/* channel i of the work's list: radar (the radio's flag when the list is its own, else the fixed range) */
+static bool
+wm_is_radar(const struct wm_work *k, unsigned i)
+{
+	return (k->from_radio && (k->cfl[i] & 1) != 0) || wm_radar(k->mhz[i]);   /* P123-CHIP-8: the radio's mark, and today's fixed range too (no country = no mark) */
+}
+
 /* the channels: sheng's 20 (icewifi_menu_gaps without 0x2); with it 2.4 GHz 1-13 and the 5 GHz non-radar channels (piano's
  * 22: what the station scans outside radar), and every 2.4 / 5 GHz channel a held network was heard on (its own scans).
  * Ascending; returns the count. */
 static unsigned
-wm_channels(struct wm_state *w, struct wm_work *k)
+wm_channels(struct wm_state *w, struct wm_work *k, bool all)
 {
 	static const uint16_t sheng[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220,
 		                          5240, 5745, 5765, 5785, 5805, 5825 };
 	static const uint16_t base[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472, 5180,
 		                         5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
 	const uint16_t *from = (w->gaps & GAP_CHANINFO) ? base : sheng;
+
+	k->from_radio = false;
+	if ((w->gaps & GAP_CHANLIST) && nw_wifi_chan_list != NULL) {    /* P123-K5 (icewifi_menu_gaps 0x20): the radio's list; none = today's */
+		struct nw_wifi_chan cl[WM_CHANS_MAX];
+		int m = nw_wifi_chan_list(cl, WM_CHANS_MAX);
+		unsigned c = 0;
+
+		for (int i = 0; i < m && i < WM_CHANS_MAX; i++) {
+			if (!all && (cl[i].flags & 4)) {
+				continue;       /* not allowed here: not offered (254 lists all the radio has) */
+			}
+			k->mhz[c] = cl[i].mhz;
+			k->cfl[c] = cl[i].flags;
+			c++;
+		}
+		if (c != 0) {
+			k->from_radio = true;
+			return c;
+		}
+	}
 	unsigned n = (w->gaps & GAP_CHANINFO) ? sizeof(base) / sizeof(base[0]) : sizeof(sheng) / sizeof(sheng[0]);
 
 	memcpy(k->mhz, from, n * sizeof(k->mhz[0]));
@@ -830,10 +958,21 @@ wm_channels(struct wm_state *w, struct wm_work *k)
 }
 
 /* ---- sets ---- */
+/* P123-WPA3: a join is over: nothing is left of its choice and of its second key (a join asked for meanwhile keeps its own) */
+static void
+wm_sae_end(struct wm_state *w)
+{
+	if (!(w->job & JOB_JOIN)) {
+		bzero(w->alt, sizeof(w->alt));
+		w->use_sae = false;
+	}
+}
+
 static void
 wm_leave(struct wm_state *w, const char *why)
 {
 	w->job = (w->job & ~(uint32_t)(JOB_JOIN | JOB_SCAN)) | JOB_LEAVE;
+	wm_sae_end(w);
 	w->fj_phase = 0;
 	w->scan_nmhz = 0;
 	bzero(w->key, sizeof(w->key));
@@ -850,6 +989,56 @@ wm_leave(struct wm_state *w, const char *why)
 	}
 }
 
+/*
+ * P123-MA-5: the channels a scan request names, as macOS 27.3's own code fills them (REVIEW-C6): request 10 has the count at 0x44 and
+ * entries of 12 bytes {version 1, channel, flags} from 0x48; request 86 (the named-network scan) has the count at 0x210 and the same
+ * entries from 0x214. Flags 0x8 = 2.4 GHz, 0x10 = 5 GHz. Returns the count the request states (0 = none), and fills up to WM_ASK_MAX
+ * valid frequencies in mhz (*n); *ok is false when the count does not fit the request's length or an entry is not a 2.4 / 5 GHz channel.
+ */
+#define WM_ASK_MAX 8
+#define WM_ASK_BYTES 12
+static uint32_t
+wm_ask_list(const struct wm_req *rq, const uint8_t *r, uint32_t cnt_off, uint32_t ent_off, uint32_t *mhz, uint32_t *n, bool *ok)
+{
+	uint32_t count;
+
+	*n = 0;
+	*ok = true;
+	if (rq->len < cnt_off + 4) {
+		return 0;
+	}
+	count = wm_u32(r + cnt_off);
+	if (count == 0) {
+		return 0;
+	}
+	if (count > 64 || ent_off + count * WM_ASK_BYTES > rq->len) {
+		*ok = false;            /* the count does not fit the request: nothing is read from it */
+		return count;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *e = r + ent_off + i * WM_ASK_BYTES;
+		uint32_t ch = wm_u32(e + 4), fl = wm_u32(e + 8), f = 0;
+
+		if (wm_u32(e) != 1 || ch == 0 || ch > 233) {
+			*ok = false;
+			continue;
+		}
+		if ((fl & 0x8) || (!(fl & 0x10) && ch <= 14)) {
+			f = ch == 14 ? 2484 : ch <= 13 ? 2407 + 5 * ch : 0;
+		} else {
+			f = ch >= 32 && ch <= 177 ? 5000 + 5 * ch : 0;
+		}
+		if (f == 0) {
+			*ok = false;
+			continue;
+		}
+		if (*n < WM_ASK_MAX) {
+			mhz[(*n)++] = f;
+		}
+	}
+	return count;
+}
+
 static int
 wm_scan(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 {
@@ -860,22 +1049,25 @@ wm_scan(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	uint64_t now = wm_ms();
 	int held = wm_bss_count();
 	bool joining, settling, recent;
+	uint32_t ask_mhz[WM_ASK_MAX], ask_n = 0, ask_count = 0;   /* P123-MA-5 */
+	bool ask_ok = true;
 
 	if (!w->power) {
 		return ENETDOWN;
 	}
 	if (rq->type == kScanReq) {
-		if (wm_in(rq, r, 0x48)) {
+		if (wm_in(rq, r, 0x48 + WM_ASK_BYTES * 64)) {
 			return EFAULT;
 		}
 		slen = wm_u32(r + 16);
 		ssid = r + 20;
 		type = wm_u32(r + 0x34);
+		ask_count = wm_ask_list(rq, r, 0x44, 0x48, ask_mhz, &ask_n, &ask_ok);
 	} else {
 		/* the request that names networks (0x14e8 B): count at 0x8, 40-byte entries from 0xc, type at 0x200 */
 		uint32_t count, named = 0, wildcard = 0;
 
-		if (wm_in(rq, r, 0x204) || rq->len < 0x204) {
+		if (wm_in(rq, r, 0x214 + WM_ASK_BYTES * 64) || rq->len < 0x204) {
 			return EINVAL;
 		}
 		count = wm_u32(r + 8);
@@ -900,9 +1092,22 @@ wm_scan(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 			slen = 0;
 		}
 		type = wm_u32(r + 0x200);
+		ask_count = wm_ask_list(rq, r, 0x210, 0x214, ask_mhz, &ask_n, &ask_ok);
 	}
 	if (slen > 32) {
 		slen = 0;
+	}
+	{       /* P123-T12 (log only, icequiet family 0x100): the channels airportd asks for in each scan request. Request 10: count at 0x44, entries of
+		 * 12 bytes from 0x48; request 86: count at 0x210, entries from 0x214 (REVIEW-C6 MA-5, read from macOS 27.3's own code).
+		 * One line per request, the first 40, no name, no address. */
+		static uint32_t asked_lines;
+
+		if (asked_lines < 40 && !hakios_icequiet(0x100u)) {
+			asked_lines++;
+			say("icewifi_scan: request %u (%s): type %u, %s, asks for %u channel(s)%s (request %u B); we scan %u held, %s\n",
+			    asked_lines, rq->type == kScanReq ? "10" : "86", type, slen ? "one name" : "any name", ask_count, ask_ok ? "" : " (the count does not fit the request: ignored)",
+			    (unsigned)rq->len, (unsigned)held, w->scanask && ask_ok && ask_n > 0 && ask_n == ask_count ? "only the asked ones when no join-channel scan runs (icewifi_scanask=1)" : "all channels");
+		}
 	}
 	if (type == 3 && held > 0) {            /* the held results, read at once */
 		w->cursor = 0;
@@ -958,6 +1163,11 @@ wm_scan(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 				w->fj_phase = 1;
 			}
 		}
+		if (w->fj_phase == 0 && w->scanask && ask_ok && ask_n > 0 && ask_n == ask_count) {   /* P123-MA-5 (icewifi_scanask=1): only the asked channels */
+			memcpy(w->scan_mhz, ask_mhz, ask_n * sizeof(ask_mhz[0]));
+			w->scan_nmhz = ask_n;
+			w->fj_phase = 3;
+		}
 		w->job |= JOB_SCAN;
 		wm_tc_arm(w, 2, WM_SCAN_WAIT_MS);
 	}
@@ -970,7 +1180,7 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	struct wm_net *n;
 	uint32_t mask = 0;
 	int sec = 2, found = -1;
-	bool has_bssid, keyed, ext;
+	bool has_bssid, keyed, ext, sae;
 	int e = 0;
 
 	if (rq->len != sizeof(struct wm_assoc) && rq->len != sizeof(struct wm_assoc27)) {
@@ -1027,7 +1237,9 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	}
 	/* INST17R7D: a join with no key to a secured network goes to the host's supplicant (eapolclient): 802.1X (AKM 1 / 5) with icewifi_eapol=1 or 2, PSK with 2 */
 	ext = w->eapol_eff != 0 && !keyed && ((sec < 0 && (mask & ((1u << 1) | (1u << 5))) != 0) || (sec == 0 && w->eapol_eff == 2));
-	if (!ext && (sec < 0 || (sec == 0 && !keyed) || (sec == 1 && keyed))) {
+	/* P123-WPA3: AKM 8 and the password itself; a network that offers WPA2 too only with icewifi_sae=2 */
+	sae = w->sae != 0 && keyed && n->key_cipher == 10 && (mask & (1u << 8)) != 0 && (sec != 0 || w->sae == 2);
+	if (!ext && !sae && (sec < 0 || (sec == 0 && !keyed) || (sec == 1 && keyed))) {
 		say("join refused: the network is %s (AKM mask %#x); WPA2-PSK and open networks only\n", sec < 0 ? "neither WPA2-PSK "
 		    "nor open" : sec == 0 ? "WPA2-PSK and no key was given" : "open and a key was given", mask);
 		e = ENOTSUP;
@@ -1056,11 +1268,7 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	if (has_bssid) {
 		memcpy(w->bssid, n->bssid, 6);
 	}
-	w->b5_air = 0;
-	if (w->b5_ms != 0 && wm_ms() - w->b5_ms < 60000) {
-		hakios_iceland_b5_air_failed();     /* P123-5G-air: airportd joins again within 60 s of the 5 GHz join */
-		w->b5_ms = 0;
-	}
+	w->b5_air = 0;          /* P123-5G-fix3 (AV-7): no 60 s repeat rule: a failed join, a lost link and a missing DHCP answer count; picking another network must not */
 	if (!has_bssid) {
 		uint32_t mhz = 0;
 		uint8_t pick[6];
@@ -1069,16 +1277,25 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 			memcpy(w->bssid, pick, 6);
 			w->has_bssid = 1;
 			w->b5_air = 1;
-			w->b5_ms = wm_ms();
 		}
 	}
 	w->keyed = keyed;
 	w->use_eapol = false;
 	w->ext_said = false;
-	if (ext || (w->eapol_eff != 0 && keyed && n->key_cipher == 10 && w->eapol_eff == 2)) {
+	w->use_sae = sae;
+	bzero(w->alt, sizeof(w->alt));
+	if (!sae && (ext || (w->eapol_eff != 0 && keyed && n->key_cipher == 10 && w->eapol_eff == 2))) {
 		w->use_eapol = true;            /* INST17R7D: icewifi_eapol=2: eapolclient does this PSK join's 4-way; no key goes to the station */
 		bzero(w->key, sizeof(w->key));
 		w->key_len = 0;
+	}
+	if (sae) {
+		if (sec == 0) {
+			memcpy(w->alt, w->key, sizeof(w->alt));         /* mixed: WPA2's key is the second try's */
+		}
+		bzero(w->key, sizeof(w->key));
+		memcpy(w->key, n->key, n->key_length);
+		w->key_len = (uint8_t)n->key_length;
 	}
 	if (w->w2show) {
 		union wm_status cur;
@@ -1100,7 +1317,7 @@ wm_join(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	w->result = kAssocPending;
 	w->menu_ms = wm_ms();
 	say("join (airportd's): layout %u, name %u B, access point %s, %s, %s; 4-way by %s; the private-record join steps aside\n", rq->len,
-	    n->ssid_length, has_bssid ? "named" : w->b5_air ? "any (5 GHz chosen by icewifi_5g)" : "any", !keyed ? "open" : n->key_cipher == 10 ? "passphrase -> PMK here" :
+	    n->ssid_length, has_bssid ? "named" : w->b5_air ? "any (5 GHz chosen by icewifi_5g)" : "any", !keyed ? "open" : sae ? (sec == 0 ? "WPA3, then WPA2" : "WPA3") : n->key_cipher == 10 ? "passphrase -> PMK here" :
 	    "PMK given", found < 0 ? "not in the held networks" : "heard", w->use_eapol ? "eapolclient" : keyed ? "our driver" : "none (open)");
 out:
 	bzero(&k->o, sizeof(k->o));
@@ -1217,6 +1434,19 @@ wm_set(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	}
 }
 
+/* P123-K8 (icewifi_live): the signal and noise the gets show */
+static int
+wm_sig(const struct wm_state *w, const struct nw_wifi_status *st)
+{
+	return w->live && w->live_ms != 0 && wm_ms() - w->live_ms < 15000 && memcmp(w->live_bssid, st->bssid, 6) == 0 ? w->live_dbm : st->signal_dbm;
+}
+
+static int
+wm_noise(const struct wm_state *w)
+{
+	return w->live ? -96 : -95;
+}
+
 /* ---- gets ---- */
 static int
 wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
@@ -1235,7 +1465,7 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 	case kOpMode:
 		return wm_value(rq, 1);
 	case kAuthType:
-		v[0] = 1; v[1] = 1; v[2] = w->keyed ? 0x10 : 0; v[3] = 0;
+		v[0] = 1; v[1] = 1; v[2] = !w->keyed ? 0 : w->by_sae ? 0x1000 : 0x10; v[3] = 0;
 		return wm_out(rq, v, 16);
 	case kPowerSave:
 		return wm_value(rq, 0);
@@ -1248,15 +1478,23 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			k->o.raw[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
+		if (w->gaps & GAP_BANDS) {      /* P123-K4: 18 dual band (a and b/g), 29 short guard interval at 40 MHz (yzddmr6 sets 29) */
+			k->o.raw[18 / 8] |= (uint8_t)(1u << (18 % 8));
+			k->o.raw[29 / 8] |= (uint8_t)(1u << (29 % 8));
+		}
 		if (w->gaps & GAP_CAPS) {
 			for (unsigned i = 0; i < sizeof(mixed); i++) {
 				k->o.raw[mixed[i] / 8] |= (uint8_t)(1u << (mixed[i] % 8));
 			}
 		}
+		if (w->sae != 0) {              /* P123-WPA3: 48 protected management frames, 75 WPA3-SAE */
+			k->o.raw[48 / 8] |= (uint8_t)(1u << (48 % 8));
+			k->o.raw[75 / 8] |= (uint8_t)(1u << (75 % 8));
+		}
 		return wm_bytes(rq, k->o.raw, (w->gaps & GAP_CAPS) ? 23 : 12);
 	}
 	case kPhyMode: {
-		static const uint16_t bit[8] = { 0, 0x2, 0x4, 0x8, 0x10, 0x80, 0x100, 0x100 };
+		static const uint16_t bit[8] = { 0, 0x2, 0x4, 0x8, 0x10, 0x80, 0x100, 0x200 };   /* P123-5G-adv K1: 802.11be has its own bit */
 		static const char *const name[8] = { "none", "802.11a", "802.11b", "802.11g", "802.11n", "802.11ac", "802.11ax",
 		    "802.11be" };
 		static uint32_t told = 0xffffffffu;
@@ -1264,7 +1502,8 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 
 		v[0] = 1; v[1] = 0x7f; v[2] = st->state == NW_STA_UP ? 0x8 : 0;
 		if (hakios_iceland_wifi_phy()) {
-			v[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | (hakios_iceland_wifi_he() ? 0x100 : 0);   /* icewifi_he: 11ax */
+			v[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | (hakios_iceland_wifi_he() ? 0x100 : 0) |
+			    (hakios_iceland_wifi_he() && hakios_iceland_wifi_eht() ? 0x200 : 0);   /* icewifi_he: 11ax; icewifi_eht: 11be (K1) */
 			if (st->state == NW_STA_UP && wm_phy(&ph) && ph.mode < sizeof(bit) / sizeof(bit[0])) {
 				v[2] = bit[ph.mode];
 				if (told != (v[2] | (uint32_t)ph.width_mhz << 16 | (uint32_t)ph.nss << 12)) {
@@ -1285,11 +1524,26 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 			return ENOENT;
 		}
 		v[0] = 1;
-		wm_chan_fill((struct wm_chan *)(void *)(k->o.raw + 4), st->freq_mhz);
+		{
+			struct nw_wifi_phy ph;
+			uint32_t wd = 20;
+			bool above = false;
+
+			if (st->state == NW_STA_UP && wm_phy(&ph) && ph.width_mhz > 20) {      /* P123-K2: the link's true width */
+				wd = ph.width_mhz;
+				for (int i = 0, c = wd == 40 ? wm_bss_count() : 0; i < c; i++) {
+					if (nw_wifi_bss_get(i, &k->b) == 0 && memcmp(k->b.bssid, st->bssid, 6) == 0) {
+						(void)wm_ie_width(k->b.ie, k->b.ie_len < sizeof(k->b.ie) ? k->b.ie_len : sizeof(k->b.ie), k->b.freq_mhz, &above);
+						break;
+					}
+				}
+			}
+			wm_chan_fillw((struct wm_chan *)(void *)(k->o.raw + 4), st->freq_mhz, wd, above);
+		}
 		return wm_out(rq, v, 16);
 	case kRssi:
 	case kNoise: {
-		uint32_t x = (uint32_t)(rq->type == kRssi ? (int32_t)st->signal_dbm : -95);
+		uint32_t x = (uint32_t)(rq->type == kRssi ? (int32_t)wm_sig(w, st) : wm_noise(w));
 
 		if (rq->type == kRssi && st->state != NW_STA_UP) {
 			return ENOENT;
@@ -1370,18 +1624,41 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 			said = true;
 			say("icewifi_gets=1: MCS answered from the station's link (0 while no link)\n");
 		}
-		return wm_value(rq, st->state == NW_STA_UP && wm_phy(&ph) ? ph.mcs : 0);
+		return wm_value(rq, st->state == NW_STA_UP && wm_phy(&ph) ?
+		    (ph.mode == 4 && ph.nss > 1 ? ph.mcs + 8u * (ph.nss - 1u) : ph.mcs) : 0);       /* P123-K3: 802.11n counts 8 per extra stream */
+	}
+	case kMcsVht:                   /* P123-K3: the 5 GHz (VHT) / HE / EHT link's MCS record: version, index, streams, width in MHz, guard interval in ns [, dcm] */
+	case kMcsHe:
+	case kMcsBe: {
+		struct nw_wifi_phy ph;
+		uint32_t o[8], n = rq->type == kMcsVht ? 20 : rq->type == kMcsHe ? 24 : 32;
+
+		if (!w->gets_on || st->state != NW_STA_UP || !wm_phy(&ph)) {
+			return EOPNOTSUPP;
+		}
+		bzero(o, sizeof(o));
+		o[0] = 1; o[1] = ph.mcs; o[2] = ph.nss; o[3] = ph.width_mhz != 0 ? ph.width_mhz : 20; o[4] = wm_gi_ns(&ph);
+		return wm_out(rq, o, n);
+	}
+	case kGuardInt:
+	case kStreams: {
+		struct nw_wifi_phy ph;
+
+		if (!w->gets_on || st->state != NW_STA_UP || !wm_phy(&ph)) {
+			return EOPNOTSUPP;
+		}
+		return wm_value(rq, rq->type == kStreams ? ph.nss : wm_gi_ns(&ph));
 	}
 	case kAssociateResult:
 		return wm_value(rq, (uint32_t)w->result);
 	case kSupportedChannels:
 	case kHwSupportedChannels: {
-		unsigned n = wm_channels(w, k);
+		unsigned n = wm_channels(w, k, rq->type == kHwSupportedChannels);
 
 		k->o.chans.version = 1;
 		for (unsigned i = 0; i < n; i++) {
 			wm_chan_fill(&k->o.chans.list[i], k->mhz[i]);
-			k->o.chans.list[i].flags |= wm_radar(k->mhz[i]) ? 0x100 : 0x80;
+			k->o.chans.list[i].flags |= wm_is_radar(k, i) ? 0x100 : 0x80;
 		}
 		k->o.chans.count = n;
 		return wm_out(rq, &k->o.chans, sizeof(k->o.chans));
@@ -1394,16 +1671,17 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		if (!(w->gaps & GAP_CHANINFO)) {
 			return EOPNOTSUPP;
 		}
-		n = wm_channels(w, k);
+		n = wm_channels(w, k, false);
 		k->o.info.count = (uint16_t)n;
 		for (unsigned i = 0; i < n; i++) {
 			struct wm_chan c;
-			bool radar = wm_radar(k->mhz[i]);
+			bool radar = wm_is_radar(k, i);
+			bool listen = k->from_radio && (k->cfl[i] & 2) != 0;     /* P123-K5: listen only = passive too */
 
 			wm_chan_fill(&c, k->mhz[i]);
 			k->o.info.number[i] = (uint8_t)c.channel;
 			k->o.info.dfs[i] = radar;
-			k->o.info.passive[i] = radar;
+			k->o.info.passive[i] = radar || listen;
 			k->o.info.flags[i] = c.flags | (radar ? 0x100 : 0x80);
 		}
 		return wm_out(rq, &k->o.info, sizeof(k->o.info));
@@ -1430,8 +1708,8 @@ wm_get(struct wm_state *w, struct wm_req *rq, struct wm_work *k)
 		for (int i = 0, c = wm_bss_count(); i < c; i++) {
 			if (nw_wifi_bss_get(i, &k->b) == 0 && memcmp(k->b.bssid, st->bssid, 6) == 0) {
 				wm_result_fill(&k->o.res, &k->b, rq->len);
-				k->o.res.rssi = st->signal_dbm;
-				k->o.res.snr = st->signal_dbm > -95 && st->signal_dbm < 0 ? (int16_t)(st->signal_dbm + 95) : 0;
+				k->o.res.rssi = (int16_t)wm_sig(w, st);
+				k->o.res.snr = wm_sig(w, st) > wm_noise(w) && wm_sig(w, st) < 0 ? (int16_t)(wm_sig(w, st) - wm_noise(w)) : 0;
 				return wm_out(rq, &k->o.res, sizeof(k->o.res));
 			}
 		}
@@ -1466,8 +1744,8 @@ wm_request(bool set, struct wm_req *rq, const char *via)
 		return ENXIO;
 	}
 	e = set ? wm_set(w, rq, k) : wm_get(w, rq, k);
-	first = type >= 0 && type < 256 && !(w->logged[type / 32] & (1u << (type % 32)));
-	if (type >= 0 && type < 256) {
+	first = type >= 0 && type < 640 && !(w->logged[type / 32] & (1u << (type % 32)));
+	if (type >= 0 && type < 640) {
 		w->logged[type / 32] |= 1u << (type % 32);
 	}
 	/* S12-014 icequiet family 0x100 (repeating traces): the same lines every few ms in every RAM boot; with icequiet=0 they print as before, icequiet=0x100 (or the default 1) leaves them out (the repeats; the first request of each type and association / power requests still print) */
@@ -1582,6 +1860,21 @@ wm_tick5(struct wm_state *w)
 	}
 	w->tick_ms = now;
 	wm_status(&u);
+	if (w->live && u.s.state == NW_STA_UP && nw_wifi_bss_count != NULL && nw_wifi_bss_get != NULL) {      /* P123-K8: the joined access point's fresh entry */
+		static struct nw_bss_info e;    /* only this tick (one thread) uses it */
+
+		for (int i = 0, c = nw_wifi_bss_count(); i < c; i++) {
+			if (nw_wifi_bss_get(i, &e) == 0 && memcmp(e.bssid, u.s.bssid, 6) == 0 && e.age_ms < 15000 && e.signal_dbm < 0) {
+				lck_mtx_lock(&wm_lock);         /* P123-MA-7: readers hold it */
+				w->live_dbm = e.signal_dbm;
+				memcpy(w->live_bssid, e.bssid, 6);
+				w->live_ms = now;
+				lck_mtx_unlock(&wm_lock);
+				u.s.signal_dbm = e.signal_dbm;
+				break;
+			}
+		}
+	}
 	if (u.s.state == NW_STA_UP && u.s.signal_dbm < 0) {
 		dbm = u.s.signal_dbm;
 	}
@@ -1626,6 +1919,15 @@ hakios_iceland_wifimenu_poll(void)
 	if (w->inflight && now - w->issued_ms > 30000) {
 		w->inflight = false;
 		say("airportd's join gave no result in 30 s\n");
+		w->owner = 0;           /* CR-8 */
+		w->assoc_seen = false;  /* P123-MA-3: macOS's next leave must not bar W2 for good */
+		w->menu_ms = now;
+		if (w->b5_air) {
+			w->b5_air = 0;
+			hakios_iceland_b5_air_failed();     /* P123-5G-fix3 (AV-3): a 5 GHz join without an answer is a failed 5 GHz join */
+			w->assoc_seen = false;      /* AV-2: W2 may join after its grace again */
+		}
+		wm_sae_end(w);
 		wm_finish(w, NW_RES_TIMEOUT);
 	}
 	if (w->job & JOB_LEAVE) {
@@ -1653,6 +1955,9 @@ hakios_iceland_wifimenu_poll(void)
 				w->supp = 2;    /* the interlock: from here our supplicant does not run on this association */
 				say("icewifi_eapol=%u: this join is eapolclient's: no key goes to the station, our 4-way stays off\n", w->eapol_eff);
 				r = nw_wifi_connect_eapol(w->ssid, w->ssid_len, w->has_bssid ? w->bssid : NULL, 1u << 2);
+			} else if (w->use_sae && nw_wifi_connect_sae != NULL) {
+				w->supp = 1;
+				r = nw_wifi_connect_sae(w->ssid, w->ssid_len, w->has_bssid ? w->bssid : NULL, (const uint8_t *)w->key, w->key_len);
 			} else if (nw_wifi_connect != NULL) {
 				w->supp = 1;
 				r = nw_wifi_connect(w->ssid, w->ssid_len, w->has_bssid ? w->bssid : NULL, w->key_len ? w->key : NULL, w->key_len);
@@ -1664,6 +1969,15 @@ hakios_iceland_wifimenu_poll(void)
 				did |= 1;
 			} else {
 				say("the station refused the join (%d)\n", r);
+				w->owner = 0;           /* CR-8 */
+				w->assoc_seen = false;  /* P123-MA-3: macOS's next leave must not bar W2 for good */
+				w->menu_ms = now;
+				if (w->b5_air) {
+					w->b5_air = 0;
+					hakios_iceland_b5_air_failed();     /* P123-5G-fix3 (AV-3) */
+					w->assoc_seen = false;      /* AV-2 */
+				}
+				wm_sae_end(w);
 				wm_finish(w, -1);
 			}
 		}
@@ -1671,8 +1985,12 @@ hakios_iceland_wifimenu_poll(void)
 		int r;
 
 		w->job &= ~(uint32_t)JOB_SCAN;
-		if (w->fj_phase == 1 && nw_wifi_scan_chan != NULL) {
-			say("icewifi_fj: join-channel scan on %u channel(s)\n", w->scan_nmhz);
+		if ((w->fj_phase == 1 || w->fj_phase == 3) && nw_wifi_scan_chan != NULL) {
+			if (w->fj_phase == 3) {
+				say("icewifi_scanask: scan on the %u asked channel(s)\n", w->scan_nmhz);
+			} else {
+				say("icewifi_fj: join-channel scan on %u channel(s)\n", w->scan_nmhz);
+			}
 			r = nw_wifi_scan_chan(w->scan_ssid_len ? w->scan_ssid : NULL, w->scan_ssid_len, w->scan_mhz,
 			    w->scan_nmhz);
 			if (r != 0) {
@@ -1680,7 +1998,7 @@ hakios_iceland_wifimenu_poll(void)
 				r = nw_wifi_scan(w->scan_ssid_len ? w->scan_ssid : NULL, w->scan_ssid_len);
 			}
 		} else {
-			w->fj_phase = w->fj_phase == 1 ? 0 : w->fj_phase;   /* no channel call in this object */
+			w->fj_phase = (w->fj_phase == 1 || w->fj_phase == 3) ? 0 : w->fj_phase;   /* no channel call in this object */
 			r = nw_wifi_scan(w->scan_ssid_len ? w->scan_ssid : NULL, w->scan_ssid_len);
 		}
 		if (r != 0) {
@@ -1830,7 +2148,7 @@ hakios_iceland_wifimenu_event(int kind, int value)
 			wm_tc_arm(w, 2, WM_SCAN_WAIT_MS);
 			say("icewifi_fj: not heard on the held channels: full scan\n");
 		} else {
-			if (w->fj_phase == 2) {
+			if (w->fj_phase == 2 || w->fj_phase == 3) {
 				w->fj_phase = 0;
 				w->scan_nmhz = 0;
 			}
@@ -1839,10 +2157,20 @@ hakios_iceland_wifimenu_event(int kind, int value)
 			w->cursor = 0;
 			wm_post(kEvScanDone, NULL, 0);
 		}
+	} else if (kind == 1 && value != NW_RES_OK && w->inflight && w->use_sae && w->alt[0] != 0 && !(w->job & (JOB_JOIN | JOB_LEAVE))) {
+		/* P123-WPA3 icewifi_sae=2: a mixed network WPA3 did not open: the same join by WPA2, as without the word */
+		say("icewifi_sae=2: WPA3 did not open this network (%d): the same join by WPA2\n", value);
+		memcpy(w->key, w->alt, sizeof(w->key));
+		w->key_len = 64;
+		wm_sae_end(w);
+		w->inflight = false;
+		w->job |= JOB_JOIN;
 	} else if (kind == 1) {
 		bool menu = w->inflight;
 
 		w->inflight = false;
+		w->by_sae = menu && w->use_sae && value == NW_RES_OK;
+		wm_sae_end(w);
 		if (w->w2show && !menu && w->power && w->suppress && value == NW_RES_OK) {
 			w->suppress = false;    /* INST17R7A: a leave asked while W2's join ran does not hide the association that came up */
 			say("icewifi_w2show=1: a leave was asked while this join ran; the association is up and is shown\n");
@@ -1859,10 +2187,15 @@ hakios_iceland_wifimenu_event(int kind, int value)
 				w->rj_wait = value != NW_RES_OK;   /* INST17R8F: a failed rejoin retries through W2's own budget; said each time */
 				say("icewifi_rejoin: W2's join again ended: %d (%s)\n", value, value == NW_RES_OK ? "joined" : "failed");
 			}
-			if (menu && w->b5_air && value != NW_RES_OK) {
+			if (menu && value != NW_RES_OK) {
+					w->owner = 0;           /* CR-8: airportd's join failed: nobody owns the link, and W2's grace counts from now */
+					w->assoc_seen = false;  /* P123-MA-3: macOS's next leave must not bar W2 for good */
+					w->menu_ms = wm_ms();
+				}
+				if (menu && w->b5_air && value != NW_RES_OK) {
 				w->b5_air = 0;
-				w->b5_ms = 0;
 				hakios_iceland_b5_air_failed();     /* P123-5G-air */
+				w->assoc_seen = false;      /* AV-2: the 5 GHz join failed: W2 may join after its grace again */
 			}
 			if (menu) {
 				wm_finish(w, value);
@@ -1923,6 +2256,12 @@ hakios_iceland_wifimenu_init(void)
 		g = 1;
 		(void)PE_parse_boot_argn("icewifi_rssi5", &g, sizeof(g));
 		w->rssi5 = g != 0;
+		g = 0;
+		(void)PE_parse_boot_argn("icewifi_live", &g, sizeof(g));
+		w->live = g != 0;
+		g = 0;
+		(void)PE_parse_boot_argn("icewifi_scanask", &g, sizeof(g));
+		w->scanask = g != 0;
 		g = 1;
 		(void)PE_parse_boot_argn("icewifi_rejoin", &g, sizeof(g));
 		w->rejoin = g != 0;     /* INST17R8F (see wm_rejoin_due) */
@@ -1937,8 +2276,18 @@ hakios_iceland_wifimenu_init(void)
 		w->eapol_eff = (w->eapol != 0 && nw_wifi_connect_eapol != NULL && nw_wifi_install_key != NULL &&
 		    nw_wifi_install_key(0xffffffffu, 0, NULL, NULL, 0, NULL, 0) != -4096) ? w->eapol : 0;
 	}
+	{
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icewifi_sae", &v, sizeof(v));
+		/* the probe: a call without a name: an object that has the call says -1, the stub of hakios_iceland_pcie.c -4096 */
+		w->sae = v == 0 || v > 2 || nw_wifi_connect_sae == NULL || nw_wifi_connect_sae(NULL, 0, NULL, NULL, 0) == -4096 ? 0 : (uint8_t)v;
+		say("icewifi_sae=%u: %s\n", v, w->sae == 1 ? "networks that offer WPA3 only are joined by WPA3; mixed ones by WPA2, as before" :
+		    w->sae == 2 ? "WPA3 networks are joined by WPA3; mixed ones by WPA3 first, then by WPA2" :
+		    v == 0 ? "WPA2-PSK and open networks only, as before" : "not a known value or no such call in the driver object: as before");
+	}
 	(void)PE_parse_boot_argn("icewifi_menu_gaps", &w->gaps, sizeof(w->gaps));
-	w->gaps &= GAP_ALL;
+	w->gaps &= (GAP_ALL | GAP_CHANLIST);
 	w->tc = thread_call_allocate(wm_tc, NULL);
 	wm = w;
 	say("en0 is a Wi-Fi interface for macOS (IO80211Controller, Apple80211, airportd's user client); joins: airportd's "
@@ -1950,6 +2299,10 @@ hakios_iceland_wifimenu_init(void)
 	    "asked for, but the driver object has no nw_wifi_connect_eapol / nw_wifi_install_key: our supplicant does the 4-way (eapolclient never runs beside it)");
 	say("icewifi_rssi5=%u: en0's link quality follows the signal every 5 s %s\n", w->rssi5, w->rssi5 ? "(100 / 50 / 20 at -75 / -82 dBm)" :
 	    "off: 100 / -2 only, as before");
+	say("icewifi_scanask=%u: %s\n", w->scanask, w->scanask ? "a scan request that names up to 8 channels scans only them (a count that does not fit the request is ignored)" :
+	    "off: every scan covers all channels, as before");
+	say("icewifi_live=%u: %s\n", w->live, w->live ? "RSSI, CURRENT_NETWORK and en0's quality follow the joined access point's scan entry (under 15 s old), noise -96" :
+	    "off: the signal of the join for the whole link, noise -95, as before");
 	say("icewifi_rejoin=%u: %s\n", w->rejoin, w->rejoin ? "after airportd's radio off/on cycle drops W2's association, W2 joins again if airportd does not in 8 s (2 s for a cycle in the first minute; 3 a boot)" :
 	    "off: W2 stays off after any radio off, as before");
 	say("icewifi_gets=%u: LOCALE, COUNTRY_CODE and MCS gets are %s\n", w->gets_on, w->gets_on ? "answered" : "refused as before");
@@ -1958,6 +2311,8 @@ hakios_iceland_wifimenu_init(void)
 	say("icewifi_menu_gaps=%#x: TKIP/WPA card bits %s, CHANNELS_INFO %s, DRIVER_AVAILABLE %s, RSN_IE set %s\n", w->gaps,
 	    (w->gaps & GAP_CAPS) ? "on" : "off", (w->gaps & GAP_CHANINFO) ? "answered" : "refused",
 	    (w->gaps & GAP_AVAILABLE) ? "posted" : "not posted", (w->gaps & GAP_RSNIE) ? "accepted" : "refused");
+	say("icewifi_menu_gaps=%#x: card bits 18 (dual band) and 29 (short guard interval) %s; the channel list from the radio %s\n", w->gaps,
+	    (w->gaps & GAP_BANDS) ? "on" : "off", (w->gaps & GAP_CHANLIST) ? "on (bit 0x20)" : "off (a fixed list, as before)");
 }
 
 /*
@@ -2025,6 +2380,7 @@ hakios_iceland_wifimenu_close(void)
 		w->job = 0;
 		w->inflight = false;
 		bzero(w->key, sizeof(w->key));
+		wm_sae_end(w);
 		say("closed at the run's end: the station is taken down next; airportd's requests are refused from here on\n");
 	}
 	lck_mtx_unlock(&wm_lock);

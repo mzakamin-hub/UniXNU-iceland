@@ -33,13 +33,17 @@
  *   icecpu_tstat=1  (icethermal=2) the die's 20 ms peaks: every 2 s the window's peak and the ms at or above 90 / 95 C,
  *             the run's peak and totals, and a line per tick at or above 90 C with the four ticks before it (at most 300)
  *   icecpu_ceil=1  (icethermal=2) a ceiling between 75.0 C and 90 C, on the temperature
- *             100 ms ahead (the rise of the last 5 ticks): down at once, up one level every 100 ms, never under 1996.8 MHz
+ *             100 ms ahead (the rise of the last 5 ticks): down at once, up one level every 100 ms, never under 1996.8 MHz;
+ *             icecpu_ceil=2 looks 50 ms ahead (P123-55: calmer, the ceiling's other limits are the same)
  *   icecpu_gears=1  (icethermal=2) stock's 20 shell gears (27-63 C) from the battery + 2.0 C;
- *             caps from gear 3; icecpu_shell_test=D (tenths, 200..700) replaces the shell reading for a test
+ *             caps from gear 3; icecpu_shell_test=D (tenths, 200..700) stands for the shell reading in a test, never in place of a
+ *             hotter one; icecpu_gearoff=N (0..4, 0 = off) the caps come N gears later (P123-51: 4 = the maker's high-performance mode)
  *   icecpu_shell=1  (with icecpu_gears; not in the bundle; needs iceskin=2) the gears' shell from stock's front model on
  *             the PMIC thermistors (0.38 skin - 0.08 wlan + 0.72 board - 1.4 C), the battery fallback without them
  *   icecpu_bootcap=S  (not in the bundle) until S s of uptime a domain at or above 88.0 C
  *             loses a level of its own ceiling every 20 ms tick, down to 1996.8 MHz, and it never comes back before S
+ *   icecpu_startcap=AABB  (0 = off) while icecpu_boost runs, domain 0 at most at level AA and domain 1 at most at level BB
+ *   icecpu_fixtest=1  (test only) kern.icecpu_floor1 and the other kern.icecpu_* values can be written while the system runs
  * Without the boot-arg the governor (5) runs on the Pad (the loader's device tree says /arm-io device_type "iceland");
  * icecpu=0 switches it off.
  */
@@ -581,6 +585,15 @@ ddr_tick(bool ui, uint32_t mode)
 extern bool native_legacy_display_dark(void);   /* iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp */
 extern bool hakios_iceland_dp_lit(void);        /* bsd/dev/hakios_iceland_dp.c */
 #define DDR_DISP_FLOOR_KBPS     2500000u
+volatile uint32_t hakios_iceland_panel_ddr_kbps;        /* P123-65 (hakios_iceland_dpu.c): this instead, while the panel runs at 144 Hz (0: not) */
+
+static uint32_t
+ddr_disp_floor(void)
+{
+	const uint32_t panel = hakios_iceland_panel_ddr_kbps;
+
+	return panel != 0 ? panel : DDR_DISP_FLOOR_KBPS;
+}
 
 /*
  * DPX item 4 (8 Dec), iceusbh_ddr=1 (built in; =0 on a line: no USB vote, as before), set by hakios_iceland_usbcon.c for the
@@ -731,8 +744,8 @@ static void
 ddr_disp_tick(bool disp, uint32_t *sent, uint32_t *lines)
 {
 	const int lit = disp && (!native_legacy_display_dark() || hakios_iceland_dp_lit()) ? 1 : 0;
-	const uint32_t usb = hakios_iceland_usb_ddr_ib_kbps;
-	const uint32_t kbps = ddr_gpu_floor(lit && DDR_DISP_FLOOR_KBPS > usb ? DDR_DISP_FLOOR_KBPS : usb, lit);  /* GAIN8 item 7 */
+	const uint32_t usb = hakios_iceland_usb_ddr_ib_kbps, floor = ddr_disp_floor();
+	const uint32_t kbps = ddr_gpu_floor(lit && floor > usb ? floor : usb, lit);     /* GAIN8 item 7 */
 	uint32_t cmd;
 	int r;
 
@@ -744,7 +757,7 @@ ddr_disp_tick(bool disp, uint32_t *sent, uint32_t *lines)
 	ddr_disp_kbps = r == 0 ? kbps : 0;      /* GAIN8 item 7 (ddr_gpu_floor_ack) */
 	if ((*lines)++ < 64) {
 		say("ddr: display %s%s: MC0 %#x (%s %u kB/s): %d\n", lit ? "lit" : "dark", usb ? ", USB host (iceusbh_ddr)" : "", cmd,
-		    kbps ? "floor" : "released", kbps ? kbps : DDR_DISP_FLOOR_KBPS, r);
+		    kbps ? "floor" : "released", kbps ? kbps : floor, r);
 	}
 	*sent = cmd;                            /* (a failure is not retried every 20 ms: the line says it failed) */
 }
@@ -801,6 +814,7 @@ ddr_cpu_tick(uint32_t mhz0, uint32_t mhz1, bool disp, uint32_t *lines)
 	const uint32_t a = ddr_cpu_map(ddr_map0, sizeof(ddr_map0) / sizeof(ddr_map0[0]), mhz0);
 	const uint32_t b = ddr_cpu_map(ddr_map1, sizeof(ddr_map1) / sizeof(ddr_map1[0]), mhz1);
 	uint32_t ddr = a > b ? a : b, kbps, cmd, slot = 0;
+	const uint32_t floor = ddr_disp_floor();
 	const bool lit = disp && (!native_legacy_display_dark() || hakios_iceland_dp_lit());
 	int r;
 
@@ -817,8 +831,8 @@ ddr_cpu_tick(uint32_t mhz0, uint32_t mhz1, bool disp, uint32_t *lines)
 	}
 	ddr_cpu_at[slot]++;
 	kbps = (uint32_t)((uint64_t)ddr * 15625 / 4);   /* MHz x 3906.25 kB/s, as our GPU table */
-	if (lit && kbps < DDR_DISP_FLOOR_KBPS) {
-		kbps = DDR_DISP_FLOOR_KBPS;
+	if (lit && kbps < floor) {
+		kbps = floor;
 	}
 	const uint32_t usb = hakios_iceland_usb_ddr_ib_kbps, ab = ddr_usb_ab();
 	if (kbps < usb) {
@@ -853,7 +867,7 @@ ddr_cpu_tick(uint32_t mhz0, uint32_t mhz1, bool disp, uint32_t *lines)
 	ddr_cpu_failed += r != 0;
 	if ((*lines)++ < 64) {
 		say("ddr: cpu: d0 %u MHz d1 %u MHz -> DDR %u MHz%s: MC0 %#x (%u kB/s%s%s): %d\n", mhz0, mhz1, ddr,
-		    ddr == 0 ? " (none)" : "", cmd, kbps, lit && kbps == DDR_DISP_FLOOR_KBPS ? ", the display floor" :
+		    ddr == 0 ? " (none)" : "", cmd, kbps, lit && kbps == floor ? ", the display floor" :
 		    kbps == 0 ? ", released" : "", ab ? ", USB host AB (iceusbh_ddr)" : "", r);
 	}
 	ddr_cpu_kbps = kbps;                    /* (a failure is not retried every tick: the line says it failed) */
@@ -1363,6 +1377,25 @@ gears_step(int gear, int32_t shell_deci)
 	return gear;
 }
 
+/*
+ * P123-51 (23 Dec 2026), boot-arg icecpu_gearoff=N (0..4; built in 0 = off): the gear whose caps apply is N lower than the shell's. The table
+ * above is the maker's for an ordinary program in his normal mode, and it starts early: from a battery of 31 C the prime pair may run at
+ * 1862 of 4396 MHz, from 33 C at 1632, and macOS is told a critical heat level (10). 11 of our 108 stored test starts with a gear line
+ * came that far, each under a long hardware video load, 5 to 9 minutes after the start. The maker's own
+ * high-performance mode takes 4 off the gear (racing_mode_item -4 beside normal_mode_item 0), which moves the caps up by 6 to 8 C: the first
+ * comes at 40 C shell, a battery of 38 C, not 31. So 4 is the most this word takes; nothing here goes past his table.
+ * What stays as it is: from his safety gear on (high_temp_safety_level_item 15, 55 C) no offset counts, as in his software; in macOS's Low
+ * Power Mode none either; the pressure levels for macOS and the graphics chip's limits follow the shell's true gear; the chip's own trips
+ * at 90, 105, 112 and 114 C and the power-off know nothing of gears.
+ * The numbers: this tablet's own sys_thermal_control_config.xml, as our Linux has them (iceland-thermal, GPL: the maker's numbers only).
+ */
+#define GEAR_SAFETY     15
+static int
+gears_eff(int gear, uint32_t off)
+{
+	return gear >= GEAR_SAFETY ? gear : gear - (int)off;
+}
+
 /* the highest level of d at or under the gear's cap (level 0 when even that is over it); top when the gear has no cap */
 static uint32_t
 gears_level(uint32_t d, int gear, uint32_t top)
@@ -1392,6 +1425,225 @@ deci_str(char *buf, size_t size, int32_t deci)
 	snprintf(buf, size, "%s%d.%d", deci < 0 ? "-" : "", a / 10, a % 10);
 	return buf;
 }
+
+/*
+ * P123-53 (23 Dec 2026), for tests: what the clocks did, and the rules that may change while the system runs, so that one start can
+ * compare them (A B B A) instead of one start for each value.
+ *   kern.icecpu_stat (read only, always): since the governor's start; the order of its figures is at the sysctl below. Two reads around
+ *             a piece of work give the mean clock of each domain and which limit held it how long. No log line is needed for it.
+ *   kern.icecpu_floor1 and its neighbours: the value in force. icecpu_fixtest=1 on a test's line lets any user write them (as
+ *             icegpu_fixtest=1 does for kern.icegpu_fixmhz), the governor takes them at its next tick; without the word every write is
+ *             refused, on an install they can only be read. Every value stays inside what the word of the same name accepts.
+ */
+enum { KN_FLOOR1, KN_STARTCAP, KN_CEIL, KN_GEAROFF, KN_SHELL, KNOBS };
+static const char *const knob_name[KNOBS] = { "floor1", "startcap", "ceil", "gearoff", "shell_test" };
+static volatile uint32_t knob[KNOBS];
+static uint32_t fixtest;                        /* icecpu_fixtest */
+
+/* the lowest limit: the thermal cap, the look-ahead ceiling, the maker's gear, the start cap */
+enum { BY_NONE, BY_CAP, BY_CEIL, BY_GEAR, BY_START, BY_OTHER, BY_COUNT };
+static struct clk_stat {
+	uint64_t since;                 /* when the level was set, 0 while it is being changed (the reader takes another look) */
+	uint64_t mhz_abs;               /* the clock's integral up to then, MHz x mach time */
+	uint64_t lim_abs[BY_COUNT];     /* time at a limit under the top level, by the limit */
+	uint32_t moves, cuts;           /* level changes; those down because a limit fell below the level */
+} clk[DOMAINS_MAX];
+static uint64_t clk_start;
+
+/* every level the governor sets while it runs */
+static void
+gov_set(uint32_t d, uint32_t l)
+{
+	const uint64_t now = mach_absolute_time(), since = clk[d].since;
+
+	fc_set(d, l);
+	__atomic_store_n(&clk[d].since, 0, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	clk[d].mhz_abs += (now - since) * (dom[d].khz[gov_level[d]] / 1000);
+	clk[d].moves++;
+	gov_level[d] = l;
+	__atomic_store_n(&clk[d].since, now, __ATOMIC_RELEASE);
+}
+
+/* domain d's clock integral up to NOW, MHz x mach time; 0: no such domain, or never a steady look (thread context: it may sleep) */
+static uint64_t
+clk_integral(uint32_t d, uint64_t now)
+{
+	for (uint32_t looks = 1; dom[d].levels != 0 && looks <= 20000; looks++) {
+		const uint64_t since = __atomic_load_n(&clk[d].since, __ATOMIC_ACQUIRE), sum = clk[d].mhz_abs;
+		const uint32_t l = gov_level[d];
+
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (since != 0 && since == __atomic_load_n(&clk[d].since, __ATOMIC_RELAXED)) {
+			return sum + (now > since ? (now - since) * (dom[d].khz[l] / 1000) : 0);
+		}
+		if (looks % 1000 == 0) {
+			delay_for_interval(1, NSEC_PER_MSEC);   /* the governor was interrupted in the middle of a change */
+		}
+	}
+	return 0;
+}
+
+/* mach time in ms (by a division alone: a clock's integral is a few thousand times larger than a time) */
+static uint64_t
+abs_ms(uint64_t t)
+{
+	uint64_t ms = 0;
+
+	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ms);
+	return ms != 0 ? t / ms : 0;
+}
+
+static int
+sysctl_icecpu_stat SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const uint64_t now = mach_absolute_time();
+	char line[320];
+	size_t at;
+
+	if (clk_start == 0) {
+		return ENOENT;                          /* no governor here (icecpu=0, no SCMI answer) */
+	}
+	at = (size_t)snprintf(line, sizeof(line), "ms %llu", abs_ms(now - clk_start));
+	for (uint32_t d = 0; d < DOMAINS_MAX && at < sizeof(line); d++) {
+		const struct clk_stat *c = &clk[d];
+
+		at += (size_t)snprintf(line + at, sizeof(line) - at, " d%u %llu %llu %llu %llu %llu %llu %u %u %u", d,
+		    abs_ms(clk_integral(d, now)), abs_ms(c->lim_abs[BY_CAP]), abs_ms(c->lim_abs[BY_CEIL]), abs_ms(c->lim_abs[BY_GEAR]),
+		    abs_ms(c->lim_abs[BY_START]), abs_ms(c->lim_abs[BY_OTHER]), c->moves, c->cuts, gov_level[d]);
+	}
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, icecpu_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_icecpu_stat, "A",
+    "ms; per domain: MHz x ms, ms at the cap, ceiling, gear, start cap, other limit; changes, cuts, level");
+
+/*
+ * P123-55 (23 Dec 2026): the start, second by second, kept without a log line: kern.icecpu_start (read only, always). First the uptime at
+ * which the governor began and the first picture came (0: none yet), then icecpu_startcap and icecpu_ceil as the start had them; then a
+ * row for each of the first 48 s (the boost ends at 45): second, the two domains' mean MHz, the hottest core in tenths of a degree C,
+ * and how often a limit took the level down in each domain.
+ */
+#define START_ROWS      48u
+static struct start_row {
+	uint16_t mhz[DOMAINS_MAX];
+	int16_t peak;
+	uint8_t cuts[DOMAINS_MAX];
+} start_rows[START_ROWS];
+static uint64_t start_pic;
+static uint32_t start_words[2];
+
+/* at the end of each tick until false: the last row is written and the first picture has come */
+static bool
+start_note(uint64_t now, int32_t hottest)
+{
+	static uint64_t at, sum[DOMAINS_MAX];
+	static uint32_t sec, cuts[DOMAINS_MAX];
+	static int32_t peak = -1000;
+	const uint32_t s = (uint32_t)(abs_ms(now) / 1000);
+
+	if (start_pic == 0) {
+		start_pic = hakios_ui_swap_at;
+	}
+	peak = hottest > peak ? hottest : peak;
+	if (at != 0 && s == sec) {
+		return true;
+	}
+	for (uint32_t d = 0; d < DOMAINS_MAX; d++) {
+		const uint64_t all = clk_integral(d, now);
+		const uint32_t n = clk[d].cuts - cuts[d];
+
+		if (at != 0 && sec < START_ROWS) {
+			start_rows[sec].mhz[d] = (uint16_t)((all - sum[d]) / (now - at));
+			start_rows[sec].cuts[d] = (uint8_t)MIN(n, 255u);
+			start_rows[sec].peak = (int16_t)peak;
+		}
+		sum[d] = all;
+		cuts[d] += n;
+	}
+	at = now;
+	sec = s;
+	peak = -1000;
+	return s < START_ROWS || start_pic == 0;
+}
+
+static int
+sysctl_icecpu_start SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[80];
+	int error;
+
+	if (clk_start == 0) {
+		return ENOENT;
+	}
+	snprintf(line, sizeof(line), "gov_ms %llu pic_ms %llu cap %u ceil %u", abs_ms(clk_start), abs_ms(start_pic), start_words[0], start_words[1]);
+	error = SYSCTL_OUT(req, line, strlen(line));
+	for (uint32_t s = 0; s < START_ROWS && error == 0; s++) {
+		const struct start_row *r = &start_rows[s];
+
+		if (r->mhz[0] != 0) {
+			snprintf(line, sizeof(line), "; %u %u %u %d %u %u", s, r->mhz[0], r->mhz[1], r->peak, r->cuts[0], r->cuts[1]);
+			error = SYSCTL_OUT(req, line, strlen(line));
+		}
+	}
+	return error != 0 ? error : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, icecpu_start, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_icecpu_start, "A",
+    "the first 48 s; rows: s, MHz d0, d1, hottest 0.1 C, cuts d0, d1");
+
+static bool
+knob_ok(int k, int v)
+{
+	switch (k) {
+	case KN_FLOOR1:
+		return v >= 0 && v <= (int)dom[1].top_sustained;        /* a level of the prime pair, 0: no floor */
+	case KN_STARTCAP:                       /* AABB, neither under level 12 (1785 / 2227 MHz); 0: none */
+		return v == 0 || (v / 100 >= 12 && v / 100 <= (int)dom[0].top_sustained && v % 100 >= 12 && v % 100 <= (int)dom[1].top_sustained);
+	case KN_CEIL:                           /* 1 or 2, never off, and only where it is on */
+		return knob[KN_CEIL] != 0 && (v == 1 || v == 2);
+	case KN_GEAROFF:
+		return v >= 0 && v <= 4;
+	case KN_SHELL:                          /* tenths of a degree C, 0: the real reading */
+		return v == 0 || (v >= 200 && v <= 700);
+	default:
+		return false;
+	}
+}
+
+static int
+sysctl_icecpu_knob SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1)
+	static uint32_t lines;
+	int value = (int)knob[arg2], changed = 0;
+	const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error || !changed) {
+		return error;
+	}
+	if (fixtest != 1) {
+		return EPERM;
+	}
+	if (!knob_ok(arg2, value)) {
+		return EINVAL;
+	}
+	knob[arg2] = (uint32_t)value;
+	if (lines++ < 200) {
+		say("fixtest: %s=%d\n", knob_name[arg2], value);
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, icecpu_floor1, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, KN_FLOOR1,
+    sysctl_icecpu_knob, "I", "the prime pair's level while drawing (writes: icecpu_fixtest=1)");
+SYSCTL_PROC(_kern, OID_AUTO, icecpu_startcap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, KN_STARTCAP,
+    sysctl_icecpu_knob, "I", "the start cap in force, AABB, 0 none");
+SYSCTL_PROC(_kern, OID_AUTO, icecpu_ceil, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, KN_CEIL,
+    sysctl_icecpu_knob, "I", "the ceiling looks 100 (1) or 50 ms (2) ahead");
+SYSCTL_PROC(_kern, OID_AUTO, icecpu_gearoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, KN_GEAROFF,
+    sysctl_icecpu_knob, "I", "the shell gears' caps come this many gears later");
+SYSCTL_PROC(_kern, OID_AUTO, icecpu_shell_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, KN_SHELL,
+    sysctl_icecpu_knob, "I", "a test's shell temperature, 0.1 C, 0 the real one");
 
 /* w5-thermal, icecpu_tstat=1: the four ticks kept before a hot one (the "pre:" lines), and this tick's own figures */
 #define TRACE_PRE       4
@@ -1574,7 +1826,8 @@ governor(uint32_t domains)
 	int32_t ceil_hist[DOMAINS_MAX][CEIL_TICKS], ceil_hist_n = 0;
 	uint32_t ceil_hist_at = 0;
 	uint64_t ceil_interval = 0, ceil_up[DOMAINS_MAX] = { 0 };
-	int gear = -1;
+	int gear = -1, gear_eff = -1;                   /* the shell's gear; the one whose caps apply (P123-51 icecpu_gearoff) */
+	uint32_t gearoff = 0;
 	int32_t gear_shell_deci = -1000;
 	uint32_t gear_level[DOMAINS_MAX] = { 0 }, gear_lines = 0;
 	int32_t tstat_peak = -1000, tstat_run_peak = -1000;
@@ -1604,6 +1857,9 @@ governor(uint32_t domains)
 	/* PEER1 2.1 (the block at icecpu_fpoll's parse): the QUANTUM_EXPIRY stamp's bit and its 40 ms hot window */
 	uint32_t qexp_on = 0;
 	uint64_t qexp_hot_abs = 0;
+	uint32_t lim_by[DOMAINS_MAX] = { 0 };           /* P123-53: which limit made limits[] (BY_...), for kern.icecpu_stat */
+	uint32_t startcap = 0;                          /* P123-55: icecpu_startcap */
+	bool start_over = false, start_open = true;
 
 	for (uint32_t d = 0; d < domains; d++) {
 		if (fc_chan[d] != fc_known_chan[d] || fc_db[d] != fc_known_db[d] || fc_db_set[d] != 0xf || !dom[d].levels) {
@@ -1616,7 +1872,9 @@ governor(uint32_t domains)
 		cur[d] = 0;
 		gov_level[d] = 0;               /* w4-perf: for the top line */
 		fc_set(d, 0);                   /* start at the bottom: the governor raises what is needed */
+		clk[d].since = mach_absolute_time();
 	}
+	clk_start = mach_absolute_time();
 	for (uint32_t t = 0; t < 2; t++) {
 		tsens_tm[t] = ml_io_map(ice_tsens[t].tm, 0x1000);
 	}
@@ -1713,6 +1971,11 @@ governor(uint32_t domains)
 		if (ui_sched) {
 			uifloor[1] = 26;
 		}
+	}
+	knob[KN_FLOOR1] = uifloor[1];                   /* P123-53 */
+	(void)PE_parse_boot_argn("icecpu_fixtest", &fixtest, sizeof(fixtest));
+	if (fixtest == 1) {
+		say("fixtest: icecpu_fixtest=1 (TEST ONLY): kern.icecpu_* can be written, the governor follows\n");
 	}
 	/*
 	 * ELD1, EL-C1 (elden r38c: touch_until 1500 ms; r31: flip 200 ms, Prime pre-warmed to 2842 MHz before unpark, 768 MHz
@@ -2045,9 +2308,11 @@ governor(uint32_t domains)
 			}
 			ceil_floor[d] = f;
 		}
-		say("ceil: from %u.%u C, look-ahead 100 ms, level %u/%u at %u.%u C, up 1 level/100 ms\n", soft_deci / 10,
-		    soft_deci % 10, ceil_floor[0], dom[0].top_sustained, capstart_deci / 10, capstart_deci % 10);
+		say("ceil: from %u.%u C, look-ahead %u ms, level %u/%u at %u.%u C, up 1 level/100 ms\n", soft_deci / 10,
+		    soft_deci % 10, ceil_on == 2 ? 50 : 100, ceil_floor[0], dom[0].top_sustained, capstart_deci / 10, capstart_deci % 10);
 	}
+	knob[KN_CEIL] = ceil_on;                        /* P123-55 */
+	start_words[1] = ceil_on;
 	if (gears != 0) {
 		(void)PE_parse_boot_argn("icecpu_shell_test", &shell_test, sizeof(shell_test));
 		if (shell_test != 0 && (shell_test < 200 || shell_test > 700)) {
@@ -2055,9 +2320,14 @@ governor(uint32_t domains)
 		}
 		/* w5-shell, boot-arg icecpu_shell=1 (not in the bundle; needs iceskin=2): the shell from the thermistors */
 		(void)PE_parse_boot_argn("icecpu_shell", &shell_front, sizeof(shell_front));
-		say("gears: icecpu_gears=1: stock's 20 gears, 27-63 C shell = the battery + %u.%u C%s; caps from gear 3\n",
-		    shell_bias / 10, shell_bias % 10, shell_test != 0 ? " (icecpu_shell_test replaces the shell)" : "");
+		(void)PE_parse_boot_argn("icecpu_gearoff", &gearoff, sizeof(gearoff));          /* P123-51: the block at gears_eff */
+		gearoff = gearoff > 4 ? 4 : gearoff;
+		say("gears: icecpu_gears=1: stock's 20 gears, 27-63 C shell = the battery + %u.%u C%s; caps from gear %u%s\n",
+		    shell_bias / 10, shell_bias % 10, shell_test != 0 ? " (icecpu_shell_test replaces the shell)" : "", 3 + gearoff,
+		    gearoff != 0 ? " (icecpu_gearoff)" : "");
 	}
+	knob[KN_GEAROFF] = gearoff;
+	knob[KN_SHELL] = shell_test;
 	/*
 	 * w4-perf, boot-arg ice_shutdown=1 (default off; see shutdown_off above for what and why) and ice_shutdown_test=D
 	 * (tenths of a degree C, only with ice_shutdown=1, 400..1200): the proof run's lower die trip.
@@ -2115,6 +2385,24 @@ governor(uint32_t domains)
 		    "the sustained level, a step down a reading from 75.0 C, over at 80.0 C or at the first desktop frame" :
 		    "every domain at its thermal cap until the bound, as before");
 	}
+	/*
+	 * P123-55 (23 Dec 2026), boot-arg icecpu_startcap=AABB (built in 0 = off): while the boost runs, domain 0 at most at level AA and domain 1
+	 * at most at level BB, one more limit beside the others; it ends with the boost. 2219 is the other port's start (3033 / 3763 MHz):
+	 * zhangxucheng018/UniXNU-iceland ed9dc17c91 package/power/IcelandCpuFreqProbe.cpp:374 (BSD-2-Clause-Patent; the two numbers, no code).
+	 * Why it is off: our four newest starts reach the first picture after 16.2 to 20.4 s at 3362 / 3412 MHz on average, so the cap would
+	 * take a tenth from the six cores while the chip is still cool; afterwards (2720 / 2898 MHz at 80 C) it is above what the heat allows.
+	 */
+	if (boost_s != 0 && PE_parse_boot_argn("icecpu_startcap", &startcap, sizeof(startcap)) && startcap != 0) {
+		if (knob_ok(KN_STARTCAP, (int)startcap)) {
+			say("boost: icecpu_startcap=%u: at most %u / %u MHz while it runs\n", startcap, dom[0].khz[startcap / 100] / 1000,
+			    dom[1].khz[startcap % 100] / 1000);
+		} else {
+			say("boost: icecpu_startcap=%u refused: AABB, each 12 to %u / %u\n", startcap, dom[0].top_sustained, dom[1].top_sustained);
+			startcap = 0;
+		}
+	}
+	knob[KN_STARTCAP] = startcap;
+	start_words[0] = startcap;
 	/*
 	 * PERF1 item 7 (8 Dec, PORTQ O3), boot-arg icecpu_bootddr=1 (built in =1, pexpert/arm/pe_builtin_args.c; icecpu_bootddr=0
 	 * on a line = as before): while the boot boost (icecpu_boost, item 5) runs, MC0 (DDR) ONLY is voted at our 16500000 kB/s
@@ -2293,9 +2581,8 @@ governor(uint32_t domains)
 							icequiet_stat(say, "fpoll: domain %u level %u -> %u (%u MHz), busy %llu.%llu%% over %llu us\n", d, cur[d], next,
 							    (uint32_t)(dom[d].khz[next] / 1000), fp_busy[d] / 10, fp_busy[d] % 10, fs_ns / 1000);
 						}
-						fc_set(d, next);
+						gov_set(d, next);
 						cur[d] = next;
-						gov_level[d] = next;
 						quiet[d] = 0;
 						fpoll_raises++;
 					}
@@ -2345,6 +2632,13 @@ governor(uint32_t domains)
 		span = now - last_t;
 		last_t = now;
 		const uint64_t work_at = now;
+		if (fixtest == 1) {
+			uifloor[1] = knob[KN_FLOOR1];           /* P123-53: what a test wrote since the last tick */
+			startcap = knob[KN_STARTCAP];
+			ceil_on = knob[KN_CEIL];
+			gearoff = knob[KN_GEAROFF];
+			shell_test = knob[KN_SHELL];
+		}
 		for (int c = 0; c < cpus && c < 8; c++) {
 			uint64_t idle = hakios_cpu_idle_mach(c), di = idle - last_idle[c];
 			int cl = hakios_cpu_cluster(c);
@@ -2403,7 +2697,7 @@ governor(uint32_t domains)
 			bootddr_on = false;             /* PERF1 item 7: the boot boost is over, the DDR paths below from this tick */
 			if (ddr_mode == 0 && ddr_cpu != 1 && ddr_disp != 1) {
 				const bool lit = !native_legacy_display_dark() || hakios_iceland_dp_lit();
-				const uint32_t cmd = lit ? (1u << 30 | 1u << 29 | (ddr_cmd(DDR_DISP_FLOOR_KBPS) & 0x3fffu)) : 1u << 30;
+				const uint32_t cmd = lit ? (1u << 30 | 1u << 29 | (ddr_cmd(ddr_disp_floor()) & 0x3fffu)) : 1u << 30;
 				const int r = hakios_iceland_rpmh_bcm_cmd("MC0", cmd);
 
 				say("ddr: boot: over: MC0 %#x (%s): %d\n", cmd, lit ? "the display floor" : "released", r);
@@ -2518,12 +2812,19 @@ governor(uint32_t domains)
 				 * climb that would cross 90 C is answered while it is still 80-89 C. Runs/w4-perf-2b-trips-yield: the
 				 * rise limit never engaged (the domains reached their top at 36-70 C, then the die rose ~20 C a s).
 				 * Down at once, up one level every 100 ms, never under ceil_floor (1996.8 MHz) and never over top.
+				 *
+				 * P123-55 (23 Dec 2026), icecpu_ceil=2 (off): half of that rise, 50 ms ahead. A core that begins to work heats its
+				 * sensor along a curve that flattens within a tenth of a second; the straight line through the last 100 ms ends far
+				 * above it, so every such step takes the prime pair down by levels it needs a second to climb back. In our four newest
+				 * starts that turned the clocks round up to 54 times in 5 s and held the prime pair at 2898 MHz on average, where its
+				 * 78 C alone allow level 23, 4185 MHz. The 90 C rule, the trips at 105, 112 and 114 C and the power-off do not look
+				 * ahead: unchanged.
 				 */
 				for (uint32_t d = 0; d < domains; d++) {
 					const int32_t t = temp_now_deci[d];
 					const int32_t t100 = ceil_hist_n >= CEIL_TICKS ? ceil_hist[d][ceil_hist_at] : t;
 					const int32_t rise = t > t100 ? t - t100 : 0;   /* (no reading, -1000: no rise) */
-					const int32_t pred = t + rise;
+					const int32_t pred = t + (ceil_on == 2 ? rise / 2 : rise);      /* P123-55: the block above */
 					const uint32_t top = dom[d].top_sustained;
 					const uint32_t low = ceil_floor[d] > top ? top : ceil_floor[d];
 					uint32_t want;
@@ -2651,22 +2952,25 @@ governor(uint32_t domains)
 							}
 						}
 					}
-					if (shell_test != 0) {
-						gear_shell_deci = (int32_t)shell_test;
-					} else if (front > -1000) {
+					if (front > -1000) {
 						gear_shell_deci = front;
 					} else {
 						gear_shell_deci = battery_c <= -273 ? -1000 : battery_c * 10 + (int32_t)shell_bias;
 					}
+					if (shell_test != 0 && (int32_t)shell_test > gear_shell_deci) {
+						gear_shell_deci = (int32_t)shell_test;
+					}
 					if (gear_shell_deci > -1000) {
 						const int g = gears_step(gear, gear_shell_deci);
+						const int e = gears_eff(g, __atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0 ? 0 : gearoff);
 
-						if (g != gear) {
+						if (g != gear || e != gear_eff) {
 							char s[16];
 
 							gear = g;
+							gear_eff = e;
 							for (uint32_t d = 0; d < domains; d++) {
-								gear_level[d] = gears_level(d, gear, dom[d].top_sustained);
+								gear_level[d] = gears_level(d, gear_eff, dom[d].top_sustained);
 							}
 							if (gear_lines++ < 100) {
 								say("gear %d (shell %s C): d0 <= %u MHz, d1 <= %u MHz\n", gear,
@@ -2754,7 +3058,7 @@ governor(uint32_t domains)
 				if (heatonly == 0 && ceil_on != 0 && pceil[d] < cl) {
 					cl = pceil[d];
 				}
-				if (gears != 0 && gear >= 3 && gear_level[d] < cl) {
+				if (gears != 0 && gear_eff >= 3 && gear_level[d] < cl) {
 					cl = gear_level[d];
 				}
 				if (cl > dom[d].levels - 1) {
@@ -2780,7 +3084,7 @@ governor(uint32_t domains)
 				warn = 0;
 				pct = 100;
 			}
-			if (hotnow >= 900 || (gears != 0 && gear >= 3)) {
+			if (hotnow >= 900 || (gears != 0 && gear_eff >= 3)) {
 				warn = 10;
 			}
 			if (warn != iopm_warn_last || pct != iopm_pct_last) {
@@ -2820,8 +3124,11 @@ governor(uint32_t domains)
 		}
 		for (uint32_t d = 0; d < domains; d++) {
 			uint64_t khz = dom[d].khz[cur[d]], want = khz * busiest[d] * head / 100000;
-			uint32_t next = 0, lim;
+			uint32_t next = 0, lim, by;
 
+			if (lim_by[d] != BY_NONE && cur[d] >= limits[d]) {
+				clk[d].lim_abs[lim_by[d]] += span;      /* P123-53: this tick's time went by at the last tick's limit */
+			}
 			if (shutdown_latched) {
 				cap[d] = 0;                     /* ice_shutdown: no hook, or it returned: the caps stay at 0 */
 			}
@@ -2831,21 +3138,32 @@ governor(uint32_t domains)
 			 * rules above are untouched.
 			 */
 			lim = cap[d];
+			by = lim < dom[d].top_sustained ? BY_CAP : BY_NONE;
 			if (ceil_on != 0 && pceil[d] < lim) {
 				lim = pceil[d];
+				by = BY_CEIL;
 			}
-			if (gears != 0 && gear >= 3 && gear_level[d] < lim) {
+			if (gears != 0 && gear_eff >= 3 && gear_level[d] < lim) {
 				lim = gear_level[d];
+				by = BY_GEAR;
 			}
 			if (booting && sticky[d] < lim) {
 				lim = sticky[d];                /* icecpu_bootcap: the sticky boot ceiling */
+				by = BY_OTHER;
 			}
 			if (storm_until != 0 && storm_lv[d] < lim) {
 				lim = storm_lv[d];              /* ELD1 icecpu_storm: the boot cap until the first touch */
+				by = BY_OTHER;
 			}
 			if (__atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0 && storm_lv[d] < lim) {
 				lim = storm_lv[d];              /* G3 icepm_lpm: macOS Low Power Mode ceiling (the storm levels) */
+				by = BY_OTHER;
 			}
+			if (startcap != 0 && (d == 0 ? startcap / 100 : startcap % 100) < lim) {
+				lim = d == 0 ? startcap / 100 : startcap % 100;
+				by = BY_START;                  /* P123-55 icecpu_startcap */
+			}
+			lim_by[d] = by;
 			/* ELD1 icecpu_turbo: the boost levels, only from the sustained ceiling, cool, loaded, never refused before */
 			if (turbo != 0 && turbo_ok >= 0 && d == 1 && lim == dom[d].top_sustained && dom[d].levels > lim + 1 &&
 			    !shutdown_latched && busiest[d] > 900 && temp_now_deci[d] > -1000 && temp_now_deci[d] < 700) {
@@ -2984,9 +3302,9 @@ governor(uint32_t domains)
 					gf_dir[d] = dir;
 					gf_at_last[d] = now;
 				}
-				fc_set(d, next);
+				clk[d].cuts += cur[d] > lim;    /* P123-53: down because a limit fell below the level */
+				gov_set(d, next);
 				cur[d] = next;
-				gov_level[d] = next;            /* w4-perf: for the top line */
 				quiet[d] = 0;
 			}
 		}
@@ -3077,6 +3395,14 @@ governor(uint32_t domains)
 		if (boost_until != 0 && now >= boost_until) {
 			boost_until = 0;
 			say("boost: over at %u s (d0 level %u, cap %u); by load from here\n", boost_s, cur[0], cap[0]);
+		}
+		if (!start_over && boost_until == 0) {
+			start_over = true;              /* P123-55: the start cap ends with the boost (a test may write it again) */
+			startcap = 0;
+			knob[KN_STARTCAP] = 0;
+		}
+		if (start_open) {
+			start_open = start_note(now, temp_now_deci[1] > temp_now_deci[0] ? temp_now_deci[1] : temp_now_deci[0]);
 		}
 		/*
 		 * ELD1 icecpu_lmh: every 2 s LEVEL_GET (msg 8) of each domain over pdp_tx; a level under the one this governor set

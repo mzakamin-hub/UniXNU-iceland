@@ -400,6 +400,9 @@ char hakios_iceland_dpa_dev_name[16];
 #define SE3_PA          0x00a8c000ull
 #define WCD_ADDR        0x0eu
 #define VOTE_BITS       (1u << 18 | 1u << 19 | 1u << 20 | 1u << 21 | 1u << 25)
+#define VOTE_WRAP1      (1u << 18 | 1u << 19 | 1u << 20 | 1u << 21)     /* core 2x, core, m_axi, s_ahb: every engine of wrapper 1 needs them */
+#define VOTE_OTHERS     (0x7fu << 22 & ~(1u << 25))     /* its engines 0-6 but ours */
+#define VOTE10_S7       (1u << 16)              /* its engine 7, in 0x52010 */
 #define SMMU_PA         0x15000000ull           /* apps_smmu (DP6) */
 #define QUP1_SID        0xa3u                   /* qupv3_1 iommus (kaanapali.dtsi:1317) */
 #define UFS_SID         0x60u                   /* ufs_mem_hc iommus: the bank we share */
@@ -538,9 +541,12 @@ static struct dp4 {
 	uint32_t tryreset;              /* P123-98b icedp_tryreset (built in 1): icedp_tries counts failed attempts only */
 	uint32_t fails;                 /* P123-98b: attempts since the last picture that stood for 10 s */
 	uint64_t pic_ms;                /* P123-98b: when the link last came up (0 = no picture now) */
+	uint32_t again, redos;          /* P123-88A: icedp_again; attempts made again since the last plug (or 10 s of picture) */
+	uint64_t redo_at;               /* P123-88A: when the next one is due (0: none) */
+	bool sink;                      /* P123-88A: the last word about port 0 was DisplayPort with HPD high, and it was taken */
 	uint32_t out;                   /* icedp_out= (DP10's word): S3 holds the link for the DPU while the sink is plugged */
 	uint32_t quiet;                 /* D-G8 icedpo_quiet (default 1, =0 the old picture): with icedp_out, no checkered TPG before the DPU's stream */
-	volatile uint32_t lgen, dpu_on;
+	volatile uint32_t lgen, dpu_on; /* dpu_on: 1 the DPU's pixels on the link, 2 (P123-88A) INTF_0 about to stop, 0 it has let go */
 	uint8_t lmap[HAKIOS_DP_MODES];
 	lck_mtx_t *mtx;                 /* dp_thread's work against hakios_iceland_dp_stream (the DPU's thread) */
 	struct hakios_dp_link lk;
@@ -1352,6 +1358,19 @@ wcd_wr(uint32_t reg, uint8_t v)
 	return true;
 }
 
+/*
+ * P123-T3 trap 1: the vote word (0x52008) after our session, from what it is now (V, and V10 = 0x52010) and what it was before (FOUND). Our engine's vote
+ * goes back as found. The wrapper's four only when no other engine of it is voted on: the amplifiers' (0x00a80000, bit 22) may have been switched on since,
+ * and the values found before would stop the clocks under it. A vote that somebody took back meanwhile stays back. (gcc-kaanapali.c, GPL: facts only)
+ */
+static uint32_t
+vote_back(uint32_t v, uint32_t v10, uint32_t found)
+{
+	const uint32_t mine = (v & VOTE_OTHERS) || (v10 & VOTE10_S7) ? VOTE_BITS & ~VOTE_WRAP1 : VOTE_BITS;
+
+	return v & (found | ~mine);
+}
+
 /* the I2C session: (S2 only) clock votes and pins as DP4; the SMMU route and the engine; the WCD's page found */
 static void i2c_close(void);
 
@@ -1815,7 +1834,7 @@ s2_sbu_undo(void)
 		dp->w_pins = false;
 	}
 	if (dp->w_clk) {
-		wr(dp->g52 + 0x008, (rd(dp->g52 + 0x008) & ~VOTE_BITS) | (dp->f_vote & VOTE_BITS));
+		wr(dp->g52 + 0x008, vote_back(rd(dp->g52 + 0x008), rd(dp->g52 + 0x010), dp->f_vote));
 		dp->w_clk = false;
 	}
 	say("s2 undo sbu: i2c3 se, smmu route, pins, votes as found (vote %08x)\n", rd(dp->g52 + 0x008));
@@ -3959,8 +3978,7 @@ dpa_up(void)
 		dp->dpa_on = true;
 		dp->dpa_ms = dp->dpa_last = now_ms();
 		if (dp->dpa & 0x40u) {
-			say("dpa engine: ON while the link is up (the sample source: macOS's DisplayPort device through the ADSP's "
-			    "DISPLAY_PORT_RX_0); cfg %08x status %08x mainlink_ready %08x state %08x\n", rd(l + LA_CFG), rd(l + LA_STATUS),
+			say("dpa engine: ON while the link is up; cfg %08x status %08x mainlink_ready %08x state %08x\n", rd(l + LA_CFG), rd(l + LA_STATUS),
 			    rd(l + L_READY), rd(l + L_STATE));
 			dpd_up();                       /* DPA3: the macOS device asked, the DP graphs allowed */
 			return;
@@ -4063,8 +4081,8 @@ dpd_up(void)
 	__asm__ volatile ("dmb ish" ::: "memory");
 	dp->dpd_asked = true;
 	hakios_iceland_ipcc_dsp_kick();
-	say("dpa dev: plug %u: macOS's DisplayPort audio device asked: \"%s\" (EDID name \"%s\"%s), 48 kHz 2 ch 16 bit LPCM; the "
-	    "ADSP's DISPLAY_PORT_RX_0 graphs open when macOS plays to it, close when it is idle; no PRM message\n", dp->plugs, nm,
+	/* (the ADSP's DISPLAY_PORT_RX_0 graphs open when macOS plays to it and close when it is idle; no PRM message) */
+	say("dpa dev: plug %u: macOS's DisplayPort audio device asked: \"%s\" (EDID name \"%s\"%s), 48 kHz 2 ch 16 bit LPCM\n", dp->plugs, nm,
 	    dp->mon, strcmp(nm, dp->mon) == 0 ? "" : ": not a real name");
 }
 
@@ -4282,7 +4300,8 @@ lk_publish(bool up, const char *why)
 
 /* before the link changes under it, the DPU lets go: the link published down, then up to 1.5 s for DP10's thread (it polls
  * every 100 ms) to stop INTF_0, which it does after hakios_iceland_dp_stream(false) (Linux's order: the encoder off before the
- * DP stream and link, dpu_encoder.c / dp_display.c); dp->mtx let go while waiting (stream() takes it) */
+ * DP stream and link, dpu_encoder.c / dp_display.c); dp->mtx let go while waiting (stream() takes it).
+ * P123-88A: it waits for hakios_iceland_dp_let_go(), not for the idle pattern: the pixel clock runs until INTF_0 has really stopped. */
 static void
 s3_release(const char *why)
 {
@@ -4436,12 +4455,13 @@ pan_kind(uint32_t i)
  * be the converter's transient: up to 1.5 s (dp->mtx let go while sleeping) for an HPD high to follow it as the queue's last
  * word for port 0, then the sink count over AUX (when the PHY's AUX is powered: not inside a re-init). True: ride through,
  * dp_thread skips the queue up to that HPD high (pan_skip); false: the sink is gone. An IRQ_HPD is never a teardown (pan_one
- * reads the sink's status only). */
+ * reads the sink's status only).
+ * P123-88A: at most LIMIT ms; LANES: a link that stood for long rides through only if its lanes still hold (DPCD 202-204), else it is a new plug. */
 static bool
-pan_transient(uint32_t from, const char *where)
+pan_transient(uint32_t from, const char *where, uint32_t limit, bool lanes)
 {
 	uint32_t hi = ~0u, ms = 0, cnt = 0, st = ~0u;
-	uint8_t s[2] = { 0 };
+	uint8_t s[8] = { 0 };
 	bool aux;
 
 	for (;;) {
@@ -4451,7 +4471,7 @@ pan_transient(uint32_t from, const char *where)
 
 			hi = k == 2 ? i : k == 1 ? ~0u : hi;
 		}
-		if (hi != ~0u || ms >= 1500) {
+		if (hi != ~0u || ms >= limit) {
 			break;
 		}
 		lck_mtx_unlock(dp->mtx);
@@ -4465,11 +4485,15 @@ pan_transient(uint32_t from, const char *where)
 	}
 	aux = (rd(dp->qmp + QD_PD_CTL) & 0x04u) != 0;   /* DP_PHY_PD_CTL_AUX_PWRDN (the bit set: powered) */
 	if (aux) {
-		st = aux_try(true, true, 0x200, s, 2);
+		st = aux_try(true, true, 0x200, s, lanes ? 8 : 2);
 		cnt = (s[0] & 0x3fu) | ((s[0] >> 1) & 0x40u);
 		if (st != 0 || cnt == 0) {
 			say("s3: %s: HPD high again after %u ms but the sink count reads %u (aux %c): the sink is gone\n", where, ms, cnt,
 			    aux_code(st));
+			return false;
+		}
+		if (lanes && !eq_ok(s + 2, dp->s3_ln)) {
+			say("s3: %s: HPD back after %u ms, but the link did not hold (%02x %02x %02x)\n", where, ms, s[2], s[3], s[4]);
 			return false;
 		}
 	}
@@ -4484,7 +4508,7 @@ pan_gone(const char *where)
 {
 	for (uint32_t i = dp->tail + (dp->in_pan ? 1u : 0u); i != dp->head; i++) {
 		if (pan_kind(i) == 1) {
-			if (pan_transient(i, where)) {
+			if (pan_transient(i, where, 1500, false)) {
 				return false;           /* DP11: debounced */
 			}
 			dp->gone = true;
@@ -4586,8 +4610,7 @@ s3_say_on(const char *tag)
 	const struct icedp_mode *m = &dp->ml.m[dp->s3_idx];
 
 	if (dp->out) {                                  /* DP11: no hold time; the TPG until the DPU's stream on */
-		say("s3: test pattern on the monitor (mode %ux%u@%u, %u Mbit/s a lane, %u lanes)%s: the TPG's checkered rectangles until "
-		    "the DPU's stream on; the link held while the sink is plugged (icedp_out=%u) (+%u ms after HPD)\n", m->w, m->h,
+		say("s3: test pattern on the monitor (mode %ux%u@%u, %u Mbit/s a lane, %u lanes)%s until the DPU's stream (icedp_out=%u) (+%u ms after HPD)\n", m->w, m->h,
 		    (m->refresh_mhz + 500) / 1000, rate_khz[dp->s3_ri] / 100, dp->s3_ln, tag, dp->out, (uint32_t)(now_ms() - dp->up_ms));
 	} else {
 		say("s3: test pattern on the monitor (mode %ux%u@%u, %u Mbit/s a lane, %u lanes)%s: the TPG's checkered rectangles, held %u "
@@ -4746,11 +4769,17 @@ s2_down(const char *why)
 	say("s2: undone (%s)\n", why);
 }
 
+/* AGAIN (P123-88A): another attempt of the same plug, not a plug of its own */
 static void
-s2_up(void)
+s2_up(bool again)
 {
-	dp->plugs++;
-	dp->fails++;                                    /* P123-98b: counted as failed until a picture stands for 10 s */
+	if (!again) {
+		dp->plugs++;
+		dp->fails++;                            /* P123-98b: counted as failed until a picture stands for 10 s */
+		dp->redos = 0;
+	}
+	dp->sink = true;
+	dp->redo_at = 0;
 	dp->up = true;
 	dp->up_ms = now_ms();
 	dp->dpa_done = false;                           /* DPA1: once a plug */
@@ -4872,6 +4901,9 @@ pan_one(const uint8_t *m, uint32_t n)
 	if (!hpd || mux == 0 || svid != 0xff01) {
 		dp->wait_unplug = false;                /* DP9 */
 	}
+	if (!dp->up && (!hpd || mux == 0 || mux == 1 || svid != 0xff01)) {
+		dp->sink = false;                       /* P123-88A: nothing to try again */
+	}
 	if (svid == 0xff01 && hpd && (mux == 2 || mux == 3) && !dp->up && dp->wait_unplug) {
 		say("s3: HPD high again on the plug S3's hold ended: not re-run until an unplug\n");
 	} else if (svid == 0xff01 && hpd && (mux == 2 || mux == 3) && !dp->up) {
@@ -4881,11 +4913,24 @@ pan_one(const uint8_t *m, uint32_t n)
 		}
 		dp->pin = pin;
 		dp->mux = mux;
-		s2_up();
+		s2_up(false);
 	} else if (dp->up && (svid != 0xff01 || !hpd || mux == 0 || mux == 1)) {
-		if (dp->s3_on && now_ms() - dp->lchg_ms < 3000 && pan_transient(dp->tail, "HPD low within 3 s of S3's link change")) {
+		const bool young = now_ms() - dp->lchg_ms < 3000;
+
+		if (dp->s3_on && young && pan_transient(dp->tail, "HPD low within 3 s of S3's link change", 1500, false)) {
 			return;                         /* DP11: debounced (dp_thread skips to the HPD high behind it) */
 		}
+		/*
+		 * P123-88A, icedp_again: only HPD fell, the pins still carry DisplayPort: some monitors drop it for a moment later on as well (an input
+		 * change, their own standby). 300 ms for it to come back, then the lanes are looked at. A real unplug is seen that much later; the link and
+		 * the picture simply run on meanwhile. Method: yzddmr6/onepluspad-2pro-macos PR 533 Sm8750Dp.cpp (BSD-2-Clause-Patent; there only just
+		 * after the stream's start, which the line above has covered since DP11).
+		 */
+		if (dp->again && dp->out && dp->s3_on && !young && svid == 0xff01 && (mux == 2 || mux == 3) &&
+		    pan_transient(dp->tail, "a short HPD low", 300, true)) {
+			return;
+		}
+		dp->sink = false;
 		dp->gone = true;                        /* DP9: no DPCD write in S3's undo */
 		s2_down(svid != 0xff01 ? "another SVID" : !hpd ? "HPD low" : "mux not DP");
 	} else if (dp->up && dp->out && (dp->s3 & 1u) && !dp->s3_on && svid == 0xff01 && hpd && !irq && (mux == 2 || mux == 3)) {
@@ -4894,14 +4939,41 @@ pan_one(const uint8_t *m, uint32_t n)
 		say("s2: HPD high while S2 holds a plug with no S3 link (icedp_out: every plug brings the link up): plugged again\n");
 		s2_down("HPD high again, no S3 link");
 		if (dp_plugs_used() >= dp->tries) {
+			dp->sink = false;
 			say("s2: plug ignored: %u plugs this boot, %u counted (icedp_tries)\n", dp->plugs, dp_plugs_used());
 			return;
 		}
 		dp->pin = pin;
 		dp->mux = mux;
-		s2_up();
+		s2_up(false);
 	} else if (dp->up && irq && (dp->done & DP_AUX)) {
 		dpcd_status("IRQ_HPD");
+	}
+}
+
+/*
+ * P123-88A, icedp_again (code default 1; =0 on a line = as before: an attempt that failed is only made again at the next HPD high): the sink is there but a step
+ * of the plug, the training, the stream or a mode change ended without a picture. Then the whole plug is made again from nothing (S3 and S2 undone to
+ * the values found, the PHY down: s2_down), 600 ms later, twice at most; ten seconds of picture allow two new ones. They do not count as plugs (icedp_tries).
+ * Method: yzddmr6/onepluspad-2pro-macos PR 533 (BSD-2-Clause-Patent).
+ */
+static void
+dp_try_again(void)
+{
+	const uint64_t t = now_ms();            /* (a failed training or mode change has just taken its time) */
+
+	if (!dp->again || !dp->out || !(dp->s3 & 1u) || !dp->sink || dp->s3_on) {
+		dp->redo_at = 0;
+		if (dp->s3_on && t - dp->s3_ms >= ICEDP_PIC_OK_MS) {
+			dp->redos = 0;
+		}
+	} else if (dp->redo_at == 0 && dp->redos < 2) {
+		dp->redo_at = t + 600;
+	} else if (dp->redo_at != 0 && t >= dp->redo_at) {
+		dp->redos++;
+		say("s2: no picture from plug %u: from nothing again, %u of 2 (icedp_again)\n", dp->plugs, dp->redos);
+		s2_down("no picture");
+		s2_up(true);
 	}
 }
 
@@ -4969,13 +5041,15 @@ dp_thread(__unused void *arg, __unused wait_result_t wr0)
 			dp->s3_last = t;
 			s3_status();
 		}
+		dp_try_again();                         /* P123-88A */
+		t = now_ms();                           /* (as above: an attempt takes seconds) */
 		/* DPA1 (icedpa 0x02 / 0x04 / 0x08): once a plug, icedpa_at s after S3's link up (with icedp_out: the DPU's stream on) */
 		if (dp->dpa_on && !(dp->dpa & 0x40u) && t - dp->dpa_ms >= 1000ull * dp->dpa_hold) {
 			dpa_off("icedpa_hold time");    /* (DPA3: no hold with the device; the engine stays on while the link is up) */
 		} else if (dp->dpa_on && t - dp->dpa_last >= ((dp->dpa & 0x40u) ? 60000u : 10000u)) {
 			dp->dpa_last = t;
 			dpa_status();
-		} else if ((dp->dpa & 0xeu) && !dp->dpa_done && dp->s3_on && (dp->s3_done & S3_STREAM) && (!dp->out || dp->dpu_on) &&
+		} else if ((dp->dpa & 0xeu) && !dp->dpa_done && dp->s3_on && (dp->s3_done & S3_STREAM) && (!dp->out || dp->dpu_on == 1) &&
 		    t - dp->s3_ms >= 1000ull * dp->dpa_at) {
 			dpa_up();
 		}
@@ -5142,6 +5216,8 @@ hakios_iceland_dp_init(void)
 	dp->tryreset = 1;
 	(void)PE_parse_boot_argn("icedp_tryreset", &dp->tryreset, sizeof(dp->tryreset));
 	dp->tryreset = dp->tryreset != 0;
+	dp->again = 1;
+	(void)PE_parse_boot_argn("icedp_again", &dp->again, sizeof(dp->again));        /* P123-88A */
 	dp->census_at = dp->census_at < 5 ? 5 : dp->census_at > 3600 ? 3600 : dp->census_at;
 	dp->hold_s = dp->hold_s < 30 ? 30 : dp->hold_s > 1800 ? 1800 : dp->hold_s;
 	dp->i2ctest = i2ctest > 2 ? 2 : i2ctest;
@@ -5156,8 +5232,8 @@ hakios_iceland_dp_init(void)
 		say("icedp_i2ctest=%u: the i2c3 / wcd9395 read test at %u s\n", dp->i2ctest, dp->i2ctest_at);
 	}
 	if ((dp->s3 & 1u) && dp->out) {
-		say("icedp_s3=%#x icedp_out=%u: S3 after S2's EDID step: the link and the mode for DP10's DPU (hakios_iceland_dp_link.h), "
-		    "held while the sink is plugged (no hold time%s), the controller's test pattern until the DPU's stream on (DP11)\n",
+		/* (the link and the mode for DP10's DPU, hakios_iceland_dp_link.h; the controller's test pattern until the DPU's stream on: DP11) */
+		say("icedp_s3=%#x icedp_out=%u: S3 after S2's EDID step, held while the sink is plugged%s\n",
 		    dp->s3, dp->out, (dp->s3 & 8u) ? ", no 0x8 mode-change test" : "");
 	} else if (dp->s3 & 1u) {
 		say("icedp_s3=%#x: S3 after S2's EDID step: the link, the mode, the controller's test pattern, held %u s%s (DP9)\n",
@@ -5172,15 +5248,14 @@ hakios_iceland_dp_init(void)
 		    (dp->dpa & 1u) ? "caps " : "", (dp->dpa & 2u) ? "peek " : "", (dp->dpa & 4u) ? "sdp " : "", (dp->dpa & 8u) ? "engine " :
 		    "", (dp->dpa & 0x10u) ? "force" : "", dp->dpa_at, dp->out ? " and the DPU's stream on" : "", dp->dpa_hold);
 		if (dp->dpa & 0x20u) {
-			say("icedpa 0x20 (DPA2): the TV tone: %u s of 440 Hz (1 s on / 1 s off, -20 dBFS, 48 kHz 2 ch 16 bit) from the "
-			    "ADSP's sound service on DISPLAY_PORT_RX_0, asked once the engine is on; stopped and its graphs closed before "
-			    "every engine off\n", dp->dpt_s);
+			/* (1 s on / 1 s off, -20 dBFS, 48 kHz 2 ch 16 bit, from the ADSP's sound service on DISPLAY_PORT_RX_0; its graphs closed before every engine off) */
+			say("icedpa 0x20 (DPA2): the TV tone: %u s of 440 Hz once the engine is on\n", dp->dpt_s);
 		}
 		if (dp->dpa & 0x40u) {
-			say("icedpa 0x40 (DPA3): macOS's DisplayPort audio device: the engine on %u s after the link up%s and held while "
-			    "the link is up (no hold time); the device published then if the sink offers 2-channel LPCM, its stream on "
-			    "the ADSP's DISPLAY_PORT_RX_0 while macOS plays to it; at HPD low / a mode change: the stream stopped, then the "
-			    "device unpublished, then the engine off\n", dp->dpa_at, dp->out ? " and the DPU's stream on" : "");
+			/* (held while the link is up; the device published if the sink offers 2-channel LPCM, its stream on DISPLAY_PORT_RX_0 while macOS plays to
+			 * it; at HPD low / a mode change the stream stopped, then the device unpublished, then the engine off) */
+			say("icedpa 0x40 (DPA3): macOS's DisplayPort audio device: the engine on %u s after the link up%s\n", dp->dpa_at,
+			    dp->out ? " and the DPU's stream on" : "");
 		}
 		if (!(dp->bits & DP_EDID)) {
 			say("icedpa: no EDID step (icedp 0x20) on the line: no caps\n");
@@ -5335,7 +5410,8 @@ hakios_iceland_dp_set_mode(uint32_t index)
 
 /* DP10's dpo_start (after INTF_0's timing engine is on) / dpo_off (before it stops), with its own lock held: on = the TPG off
  * (msm_dp_panel_tpg_disable, dp_panel.c) and SEND_VIDEO (the mainlink carries INTF_0's pixels, msm_dp_ctrl_on_stream); off =
- * PUSH_IDLE (msm_dp_ctrl_push_idle). Journalled words (S3's undo puts them back); nothing written while no S3 stream runs. */
+ * PUSH_IDLE (msm_dp_ctrl_push_idle). Journalled words (S3's undo puts them back); nothing written while no S3 stream runs.
+ * P123-88A: off no longer says that the DPU has let go: its timing engine runs on to the end of the frame. That is hakios_iceland_dp_let_go(). */
 void
 hakios_iceland_dp_stream(bool on)
 {
@@ -5370,12 +5446,30 @@ hakios_iceland_dp_stream(bool on)
 		jw(d->dpl + L_STATE, 0x100);
 		lflush();
 		ok = intr2_wait(8, 30);
-		d->dpu_on = 0;
+		d->dpu_on = 2;
 		say("s3 dpu: stream off: idle pattern %s\n", ok ? "sent" : "NOT confirmed in 30 ms");
 	} else {
 		say("s3 dpu: stream off: %s: nothing written\n", d->dpu_on ? "no S3 stream any more" : "the DPU had no stream");
-		d->dpu_on = 0;
 	}
+	lck_mtx_unlock(d->mtx);
+}
+
+/*
+ * P123-88A: INTF_0 has stopped (dpo_off has looked): s3_release goes on, and with it the pixel clock, the link and the PHY. Until now the idle pattern
+ * said this, with the timing engine still running: at both unplugs in our logs (cdock7, cdock8) the clock was cut 37 ms after it, before anybody had looked.
+ * A frame takes 17 ms at 60 Hz, but 33 at 30 and 42 at 24: a pipe that loses its clock inside a picture hangs and only a power cut of the display
+ * block frees it (seen on this chip under Linux; the fact only). Method: UniXNU-sheng ShengDp.cpp (BSD-2-Clause-Patent) stops its display unit first too.
+ */
+void
+hakios_iceland_dp_let_go(void)
+{
+	struct dp4 *d = dp;
+
+	if (d == NULL || d->mtx == NULL) {
+		return;
+	}
+	lck_mtx_lock(d->mtx);
+	d->dpu_on = 0;
 	lck_mtx_unlock(d->mtx);
 }
 

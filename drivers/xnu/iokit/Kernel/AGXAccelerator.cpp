@@ -455,7 +455,9 @@ bool hakios_iceland_gpu_say_nth(uint32_t n);    /* PUD-G3: icegpu_subchk=1's lin
 void hakios_iceland_gpu_agx_stat(void * line);  /* KFP: the 64-byte status line the GPU half keeps current */
 void agx_surface_wrote(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, uint32_t fence);    /* P2 surface table (GPU half) */
 bool agx_scanout_busy(uint64_t first_pa);       /* INST18W4 K18: iceagx_scansync (hakios_iceland_gpu.c) */
+void agx_fence_told(uint32_t fence);            /* P123-flipwait: this job has told all it writes (hakios_iceland_gpu.c) */
 bool agx_scanout_wait(uint64_t first_pa);
+void agx_ub0_nolist(void);                      /* P123-88-0 (iceubwc_look=1) */
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);     /* KFP, KFIX: the physical aperture (sptm pmap.h) */
 boolean_t pmap_valid_address(uint64_t addr);
 void _disable_preemption(void);
@@ -3791,6 +3793,9 @@ AGXDeviceUserClient::recordWrites(const AGXSubmitView * s, uint32_t fence)
 		noteWrite(bo, fence);
 	}
 	IOLockUnlock(lock_);
+	if (gpu_ == &agx_a840) {
+		agx_fence_told(fence);  /* P123-flipwait: a complete manifest, every surface of it recorded above */
+	}
 }
 
 
@@ -3807,6 +3812,9 @@ AGXDeviceUserClient::scanoutWait(const AGXSubmitView * s)
 	uint64_t pa[4];
 	uint32_t n = 0;
 
+	if (!s->scoped && gpu_ == &agx_a840 && agx_is_render_server(name_, sizeof(name_))) {
+		agx_ub0_nolist();               /* P123-88-0: such a job may write any picture, and nothing here can tell which */
+	}
 	if (!s->scoped || gpu_ != &agx_a840) {
 		return;
 	}

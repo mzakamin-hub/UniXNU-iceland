@@ -88,9 +88,16 @@ static void vrr_away(void);
 static bool vrr_steady(void);
 static void vrr_late(void);
 static void ctl0_flush(uint32_t mask, bool alone);
+static bool vrr_clocks(uint32_t *ahb, uint32_t *ssip);
 void hakios_iceland_dpu_awake(void);
 uint32_t hakios_iceland_dpu_rate_epoch(void);
 uint32_t hakios_iceland_dpu_long_left(void);
+/* P123-65, icepanel_hz=144 (the same block; without the word nothing changes) */
+extern volatile uint32_t hakios_iceland_panel_ddr_kbps; /* bsd/dev/hakios_iceland_cpu.c: DDR's floor of the lit display (0: as at 120 Hz) */
+static uint32_t vrr_frame_us(void);
+void hakios_iceland_dpu_panel_start(void);
+uint32_t hakios_iceland_dpu_panel_hz(void);
+uint32_t hakios_iceland_dpu_frame_ns(void);
 bool hakios_iceland_dpu_vblirq_arm(void);
 /* S12-006: the hardware cursor plane (below hakios_iceland_dpu_stop's neighbours) */
 bool hakios_iceland_dpu_cursor_arm(void);
@@ -133,10 +140,17 @@ static const uint32_t rec0[4] = { 0x2d000, 0x36000, 0x3f000, 0x48000 };    /* VI
  * GPU / GMU / zero-copy windows live in the GPU's own context bank 0 (gpu.c: GMU 0x60000000.., rings 0x02000000.., WINDOW_BASE 0x100000000),
  * not in the display's bank (stream id DISPLAY_SID 0x800). K1's s10g-k1-zc / s12-k1-wave do not touch this file. */
 #define CUR_IOVA        0x8c000000u
+/* P123-88B: the monitor's direct route: four windows of 32 MiB (level-2 slots 192-255), their tables after the cursor's, only with icedpo_direct=1 on the line.
+ * 0x90000000 and 0xa0000000 stay free for the compressed partners of both screens (item 88) */
+#define MON_IOVA        0x98000000u
+#define MON_WINDOWS     4u
+#define MON_L3          (MON_WINDOWS * SLOT_BYTES >> 21)
 static void cur_off(bool quiet);        /* S12-006: the hardware cursor off, the stage / pipe bits as found (below) */
 static void dpo_kill(int how);          /* DP10: 0 timing engine off; 1 + quiet undo; 2 + logged undo (below) */
+static bool mon_word(void);             /* P123-88B: icedpo_direct=1 (below) */
 static void l2_setup(void);             /* CHK D2 / D4, below the refresh lock */
 static void l2_flip(void);
+static void ub_look(void);              /* P123-88-0 (iceubwc_look=1), below the vblank's reads */
 
 static struct {
 	vm_offset_t mdss, gr0, gr1, cb, cb0;
@@ -149,6 +163,8 @@ static struct {
 	uint32_t faults;
 	uint32_t dp_l3;                 /* DP10: DP-out's level-3 tables (DPO_L3 with icedp_out, else 0) */
 	uint32_t cur_l3, cur_idx;       /* S12-006: the cursor's two 2 MiB windows (2 with icedisp_hwcur, else 0); the first one's table number */
+	uint32_t mon_l3, mon_idx;       /* P123-88B: the monitor's four windows (MON_L3 with icedpo_direct=1, else 0); the first one's table number */
+	uint64_t black;                 /* P123-88B: a leaf for one black page of our own: what an empty place in the monitor's windows holds (0 without the word) */
 } d;
 
 static inline uint32_t
@@ -248,6 +264,23 @@ table(uint32_t n)
 	return (uint64_t *)(d.tables + (vm_offset_t)n * 0x1000);
 }
 
+/*
+ * A window of the monitor, 32 MiB, its 16 level-3 tables from number T on: COUNT pages, the rest empty; what the display's memory unit remembers of it is
+ * forgotten. P123-88B: empty is black, not a fault: one fault of either screen ends both direct routes until the next start of the system, and a pipe that is
+ * started again may read the address of the time before for a moment (its words are taken with a frame's start; no log of ours has a second start yet).
+ */
+static void
+window(uint32_t t, const uint64_t *pages, uint32_t count)
+{
+	uint64_t *l3 = table(t);
+
+	for (uint32_t i = 0; i < SLOT_BYTES / 0x1000; i++) {
+		l3[i] = i < count ? LEAF(pages[i]) : d.black;
+	}
+	clean((vm_offset_t)l3, SLOT_BYTES / 0x1000 * 8);
+	tlb_all();
+}
+
 /* the pipes back on the panel memory (identity-mapped: right with translation on or off); true once CTL0 took it */
 static bool
 pipes_to_panel(bool wait)
@@ -302,7 +335,9 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 		    psci_smp_hvc ? ", QEMU" : "");
 		return false;
 	}
-	d.mdss = ml_io_map_unmappable((vm_offset_t)MDSS_PA, MDSS_SIZE, VM_WIMG_IO);
+	if (d.mdss == 0) {              /* (P123-65: icepanel_hz=144 mapped it before) */
+		d.mdss = ml_io_map_unmappable((vm_offset_t)MDSS_PA, MDSS_SIZE, VM_WIMG_IO);
+	}
 	d.gr0 = ml_io_map_unmappable((vm_offset_t)SMMU_PA, 0x1000, VM_WIMG_IO);
 	if (d.mdss == 0 || d.gr0 == 0) {
 		printf("icedpu: REFUSED: not mapped\n");
@@ -391,7 +426,8 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 		(void)PE_parse_boot_argn("icedisp_hwcur", &hc, sizeof(hc));
 		d.cur_l3 = hc ? 2 : 0;
 	}
-	const uint32_t slot_l3 = SLOTS * (SLOT_BYTES >> 21), n = 3 + slot_l3 + d.dp_l3 + d.panel_l3 + d.cur_l3;
+	d.mon_l3 = d.dp_l3 != 0 && mon_word() ? MON_L3 : 0;     /* P123-88B */
+	const uint32_t slot_l3 = SLOTS * (SLOT_BYTES >> 21), n = 3 + slot_l3 + d.dp_l3 + d.panel_l3 + d.cur_l3 + d.mon_l3 + (d.mon_l3 ? 1 : 0);
 	if ((d.panel & 0xfff) || d.panel < 0xc0000000u ||
 	    kmem_alloc(kernel_map, &d.tables, (vm_size_t)n * 0x1000, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -412,6 +448,16 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 	d.cur_idx = 3 + slot_l3 + d.dp_l3 + d.panel_l3;
 	for (uint32_t k = 0; k < d.cur_l3; k++) {
 		table(1)[((CUR_IOVA >> 21) & 0x1ff) + k] = kvtophys(d.tables + (vm_offset_t)(d.cur_idx + k) * 0x1000) | 3;
+	}
+	d.mon_idx = d.cur_idx + d.cur_l3;
+	for (uint32_t k = 0; k < d.mon_l3; k++) {
+		table(1)[((MON_IOVA >> 21) & 0x1ff) + k] = kvtophys(d.tables + (vm_offset_t)(d.mon_idx + k) * 0x1000) | 3;
+	}
+	if (d.mon_l3) {
+		d.black = LEAF(kvtophys(d.tables + (vm_offset_t)(n - 1) * 0x1000));     /* (the last page, zero) */
+		for (uint32_t i = 0; i < (d.dp_l3 + d.mon_l3) * 512; i++) {
+			(i < d.dp_l3 * 512 ? table(3 + slot_l3) : table(d.mon_idx) - d.dp_l3 * 512)[i] = d.black;
+		}
 	}
 	{
 		uint64_t *l3 = table(3 + slot_l3 + d.dp_l3);
@@ -471,6 +517,7 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 	    "frames %u -> %u in 100 ms\n", d.bank, SLOTS, SLOT_BASE, frame0, frame1);
 	native_ufs_dpu_state = 1u << 31 | d.bank;
 	l2_setup();                     /* CHK D2: icegop_latch2=1 */
+	ub_look();                      /* P123-88-0: the pipes are still as the boot chain left them */
 	return true;
 }
 
@@ -1817,6 +1864,109 @@ vb_us(uint64_t abs)
 	return ns / 1000 > UINT32_MAX ? UINT32_MAX : (uint32_t)(ns / 1000);
 }
 
+/*
+ * P123-88-0 (22 Dec 2026), iceubwc_look=1 (on the line of that one RAM boot, never built in; without it nothing here is read): what the boot chain left in
+ * the words that compressed pictures need, before a line of that code is written (DESIGN-88-v2.md, section 12). Read only, one plain ldr each, once. Its
+ * other half counts in hakios_iceland_gpu.c (kern.iceubwc_look). Both leave again with the first commit of the real thing.
+ * The values to compare with are this tablet's own, from its register dumps under our own Linux.
+ */
+static void
+ub_look(void)
+{
+	static const uint8_t at[10] = { 0x10, 0x48, 0x60, 0x78, 0x7c, 0x80, 0x84, 0x8c, 0x90, 0x94 };
+	static const uint32_t free_vig[10] = { 0, 0, 0, 0xf, 0, 0, 0, 0x00070502, 0xc0000000, 1 };      /* an unused VIG0 */
+	uint32_t on = 0, ahb = 0, ssip = 0, cfg = 0, l = 0, a = 0, khz = 0;
+	char s[256];
+	int n;
+
+	if (!PE_parse_boot_argn("iceubwc_look", &on, sizeof(on)) || on != 1) {
+		return;
+	}
+	const uint32_t w0 = vb_rd(d.mdss, 0x144), w1 = vb_rd(d.mdss, 0x150), w2 = vb_rd(d.mdss, 0x154);
+
+	printf("icedpu: ub0: decoder %08x, shared words %08x %x %x (want 103e 5 1): %s\n", vb_rd(d.mdss, 0x58), w0, w1, w2,
+	    w0 == 0x103e && w1 == 5 && w2 == 1 ? "right" : "DIFFERENT");
+	/* the display clock: DISPCC 0x09ba2000, MDP RCG CFG +0x8168 (divider 4:0 in halves, source 10:8), PLL0 L +0x10 / ALPHA +0x14, 19.2 MHz */
+	if (vrr_clocks(&ahb, &ssip)) {
+		const vm_offset_t pll = ml_io_map_unmappable((vm_offset_t)0x09ba2000, 0x1000, VM_WIMG_IO);
+		const vm_offset_t cc = ml_io_map_unmappable((vm_offset_t)(KA_DISPCC_SSIP_CBCR & ~0xfffull), 0x1000, VM_WIMG_IO);
+
+		if (pll != 0 && cc != 0) {
+			cfg = vb_rd(cc, 0x168);
+			l = vb_rd(pll, 0x10) & 0xffff;
+			a = vb_rd(pll, 0x14) & 0xffff;
+			if (((cfg >> 8) & 7) == 1) {
+				khz = (19200 * l + (uint32_t)(((uint64_t)19200 * a) >> 16)) * 2 / (((cfg & 0x1f) ? (cfg & 0x1f) : 1) + 1);
+			}
+		}
+		if (pll) {
+			ml_io_unmap(pll, 0x1000);
+		}
+		if (cc) {
+			ml_io_unmap(cc, 0x1000);
+		}
+	}
+	printf("icedpu: ub0: display clock %u kHz (cfg %08x, pll0 l %x alpha %x): %s\n", khz, cfg, l, a, khz == 0 ? "not known" :
+	    khz >= 289000 ? "enough" : "TOO LOW, 289000 needed");
+	for (uint32_t o = 0; o <= 0x44; o += 0x20) {
+		n = scnprintf(s, sizeof(s), "icedpu: ub0: vig0 common +%02x:", o);
+		for (uint32_t q = o; q < o + 0x20 && q <= 0x44; q += 4) {
+			n += scnprintf(s + n, sizeof(s) - (size_t)n, " %08x", vb_rd(d.mdss, rec0[0] - 0x1000 + q));
+		}
+		printf("%s\n", s);
+	}
+	for (uint32_t o = 0; o <= 0xe4; o += 0x20) {
+		n = scnprintf(s, sizeof(s), "icedpu: ub0: vig0 pipe +%02x:", o);
+		for (uint32_t q = o; q < o + 0x20 && q <= 0xe4; q += 4) {
+			n += scnprintf(s + n, sizeof(s) - (size_t)n, " %08x", vb_rd(d.mdss, rec0[0] + q));
+		}
+		printf("%s\n", s);
+	}
+	for (unsigned p = 1; p < 4; p++) {      /* only what differs from VIG0: c = a common word */
+		n = scnprintf(s, sizeof(s), "icedpu: ub0: vig%u against vig0:", p);
+		const int none = n;
+
+		for (uint32_t q = 0; q <= 0x44; q += 4) {
+			const uint32_t v = vb_rd(d.mdss, rec0[p] - 0x1000 + q);
+
+			if (v != vb_rd(d.mdss, rec0[0] - 0x1000 + q)) {
+				n += scnprintf(s + n, sizeof(s) - (size_t)n, " c%02x=%x", q, v);
+			}
+		}
+		for (uint32_t q = 0; q <= 0xe4; q += 4) {
+			const uint32_t v = vb_rd(d.mdss, rec0[p] + q);
+
+			if (v != vb_rd(d.mdss, rec0[0] + q)) {
+				n += scnprintf(s + n, sizeof(s) - (size_t)n, " %02x=%x", q, v);
+			}
+		}
+		printf("%s%s\n", s, n == none ? " the same" : "");
+	}
+	for (unsigned p = 0; p < 4; p++) {      /* each pipe against an unused one under our own Linux: offset=ours/its */
+		n = scnprintf(s, sizeof(s), "icedpu: ub0: vig%u against Linux' unused pipe:", p);
+		const int none = n;
+
+		for (unsigned i = 0; i < 10; i++) {
+			const uint32_t v = vb_rd(d.mdss, rec0[p] + at[i]);
+
+			if (v != free_vig[i]) {
+				n += scnprintf(s + n, sizeof(s) - (size_t)n, " %02x=%x/%x", at[i], v, free_vig[i]);
+			}
+		}
+		printf("%s%s\n", s, n == none ? " the same" : "");
+	}
+	/* +0x60, +0x64: for 144 Hz on the panel (item 65): is the data window of its own (+0x64) in use (bit 4 of +0x60)? The other port for this tablet leaves
+	 * +0x64 out when it changes the rate (UniXNU-iceland ed9dc17c91 IcelandDpuDirect.cpp, BSD-2-Clause-Patent) */
+	for (unsigned i = 1; i <= 2; i++) {
+		const uint32_t b = 0x18e000 + i * 0x1000;
+
+		printf("icedpu: ub0: intf%u config %08x period %x fetch %x +60 %08x +64 %08x\n", i, vb_rd(d.mdss, b + 0x04), vb_rd(d.mdss, b + 0x0c),
+		    vb_rd(d.mdss, b + 0x170), vb_rd(d.mdss, b + 0x60), vb_rd(d.mdss, b + 0x64));
+	}
+	/* the monitor's pipe while nothing uses it: 00010303 under our own Linux (P123-88A waits for this after an unplug) */
+	printf("icedpu: ub0: dma0 at rest %08x\n", vb_rd(d.mdss, 0x98044));
+}
+
 /* SPI 115, interrupt context: O(1), no lock, no print */
 static void
 vb_irq(__unused void *context, __unused uint32_t intid)
@@ -1991,7 +2141,7 @@ hakios_iceland_dpu_underruns(void)
 /*
  * S16-K1 C2-M11 (SURV14, OB S13-034), for hakios_iceland_backlight.c icebl_vbl: microseconds from now to just after the panel's next
  * vsync edge, from the last edge the interrupt stamped (vb.edge, read as the tick reads it) and the measured refresh (the mean of
- * the edges so far, 8333 us until 16 are seen) on the panel's own grid; 0 = not known (the interrupt is off or fell back, no edge
+ * this window's edges, a full-rate frame's own length until 16 are seen) on the panel's own grid; 0 = not known (the interrupt is off or fell back, no edge
  * yet, or the last one is over 2 s old: the display is idle, nothing is being scanned from new frames). Read only, no register.
  * The 300 us after the edge keeps the I2C start inside the vertical blanking, not on the edge itself.
  */
@@ -2013,10 +2163,10 @@ hakios_iceland_dpu_vbl_in_us(void)
 	if (now <= e || vb_us(now - e) > 2000000u) {
 		return 0;
 	}
-	const uint32_t frames = vb.frames;
-	uint64_t per = frames >= 16 ? vb.dsum / frames : 8333;
+	const uint32_t frames = vb.frames - vb.w_frames;        /* (dsum starts anew with every window of hakios_iceland_dpu_vblirq_tick) */
+	uint64_t per = frames >= 16 ? vb.dsum / frames : vrr_frame_us();
 	if (per < 4000 || per > 20000) {
-		per = 8333;
+		per = vrr_frame_us();
 	}
 	const uint64_t el = vb_us(now - e), k = el / per + 1;
 	return (uint32_t)(k * per - el + 300);
@@ -2171,7 +2321,7 @@ static struct dpo {
 	bool dry, tested, merged, desk, once, recover, quiet;  /* desk = the desktop step has run for this link (cleared in dpo_off); once = icedpo_once (default 1); recover = icedpo_recover (default 1) */
 	lck_mtx_t *mtx;
 	struct hakios_dp_link l, n;     /* the link the hardware runs; the latest ask */
-	volatile uint32_t hw, killed, plugged;
+	volatile uint32_t hw, killed, plugged;  /* killed: 1 a stop without the lock runs, 2 it is over (P123-88A6) */
 	uint32_t seq, failed_seq, half, last_frame, under;
 	uint64_t on_at, test_until, say_at;
 	uint32_t jn, jo[DPO_J], jv[DPO_J];      /* the journal: register, value as found */
@@ -2193,6 +2343,15 @@ static struct dpo {
 	uint32_t consec, rearm;         /* consecutive latch timeouts now; flush re-issues done for this stuck flip */
 	uint64_t flip_at;
 	uint32_t st[10];                /* flips, latch waits, waited max us, latch max us, timeouts, busy, underruns seen, NOT read back; st[8] = stuck-flip recoveries (late latch accepted or flush re-issued), st[9] = longest run of consecutive latch timeouts */
+	uint32_t rest;                  /* P123-88A: the pipe's own status word while nothing used it (before the start) */
+	volatile uint32_t replug;       /* P123-88A: unplug the second display and plug it again, the link untouched (kern.icedpo_scale) */
+	/* P123-88B, icedpo_direct */
+	void (*gone)(void *ctx);        /* the display may let its surfaces go: nothing reads them any more */
+	volatile uint32_t direct;       /* kern.icedpo_direct */
+	uint32_t want, row;             /* the picture the pipe was told last; bytes a row of the copy's buffers */
+	uint32_t wins, names;           /* the windows in use, a bit each; the pipe has once named the picture it reads (+0x64) */
+	uint32_t errs, err;             /* pictures with an error word, and all their bits */
+	bool still;                     /* INTF_0 has been seen stopped, and the display not told yet */
 } *dpo;
 
 /* DPO-TIMING-BEGIN (host-tested: runs/dp10/test) */
@@ -2228,9 +2387,13 @@ dpo_timing(const struct hakios_dp_mode *m, uint32_t wide, struct dpo_t *t)
 	t->pol = (uint32_t)m->vsync_neg << 1 | m->hsync_neg;
 	t->cfg2 = 1u << 4 | (wide ? 1u : 0u);   /* DATA_HCTL_EN, DATABUS_WIDEN */
 	t->ddhctl = (hs + w - 1) << 16 | hs;
-	t->fetch = 0;                   /* programmable fetch: INTF_0's worst case is 24 lines */
-	if (vbp + vsw < 24) {
-		const uint32_t need = 24 - (vbp + vsw), lines = vfp < need ? vfp : need;
+	/* programmable fetch: INTF_0's worst case is 24 lines at 60 Hz. P123-88A: a time, not a number of lines: at 144 Hz it is 57 (the vendor's driver scales
+	 * it with the rate as well; GPL, the fact only). Nothing changes up to 62 Hz */
+	const uint32_t ahead = m->vrefresh_mhz > 60000 ? (uint32_t)((uint64_t)24 * m->vrefresh_mhz / 60000) : 24;
+
+	t->fetch = 0;
+	if (vbp + vsw < ahead) {
+		const uint32_t need = ahead - (vbp + vsw), lines = vfp < need ? vfp : need;
 
 		t->fetch = lines ? (vper - lines) * hper + 1 : 0;
 	}
@@ -2313,12 +2476,7 @@ dpo_map(uint32_t half, const uint64_t *pages, uint32_t count)
 	if (!d.live || d.dp_l3 == 0 || count > DPO_HALF / 0x1000) {
 		return 0;
 	}
-	uint64_t *l3 = table(3 + SLOTS * (SLOT_BYTES >> 21)) + half * (DPO_HALF / 0x1000);
-	for (uint32_t i = 0; i < DPO_HALF / 0x1000; i++) {
-		l3[i] = i < count ? LEAF(pages[i]) : 0;
-	}
-	clean((vm_offset_t)l3, DPO_HALF / 0x1000 * 8);
-	tlb_all();
+	window(3 + (SLOTS + half) * (SLOT_BYTES >> 21), pages, count);  /* (a half is as large as a slot) */
 	return DPO_IOVA + half * DPO_HALF;
 }
 
@@ -2444,8 +2602,9 @@ dpo_bw_head(uint64_t w, uint64_t vtotal, uint64_t mhz, uint64_t vfp, uint64_t vp
 	return prefill > bw ? prefill : bw;
 }
 
-static void
-dpo_bw(bool dp)
+/* FAST (P123-65): the panel is about to run at 144 Hz. True: the vote is made */
+static bool
+dpo_bw(bool dp, bool fast)
 {
 	static int on = -1;
 	static uint32_t unit, width;
@@ -2458,7 +2617,7 @@ dpo_bw(bool dp)
 		printf("icedpo_bw: MM0 %s (unit %u, width %u)\n", on ? "voted" : "NOT voted (off, or no cmd-db data)", unit, width);
 	}
 	if (on != 1) {
-		return;
+		return false;
 	}
 	/*
 	 * SURV10G K1 (display G6): the panel term from OUR readback, not the 144 Hz mode of the owner's tree. The refresh lock reads
@@ -2467,7 +2626,7 @@ dpo_bw(bool dp)
 	 * share is 3392 x 2700 x 120 x 4 B, whichever of the two the readback shows (the vote stays at the 120 Hz level at idle too).
 	 * Without that readback (no video timing engine found) the older 144 Hz term stays, the larger one.
 	 */
-	const bool run120 = rr.video != ~0u && (rr.vtotal == 2700 || rr.vtotal == 5400);
+	const bool run120 = !fast && rr.video != ~0u && (rr.vtotal == 2700 || rr.vtotal == 5400);
 	const uint64_t panel = run120 ? dpo_bw_head(3392, 2700, 120000, 26, 2, 272) : dpo_bw_head(3392, 2480, 144000, 26, 2, 52);
 	uint64_t head = 0;
 	if (dp && dpo != NULL) {
@@ -2485,6 +2644,7 @@ dpo_bw(bool dp)
 	const int r = hakios_iceland_rpmh_bcm_cmd("MM0", cmd);
 	printf("icedpo_bw: MM0 AB %llu kB/s (panel %llu %s + DP %llu B/s, x 1.2), IB %llu kB/s: cmd %#x %s (%d)\n", kbps, panel,
 	    run120 ? "from the 120 Hz readback" : "from the 144 Hz mode", head, ib, cmd, r == 0 ? "sent" : "NOT sent", r);
+	return r == 0;
 }
 
 /* the pipeline on, scanning window half HALF (COUNT pages), for the link's chosen mode; with the lock */
@@ -2538,7 +2698,7 @@ dpo_start(uint32_t half, uint32_t count)
 	if (dpo_busy()) {
 		return false;
 	}
-	vrr_away();                     /* P123-64: icevrr: the panel at 120 Hz while a second display runs */
+	vrr_away();                     /* P123-64 / 65: the panel at 120 Hz while a second display runs */
 	dpo_census("before", false);
 	printf("icedpo: as found: ctl1 top %08x flush %08x; intf0 cfg %08x mux %08x frames %u; dma rec0 fmt %08x size %08x addr %08x; lm op "
 	    "%08x out %08x bg %08x; vig0 rec0 fmt %08x unpack %08x cdp %08x\n", rd(d.mdss, c1 + 0x14), rd(d.mdss, c1 + 0x18),
@@ -2556,6 +2716,7 @@ dpo_start(uint32_t half, uint32_t count)
 	if (iova == 0) {
 		return false;
 	}
+	o->rest = vb_rd(d.mdss, DPO_DMA(o->pipe) + 0x44);       /* P123-88A: how this pipe looks at rest */
 	for (uint32_t k = 0; k < nh; k++) {
 		/* the k-th half (merged: k 0 left, 1 right; else the whole line) */
 		const uint32_t pipe = k ? o->pipe2 : o->pipe, sb = DPO_DMA(pipe), r0 = sb + 0x1000;
@@ -2644,15 +2805,22 @@ dpo_start(uint32_t half, uint32_t count)
 		dpo_w(c1 + 0x12c, 1u << o->pipe);
 		dpo_w(c1 + 0x130, 1u << o->lm);
 	}
-	dpo_bw(true);                                           /* DISP3 kit 6: MM0 counts the DP head before its first fetch */
+	(void)dpo_bw(true, false);                              /* DISP3 kit 6: MM0 counts the DP head before its first fetch */
 	wr(d.mdss, c1 + 0x110, 1);
 	dpo_ctl_flush(dpo_flush_bits());
 	const uint32_t f0 = rd(d.mdss, in + 0xac);
+	if (o->killed) {                                        /* P123-88A6: a fault while this start was under way: not on */
+		dpo_undo(true);
+		return false;
+	}
 	wr(d.mdss, in, 1);
 	o->hw = 1;
 	o->half = half;
 	o->on_at = mach_absolute_time();
 	o->say_at = 0;
+	o->want = iova;
+	o->row = w * 4;
+	o->names = 0;
 	hakios_iceland_dp_stream(true);
 	uint32_t ms = 0;
 	for (; ms < 100 && (rd(d.mdss, c1 + 0x18) & dpo_flush_bits()); ms++) {
@@ -2685,6 +2853,7 @@ dpo_flip(uint32_t half, uint32_t count)
 		dpo_w(DPO_DMA(o->pipe2) + 0x1000 + 0x4c, iova); /* DPX item 2: the right half's pipe reads the same frame */
 	}
 	wr(d.mdss, c1 + 0x18, bit);
+	o->want = iova;
 	for (; ms < 100 && (rd(d.mdss, c1 + 0x18) & bit); ms++) {
 		IOSleep(1);
 	}
@@ -2715,6 +2884,90 @@ static uint32_t
 dpo_dma_bits(void)
 {
 	return 1u << dpo_dma_flush[dpo->pipe] | (dpo->merged ? 1u << dpo_dma_flush[dpo->pipe2] : 0);
+}
+
+/*
+ * P123-88B, boot-arg icedpo_direct=1 (code default 0 until a dock test: then no table, no window and no register more than before; live kern.icedpo_direct):
+ * the monitor's pipe reads WindowServer's own picture. The processor's copy stays for all that does not fit (another size, letterboxed, 10 bit, two mixers)
+ * and at any doubt. The display (NativeLegacyDisplay, monTake) decides, waits for the picture's GPU work and holds the surfaces. Here:
+ *   dpo_put      the only writer of a picture into the running pipe(s), the copy's too: all six words, then the flush; never while a flush waits. Before it
+ *                the pipe's two error words are counted for the picture shown until now, and cleared (+0xcc, +0xd0; Linux dpu_hw_sspp_v13.c, BSD-3-Clause)
+ *   dpo_latched  the flush bit clear, INTF_0's frame counter moved AND the pipe names the new address (+0x64): the old picture may still be read right after the
+ *                flush reads clear (this tablet model under Linux: jstockdale/ubuntu-oneplus-pad-4 b4be056, GPL, the fact only). Has the pipe never named one,
+ *                a second frame instead
+ *   dpo_off      INTF_0 has stopped; the windows are emptied; only then "gone": the display lets its surfaces go
+ * Method: UniXNU-sheng ShengDp.cpp (BSD-2-Clause-Patent) and the panel's own direct route. UniXNU-iceland IcelandDpuDirect.cpp (BSD-2-Clause-Patent) has 8 MiB
+ * windows and ends a wait for the latch after 25 ms: not taken (1920x1080 is 7.9 MiB, and a frame takes 42 ms at 24 Hz).
+ */
+static int mon_on = -1;                 /* -1: not read yet */
+
+static bool
+mon_word(void)
+{
+	if (mon_on < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icedpo_direct", &v, sizeof(v));
+		mon_on = v == 1;
+	}
+	return mon_on == 1;
+}
+
+/* with the lock, no flush waiting: the picture at IOVA, STRIDE bytes a row, from the next frame on */
+static void
+dpo_put(uint32_t iova, uint32_t stride)
+{
+	struct dpo *o = dpo;
+
+	for (uint32_t k = 0; k <= o->merged; k++) {     /* DPX item 2: the right half's pipe reads the same frame */
+		const uint32_t r = DPO_DMA(k ? o->pipe2 : o->pipe) + 0x1000;
+
+		if (d.mon_l3 != 0) {    /* (without the word only the address changes, as before) */
+			const uint32_t e = vb_rd(d.mdss, r + 0xcc) | vb_rd(d.mdss, r + 0xd0);
+
+			o->names |= vb_rd(d.mdss, r + 0x64) == o->want;
+			if (e != 0) {
+				o->errs++;
+				o->err |= e;
+				wr(d.mdss, r + 0xcc, 0x80000000u);
+				wr(d.mdss, r + 0xd0, 0x80000000u);
+			}
+			wr(d.mdss, r + 0x00, 0x000236ffu);      /* the words of dpo_start: XRGB8888, 'BGRA' in memory, no flip */
+			wr(d.mdss, r + 0x08, 0x80000000u);
+			wr(d.mdss, r + 0x04, 0x03020001u);
+			wr(d.mdss, r + 0x5c, stride);
+			wr(d.mdss, r + 0x54, 0);
+		}
+		wr(d.mdss, r + 0x4c, iova);             /* (journalled at the start: the undo puts it back) */
+	}
+	o->want = iova;
+	o->flip_f = rd(d.mdss, DPO_INTF0 + 0xac);
+	o->flip_at = mach_absolute_time();
+	wr(d.mdss, DPO_CTL(1) + 0x18, dpo_dma_bits());
+}
+
+/* with the lock: the last picture is on the screen, and the one before it is not read any more */
+static bool
+dpo_latched(void)
+{
+	struct dpo *o = dpo;
+	const uint32_t n = rd(d.mdss, DPO_INTF0 + 0xac) - o->flip_f;
+
+	if (n == 0 || (rd(d.mdss, DPO_CTL(1) + 0x18) & dpo_dma_bits()) != 0) {
+		return false;
+	}
+	return vb_rd(d.mdss, DPO_DMA(o->pipe) + 0x1064) == o->want || (o->names == 0 && n >= 2);
+}
+
+/* INTF_0's underrun since the last look (cleared, as dpo_watch does) */
+static void
+dpo_under_look(void)
+{
+	if (rd(d.mdss, DPO_TOP_STATUS) & DPO_UNDER) {
+		wr(d.mdss, DPO_TOP_CLEAR, DPO_UNDER);
+		dpo->under++;
+		dpo->st[6]++;
+	}
 }
 
 static void
@@ -2779,13 +3032,7 @@ dpo_target_locked(uint32_t wait_us)
 	}
 
 	if (!o->dry) {
-		const uint32_t top = rd(d.mdss, DPO_TOP_STATUS);
-
-		if (top & DPO_UNDER) {          /* INTF_0's underrun since the last look (cleared, as dpo_watch does) */
-			wr(d.mdss, DPO_TOP_CLEAR, DPO_UNDER);
-			o->under++;
-			o->st[6]++;
-		}
+		dpo_under_look();
 	}
 	while (o->pending) {
 		if (o->dry) {
@@ -2795,11 +3042,9 @@ dpo_target_locked(uint32_t wait_us)
 		const uint32_t f = rd(d.mdss, DPO_INTF0 + 0xac);
 		const bool flushed = (rd(d.mdss, DPO_CTL(1) + 0x18) & dpo_dma_bits()) == 0;
 
-		if (flushed && f - o->flip_f >= (o->bits2 == 2 ? 2u : 1u)) {
-			const uint32_t want = DPO_IOVA + o->shown * DPO_HALF;
-
-			if (rd(d.mdss, DPO_DMA(o->pipe) + 0x1000 + 0x4c) != want ||
-			    (o->merged && rd(d.mdss, DPO_DMA(o->pipe2) + 0x1000 + 0x4c) != want)) {
+		if (d.mon_l3 != 0 ? dpo_latched() : flushed && f - o->flip_f >= (o->bits2 == 2 ? 2u : 1u)) {    /* (P123-88B: the better rule with its word) */
+			if (rd(d.mdss, DPO_DMA(o->pipe) + 0x1000 + 0x4c) != o->want ||
+			    (o->merged && rd(d.mdss, DPO_DMA(o->pipe2) + 0x1000 + 0x4c) != o->want)) {
 				o->st[7]++;             /* SRC0 does not read back as flipped: say so, count it, go on */
 			}
 			absolutetime_to_nanoseconds(mach_absolute_time() - o->flip_at, &ns);
@@ -2820,9 +3065,8 @@ dpo_target_locked(uint32_t wait_us)
 					o->st[9] = o->consec;
 				}
 				if (o->consec >= 3) {
-					const uint32_t want = DPO_IOVA + o->shown * DPO_HALF;
-					const bool src0 = rd(d.mdss, DPO_DMA(o->pipe) + 0x1000 + 0x4c) == want &&
-					    (!o->merged || rd(d.mdss, DPO_DMA(o->pipe2) + 0x1000 + 0x4c) == want);
+					const bool src0 = rd(d.mdss, DPO_DMA(o->pipe) + 0x1000 + 0x4c) == o->want &&
+					    (!o->merged || rd(d.mdss, DPO_DMA(o->pipe2) + 0x1000 + 0x4c) == o->want);
 					const uint32_t cur = rd(d.mdss, DPO_INTF0 + 0xac);
 
 					if (src0 && cur != o->flip_f) {	/* late latch: the DPU kept scanning and took the address, it is on screen */
@@ -2845,11 +3089,7 @@ dpo_target_locked(uint32_t wait_us)
 						o->consec = 0;
 						o->rearm = 0;
 						/* the display writes its own surface (half 1) from now on: best effort, point the scan-out back at it */
-						wr(d.mdss, DPO_DMA(o->pipe) + 0x1000 + 0x4c, DPO_IOVA + DPO_HALF);
-						if (o->merged) {
-							wr(d.mdss, DPO_DMA(o->pipe2) + 0x1000 + 0x4c, DPO_IOVA + DPO_HALF);
-						}
-						wr(d.mdss, DPO_CTL(1) + 0x18, dpo_dma_bits());
+						dpo_put(DPO_IOVA + DPO_HALF, o->row);
 						o->shown = 1;
 						printf("icedpo: dbuf: stuck flip, single buffer\n");
 						return -1;
@@ -2927,21 +3167,112 @@ hakios_iceland_dpout_present(uint32_t half)
 	}
 	if (o->hw && o->on2 && !o->pending && half != o->shown) {
 		if (!o->dry) {
-			const uint32_t iova = DPO_IOVA + half * DPO_HALF;
-
-			wr(d.mdss, DPO_DMA(o->pipe) + 0x1000 + 0x4c, iova);     /* (journalled at the start: the undo puts it back) */
-			if (o->merged) {
-				wr(d.mdss, DPO_DMA(o->pipe2) + 0x1000 + 0x4c, iova);
-			}
-			o->flip_f = rd(d.mdss, DPO_INTF0 + 0xac);
-			o->flip_at = mach_absolute_time();
-			wr(d.mdss, DPO_CTL(1) + 0x18, dpo_dma_bits());
+			dpo_put(DPO_IOVA + half * DPO_HALF, o->row);
 		}
 		o->shown = half;
 		o->half = half;
 		o->pending = 1;
 		o->st[0]++;
 		r = 0;
+	}
+	lck_mtx_unlock(o->mtx);
+	return r;
+}
+
+/* P123-88B: the display's calls. None of them waits: the lock is only tried (the watch thread holds it while it asks the display's own work loop) */
+int hakios_iceland_dpout_register_gone(void (*gone)(void *ctx));
+bool hakios_iceland_dpout_direct_on(void);
+bool hakios_iceland_dpout_map(uint32_t w, const uint64_t *pages, uint32_t count);
+int hakios_iceland_dpout_show(uint32_t w, uint32_t stride);
+int hakios_iceland_dpout_latched(void);
+
+/* once at its start: GONE is called when nothing reads its surfaces any more. -1: no direct route (icedpo_direct is not on the line) */
+int
+hakios_iceland_dpout_register_gone(void (*gone)(void *ctx))
+{
+	if (dpo == NULL || !mon_word()) {
+		return -1;
+	}
+	lck_mtx_lock(dpo->mtx);
+	dpo->gone = gone;
+	dpo->direct = 1;
+	lck_mtx_unlock(dpo->mtx);
+	return 0;
+}
+
+/* a picture may go to the pipe itself: the monitor runs, on one mixer, with the windows made */
+bool
+hakios_iceland_dpout_direct_on(void)
+{
+	const struct dpo *o = dpo;
+
+	return o != NULL && o->direct != 0 && o->hw && !o->dry && !o->merged && d.live && d.mon_l3 != 0;
+}
+
+/* COUNT pages into window W, 0: W emptied. Never one that is or may be on the screen (the display knows). False: not now */
+bool
+hakios_iceland_dpout_map(uint32_t w, const uint64_t *pages, uint32_t count)
+{
+	struct dpo *o = dpo;
+
+	if (o == NULL || d.mon_l3 == 0 || w >= MON_WINDOWS || count > SLOT_BYTES / 0x1000 || !lck_mtx_try_lock(o->mtx)) {
+		return false;
+	}
+	const bool ok = count == 0 || (o->hw && d.live);
+
+	if (ok) {
+		window(d.mon_idx + w * (SLOT_BYTES >> 21), pages, count);
+		o->wins = (o->wins & ~(1u << w)) | (count != 0 ? 1u << w : 0);
+	}
+	lck_mtx_unlock(o->mtx);
+	return ok;
+}
+
+/* window W on the screen from the next frame on. 0 done; 1 not now (a flush waits, or the lock is taken): again; -1 no direct route any more */
+int
+hakios_iceland_dpout_show(uint32_t w, uint32_t stride)
+{
+	struct dpo *o = dpo;
+	int r = -1;
+
+	if (!hakios_iceland_dpout_direct_on() || w >= MON_WINDOWS) {
+		return -1;
+	}
+	if (!lck_mtx_try_lock(o->mtx)) {
+		return 1;
+	}
+	if (hakios_iceland_dpout_direct_on() && (o->wins & 1u << w)) {
+		r = (rd(d.mdss, DPO_CTL(1) + 0x18) & dpo_dma_bits()) != 0;
+		if (r == 0) {
+			dpo_under_look();
+			dpo_put(MON_IOVA + w * SLOT_BYTES, stride);
+			o->pending = 1;
+		}
+	}
+	lck_mtx_unlock(o->mtx);
+	return r;
+}
+
+/* 1 the last picture is on the screen and the one before it is free; 0 not yet (or the lock is taken); -1 nothing is scanned any more */
+int
+hakios_iceland_dpout_latched(void)
+{
+	struct dpo *o = dpo;
+	int r = -1;
+
+	if (o == NULL || !o->hw || o->dry) {
+		return -1;
+	}
+	if (!lck_mtx_try_lock(o->mtx)) {
+		return 0;
+	}
+	if (o->hw) {
+		r = dpo_latched();
+		if (r == 1) {
+			o->pending = 0;         /* (the copy's next look needs no wait: dpo_target_locked) */
+			o->consec = 0;
+			o->rearm = 0;
+		}
 	}
 	lck_mtx_unlock(o->mtx);
 	return r;
@@ -2990,11 +3321,63 @@ hakios_iceland_dpout_stats(uint32_t *out, uint32_t n)
 	}
 }
 
-/* the timing engine off, a frame's wait, the journal back, the window emptied (no lock, no sleep: QUIET for the quiet paths) */
+/*
+ * P123-88A: INTF_0's timing engine off, and the proof that it has stopped, while its pixel clock still runs: bit 0 of its status word clear (+0x26c, Linux
+ * dpu_hw_intf.c INTF_STATUS; GPL, the fact only. INTF_1 and INTF_2 read 1 there while they run, seen on this tablet) and its frame and line counters
+ * still over 0.2 ms (a line takes 7 to 60 us). It ends the frame it is in. Before, only the frame counter was waited for, and that never moves after the
+ * stop: both unplugs in our logs used the whole 60 ms up and nobody knew. At most LIMIT us; *US: how long it took.
+ */
+static bool
+dpo_halt(uint32_t limit, bool sleep, uint32_t *us)
+{
+	const uint64_t t0 = mach_absolute_time();
+
+	wr(d.mdss, DPO_INTF0, 0);
+	for (;;) {
+		const uint32_t f = vb_rd(d.mdss, DPO_INTF0 + 0xac), l = vb_rd(d.mdss, DPO_INTF0 + 0xb0);
+
+		delay(200);
+		const bool still = !(vb_rd(d.mdss, DPO_INTF0 + 0x26c) & 1) && vb_rd(d.mdss, DPO_INTF0 + 0xac) == f && vb_rd(d.mdss, DPO_INTF0 + 0xb0) == l;
+
+		*us = (uint32_t)dtr_us(t0);
+		if (still || *us >= limit) {
+			return still;
+		}
+		if (sleep) {
+			IOSleep(1);
+		}
+	}
+}
+
+/* the pipe fetches nothing: as before the start, or as every unused DMA pipe of this tablet reads (0x00010303 on DMA1-5, 0x00010003 on the VIG pipes; 0x00010030
+ * while it fetches). Bits 1:0 the memory side, 5:4 the fetch side; the name SSPP_CMN_STATUS is Linux' (dpu_hw_sspp_v13.c, BSD-3-Clause) */
+static bool
+dpo_rests(uint32_t v)
+{
+	return v == dpo->rest || ((v & 0x30) == 0 && (v & 3) == 3);
+}
+
+/* two frames of the mode the link runs, 60 ms at least: one takes 17 ms at 60 Hz, 33 at 30, 42 at 24 */
+static uint32_t
+dpo_two_frames(void)
+{
+	const struct hakios_dp_link *l = &dpo->l;
+	const uint32_t mhz = l->chosen < l->n_modes ? l->modes[l->chosen].vrefresh_mhz : 0;
+
+	return MAX(60000u, mhz != 0 ? (uint32_t)(2000000000ull / mhz) + 5000u : 0u);
+}
+
+/*
+ * The timing engine off, the journal back, the window emptied (no lock, no sleep: QUIET for the quiet paths).
+ * P123-88A, the order: the link shows its idle pattern; INTF_0 stops and has stopped, with the pixel clock running; the pipe is at rest; only now the DP
+ * side may take the clock, the link and the PHY away (hakios_iceland_dp_let_go: an unplug and a new mode wait for it, 1.5 s at most), and the pipeline's
+ * words and the windows go. INTF_0 gets two frames; the thread waits up to a second for it before it goes on all the same, as before.
+ */
 static void
 dpo_off(bool quiet)
 {
 	struct dpo *o = dpo;
+	uint32_t us = 0, st = 0;
 
 	if (!o->hw) {
 		return;
@@ -3011,18 +3394,42 @@ dpo_off(bool quiet)
 	if (!quiet) {
 		hakios_iceland_dp_stream(false);
 	}
-	const uint32_t f0 = rd(d.mdss, DPO_INTF0 + 0xac);
-	wr(d.mdss, DPO_INTF0, 0);
-	for (int i = 0; i < 60 && rd(d.mdss, DPO_INTF0 + 0xac) == f0; i++) {
-		delay(1000);                    /* <= 60 ms: one frame at 24 Hz and more (dpu_encoder_phys_vid.c:676-692) */
+	const bool still = dpo_halt(quiet ? dpo_two_frames() : 1000000u, !quiet, &us);
+
+	for (int i = 0; i < 100 && !dpo_rests(st = vb_rd(d.mdss, DPO_DMA(o->pipe) + 0x44)); i++) {      /* (said, never waited for longer: 20 ms) */
+		delay(200);
+	}
+	if (!quiet) {
+		printf("icedpo: off: INTF_0 %s after %u us (two frames %u), DMA%u %s: %08x (%08x before)\n", still ? "stopped" : "STILL RUNS", us,
+		    dpo_two_frames(), o->pipe, dpo_rests(st) ? "at rest" : "NOT at rest", st, o->rest);
+		hakios_iceland_dp_let_go();
 	}
 	dpo_undo(!quiet);
 	(void)dpo_map(0, NULL, 0);
 	(void)dpo_map(1, NULL, 0);
+	if (still) {                    /* P123-88B: (not seen stopped: the display's surfaces stay mapped and held) */
+		for (uint32_t w = 0; w < MON_WINDOWS; w++) {
+			if (o->wins & 1u << w) {
+				window(d.mon_idx + w * (SLOT_BYTES >> 21), NULL, 0);
+			}
+		}
+		o->wins = 0;
+		o->still = true;
+	}
 	if (!quiet) {
 		dpo_census("after the undo", true);
-		dpo_bw(false);                  /* DISP3 kit 6: MM0 back to the panel's share */
+		(void)dpo_bw(false, false);     /* DISP3 kit 6: MM0 back to the panel's share */
 	}
+}
+
+/* P123-88B: with the lock, where sleeping is allowed, after a stop: the display lets its surfaces go */
+static void
+dpo_gone(void)
+{
+	if (dpo->still && dpo->gone != NULL) {
+		dpo->gone(dpo->ctx);
+	}
+	dpo->still = false;
 }
 
 static void
@@ -3040,9 +3447,18 @@ dpo_kill(int how)
 			o->plugged = 0;
 		}
 		dpo_off(false);
-		o->killed = 1;
+		dpo_gone();
+		o->killed = 2;
 		lck_mtx_unlock(o->mtx);
 		return;
+	}
+	/*
+	 * P123-88A6: first this, then the stop. The stop takes up to two frames, and until now the watch thread, which looks every 100 ms, could find INTF_0 off
+	 * and the link up in the meantime and start the monitor again, right before the caller switches the bank's translation off: the pipe would then read
+	 * its window's number as a real address.
+	 */
+	if (how == 1) {
+		o->killed = 1;
 	}
 	if (o->hw && !o->dry) {
 		wr(d.mdss, DPO_INTF0, 0);
@@ -3051,7 +3467,7 @@ dpo_kill(int how)
 		}
 	}
 	if (how == 1) {
-		o->killed = 1;
+		o->killed = 2;
 	}
 }
 
@@ -3131,24 +3547,34 @@ dpo_thread(__unused void *arg, __unused wait_result_t wr0)
 			create();
 		}
 		lck_mtx_lock(o->mtx);
+		if (o->killed == 1) {
+			lck_mtx_unlock(o->mtx);
+			continue;
+		}
 		if (o->killed) {
 			if (o->plugged && o->plug) {
 				o->plug(o->ctx, 0);
 				o->plugged = 0;
 			}
 			dpo_off(false);
+			dpo_gone();
+			hakios_iceland_dp_let_go();             /* P123-88A: the quiet stop could not say so: an unplug would wait 1.5 s for nobody */
 			dpo_free_test();
 			lck_mtx_unlock(o->mtx);
 			printf("icedpo: stopped (a bank fault or the run's end): off for this boot\n");
 			return;
 		}
-		if (o->hw && (!want || o->n.seq != o->seq || (!o->dry && !d.live))) {
-			printf("icedpo: link %s (seq %u > %u): unplug, stop\n", want ? "changed" : "down", o->seq, o->n.seq);
+		const bool anew = o->replug != 0;       /* P123-88A: asked for: unplugged and plugged again below, on the same link */
+
+		o->replug = 0;
+		if (o->hw && (!want || o->n.seq != o->seq || (!o->dry && !d.live) || anew)) {
+			printf("icedpo: link %s (seq %u > %u): unplug, stop\n", !want ? "down" : o->n.seq != o->seq ? "changed" : "kept", o->seq, o->n.seq);
 			if (o->plugged) {
 				o->plug(o->ctx, 0);
 				o->plugged = 0;
 			}
 			dpo_off(false);
+			dpo_gone();
 			dpo_free_test();
 		}
 		/*
@@ -3313,6 +3739,101 @@ hakios_iceland_dpout_lazy(void (*create)(void))
 	return 0;
 }
 
+/*
+ * P123-88A, icedpo_scale (two digits, code default 11; 44 = as before): what the second display says it can do with a picture that has not the mode's size:
+ * the first digit how many times larger the picture may be (IOMFBScalingLimits RGBLayer_MinScaleFraction), the second how many times it may be enlarged
+ * (RGBLayer_MaxScale). We said 4 and 4, because the processor's copy scales; that is why WindowServer drew 1280x720 pictures for a 1920x1080 monitor
+ * (cdock5, cdock8). With 1 and 1 Core Animation gives every picture the mode's size, whatever size WindowServer remembers (QuartzCore 27.3 18def4e44,
+ * 18dfd3128, SkyLight 18291e674; UniXNU-sheng and -caihong say 1 and 1 too, BSD-2-Clause-Patent). The kernel still takes scaled pictures (icedpo_mirror).
+ * 41 and 44 are for the mirror test. kern.icedpo_scale (root) changes it in a running system: the second display is unplugged and plugged again.
+ */
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+
+static uint32_t dpo_scale;              /* 0: not read yet */
+uint32_t hakios_iceland_dpout_scale(void);
+
+static bool
+dpo_scale_ok(uint32_t v)
+{
+	return v >= 11 && v <= 44 && v % 10 >= 1 && v % 10 <= 4;
+}
+
+uint32_t
+hakios_iceland_dpout_scale(void)
+{
+	if (dpo_scale == 0) {
+		uint32_t v = 11;
+
+		(void)PE_parse_boot_argn("icedpo_scale", &v, sizeof(v));
+		dpo_scale = dpo_scale_ok(v) ? v : 11;
+	}
+	return dpo_scale;
+}
+
+static int
+sysctl_icedpo_scale SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = (int)hakios_iceland_dpout_scale(), changed = 0;
+	const int error = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+
+	if (error || !changed) {
+		return error;
+	}
+	if (v < 0 || !dpo_scale_ok((uint32_t)v)) {
+		return EINVAL;
+	}
+	dpo_scale = (uint32_t)v;
+	if (dpo != NULL) {
+		dpo->replug = 1;
+	}
+	printf("icedpo: kern.icedpo_scale=%d%s\n", v, dpo != NULL && dpo->plugged ? ": plugged again" : "");
+	return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icedpo_scale, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_icedpo_scale, "I",
+    "the monitor's scaling claim");
+
+/* P123-88B: the direct route live, on and off, when icedpo_direct=1 was on the line (its windows are made at the start of the system) */
+static int
+sysctl_icedpo_direct SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = dpo != NULL ? (int)dpo->direct : 0, changed = 0;
+	const int error = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+
+	if (error || !changed) {
+		return error;
+	}
+	if (dpo == NULL || dpo->gone == NULL) {
+		return ENOTSUP;
+	}
+	dpo->direct = v != 0;
+	return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icedpo_direct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_icedpo_direct, "I", "");
+
+/* the display's counts (NativeLegacyDisplay.cpp): pictures shown directly, seen latched, given up, the longest flip to latch (us), copies made meanwhile,
+ * surfaces taken, surfaces let go */
+extern volatile uint32_t native_legacy_mon[7];
+
+static int
+sysctl_icedpo_stat SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const volatile uint32_t *c = native_legacy_mon;
+	char text[192];
+	const int n = scnprintf(text, sizeof(text), "%s shown=%u latched=%u late=%u max_us=%u copied=%u taken=%u freed=%u wins=%x names=%u errs=%u/%x under=%u",
+	    hakios_iceland_dpout_direct_on() ? "on" : "off", c[0], c[1], c[2], c[3], c[4], c[5], c[6], dpo != NULL ? dpo->wins : 0,
+	    dpo != NULL ? dpo->names : 0, dpo != NULL ? dpo->errs : 0, dpo != NULL ? dpo->err : 0, dpo != NULL ? dpo->under : 0);
+
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icedpo_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_icedpo_stat, "A", "");
+
 /* macOS chose the link's mode INDEX (the second display's setDigitalOutMode): DP9 re-programs; the seq change does the rest */
 int
 hakios_iceland_dpout_set_mode(uint32_t index)
@@ -3349,6 +3870,22 @@ hakios_iceland_dpout_set_mode(uint32_t index)
  * Written: the two DSI hosts' timing words (as found, only TOTAL changes) through their double buffer, the two interfaces' period (and
  * their fetch start where it is used), CTL_0's INTF flush; an error bit from before is cleared, the interfaces' as the vblank interrupt does
  * it, the hosts' as our own Linux does. No clock, no command to the panel. Lines "icevrr: ...".
+ *
+ * ---- P123-65 (23 Dec 2026), boot-arg icepanel_hz=144: the panel at 144 Hz -------------------------------------------------------------
+ *   icepanel_hz=0    (built in) the panel as the boot chain left it, 120 Hz: nothing of this runs
+ *   icepanel_hz=144  144.2 Hz from the display's start on; 120 Hz while a monitor runs, and for the rest of the boot after the first sign of
+ *                    trouble (an underrun, a DSI host's error, a rate or a word that is not as written)
+ * The maker's table for this panel, in the device tree saved from this tablet, has both rates with one pixel clock and changes between them on
+ * the running picture without a command to the panel (dfps_immediate_porch_mode_both_hv_porch): only the borders differ, 634 pixels x 2480
+ * lines instead of 700 x 2700. The words of both rows are computed from that table; the 120 Hz row is also what these registers read under
+ * our own Linux, which has run this panel at 144 (GPL: facts only). zhangxucheng018/UniXNU-iceland ed9dc17c91 IcelandDpuDirect.cpp
+ * (BSD-2-Clause-Patent) writes the same registers for the same tablet, but for INTF +0x64. Where in the frame, the check and the way
+ * back are icevrr's, above. 144 Hz is never written inside a picture, not even as the last resort.
+ * Needed first, or the panel stays at 120: every word of both links as in the 120 Hz row (INTF +0x64 only where bit 4 of +0x60 says it is used);
+ * the display clock known and at least 319 MHz (a mixer has 848 columns: x 2480 x 144.2, and 5 %); the display bus's own vote (MM0). DDR's floor
+ * is one level higher meanwhile (hakios_iceland_cpu.c).
+ * macOS is told the rate that runs, before a program can open the display (NativeLegacyDisplay.cpp startHardware); while a monitor runs it still
+ * says 144, and the refresh tick follows the panel. With icevrr the rest is as many times longer: 36 or 72 Hz.
  */
 #include <kern/locks.h>
 #include <kern/thread_call.h>
@@ -3368,13 +3905,22 @@ hakios_iceland_dpout_set_mode(uint32_t index)
 #define VRR_DSI_TOTAL   0x02cu                          /* lines - 1, pixels - 1 */
 #define VRR_DSI_FLUSH   0x1e4u                          /* TIMING_FLUSH: the double buffer in force at the next frame */
 #define VRR_DSI_DB      0x1e8u                          /* TIMING_DB_MODE */
-#define VRR_FULL        2700u                           /* lines a frame at 120 Hz: 2 + 272 + 2400 + 26 */
-#define VRR_LINE_PS     3086420ull                      /* 3660 pixels at 1185.84 MHz */
+#define VRR_FULL        (vrr_row[vrr.row].vt)           /* lines a frame at the full rate, as written last */
 #define VRR_REST_US     1000000u
 #define VRR_WATCH_US    5000000u
 
 /* the hosts' timing words that go through the double buffer with TOTAL: ACTIVE_H, ACTIVE_V, HSYNC, VSYNC_HPOS, VSYNC_VPOS, compression */
 static const uint16_t vrr_word[6] = { 0x024, 0x028, 0x030, 0x034, 0x038, 0x2a0 };
+/* P123-65: an interface's words beside VSYNC_PERIOD_F0: HSYNC_CTL, VSYNC_PULSE_WIDTH_F0, DISPLAY_V_START_F0 and _END_F0, DISPLAY_HCTL, DISPLAY_DATA_HCTL */
+static const uint16_t vrr_iword[6] = { 0x008, 0x014, 0x01c, 0x024, 0x03c, 0x064 };
+
+static const struct vrr_row {
+	uint32_t hz, ht, vt, ps;        /* the rate; pixels a line, lines a frame; a line's time (ps; 120 Hz: 3660 pixels at 1185.84 MHz) */
+	uint32_t intf[6], dsi[3];       /* the words at vrr_iword[], and at vrr_word[0..2] */
+} vrr_row[2] = {
+	{ 120, 700, 2700, 3086420, { 0x02bc0020, 0x00000578, 0x0002ed38, 0x001c8fb7, 0x02890054, 0x016e0054 }, { 0x028a0054, 0x0a720112, 0x00200000 } },
+	{ 144, 634, 2480, 2795414, { 0x027a0010, 0x000004f4, 0x000085bc, 0x0017bd7b, 0x02590024, 0x013e0024 }, { 0x025a0024, 0x09960036, 0x00100000 } },
+};
 
 struct vrr_look {
 	uint64_t at, gone;              /* when; how far the clock that runs through sleep is ahead of it */
@@ -3382,22 +3928,31 @@ struct vrr_look {
 };
 
 static struct {
-	uint32_t hz, vt;                /* the rate at rest (0: off) and its lines a frame */
+	uint32_t hz, mul, vt;           /* the rate at rest (0: off), how many times longer its frame is, its lines */
+	uint32_t row, want;             /* P123-65: the full rate written last and the one asked for: 0 120 Hz, 1 144 Hz */
+	uint32_t words;                 /* how many of vrr_iword[] the interfaces use: 6, or 5 without DISPLAY_DATA_HCTL */
 	bool ok;                        /* the links are as this code knows them: it may write */
+	bool rest;                      /* icevrr has seen the first picture: the panel may rest */
+	bool both, fast;                /* both rows' words are this panel's (icepanel_hz=144): all of them are written; 144 Hz is allowed */
+	bool end, turn, stale, seen;    /* the run's end; the last write changed the row; the display was off since the last look; a monitor ran then */
+	uint8_t bad;                    /* at 144 Hz, before the last write: bit 0 an underrun, bit 1 a host's FIFO error */
 	volatile bool slow;             /* the long frame is the one written last */
-	bool back, dark, sharp;         /* 120 Hz asked for and not written yet; the display is off; the next look is timed to the line */
+	bool back, dark, sharp;         /* the full rate asked for and not written yet; the display is off; the next look is timed to the line */
 	uint32_t step, tries, lead, good, fails;
 	uint32_t was, now, from;        /* lines a frame before the last write and after it; INTF_1's first frame with the new ones */
-	volatile uint32_t epoch;        /* even: 120 Hz and checked; odd: at rest or on the way there or back */
-	uint32_t ht, first, last;       /* an interface's pixels a line; the lines of a 120 Hz frame a write may start at */
+	volatile uint32_t epoch;        /* even: the full rate and checked; odd: at rest or on the way to another rate */
+	uint32_t ht, first, last;       /* an interface's pixels a line; the lines of a full-rate frame a write may start at */
 	uint32_t word[2][6], total[2], db[2], fetch[2];         /* as found (fetch 0: not used) */
 	vm_offset_t dsi;
 	thread_call_t call;
 	volatile uint64_t busy;         /* the last picture, touch or key */
-	uint64_t ask;                   /* when 120 Hz was asked for */
+	uint64_t ask;                   /* when the full rate was asked for */
 	uint32_t under0, fifo0[2];      /* before the last write: underruns; the hosts' FIFO errors that could not be cleared */
 	struct vrr_look a;              /* the last look */
 	uint32_t rests, backs, missed, late, late_max, under, fifo, us, us_max, mhz[2]; /* kern.icevrr */
+	uint32_t waits;                 /* looks before the first picture */
+	uint32_t turns, khz, told;      /* rows changed and checked; the display clock; the rate macOS was told (0: vsync=) */
+	uint64_t mon;                   /* the last sign of a monitor */
 } vrr;
 
 static LCK_GRP_DECLARE(vrr_grp, "icevrr");
@@ -3442,7 +3997,21 @@ vrr_fifo(unsigned i)
 static uint32_t
 vrr_us(uint32_t lines)
 {
-	return (uint32_t)(lines * VRR_LINE_PS / 1000000);
+	return (uint32_t)((uint64_t)lines * vrr_row[vrr.row].ps / 1000000);
+}
+
+/* a frame at the full rate, as written last */
+static uint32_t
+vrr_frame_us(void)
+{
+	return vrr_us(VRR_FULL);
+}
+
+/* for the display's tick: the same in ns */
+uint32_t
+hakios_iceland_dpu_frame_ns(void)
+{
+	return (uint32_t)((uint64_t)VRR_FULL * vrr_row[vrr.row].ps / 1000);
 }
 
 /* the lines of INTF_1's frame F, now at line L: the last write counts from frame vrr.from on */
@@ -3481,42 +4050,101 @@ vrr_see(struct vrr_look *s)
 	s->gone = mach_continuous_time() - s->at;
 }
 
-/*
- * Both links to VT lines a frame. Only between the last picture line and the end of the running frame, else false and nothing is
- * written (ANYWHERE: the last resort). The words first, then the four triggers in one go, so the hosts and the interfaces always change at
- * the same frame: with under 8 lines (25 us) left they wait for line 8 of the next one. Before that line nobody has measured them: the late
- * changes under our own Linux ended in line 8 or later, and the hosts may start their frame some lines after the counter. False as well
- * while a change of before still waits for its frame's end: words written over at that end would be taken half old and half new.
- */
+/* an underrun of a link, FIFO errors of the hosts (their bits) since the last write */
 static bool
-vrr_put(uint32_t vt, bool anywhere)
+vrr_dry(void)
 {
-	const uint32_t f = vrr_intf(0, INTF_FRAMES), l0 = vrr_intf(0, INTF_LINES), l1 = vrr_intf(1, INTF_LINES), len = vrr_len(f, l0);
+	return vb.under != vrr.under0 || (vb_rd(d.mdss, VB_ST) & VB_UNDER) != 0;
+}
 
-	if (!anywhere && (MIN(l0, l1) < vrr.first || MAX(l0, l1) > len - VRR_FULL + vrr.last || (vb_rd(d.mdss, CTL0_FLUSH) & CTL_FLUSH_INTF))) {
-		return false;
-	}
+static uint32_t
+vrr_fifos(void)
+{
+	return (vrr_fifo(0) & ~vrr.fifo0[0]) | (vrr_fifo(1) & ~vrr.fifo0[1]);
+}
+
+/* the system slept since the last look: the frames went on, the clock did not (GONE: how far the clock that runs through sleep is ahead now) */
+static bool
+vrr_slept(uint64_t gone)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(gone > vrr.a.gone ? gone - vrr.a.gone : 0, &ns);
+	return ns > 1000000;
+}
+
+/* what was wrong until now is no new fault: the underruns counted, the hosts' FIFO errors cleared (one that stays set is no new one) */
+static void
+vrr_base(void)
+{
 	const uint32_t old = vb_rd(d.mdss, VB_ST) & VB_UNDER;
 
-	if (old != 0) {                         /* an underrun from before that the vblank interrupt, armed only while the tick runs, has not taken */
+	if (old != 0) {                         /* one that the vblank interrupt, armed only while the tick runs, has not taken */
 		vb.under++;
 		vrr_wr(d.mdss, VB_CLR, old);
 	}
 	vrr.under0 = vb.under;
 	for (unsigned i = 0; i < 2; i++) {
-		const vm_offset_t h = vrr.dsi + i * VRR_DSI_STEP;
-
-		if ((vrr.fifo0[i] = vrr_fifo(i)) != 0) {        /* the same for a host's FIFO error from before; one that stays set is no new one */
-			vrr_wr(h, VRR_DSI_FIFO, vrr.fifo0[i]);
+		if ((vrr.fifo0[i] = vrr_fifo(i)) != 0) {
+			vrr_wr(vrr.dsi + i * VRR_DSI_STEP, VRR_DSI_FIFO, vrr.fifo0[i]);
 			vrr.fifo0[i] = vrr_fifo(i);
 		}
+	}
+}
+
+/* P123-65: link I's words are row R's (the two lengths apart) */
+static bool
+vrr_holds(unsigned i, const struct vrr_row *r)
+{
+	const vm_offset_t h = vrr.dsi + i * VRR_DSI_STEP;
+	bool same = (vb_rd(h, VRR_DSI_TOTAL) & 0xffff) == r->ht - 1;
+
+	for (unsigned k = 0; k < vrr.words; k++) {
+		same &= vrr_intf(i, vrr_iword[k]) == r->intf[k];
+	}
+	for (unsigned k = 0; k < 3; k++) {
+		same &= vb_rd(h, vrr_word[k]) == r->dsi[k];
+	}
+	return same;
+}
+
+/*
+ * Both links to the row wanted, at its full rate or (REST) at rest. Only between the last picture line and the end of the running frame, else
+ * false and nothing is written (ANYWHERE: the last resort). The words first, then the four triggers in one go, so the hosts and the interfaces
+ * always change at the same frame: with under 8 lines (25 us) left they wait for line 8 of the next one. Before that line nobody has measured
+ * them: the late changes under our own Linux ended in line 8 or later, and the hosts may start their frame some lines after the counter. False
+ * as well while a change of before still waits for its frame's end: words written over at that end would be taken half old and half new.
+ */
+static bool
+vrr_put(bool rest, bool anywhere)
+{
+	const struct vrr_row *r = &vrr_row[vrr.want];
+	const uint32_t vt = r->vt * (rest ? vrr.mul : 1), ht = vrr.both ? r->ht : vrr.ht;
+	const uint32_t f = vrr_intf(0, INTF_FRAMES), l0 = vrr_intf(0, INTF_LINES), l1 = vrr_intf(1, INTF_LINES), len = vrr_len(f, l0);
+
+	if (!anywhere && (MIN(l0, l1) < vrr.first || MAX(l0, l1) > len - VRR_FULL + vrr.last || (vb_rd(d.mdss, CTL0_FLUSH) & CTL_FLUSH_INTF))) {
+		return false;
+	}
+	if (vrr.row != 0 && vrr.want != 0 && !vrr_slept(mach_continuous_time() - mach_absolute_time())) {
+		const uint32_t fifo = vrr_fifos();              /* P123-65: at 144 Hz it counts all the same: the look after this write says so */
+
+		vrr.fifo |= fifo;
+		vrr.bad |= vrr_dry() | (fifo != 0) << 1;
+	}
+	vrr_base();
+	for (unsigned i = 0; i < 2; i++) {
+		const vm_offset_t h = vrr.dsi + i * VRR_DSI_STEP;
+
 		vrr_wr(h, VRR_DSI_DB, 1);
 		for (unsigned k = 0; k < 6; k++) {
-			vrr_wr(h, vrr_word[k], vrr.word[i][k]);
+			vrr_wr(h, vrr_word[k], vrr.both && k < 3 ? r->dsi[k] : vrr.word[i][k]);
 		}
-		vrr_wr(h, VRR_DSI_TOTAL, (vt - 1) << 16 | (vrr.total[i] & 0xffff));
-		vrr_wr(d.mdss, VRR_INTF(i) + INTF_VPERIOD, vrr.ht * vt);
-		if (vrr.fetch[i] != 0) {
+		vrr_wr(h, VRR_DSI_TOTAL, (vt - 1) << 16 | (vrr.both ? ht - 1 : vrr.total[i] & 0xffff));
+		vrr_wr(d.mdss, VRR_INTF(i) + INTF_VPERIOD, ht * vt);
+		for (unsigned k = 0; vrr.both && k < vrr.words; k++) {
+			vrr_wr(d.mdss, VRR_INTF(i) + vrr_iword[k], r->intf[k]);
+		}
+		if (vrr.fetch[i] != 0) {                /* (never with both rows) */
 			vrr_wr(d.mdss, VRR_INTF(i) + INTF_PROG_FETCH, vrr.fetch[i] + (vt - VRR_FULL) * vrr.ht);
 		}
 	}
@@ -3537,19 +4165,53 @@ vrr_put(uint32_t vt, bool anywhere)
 	vrr.was = len;
 	vrr.now = vt;
 	vrr.from = vrr_intf(0, INTF_FRAMES) + 1;
+	if (vrr.row != vrr.want) {
+		vrr.row = vrr.want;
+		vrr.turn = true;
+		vrr.epoch += !(vrr.epoch & 1);
+		vrr.ht = ht;
+		vrr.vt = r->vt * vrr.mul;
+		vrr.first = (r->dsi[1] >> 16) + 4;
+		vrr.last = r->vt - 12;
+		rr.vtotal = r->vt;
+	}
 	return true;
 }
 
-/* 120 Hz again, now if the running frame is in its front porch; returns when to look again (us) */
+/* the full rate again (P123-65: of the row wanted), now if the running frame is in its front porch; returns when to look again (us). *SHARP: the
+ * running frame is a full-rate one already (a look found something wrong, or the row changes): its front porch has a few lines only, so the next
+ * look is timed to the line as vrr_rest's */
 static uint32_t
-vrr_full(void)
+vrr_full(bool *sharp)
 {
 	const uint32_t f = vrr_intf(0, INTF_FRAMES), l = vrr_intf(0, INTF_LINES), len = vrr_len(f, l), left = len > l ? len - l : 0;
 	uint64_t ns = 0;
 
 	absolutetime_to_nanoseconds(mach_absolute_time() - vrr.ask, &ns);
-	if (!vrr_put(VRR_FULL, ns > 150000000)) {       /* (150 ms: four long frames gone by) */
-		return 10 + vrr_us(l < vrr.first ? vrr.first - l : left + vrr.first);
+	if (vrr.want > vrr.row && ns > 150000000) {     /* 144 Hz is not written inside a picture: then it stays as it is */
+		vrr.want = vrr.row;
+		vrr.fast = vrr.back = false;
+		return VRR_WATCH_US;
+	}
+	bool done = vrr_put(false, ns > 150000000);     /* (150 ms: four long frames gone by) */
+
+	for (unsigned n = 0; !done && n < 40 && len == VRR_FULL; n++) {
+		const uint32_t at = vrr_intf(0, INTF_LINES);
+
+		if (at + 12 < vrr.first || at > vrr.last) {
+			break;
+		}
+		delay(1);
+		done = vrr_put(false, false);
+	}
+	if (!done) {
+		const uint32_t us = 10 + vrr_us(l < vrr.first ? vrr.first - l : left + vrr.first);
+
+		*sharp = len == VRR_FULL;
+		if (*sharp && vrr.sharp) {                      /* woken too late for the few lines: earlier next time */
+			vrr.lead = MIN(vrr.lead * 2, 1200);
+		}
+		return *sharp ? MAX(us, vrr.lead + 1) - vrr.lead : us;
 	}
 	vrr.back = vrr.slow = false;
 	vrr.step = 1;
@@ -3582,7 +4244,7 @@ vrr_rest(bool *sharp)
 	if (l + 12 >= vrr.first && l <= vrr.last) {
 		vrr.slow = true;                        /* first: a picture or a touch from here on asks for 120 Hz */
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		for (unsigned n = 0; n < 100 && vrr.busy == busy && !(done = vrr_put(vrr.vt, false)) && vrr_intf(0, INTF_LINES) <= vrr.last; n++) {
+		for (unsigned n = 0; n < 100 && vrr.busy == busy && !(done = vrr_put(true, false)) && vrr_intf(0, INTF_LINES) <= vrr.last; n++) {
 			delay(1);
 		}
 		vrr.slow = done;
@@ -3612,9 +4274,9 @@ vrr_rest(bool *sharp)
 static const char *
 vrr_wrong(const struct vrr_look *b, uint64_t ns, uint32_t *mhz)
 {
-	const int64_t want = (int64_t)(ns * 1000 / VRR_LINE_PS), tol = want / 100 + 40;
-	const bool dry = vb.under != vrr.under0 || (vb_rd(d.mdss, VB_ST) & VB_UNDER) != 0;
-	const uint32_t fifo = (vrr_fifo(0) & ~vrr.fifo0[0]) | (vrr_fifo(1) & ~vrr.fifo0[1]);
+	const int64_t want = (int64_t)(ns * 1000 / vrr_row[vrr.row].ps), tol = want / 100 + 40;
+	const bool dry = vrr_dry() || (vrr.bad & 1);
+	const uint32_t fifo = vrr_fifos();
 
 	vrr.under += dry;
 	vrr.fifo |= fifo;
@@ -3624,7 +4286,8 @@ vrr_wrong(const struct vrr_look *b, uint64_t ns, uint32_t *mhz)
 	for (unsigned i = 0; i < 2; i++) {
 		const int64_t got = (int64_t)(b->f[i] - vrr.a.f[i]) * vrr.now + b->l[i] - vrr.a.l[i];
 
-		if (vrr_intf(i, INTF_VPERIOD) != vrr.ht * vrr.now || vb_rd(vrr.dsi + i * VRR_DSI_STEP, VRR_DSI_TOTAL) >> 16 != vrr.now - 1) {
+		if (vrr_intf(i, INTF_VPERIOD) != vrr.ht * vrr.now || vb_rd(vrr.dsi + i * VRR_DSI_STEP, VRR_DSI_TOTAL) >> 16 != vrr.now - 1 ||
+		    (vrr.both && !vrr_holds(i, &vrr_row[vrr.row]))) {
 			return "a frame length does not read back";
 		}
 		if (ns != 0 && (got < want - tol || got > want + tol)) {
@@ -3634,27 +4297,30 @@ vrr_wrong(const struct vrr_look *b, uint64_t ns, uint32_t *mhz)
 			*mhz = (uint32_t)(got * 1000000000000ll / (int64_t)(ns * vrr.now));
 		}
 	}
-	return dry ? "a link ran dry (underrun)" : fifo != 0 ? "a DSI host's FIFO ran over or dry" : NULL;
+	return dry ? "a link ran dry (underrun)" : fifo != 0 || vrr.bad != 0 ? "a DSI host's FIFO ran over or dry" : NULL;
 }
 
-/* a look found something wrong: 120 Hz, written again whatever was there */
+/* a look found something wrong: 120 Hz, written again whatever was there; 144 Hz not again in this boot */
 static uint32_t
-vrr_failed(void)
+vrr_failed(bool *sharp)
 {
 	vrr.good = 0;
 	vrr.fails++;
+	vrr.want = 0;
+	vrr.fast = false;
+	vrr.bad = 0;
 	vrr.slow = vrr.back = true;
 	vrr.ask = mach_absolute_time();
-	return vrr_full();
+	return vrr_full(sharp);
 }
 
 /* after a write a first look one whole new frame later (the registers and the error bits) and a second one some frames on (the rate as well); at
  * rest one every 5 s; when to look again (us) */
 static uint32_t
-vrr_check(const char **why)
+vrr_check(const char **why, bool *sharp)
 {
 	struct vrr_look b;
-	uint64_t ns = 0, gone = 0;
+	uint64_t ns = 0;
 	uint32_t mhz = 0;
 
 	vrr_see(&b);
@@ -3667,11 +4333,11 @@ vrr_check(const char **why)
 			vrr.step = 2;
 			return vrr_us(vrr.now * (vrr.slow ? 3 : 6));
 		}
-		return vrr_failed();
+		return vrr_failed(sharp);
 	}
 	absolutetime_to_nanoseconds(b.at - vrr.a.at, &ns);
-	absolutetime_to_nanoseconds(b.gone > vrr.a.gone ? b.gone - vrr.a.gone : 0, &gone);
-	if (gone > 1000000 || ns > 20ull * NSEC_PER_SEC) {      /* the system slept in between: the frames went on, the clock did not */
+	if (vrr_slept(b.gone) || ns > 20ull * NSEC_PER_SEC) {
+		vrr_base();                                     /* (what happened to the links meanwhile is no fault of the last write) */
 		vrr.a = b;
 		return vrr_us(vrr.now * 6);
 	}
@@ -3680,15 +4346,50 @@ vrr_check(const char **why)
 		vrr.a = b;
 		if (vrr.step == 2) {
 			vrr.step = 0;
-			vrr.slow ? vrr.rests++ : vrr.backs++;
-			vrr.epoch += !vrr.slow;                 /* steady at 120 Hz again */
+			vrr.slow ? vrr.rests++ : vrr.turn ? vrr.turns++ : vrr.backs++;
+			vrr.turn = false;
+			vrr.epoch += !vrr.slow && (vrr.epoch & 1);      /* steady at the full rate again */
 			if (vrr.fails != 0 && ++vrr.good >= 32) {
 				vrr.fails = 0;
 			}
 		}
-		return vrr.slow ? VRR_WATCH_US : VRR_REST_US;
+		return vrr.slow || vrr.hz == 0 ? VRR_WATCH_US : VRR_REST_US;
 	}
-	return vrr_failed();
+	return vrr_failed(sharp);
+}
+
+/* P123-65: a second display runs, or was started or seen in the last 5 s (its end counts from the first look that finds it gone) */
+static bool
+vrr_monitor(void)
+{
+	const bool on = dpo != NULL && dpo->hw;
+	uint64_t ns = 0;
+
+	if (on || vrr.seen) {
+		vrr.mon = mach_absolute_time();
+	}
+	vrr.seen = on;
+	absolutetime_to_nanoseconds(mach_absolute_time() - vrr.mon, &ns);
+	return vrr.mon != 0 && ns / 1000 < VRR_WATCH_US;
+}
+
+/* P123-65: 144 Hz is looked at every 5 s as well; not while the display is off, and not for what the panel's own commands left behind */
+static bool
+vrr_due(void)
+{
+	uint64_t ns = 0;
+
+	if (vrr.row == 0) {
+		return false;
+	}
+	if (vrr.dark || vrr.stale) {
+		vrr.stale = vrr.dark;
+		vrr_base();
+		vrr_see(&vrr.a);
+		return false;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - vrr.a.at, &ns);
+	return ns > 4500000000ull;
 }
 
 /*
@@ -3715,6 +4416,49 @@ vrr_clocks(uint32_t *ahb, uint32_t *ssip)
 	return on;
 }
 
+/* P123-65: the display clock in kHz, 0: not known. DISPCC 0x09ba2000: MDP's RCG CFG +0x8168 (divider in halves 4:0, source 10:8: 1 = PLL0), PLL0's
+ * L +0x10 and ALPHA +0x14 (16 bits), of 19.2 MHz (linux a2e1ea44d3c3 dispcc-kaanapali.c, clk-alpha-pll.c, GPL: facts only). Read only */
+static uint32_t
+vrr_mdp_khz(void)
+{
+	uint32_t ahb, ssip, khz = 0;
+
+	if (!vrr_clocks(&ahb, &ssip)) {
+		return 0;
+	}
+	const vm_offset_t pll = ml_io_map_unmappable((vm_offset_t)0x09ba2000, 0x1000, VM_WIMG_IO);
+	const vm_offset_t cc = ml_io_map_unmappable((vm_offset_t)(KA_DISPCC_SSIP_CBCR & ~0xfffull), 0x1000, VM_WIMG_IO);
+
+	if (pll != 0 && cc != 0) {
+		const uint32_t cfg = vb_rd(cc, 0x168), half = cfg & 0x1f;
+
+		if (((cfg >> 8) & 7) == 1) {
+			khz = (19200 * (vb_rd(pll, 0x10) & 0xffff) + (uint32_t)((19200ull * (vb_rd(pll, 0x14) & 0xffff)) >> 16)) * 2 / (MAX(half, 1) + 1);
+		}
+	}
+	if (pll) {
+		ml_io_unmap(pll, 0x1000);
+	}
+	if (cc) {
+		ml_io_unmap(cc, 0x1000);
+	}
+	return khz;
+}
+
+/* P123-65: what 144 Hz needs beside its words, before the change (thread context, no lock): NULL, or what is missing. The two memory votes are made */
+static const char *
+vrr_needs(void)
+{
+	if ((vrr.khz = vrr_mdp_khz()) < 319000) {
+		return "the display clock is not known or under 319 MHz";
+	}
+	if (!dpo_bw(false, true)) {
+		return "the display's bus takes no vote";
+	}
+	hakios_iceland_panel_ddr_kbps = 6074218;                /* DDR 1555 MHz: the level above the lit display's own, 1353 */
+	return NULL;
+}
+
 /* once, before anything is written: NULL when both links run as our 120 Hz mode says, else what does not */
 static const char *
 vrr_found(void)
@@ -3730,7 +4474,9 @@ vrr_found(void)
 	if (!clocks) {
 		return "the display's AHB clock is not on";
 	}
-	vrr.dsi = ml_io_map_unmappable((vm_offset_t)VRR_DSI_PA, VRR_DSI_STEP + 0x1000, VM_WIMG_IO);
+	if (vrr.dsi == 0) {
+		vrr.dsi = ml_io_map_unmappable((vm_offset_t)VRR_DSI_PA, VRR_DSI_STEP + 0x1000, VM_WIMG_IO);
+	}
 	if (vrr.dsi == 0) {
 		return "the DSI hosts are not mapped";
 	}
@@ -3773,32 +4519,42 @@ vrr_found(void)
 static void
 vrr_run(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 {
-	const char *why = NULL;
+	const char *why = NULL, *no = NULL;
 	bool sharp = false, off = false;
+	const bool fast = vrr.fast;
 	uint32_t us;
 
-	if (vrr.hz == 0) {
+	if (vrr.end || (vrr.hz == 0 && !vrr.both)) {
 		return;
 	}
-	if (!vrr.ok) {
-		if (!d.live || vrr.busy == 0) {                 /* until the display scans the pictures out itself (dpu-direct) and shows one */
-			if (vrr.tries++ < 60) {
-				vrr_next(VRR_WATCH_US, false);
-				return;
-			}
+	if (vrr.hz != 0 && !vrr.rest) {
+		if (d.live && vrr.busy != 0) {                  /* once the display scans the pictures out itself (dpu-direct) and shows one */
+			vrr.rest = true;
+			why = vrr.ok ? NULL : vrr_found();
+		} else if (vrr.waits++ >= 60) {
 			why = "no picture of the direct path in 5 minutes";
-		} else {
-			why = vrr_found();
+		} else if (!vrr.both) {
+			vrr_next(VRR_WATCH_US, false);
+			return;
 		}
 		if (why != NULL) {
 			vrr.hz = 0;
 			printf("icevrr: off, nothing written: %s\n", why);
-			return;
+			if (!vrr.both) {
+				return;
+			}
+			why = NULL;
+		} else if (vrr.rest) {
+			printf("icevrr: on: %u Hz (%u lines a frame) after 1 s without a picture, a touch or a key; 120 Hz with the first one; written "
+			    "in lines %u to %u; checked after each change (icevrr=0 off)\n", vrr_row[vrr.row].hz / vrr.mul, vrr.vt, vrr.first, vrr.last);
+			vrr.lead = 300;
+			vrr.ok = true;
 		}
-		printf("icevrr: on: %u Hz (%u lines a frame) after 1 s without a picture, a touch or a key; 120 Hz with the first one; written in "
-		    "lines %u to %u; checked after each change (icevrr=0 off)\n", vrr.hz, vrr.vt, vrr.first, vrr.last);
-		vrr.lead = 300;
-		vrr.ok = true;
+	}
+	bool up = fast && vrr.row == 0 && !vrr.back && vrr.step == 0 && !vrr_monitor();
+
+	if (up && (no = vrr_needs()) != NULL) {                 /* 144 Hz again: the monitor has been gone for 5 s */
+		vrr.fast = up = false;
 	}
 	for (unsigned n = 0; vrr.sharp && n < 1500; n++) {      /* the few lines are near: wait for them here, with interrupts on */
 		const uint32_t l = vrr_intf(0, INTF_LINES);
@@ -3809,29 +4565,45 @@ vrr_run(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 		delay(1);
 	}
 	const boolean_t s = vrr_enter();
-	const uint32_t backs = vrr.backs;
+	const uint32_t backs = vrr.backs, turns = vrr.turns;
 
-	if (vrr.hz == 0) {                                      /* the run's end came first */
+	if (vrr.end || (vrr.hz == 0 && !vrr.both)) {            /* the run's end came first */
 		vrr_leave(s);
 		return;
 	}
+	if (up && !vrr.back && !vrr_monitor()) {
+		vrr.want = 1;
+		vrr.back = true;
+		vrr.ask = mach_absolute_time();
+	}
 	if (vrr.back) {
-		us = vrr_full();
-	} else if (vrr.step != 0 || vrr.slow) {
-		us = vrr_check(&why);
+		us = vrr_full(&sharp);
+	} else if (vrr.step != 0 || vrr.slow || vrr_due()) {
+		us = vrr_check(&why, &sharp);
 	} else {
-		us = vrr_rest(&sharp);
+		us = vrr.hz != 0 && vrr.rest ? vrr_rest(&sharp) : VRR_WATCH_US;
 	}
 	if (vrr.fails >= 3 && !vrr.back && ((vrr.step == 0 && !vrr.slow) || vrr.fails >= 8)) {
 		off = true;                                     /* 120 Hz is written and checked (or its counters do not say so) */
 		vrr.hz = 0;
 		vrr.slow = vrr.back = false;
-	} else {
+	} else if (vrr.hz != 0 || vrr.fast || vrr.back || vrr.step != 0) {
 		vrr_next(us, sharp);
 	}
+	const bool slower = vrr.both && vrr.row == 0 && vrr.want == 0;
+
 	vrr_leave(s);
+	if (slower) {
+		hakios_iceland_panel_ddr_kbps = 0;              /* DDR's floor of the lit display as at 120 Hz */
+	}
 	if (why != NULL) {
 		printf("icevrr: %s: 120 Hz written again (failure %u, off after 3; FIFO errors %x)\n", why, vrr.fails, vrr.fifo);
+	}
+	if (vrr.turns != turns) {
+		printf("icepanel_hz: the panel runs at %u.%03u Hz (change %u)\n", vrr.mhz[0] / 1000, vrr.mhz[0] % 1000, vrr.turns);
+	}
+	if (fast && !vrr.fast) {
+		printf("icepanel_hz: 120 Hz for the rest of this boot%s%s\n", no != NULL ? ": " : "", no != NULL ? no : "");
 	}
 	if (off) {
 		printf("icevrr: OFF for this boot: the panel stays at 120 Hz%s\n", vrr.fails >= 8 ? ", NOT confirmed by its counters" : "");
@@ -3860,7 +4632,10 @@ hakios_iceland_dpu_awake(void)
 				vrr.back = true;
 				vrr.ask = mach_absolute_time();
 			}
-			vrr_next(vrr_full(), false);
+			bool sharp = false;
+			const uint32_t us = vrr_full(&sharp);
+
+			vrr_next(us, sharp);
 		}
 		vrr_leave(s);
 	}
@@ -3871,15 +4646,33 @@ static void
 vrr_dark(bool dark)
 {
 	vrr.dark = dark;
+	vrr.stale |= dark;
 	hakios_iceland_dpu_awake();
 }
 
-/* the second display is about to start (thread context): 120 Hz first; the picture lines of a long frame take 8 ms */
+/* the second display is about to start (thread context): 120 Hz first; the picture lines of a long frame take 8 ms. P123-65: from 144 Hz as well, and
+ * checked; 144 Hz again when none was started or seen for 5 s */
 static void
 vrr_away(void)
 {
+	if (vrr.both) {
+		const boolean_t s = vrr_enter();
+
+		vrr.mon = mach_absolute_time();
+		if (vrr.want != 0 && !vrr.end) {
+			bool sharp = false;
+
+			vrr.want = 0;
+			vrr.back = true;
+			vrr.ask = vrr.mon;
+			const uint32_t us = vrr_full(&sharp);
+
+			vrr_next(us, sharp);
+		}
+		vrr_leave(s);
+	}
 	hakios_iceland_dpu_awake();
-	for (unsigned n = 0; vrr.slow && n < 30; n++) {
+	for (unsigned n = 0; (vrr.slow || (vrr.both && (vrr.back || vrr.step != 0))) && n < (vrr.both ? 150 : 30); n++) {
 		IOSleep(1);
 	}
 }
@@ -3890,14 +4683,14 @@ vrr_steady(void)
 	return !(vrr.epoch & 1);
 }
 
-/* for the display's tick: another number: the rate changed since; odd: not (yet) the plain 120 Hz */
+/* for the display's tick: another number: the rate changed since; odd: not (yet) the plain full rate */
 uint32_t
 hakios_iceland_dpu_rate_epoch(void)
 {
 	return vrr.epoch;
 }
 
-/* us until the long frame being scanned ends; 0: the frame is a 120 Hz one */
+/* us until the long frame being scanned ends; 0: the frame is a full-rate one */
 uint32_t
 hakios_iceland_dpu_long_left(void)
 {
@@ -3906,10 +4699,10 @@ hakios_iceland_dpu_long_left(void)
 	}
 	const uint32_t f = vrr_intf(0, INTF_FRAMES), l = vrr_intf(0, INTF_LINES), len = vrr_len(f, l);
 
-	return len == VRR_FULL || l > len ? 0 : vrr_us(len - l) + 1;
+	return len <= vrr_row[0].vt || l > len ? 0 : vrr_us(len - l) + 1;
 }
 
-/* right after a flip: how many 120 Hz refreshes later its picture shows because a long frame is being scanned */
+/* right after a flip: how many full-rate refreshes later its picture shows because a long frame is being scanned */
 static void
 vrr_late(void)
 {
@@ -3950,6 +4743,7 @@ vrr_home(bool quiet)
 	bool done = false, lock = true;
 
 	vrr.hz = 0;
+	vrr.end = true;
 	if (!vrr.ok) {
 		return;
 	}
@@ -3960,7 +4754,8 @@ vrr_home(bool quiet)
 			lock = !quiet || k < 2000;
 			delay(1);
 		}
-		done = (lock && vrr.now == VRR_FULL) || vrr_put(VRR_FULL, n == 5000);
+		vrr.want = 0;
+		done = (lock && vrr.row == 0 && vrr.now == VRR_FULL) || vrr_put(false, n == 5000);
 		if (lock) {
 			lck_spin_unlock(&vrr_lock);
 		}
@@ -3981,33 +4776,102 @@ vrr_home(bool quiet)
 static void
 vrr_start(void)
 {
-	uint32_t w = 0;
+	uint32_t w = 0, p = 0;
 
-	if (!PE_parse_boot_argn("icevrr", &w, sizeof(w)) || w == 0) {
+	(void)PE_parse_boot_argn("icevrr", &w, sizeof(w));
+	(void)PE_parse_boot_argn("icepanel_hz", &p, sizeof(p));
+	if (w == 0 && p != 144) {
 		return;
 	}
 	vrr.call = thread_call_allocate_with_options(vrr_run, NULL, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
 	if (vrr.call != NULL) {
-		vrr.hz = w == 60 ? 60 : 30;
-		vrr.vt = VRR_FULL * 120 / vrr.hz;
+		vrr.hz = w == 0 ? 0 : w == 60 ? 60 : 30;
+		vrr.mul = w == 0 ? 1 : 120 / vrr.hz;
+		vrr.vt = VRR_FULL * vrr.mul;
 		vrr.was = vrr.now = VRR_FULL;
-		vrr_next(VRR_WATCH_US, false);
+		if (w != 0) {
+			vrr_next(VRR_WATCH_US, false);
+		}
 	}
+}
+
+/*
+ * P123-65, icepanel_hz=144: once, from the display's start (thread context), before macOS is told a rate and before a program can open the display.
+ * The change is made by the thread call, as every later one; this waits until it is checked, about 0.1 s.
+ */
+void
+hakios_iceland_dpu_panel_start(void)
+{
+	const char *why = NULL;
+	uint32_t p = 0;
+
+	if (vrr.both || !PE_parse_boot_argn("icepanel_hz", &p, sizeof(p)) || p != 144) {
+		return;
+	}
+	if (!hakios_iceland_dpu_refresh_probe() || rr.video == ~0u || vrr.call == NULL) {
+		why = "no running video timing is known (vsync-lock=1)";
+	} else if (d.mdss == 0 && (d.mdss = ml_io_map_unmappable((vm_offset_t)MDSS_PA, MDSS_SIZE, VM_WIMG_IO)) == 0) {
+		why = "the display is not mapped";
+	} else {
+		why = vrr_found();
+	}
+	for (unsigned i = 0; i < 2 && why == NULL; i++) {
+		const uint32_t words = vrr_intf(i, 0x060) & 0x10 ? 6 : 5;
+
+		vrr.words = i == 0 ? words : vrr.words;
+		printf("icepanel_hz: link %u: %x %x %x %x %x %x, cfg2 %x; DSI %x\n", i, vrr_intf(i, vrr_iword[0]), vrr_intf(i, vrr_iword[1]),
+		    vrr_intf(i, vrr_iword[2]), vrr_intf(i, vrr_iword[3]), vrr_intf(i, vrr_iword[4]), vrr_intf(i, vrr_iword[5]), vrr_intf(i, 0x060),
+		    vrr.word[i][2]);
+		/* (bits 31 to 29 of the config: a fetch start, active windows of its own: words that are in no row here) */
+		if (words != vrr.words || !vrr_holds(i, &vrr_row[0]) || vrr_intf(i, INTF_CONFIG) >> 29 != 0) {
+			why = "a link's words are not our 120 Hz row";
+		}
+	}
+	if (why == NULL && (why = vrr_needs()) == NULL) {
+		const boolean_t s = vrr_enter();
+
+		vrr.ok = vrr.both = vrr.fast = vrr.back = true;
+		vrr.lead = 300;
+		vrr.want = 1;
+		vrr.ask = mach_absolute_time();
+		vrr_next(0, false);
+		vrr_leave(s);
+		for (unsigned n = 0; n < 80 && (vrr.back || vrr.step != 0); n++) {
+			IOSleep(5);
+		}
+		if (vrr.row == 0 || vrr.back || vrr.step != 0) {
+			why = "the change is not confirmed";
+			vrr.fast = false;
+			vrr_away();
+		} else {
+			vrr.told = vrr_row[1].hz;
+		}
+	}
+	printf("icepanel_hz: %s%s (display clock %u kHz)\n", why == NULL ? "144 Hz" : "stays at 120 Hz: ", why == NULL ? "" : why, vrr.khz);
+}
+
+/* the rate macOS is told when it is not the one of vsync= (0: that one) */
+uint32_t
+hakios_iceland_dpu_panel_hz(void)
+{
+	return vrr.told;
 }
 
 /*
  * kern.icevrr (read only; ask for it by name): the rate at rest asked for (0: off), the rate written now, rests and returns checked, the
  * two measured rates (mHz), how long 120 Hz took to be in force again (last, longest), pictures shown later than at 120 Hz and by how many
- * refreshes at most, underruns, the DSI hosts' FIFO error bits seen (VRR_FIFO_ERR), failures, wakes too late for the few lines.
+ * refreshes at most, underruns, the DSI hosts' FIFO error bits seen (VRR_FIFO_ERR), failures, wakes too late for the few lines. P123-65: the rate
+ * macOS was told (0: vsync=), changes between 120 and 144 Hz checked, the display clock (0: not read).
  */
 static int
 sysctl_icevrr SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char text[256];
+	char text[320];
 	const int n = scnprintf(text, sizeof(text), "hz=%u now=%u rests=%u backs=%u rest_mhz=%u full_mhz=%u back_us=%u back_max_us=%u late=%u late_max=%u "
-	    "under=%u fifo=%x fails=%u missed=%u", vrr.hz, vrr.slow ? VRR_FULL * 120 / vrr.vt : 120, vrr.rests, vrr.backs, vrr.mhz[1], vrr.mhz[0], vrr.us,
-	    vrr.us_max, vrr.late, vrr.late_max, vrr.under, vrr.fifo, vrr.fails, vrr.missed);
+	    "under=%u fifo=%x fails=%u missed=%u panel=%u turns=%u mdp_khz=%u", vrr.hz, vrr_row[vrr.row].hz / (vrr.slow ? vrr.mul : 1), vrr.rests,
+	    vrr.backs, vrr.mhz[1], vrr.mhz[0], vrr.us, vrr.us_max, vrr.late, vrr.late_max, vrr.under, vrr.fifo, vrr.fails, vrr.missed, vrr.told, vrr.turns,
+	    vrr.khz);
 
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }

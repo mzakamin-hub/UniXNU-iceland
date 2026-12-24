@@ -1287,9 +1287,10 @@ hakios_iceland_net_dhcp(uint32_t *questions, uint32_t *answers, uint64_t *frames
 }
 
 /*
- * P123-101: does en0 hold an address that works: an IPv4 address outside 169.254/16, or an IPv6 address that is not link-local
- * (fe80::/10) or loopback? A network without IPv4 DHCP service, or a fixed address, is then not a failed join. Asked once per
- * join, only when the DHCP rule says yes.
+ * P123-101: does en0 hold an address that works: an IPv4 address outside 169.254/16 and not 0.0.0.0, or an IPv6 address in the
+ * global unicast range 2000::/3 (CR-5: not link-local, not a unique-local fd00::/8 one a router advert may hand out on its own,
+ * not loopback, not multicast)? A network without IPv4 DHCP service, or a fixed address, is then not a failed join. Asked once
+ * per join, only when the DHCP rule says yes.
  */
 int
 hakios_iceland_net_has_address(void)
@@ -1320,12 +1321,7 @@ hakios_iceland_net_has_address(void)
 
 			if (ifaddr_address(list[i], (struct sockaddr *)&a, sizeof(a)) == 0) {
 				const uint8_t *b = a.sin6_addr.s6_addr;
-				bool ll = b[0] == 0xfe && (b[1] & 0xc0) == 0x80, lo = true;
-
-				for (int k = 0; k < 15; k++) {
-					lo = lo && b[k] == 0;
-				}
-				ok = !ll && !(lo && b[15] <= 1) && b[0] != 0xff;
+				ok = (b[0] & 0xe0) == 0x20;     /* CR-5: 2000::/3 only */
 			}
 		}
 		ifnet_free_address_list(list);

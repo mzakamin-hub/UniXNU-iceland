@@ -1324,6 +1324,32 @@ status_line(void)
 }
 
 /* ---- bring-up ------------------------------------------------------------------------------------------------------ */
+/*
+ * W13 (23 Dec 2026, survey/iceland-twin-2026-12-23 OURS-WRONG.md W13, notes/kernel.md 13): both buffers (here and xhci_start)
+ * asked first for pages below 4 GiB. On the tablet the kernel's memory window begins far above 4 GiB (0x8c0004000 in our starts;
+ * 0x886000000 is the other port's figure; usb-9, CONFIRM-2), nothing below 4 GiB is in the page list, so that search always
+ * failed after a full scan and two zone_gc clean-ups: ten "vm_page_find_contiguous" lines and 0.6 to 98 ms (58 ms in 7.19:
+ * 41.176 to 41.234 s; 0.6, 0.6, 75, 84 and 98 ms in five stored starts); the second ask (anywhere) is what always ran. Now the
+ * low ask is made only when the kernel's window (gPhysBase) begins below 4 GiB (QEMU's virt). If later work adds pages below
+ * 4 GiB, not asking there stays right: the USB buffers then do not take the memory just won back. Word iceusb_dma4g (code default 0; =1: ask below
+ * 4 GiB first always, as before). The line "iceusb: DMA ..." says whether the low ask was made.
+ */
+extern unsigned long gPhysBase;
+
+static bool
+dma_low_first(void)
+{
+	static int word = -1;
+
+	if (word < 0) {
+		uint32_t w = 0;
+
+		(void)PE_parse_boot_argn("iceusb_dma4g", &w, sizeof(w));
+		word = w != 0;
+	}
+	return word != 0 || (uint64_t)gPhysBase < (1ull << 32);
+}
+
 static bool
 dma_alloc(void)
 {
@@ -1331,9 +1357,9 @@ dma_alloc(void)
 	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
 
 	u.line = 4u << ((ctr >> 16) & 0xf);
-	/* below 4 GiB when the kernel has pages there (whatever the bank's VA64 is); anywhere else otherwise */
-	if (kmem_alloc_contig(kernel_map, &va, DMA_BYTES, 0, 0xfffff, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
-	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS &&
+	/* below 4 GiB when the kernel has pages there (whatever the bank's VA64 is); anywhere else otherwise (W13: not asked then) */
+	if ((!dma_low_first() || kmem_alloc_contig(kernel_map, &va, DMA_BYTES, 0, 0xfffff, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) &&
 	    kmem_alloc_contig(kernel_map, &va, DMA_BYTES, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		return false;
@@ -1574,7 +1600,8 @@ bring_up(void)
 		note("iceusb: GSNPSID %08x is not a DWC_usb3x core\n", u.snpsid);
 		return false;
 	}
-	note("iceusb: DMA %#llx + %#x (line %u B); bring-up steps %#x\n", u.dma_pa, DMA_BYTES, u.line, u.steps);
+	note("iceusb: DMA %#llx + %#x (line %u B; below 4 GiB asked first: %s); bring-up steps %#x\n", u.dma_pa, DMA_BYTES, u.line,
+	    dma_low_first() ? "yes" : "no, the kernel's window begins above 4 GiB (iceusb_dma4g=1: ask)", u.steps);
 	return core_init();
 }
 
@@ -1676,6 +1703,14 @@ static struct {
 	bool drswap, dr_open, dr_away;
 	uint32_t dr_gen, dr_swaps, dr_restarts, dr_refused, dr_clears, dr_spins, dr_said, dr_lines;
 	uint64_t dr_loop_us;
+	/* T8 (iceusbh_t8=1, default 0): the repeater's host list written at this entry, so the device list goes back at the leave */
+	bool t8, t8_host;
+	const char *t8_label;           /* usb-6: what the start and end lines name when the T8 list was asked for */
+	/* T8's before / after numbers (always, every host entry): what the 5 s looks saw on the root ports */
+	uint32_t he_looks, he_disc, he_csc, he_pec, he_occ, he_prc, he_plc, he_cec, he_pr, he_lerr0, he_lerr, he_hse;
+	uint32_t he_ps[16], he_sts;     /* usb-1: each root port's PORTSC and USBSTS at the last look (a bit counts when it goes 0 -> 1) */
+	uint32_t he_li[16];             /* usb-3: each port's link error count (PORTLI 15:0) at the last look */
+	bool he_on;                     /* between the start and the end line of a host entry */
 } h;
 
 void
@@ -1937,22 +1972,50 @@ static const uint8_t rptr_tune[][2] = {
 	{ 0x46, 0x80 }, { 0x57, 0x03 }, { 0x53, 0x07 }, { 0x51, 0x0e }, { 0x55, 0x02 }, { 0x54, 0x04 },
 };
 
-static void
-repeater_tune(void)
+/*
+ * T8 (23 Dec 2026, owner's yes relayed 23 Dec; survey/iceland-twin-2026-12-23 TWIN-REPORT.md T8, OURS-WRONG.md W36), word
+ * iceusbh_t8 (code default 0, not built in; =1 on), and only with iceusbh bit 0x200 (ICEUSBH_RPTR): in the host role the eUSB2
+ * repeater (PMIH0108 eusb2-repeater@fd00, build/stock/live-fdt.dtb) gets our stock tree's host list instead of its device list:
+ * squelch 0x54 4 -> 5, slew 0x55 2 -> 3, pre-emphasis 0x57 3 -> 5; 0x51 0e and 0x53 07 as in both lists. The device list goes
+ * back at the leave of the host role (repeater(false)) and at the loader hand-off (quiesce, test starts only); a restart, a
+ * power-off or a panic with a stick in leaves the host values in the chip, and the next start resets them (usb-7, CONFIRM-2:
+ * after three dock starts that had left 0x55 at 2, the next start found it at 0). Only 0x51, 0x53, 0x54, 0x55, 0x57; every
+ * write read back, one line each
+ * ("N differ" and which). Theirs: power/IcelandWcnPower.cpp:756-760, 836-853 (method only); the values are our stock device
+ * tree's (host-param-override-seq), not theirs. Nothing else of the power chip, no charger register.
+ */
+static const uint8_t rptr_t8_host[][2] = {
+	{ 0x51, 0x0e }, { 0x53, 0x07 }, { 0x54, 0x05 }, { 0x55, 0x03 }, { 0x57, 0x05 },
+};
+static const uint8_t rptr_t8_dev[][2] = {
+	{ 0x51, 0x0e }, { 0x53, 0x07 }, { 0x54, 0x04 }, { 0x55, 0x02 }, { 0x57, 0x03 },
+};
+
+/* writes the table, each register read back; the line names what was found, what was written and what differs; returns how many differ */
+static uint32_t
+repeater_tune(const uint8_t (*tab)[2], uint32_t n, const char *name)
 {
 	int was[6], now[6];
 	uint32_t bad = 0;
+	char line[200], diff[100];
+	size_t at = 0, dt = 0;
 
-	for (uint32_t i = 0; i < 6; i++) {
-		was[i] = spmi_rw(rptr_tune[i][0], -1);
+	diff[0] = 0;
+	for (uint32_t i = 0; i < n && i < 6; i++) {
+		was[i] = spmi_rw(tab[i][0], -1);
 	}
-	for (uint32_t i = 0; i < 6; i++) {
-		now[i] = spmi_rw(rptr_tune[i][0], rptr_tune[i][1]);
-		bad += now[i] != rptr_tune[i][1];
+	for (uint32_t i = 0; i < n && i < 6; i++) {
+		now[i] = spmi_rw(tab[i][0], tab[i][1]);
+		if (now[i] != tab[i][1]) {
+			bad++;
+			dt += (size_t)snprintf(diff + dt, sizeof(diff) - dt, " %02x reads %x", tab[i][0], now[i]);
+			dt = dt < sizeof(diff) ? dt : sizeof(diff) - 1;
+		}
+		at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%02x %x->%02x", i ? ", " : "", tab[i][0], was[i], tab[i][1]);
+		at = at < sizeof(line) ? at : sizeof(line) - 1;
 	}
-	note("iceusbh: repeater tune (Fedora's): as found 46 %x 57 %x 53 %x 51 %x 55 %x 54 %x; now %x %x %x %x %x %x (%u differ); "
-	    "status %x\n", was[0], was[1], was[2], was[3], was[4], was[5], now[0], now[1], now[2], now[3], now[4], now[5], bad,
-	    spmi_rw(0x08, -1));
+	note("iceusbh: repeater tune (%s): %s; read back: %u differ%s; status %x\n", name, line, bad, diff, spmi_rw(0x08, -1));
+	return bad;
 }
 
 static void
@@ -1960,11 +2023,32 @@ repeater(bool host)
 {
 	int a, b;
 
+	if (host) {
+		h.t8_label = NULL;                      /* usb-6: set below only when the T8 list was written in this entry */
+	}
 	if (h.qemu || (!h.spmi_tried && !(h.spmi_ok = spmi_find())) || !h.spmi_ok) {
 		return;
 	}
 	if (host && (h.bits & ICEUSBH_RPTR)) {
-		repeater_tune();
+		repeater_tune(rptr_tune, 6, "Fedora's");
+		if (h.t8) {
+			h.t8_host = true;               /* usb-8: before the first write, so whatever stops us now puts the device list back */
+			h.t8_label = "T8 host list (54=05 55=03 57=05)";
+			if (repeater_tune(rptr_t8_host, 5, "T8 host list, iceusbh_t8=1") != 0) {
+				/* usb-6: not all taken: the device list again; the flag stays only if that also failed (the leave tries) */
+				const uint32_t bad = repeater_tune(rptr_t8_dev, 5, "T8 not taken: device list");
+
+				h.t8_host = bad != 0;
+				h.t8_label = bad != 0 ? "mixed (T8 not taken, device list not all taken either)" :
+				    "device list (T8 not taken)";
+			}
+		}
+	}
+	if (!host && h.t8_host) {
+		if ((h.bits & ICEUSBH_RPTR) && repeater_tune(rptr_t8_dev, 5, "T8 device list again") != 0) {
+			(void)repeater_tune(rptr_t8_dev, 5, "T8 device list again, second try");      /* usb-6: once more */
+		}
+		h.t8_host = false;                      /* usb-8: after the last write */
 	}
 	a = spmi_rw(0xe8, host ? 0x40 : 0);
 	b = spmi_rw(0xed, host ? 0x40 : 0);
@@ -1983,8 +2067,8 @@ xhci_start(void)
 		vm_offset_t va = 0;
 
 		h.line = 4u << ((__builtin_arm_rsr64("CTR_EL0") >> 16) & 0xf);
-		if (kmem_alloc_contig(kernel_map, &va, H_BYTES, 0, 0xfffff, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
-		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS && kmem_alloc_contig(kernel_map, &va, H_BYTES, 0, 0, 0,
+		if ((!dma_low_first() || kmem_alloc_contig(kernel_map, &va, H_BYTES, 0, 0xfffff, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) && kmem_alloc_contig(kernel_map, &va, H_BYTES, 0, 0, 0,
 		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			return false;
 		}
@@ -3259,6 +3343,79 @@ uh8_portsc(void)
 	}
 }
 
+/*
+ * T8's numbers (23 Dec 2026, always, whatever iceusbh_t8 says): the root ports' error signs over a host entry, so "not worse"
+ * is a number. Reads only (PORTSC / PORTLI reads have no side effect). Apple's stack owns the event ring and clears the change
+ * bits after about 0.1 s, so (usb-1, CONFIRM-2) every pass of the USB thread looks (role_check, beside uh9_trace; 4 ms, 20 ms
+ * with Apple's stack) and a bit counts only when it goes from 0 to 1 against that port's last PORTSC: disconnects (a connected
+ * port found unconnected), connect / enable / over-current / reset / link-state / config-error changes, ports going into reset.
+ * The replayed tablet traces (cdock3, 5, 6 twice, 7) keep these bits up 89 to 102 ms: 2 of 2 resets found in each. Still a
+ * lower bound for bursts shorter than a pass. The USB3 ports' link error count (PORTLI 15:0) is the controller's own counter,
+ * but it starts again from 0 at a port reset (usb-3), so it is added up per look and port: the rise since the last look, or the
+ * new value when it is smaller (counted again from 0). Never a wrapped number; a lower bound if a reset and new errors fall
+ * between two looks.
+ * Babble and CRC errors (completion codes 3 and 4) are in the event ring that only Apple's stack reads: not visible here. USBSTS
+ * HSE (host system error) counts when it goes 0 -> 1.
+ */
+static void
+host_err_look(void)
+{
+	uint32_t sts;
+
+	if (!h.he_on || h.op == 0 || h.ports == 0) {
+		return;
+	}
+	h.he_looks++;
+	for (uint32_t p = 1; p <= h.ports && p <= 16; p++) {
+		const uint32_t ps = rd(h.op + 0x400 + 0x10 * (p - 1)), was = h.he_ps[p - 1], up = ps & ~was;
+		const uint32_t li = rd(h.op + 0x400 + 0x10 * (p - 1) + 8) & 0xffff, li_was = h.he_li[p - 1];
+
+		h.he_disc += (was & 1) && !(ps & 1);
+		h.he_csc += (up >> 17) & 1;
+		h.he_pec += (up >> 18) & 1;
+		h.he_occ += (up >> 20) & 1;
+		h.he_prc += (up >> 21) & 1;
+		h.he_plc += (up >> 22) & 1;
+		h.he_cec += (up >> 23) & 1;
+		h.he_pr += (up >> 4) & 1;
+		h.he_ps[p - 1] = ps;
+		if (h.he_looks > 1) {
+			h.he_lerr += li >= li_was ? li - li_was : li;   /* smaller: the port counts from 0 again after a reset */
+		} else {
+			h.he_lerr0 += li;                       /* the first look: the count the host entry found */
+		}
+		h.he_li[p - 1] = li;
+	}
+	sts = rd(h.op + 4);
+	h.he_hse += (sts >> 2) & 1 & ~(h.he_sts >> 2);
+	h.he_sts = sts;
+}
+
+static void
+host_err_line(bool start, const char *why)
+{
+	if (start) {
+		h.he_looks = h.he_disc = h.he_csc = h.he_pec = h.he_occ = h.he_prc = h.he_plc = h.he_cec = h.he_pr = h.he_hse = 0;
+		bzero(h.he_ps, sizeof(h.he_ps));
+		bzero(h.he_li, sizeof(h.he_li));
+		h.he_sts = 0;
+		h.he_lerr0 = h.he_lerr = 0;
+		h.he_on = true;
+		host_err_look();                        /* the first look: a bit already up at the start counts; the link counts found */
+		note("iceusbh: host errors at the start (#%u): %u ports, USB3 link error count %u, USBSTS %08x; repeater %s\n", h.enters,
+		    h.ports, h.he_lerr0, h.op != 0 ? rd(h.op + 4) : 0, !(h.bits & ICEUSBH_RPTR) ? "untouched (iceusbh 0x200 off)" :
+		    h.t8 && h.t8_label != NULL ? h.t8_label : "device list (54=04 55=02 57=03)");
+		return;
+	}
+	host_err_look();
+	h.he_on = false;
+	note("iceusbh: host errors at the end (#%u, %s, %u looks, 0 -> 1 changes): disconnects %u, port resets %u (in reset %u), connect changes %u, "
+	    "enable changes %u, over-current %u, link-state changes %u, config errors %u, USB3 link errors +%u, HSE %u; babble / CRC: "
+	    "not visible (Apple's event ring); repeater %s\n", h.enters, why, h.he_looks, h.he_disc, h.he_prc, h.he_pr, h.he_csc,
+	    h.he_pec, h.he_occ, h.he_plc, h.he_cec, h.he_lerr, h.he_hse,
+	    (h.bits & ICEUSBH_RPTR) && h.t8 && h.t8_label != NULL ? h.t8_label : "device list");
+}
+
 /* every 5 s in the host role: what macOS's stack has (only said when it changes) and an SMMU fault */
 static void
 apple_poll(void)
@@ -3615,6 +3772,7 @@ enter_host(const char *why)
 		}
 		note("iceusbh: apple: AppleUSBXHCI %s (%d)%s\n", r == 0 ? "started" : "NOT started", r,
 		    h.ss ? " with the USB3 PHY" : "");
+		host_err_line(true, NULL);              /* T8's numbers: the start */
 		if (r != 0) {
 			h.apple_fails++;
 			iceusbh_gate_failed(&h.gate, h.cable_gen);
@@ -3625,7 +3783,9 @@ enter_host(const char *why)
 		}
 		return;
 	}
-	if (h.x == 0 || !xhci_start()) {
+	if (h.x != 0 && xhci_start()) {
+		host_err_line(true, NULL);              /* T8's numbers: the start */
+	} else {
 		note("iceusbh: host failed\n");
 		h.since = 0;                            /* leave at the next look */
 		if (h.drswap) {
@@ -3641,6 +3801,7 @@ leave_host(const char *why)
 	uint64_t was = h.since;
 
 	h.leaves++;
+	host_err_line(false, why);                      /* T8's numbers: the end (before the controller stops) */
 	if (h.apple) {
 		if (h.apple_in) {
 			iceland_xhci_stats(h.st);
@@ -3764,6 +3925,7 @@ role_check(void)
 	bool otg = (h.bits & ICEUSBH_OTG) != 0;
 
 	if (h.in_host) {
+		host_err_look();                        /* T8's numbers, every pass (usb-1; read only) */
 		uh8_portsc();                           /* UH8 0x10000 (read only) */
 		uh9_trace();                            /* UH9 0x200000 (read only) */
 		uh10_resume();                          /* UH10 0x4000000 (a diagnostic write) */
@@ -4266,6 +4428,17 @@ hakios_iceland_usbcon_init(void)
 		PE_parse_boot_argn("iceusbh_back", &h.back_s, sizeof(h.back_s));
 		PE_parse_boot_argn("iceusbh_at", &h.at_s, sizeof(h.at_s));
 		{
+			uint32_t t8 = 0;        /* T8: iceusbh_t8=1 (default 0, not built in) */
+
+			(void)PE_parse_boot_argn("iceusbh_t8", &t8, sizeof(t8));
+			h.t8 = t8 == 1;
+			if (h.t8) {
+				note("iceusbh: t8: iceusbh_t8 1: in the host role the repeater gets 51=0e 53=07 54=05 55=03 57=05 (the device "
+				    "list 51=0e 53=07 54=04 55=02 57=03 at the leave)%s\n", (h.bits & ICEUSBH_RPTR) ? "" :
+				    "; but iceusbh 0x200 is off: nothing is written");
+			}
+		}
+		{
 			uint32_t dr = 0;        /* UP-usbdr: iceusb_drswap=1 (default 0, not built in) */
 
 			(void)PE_parse_boot_argn("iceusb_drswap", &dr, sizeof(dr));
@@ -4467,6 +4640,11 @@ hakios_iceland_usbcon_quiesce(void)
 		}
 		h.in_host = false;
 		note("iceusbh: quiesce: host role left\n");
+	}
+	if (h.t8_host && !h.in_host) {
+		/* usb-8: stopped between the T8 flag and the host role's flag (inside an entry): the device list again */
+		repeater(false);
+		note("iceusbh: quiesce: T8 host values may have been in the repeater: device list again\n");
 	}
 	if (u.powered && u.dwc != 0) {
 		set_bits(DWC(DCTL), RUN_STOP, 0);

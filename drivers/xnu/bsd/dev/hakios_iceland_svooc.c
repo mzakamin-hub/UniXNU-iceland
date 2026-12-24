@@ -1,7 +1,18 @@
 /*
  * S12 IC-02 (14 Dec 2026): READ-ONLY telemetry of the Pad's two SC8547D charge pumps (VBUS / IBUS / VAC / VBAT / VOUT and the
- * device id). Word icesvooc (built in 1; icesvooc=0 off): one read 30 s after the start (a line "icesvooc: ...") and the same
- * text on demand, sysctl kern.icesvooc (cached). NOTHING is ever written to a pump: no register write at all (the register pointer is
+ * device id). Word icesvooc (T10d, 23 Dec: code default 0, icesvooc=1 on; see below): one read 30 s after the start (a line
+ * "icesvooc: ...") and the same text on demand, sysctl kern.icesvooc (cached).
+ *
+ * T10d (23 Dec 2026, survey/iceland-twin-2026-12-23 TWIN-REPORT.md T10 d, OURS-WRONG.md W37): this read never ran on the tablet.
+ * Its board test (/arm-io device_type "iceland") never passes, because our device tree says "arm-io" there (0 "svooc" lines in
+ * 209 results); the clock driver asks the same question and is saved only by the built-in icecpu=5, so its test is not taken.
+ * The test is now psci_smp_hvc != 0 = not the tablet (QEMU's virt), as sound, Bluetooth, keys and camera do, asked inside
+ * sv_thread 30 s after the start (psci_smp_init sets it later than this start). As it never ran on this tablet, the word's code
+ * default is 0 until one RAM start with icesvooc=1 has shown its line. The ADC block's 0x19 is VOUT and 0x1b VBAT (our Linux
+ * vooc_logic.h:394-395 vl_adc_decode); they were swapped. Id 0x49 is named SC8547D as our Linux does (TWIN-REPORT T10 d); any
+ * other id is said as a number. Nothing of the twin's source is taken (methods only, BSD-2-Clause-Patent there).
+ *
+ * NOTHING is ever written to a pump: no register write at all (the register pointer is
  * the only byte sent). Not register 0x07 (the charge pump's enable), not the VOOC registers 0x21..0x34, not the ADC control
  * 0x11 either: the chip's ADC is read as the firmware left it, and the line says whether its enable bit is set. PD 9 V and the
  * PPS exclusion are untouched.
@@ -18,13 +29,16 @@
  * pins put back as found when a read ends.
  *
  * Registers (UniXNU-iceland package/power/IcelandSuperVooc.cpp at 4600ec2, BSD-2-Clause-Patent, read by object; the values
- * are the chip's, not another board's): ID 0x36 (0x4a SC8547D, 0x49 SC8547A/B); ADC control 0x11 (bit 7 = ADC enable);
- * ADC block 0x13..0x1c, 10 bytes = IBUS, VBUS, VAC, VBAT, VOUT as 12 bits (low nibble of the first byte of each pair, then
- * the second byte): IBUS x1.875 mA, VBUS x3.75 mV, VAC x5 mV, VBAT x1.25 mV, VOUT x1.25 mV. The peer freezes the latch
+ * are the chip's, not another board's): ID 0x36 (0x49 SC8547D, our Linux's name); ADC control 0x11 (bit 7 = ADC enable);
+ * ADC block 0x13..0x1c, 10 bytes = IBUS, VBUS, VAC, VOUT (0x19), VBAT (0x1b) as 12 bits (low nibble of the first byte of each
+ * pair, then the second byte): IBUS x1.875 mA, VBUS x3.75 mV, VAC x5 mV, VBAT x1.25 mV, VOUT x1.25 mV. The peer freezes the latch
  * (0x11 bit 5, a write) before the block read; here there is no write, so a value may be one count off when the ADC
  * updates inside the read.
  *
- * Cross-check: the SOCCP battery manager's vbus_mv / battery mV (hakios_iceland_battery.c) within 5 %.
+ * What to expect (usb-5, CONFIRM-2): the pump's ADC is off outside a fast-charging session (the owner's Linux driver and the
+ * maker's set 0x11 to 0 at its start and end), and this read never switches it on (that would be a write). So the expected good
+ * answer per bus is "id 0x49 (SC8547D), adc off, values not valid (ctrl 0)": the numbers are then not printed. Only with the ADC
+ * on are the values printed; then they may be checked against the battery manager's vbus_mv / battery mV (within 5 %).
  *
  * Safety guards (coordinator, 14 Dec): the pins may belong to someone else (firmware, a serial engine ABL left muxed), and even a
  * read sends a register-pointer write phase first. So, per bus, before anything is changed: the TLMM function select of both
@@ -77,7 +91,8 @@ static char sv_cache[640] = "not read yet (one read, 30 s after the start)";
 
 static vm_offset_t sv_tlmm;
 static uint64_t sv_quarter;
-static uint32_t sv_on = 1;
+static uint32_t sv_on;                  /* icesvooc: code default 0 (T10d) */
+extern uint32_t psci_smp_hvc;           /* osfmk/arm64/psci_smp.c: 1 = QEMU's virt, not the Pad */
 
 static LCK_GRP_DECLARE(sv_lck_grp, "icesvooc");
 static LCK_MTX_DECLARE(sv_lock, &sv_lck_grp);
@@ -251,27 +266,37 @@ sv_snapshot(char *buf, size_t size)
 	lck_mtx_lock(&sv_lock);
 	for (unsigned i = 0; i < 2; i++) {
 		const struct sv_bus *b = &sv_buses[i];
-		uint32_t found[2];
+		uint32_t found[2], ctl[2];
 		unsigned pins[2] = { b->sda, b->scl };
 		uint8_t id = 0, adc_ctrl = 0, raw[10] = { 0 };
 		bool ok, owned = false, busy = false;
 		unsigned func = 0, low = 0;
 
-		/* 1. nothing is changed yet: the function select and the level of both pins */
+		/*
+		 * 1. nothing is changed yet: the function select, the output enable and the level of both pins. usb-4 (CONFIRM-2): a pin
+		 * whose output is switched on (control bit 9) is driven by somebody, and one whose eGPIO is present but not enabled
+		 * belongs to the low-power side: owned too, the bus is skipped (no output value or control word is touched then).
+		 */
 		for (unsigned k = 0; k < 2; k++) {
 			const uint32_t c = sv_rd(SV_CTL(pins[k]));
 
+			ctl[k] = c;
 			if (((c >> 2) & 0xf) > func) {
 				func = (c >> 2) & 0xf;
 			}
 			if (!sv_level(pins[k])) {
 				low = 1;
 			}
+			if ((c & SV_CTL_OE) || (c & (SV_CTL_EGPIO_PRESENT | SV_CTL_EGPIO_ENABLE)) == SV_CTL_EGPIO_PRESENT) {
+				low = 1;                /* driven by somebody, or the low-power side's: not ours */
+			}
 		}
 		owned = func != 0 || low != 0;
 		if (owned) {
-			printf("svooc: bus %u owned (func %u / line low %u), skipped\n", b->n, func, low);
-			at += (size_t)snprintf(buf + at, size - at, "%sbus %u owned (func %u / line low %u), skipped", i ? "; " : "", b->n, func, low);
+			printf("svooc: bus %u owned (func %u / line low or driven %u; ctl %u=%#x %u=%#x), skipped\n", b->n, func, low,
+			    pins[0], ctl[0], pins[1], ctl[1]);
+			at += (size_t)snprintf(buf + at, size - at, "%sbus %u owned (func %u / line low or driven %u; ctl %u=%#x %u=%#x), "
+			    "skipped", i ? "; " : "", b->n, func, low, pins[0], ctl[0], pins[1], ctl[1]);
 			continue;
 		}
 		sv_lost = false;
@@ -310,19 +335,31 @@ sv_snapshot(char *buf, size_t size)
 			sv_wr(SV_CTL(pins[k]), found[k]);
 		}
 		if (!ok) {
-			at += (size_t)snprintf(buf + at, size - at, "%s%s: %s at 0x%x, read ended (pump unpowered or absent)", i ? "; " : "",
-			    b->name, sv_lost ? "arbitration lost" : "no acknowledge", SC_ADDR);
+			at += (size_t)snprintf(buf + at, size - at, "%s%s (ctl %u=%#x %u=%#x): %s at 0x%x, read ended (pump unpowered or "
+			    "absent)", i ? "; " : "", b->name, pins[0], ctl[0], pins[1], ctl[1], sv_lost ? "arbitration lost" : "no acknowledge",
+			    SC_ADDR);
 			continue;
 		}
 		const uint32_t ibus = ((uint32_t)(raw[0] & 0x0f) << 8) | raw[1];
 		const uint32_t vbus = ((uint32_t)(raw[2] & 0x0f) << 8) | raw[3];
 		const uint32_t vac = ((uint32_t)(raw[4] & 0x0f) << 8) | raw[5];
-		const uint32_t vbat = ((uint32_t)(raw[6] & 0x0f) << 8) | raw[7];
-		const uint32_t vout = ((uint32_t)(raw[8] & 0x0f) << 8) | raw[9];
+		const uint32_t vout = ((uint32_t)(raw[6] & 0x0f) << 8) | raw[7];     /* 0x19 (T10d: was taken for VBAT) */
+		const uint32_t vbat = ((uint32_t)(raw[8] & 0x0f) << 8) | raw[9];     /* 0x1b */
 
+		if (!(adc_ctrl & 0x80)) {
+			/* usb-5: the expected good answer outside a fast charge; the ADC block holds nothing valid then */
+			at += (size_t)snprintf(buf + at, size - at, "%s%s (ctl %u=%#x %u=%#x): id %#x (%s), adc off, values not valid (ctrl "
+			    "%#x; expected outside a fast charge)", i ? "; " : "", b->name, pins[0], ctl[0], pins[1], ctl[1], id,
+			    id == 0x49 ? "SC8547D" : "not the id our Linux knows", adc_ctrl);
+			if (at >= size) {
+				at = size - 1;
+				break;
+			}
+			continue;
+		}
 		at += (size_t)snprintf(buf + at, size - at,
-		    "%s%s: id %#x (%s), adc %s (ctrl %#x): ibus %u mA vbus %u mV vac %u mV vbat %u mV vout %u mV", i ? "; " : "", b->name, id,
-		    id == 0x4a ? "SC8547D" : id == 0x49 ? "SC8547A/B" : "unknown", (adc_ctrl & 0x80) ? "on" : "off, values not valid",
+		    "%s%s (ctl %u=%#x %u=%#x): id %#x (%s), adc %s (ctrl %#x): ibus %u mA vbus %u mV vac %u mV vbat %u mV vout %u mV", i ? "; " : "", b->name, pins[0], ctl[0], pins[1], ctl[1], id,
+		    id == 0x49 ? "SC8547D" : "not the id our Linux knows", "on",
 		    adc_ctrl, ibus * 1875 / 1000, vbus * 375 / 100, vac * 5, vbat * 125 / 100, vout * 125 / 100);
 		if (at >= size) {
 			at = size - 1;
@@ -349,6 +386,11 @@ sv_thread(__unused void *arg, __unused wait_result_t w)
 	char buf[640];
 
 	delay_for_interval(30 * 1000, NSEC_PER_MSEC);
+	if (psci_smp_hvc != 0) {                /* T10d: QEMU's virt (asked here: set by psci_smp_init after this start) */
+		strlcpy(sv_cache, "not the tablet (psci_smp_hvc): no read", sizeof(sv_cache));
+		say("%s\n", sv_cache);
+		thread_terminate_self();
+	}
 	(void)sv_snapshot(buf, sizeof(buf));
 	strlcpy(sv_cache, buf, sizeof(sv_cache));
 	say("%s\n", buf);
@@ -360,26 +402,20 @@ hakios_iceland_svooc_start(void)
 {
 	static bool started;
 	thread_t th;
-	DTEntry entry;
-	void const *type = NULL;
-	unsigned int size = 0;
 
 	if (started) {
 		return;
 	}
 	started = true;
-	/* only on the Pad: the loader names the board in /arm-io device_type (QEMU has no such TLMM) */
-	if (SecureDTLookupEntry(NULL, "/arm-io", &entry) != kSuccess || SecureDTGetProperty(entry, "device_type", &type, &size) != kSuccess ||
-	    size < 8 || strncmp((const char *)type, "iceland", 8) != 0) {
-		sv_on = 0;
-		return;
-	}
+	/* T10d: no board test here (the /arm-io one never passed on the tablet); sv_thread asks psci_smp_hvc 30 s after the start */
 	(void)PE_parse_boot_argn("icesvooc", &sv_on, sizeof(sv_on));
 	nanoseconds_to_absolutetime(2500, &sv_quarter);         /* 2.5 us: 100 kHz */
 	if (sv_quarter == 0) {
 		sv_quarter = 1;
 	}
 	if (!sv_on) {
+		strlcpy(sv_cache, "icesvooc=0: off", sizeof(sv_cache));
+		say("icesvooc=0: off (icesvooc=1: one read-only read of the two charge pumps 30 s after the start)\n");
 		return;
 	}
 	say("icesvooc=1: read only, no register is written; one read 30 s after the start, kern.icesvooc returns it (cached) "

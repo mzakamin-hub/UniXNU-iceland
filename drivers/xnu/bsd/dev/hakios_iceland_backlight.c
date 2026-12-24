@@ -124,6 +124,7 @@ static uint32_t level_shown;            /* what the ICs were told last: level_no
 static bool ready, found_on;
 static bool dry;                        /* icebl_dry=1: a model instead of the ICs */
 static uint32_t writes, write_errors;   /* level writes since ready (each is both ICs) */
+static bool retell;                     /* the next level is written whatever it is: an IC did not answer the last one, or the system slept */
 
 static LCK_GRP_DECLARE(icebl_lck_grp, "icebl");
 static LCK_MTX_DECLARE(icebl_lock, &icebl_lck_grp);
@@ -313,11 +314,13 @@ static bool sleep_dark;
  */
 static volatile uint32_t idle_dark;     /* 1: the idle timer put the light out */
 static volatile uint64_t idle_last;     /* the last use: the timer's minutes count from here */
+static volatile bool level_lit;         /* a level alone lit the dark panel (the power key's dark): nobody used it, so pictures do not keep it lit */
 
 /* the light is wanted: the timer's dark is over and its minutes start anew (the time first: idle_tick looks at it again after its idle_dark = 1) */
 static void
 idle_lit(void)
 {
+	level_lit = false;
 	idle_last = mach_absolute_time();
 	__atomic_store_n(&idle_dark, 0, __ATOMIC_RELEASE);
 }
@@ -333,7 +336,17 @@ set_locked(uint32_t lvl)
 		lvl = level_max;
 	}
 	shown = (sleep_dark || idle_dark) ? 0 : lvl;
+	/*
+	 * P123-W40: the ICs show this level already: nothing is written, it is only remembered. The six writes, driven by hand, keep a processor for
+	 * about 2 ms; macOS repeats a level, and in the dark every level is a 0 once more. Never the first write: the two ICs may have been found
+	 * at different levels.
+	 */
+	if (writes != 0 && shown == level_shown && !retell) {
+		level_now = lvl;
+		return 0;
+	}
 	writes++;
+	retell = false;
 	/*
 	 * S16-K1 C2-M11 / OB S13-034, boot-arg icebl_vbl (code default 1, =0 off: as before): one frame is corrupted at each brightness
 	 * step; the two ICs are written one after the other (LSB, MSB, enable each, whole milliseconds of bit-banged I2C), so the write
@@ -400,6 +413,7 @@ set_locked(uint32_t lvl)
 	level_shown = shown;
 	if (!ok) {
 		write_errors++;
+		retell = true;
 	}
 	return ok ? 0 : EIO;
 }
@@ -622,7 +636,10 @@ hakios_iceland_backlight_set(uint32_t lvl)
 		return ENODEV;
 	}
 	lck_mtx_lock(&icebl_lock);
+	const bool was = level_shown != 0;
+
 	error = set_locked(lvl);
+	level_lit = level_shown != 0 && (level_lit || !was);
 	lck_mtx_unlock(&icebl_lock);
 	return error;
 }
@@ -676,7 +693,7 @@ fade_step(thread_call_param_t p0 __unused, thread_call_param_t p1)
 /*
  * kit1-sleep: dark = 1 from the system's will-sleep notification, 0 once the display shows frames after the wake
  * (iokit/Native/IcelandSleep/IcelandSleep.cpp; sheng AppleARMBacklight.cpp:243-297). The level kept is written again,
- * dark or not (set_locked). ENODEV unless icebl>=2 found the ICs.
+ * dark or not (set_locked; retell: what the ICs keep through a system sleep is not known). ENODEV unless icebl>=2 found the ICs.
  */
 int hakios_iceland_backlight_sleep(int dark);
 
@@ -690,6 +707,7 @@ hakios_iceland_backlight_sleep(int dark)
 	}
 	lck_mtx_lock(&icebl_lock);
 	sleep_dark = dark != 0;
+	retell = true;
 	error = set_locked(level_now);
 	lck_mtx_unlock(&icebl_lock);
 	say("sleep: the panel %s (level %u kept) (%d)\n", dark ? "dark" : "lit again", level_now, error);
@@ -791,6 +809,7 @@ hakios_iceland_backlight_input(void)
 	if (idle_min == 0 || !ready) {
 		return 0;
 	}
+	level_lit = false;
 	idle_last = mach_absolute_time();
 	if (__atomic_exchange_n(&idle_dark, 0, __ATOMIC_ACQ_REL) == 0) {
 		return 0;
@@ -833,7 +852,7 @@ busy_look(uint64_t now)
 	busy.seen = seen;
 	busy.at = now;
 	busy.row = busy_film(pics, ns) ? busy.row + 1 : 0;
-	if (busy.row >= 2) {
+	if (busy.row >= 2 && level_shown != 0 && !level_lit) {
 		busy.films++;
 		idle_last = now;
 	}
@@ -847,6 +866,7 @@ busy_look(uint64_t now)
 	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &slack);
 	if (used > idle_last + slack) {
 		busy.keys++;
+		level_lit = false;
 		idle_last = used;
 	}
 	return used > busy.dark_at;
@@ -901,22 +921,23 @@ idle_start(void)
 /*
  * P123-106: kern.icebl_idle (read only; ask for it by name): the minutes (0: no timer), iceidle_busy, the panel dark by this timer, seconds
  * since the last use, then the last look: pictures in 10 s, a keyboard or mouse attached; since the start: looks that found
- * a film, looks where a keyboard or mouse moved the timer, panels it lit; the level set and the level the panel shows (0: dark).
+ * a film, looks where a keyboard or mouse moved the timer, panels it lit; the level set and the level the panel shows (0: dark); the times the
+ * two ICs were written since the start (P123-W40: not for a level they show already).
  */
 static int
 sysctl_icebl_idle SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char text[160];
+	char text[192];
 	uint64_t ns = 0;
 	const uint64_t last = idle_last;
 
 	if (idle_call != NULL) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
 	}
-	const int n = scnprintf(text, sizeof(text), "min=%u busy=%u dark=%u idle_s=%llu pics=%u attached=%u films=%u keys=%u lit=%u level=%u shown=%u",
+	const int n = scnprintf(text, sizeof(text), "min=%u busy=%u dark=%u idle_s=%llu pics=%u attached=%u films=%u keys=%u lit=%u level=%u shown=%u writes=%u",
 	    idle_call != NULL ? idle_min : 0, busy.on, idle_dark, ns / NSEC_PER_SEC, busy.pics, busy.user, busy.films, busy.keys, busy.lit,
-	    level_now, hakios_iceland_backlight_level());
+	    level_now, hakios_iceland_backlight_level(), writes);
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
 

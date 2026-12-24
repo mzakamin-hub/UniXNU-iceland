@@ -95,6 +95,21 @@ wifi_pack_keep(void)
 	if (n == 0 || (lx == 0 && bt < 2)) {
 		return;
 	}
+	/*
+	 * P123-T4.3 (twin report T4; method: UniXNU-iceland audio/IcelandAdspProbe.cpp:758-763, BSD-2-Clause-Patent): no copy. The
+	 * pack lies in __BOOTDATA (__icefw), which the kernel keeps for good (osfmk/arm64/arm_vm_init.c, kc-segment-release's
+	 * comment: "arm_vm_prot_finalize()'s request for it is dropped"), so the readers take it in place: 8341744 B of wired memory
+	 * not taken at every start. icepcie_packcopy=1 = the copy as before (the old line "pack kept"); built in 0.
+	 */
+	uint32_t copy = 0;
+
+	PE_parse_boot_argn("icepcie_packcopy", &copy, sizeof(copy));
+	if (copy == 0) {
+		pack = native_wifi_pack;
+		pack_size = n;
+		printf("icepcie: pack in place: %llu B (no copy; icepcie_packcopy=1 copies it as before)\n", n);
+		return;
+	}
 	if (kmem_alloc(kernel_map, &va, round_page(n), KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("icepcie: pack: no memory for %llu B\n", n);
 		return;
@@ -203,6 +218,8 @@ NW_NONE(nw_wifi_connect) NW_NONE(nw_wifi_disconnect) NW_NONE(nw_wifi_tx)
 NW_VOID(nw_wifi_stop) NW_VOID(nw_wifi_set_events) NW_VOID(nw_wifi_status_get) NW_VOID(nw_wifi_tx_reasons)
 NW_VOID(nw_wifi_phy_get)        /* WIFIRACE W1 icewifi_phy: nothing filled in = no link known */
 NW_NONE(nw_wifi_txq_taken)      /* WIFIRACE icewifi_spin: a constant = no frame taken from en0's queue */
+NW_NONE(nw_wifi_chan_list)      /* P123-K5: -1 = the object has no channel list: the menu keeps its fixed one */
+NW_NONE(nw_wifi_country)        /* P123-K6: -1 = the object cannot be asked for a country */
 NW_NONE(nw_wifi_scan_chan)      /* SURV10G W1 icewifi_fj: -1 = no channel call here: the menu sends the plain scan */
 
 /* INST17R7D (icewifi_eapol): the two calls eapolclient's keys need (hakios_iceland_wifimenu.c states them). A kernel whose object lacks them
@@ -210,6 +227,14 @@ NW_NONE(nw_wifi_scan_chan)      /* SURV10G W1 icewifi_fj: -1 = no channel call h
 NW_WEAK int nw_wifi_connect_eapol(const uint8_t *ssid, size_t len, const uint8_t *bssid, uint32_t akm_mask);
 NW_WEAK int
 nw_wifi_connect_eapol(__unused const uint8_t *ssid, __unused size_t len, __unused const uint8_t *bssid, __unused uint32_t akm_mask)
+{
+	return -4096;
+}
+/* P123-WPA3 (icewifi_sae): the same for a join by WPA3 (a real object answers the probe's empty name with -1) */
+NW_WEAK int nw_wifi_connect_sae(const uint8_t *ssid, size_t len, const uint8_t *bssid, const uint8_t *pass, size_t plen);
+NW_WEAK int
+nw_wifi_connect_sae(__unused const uint8_t *ssid, __unused size_t len, __unused const uint8_t *bssid, __unused const uint8_t *pass,
+    __unused size_t plen)
 {
 	return -4096;
 }

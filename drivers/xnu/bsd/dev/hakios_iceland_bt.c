@@ -2707,6 +2707,58 @@ lp_out(uint8_t *p, uint32_t n)
 	}
 }
 
+/*
+ * P123-T11 (twin report T11 / W47; method: UniXNU-iceland bluetooth/IcelandBluetoothProbe.cpp:488-533, BSD-2-Clause-Patent):
+ * the connection interval macOS asks for. Step 1, always: one line per request of LE Create Connection (0x200d, interval at
+ * parameter 13), LE Extended Create Connection (0x2043, per PHY block at 4 from the block's start at 10: filter policy, own type, peer type, peer address, PHYs), LE Connection Update
+ * (0x2013) and the remote-parameter reply (0x2020) (both at 2): interval min / max in 1.25 ms units, latency, timeout; no address.
+ * Step 2, icebt_le_fast=1 (built in 0 = off): an interval request with min 6..40 and max 8..64 is sent as min 6, max 7
+ * (7.5 .. 8.75 ms), and a latency up to 6 as 0, so a mouse or keyboard reports about 133 times a second instead of 67. LE links
+ * only (audio links are BR/EDR). Cost: shorter battery life of the peer, more radio time beside 2.4 GHz Wi-Fi.
+ */
+static uint32_t lefast_word = 0xffffffffu;
+static uint32_t lefast_logged, lefast_rewritten;
+
+static void
+lp_interval(uint8_t *p, uint32_t n, uint16_t op, uint32_t at, const char *what)
+{
+	uint16_t mn, mx, lat, to;
+
+	if (n < at + 4 + 8) {
+		return;
+	}
+	mn = (uint16_t)(p[at] | p[at + 1] << 8);
+	mx = (uint16_t)(p[at + 2] | p[at + 3] << 8);
+	lat = (uint16_t)(p[at + 4] | p[at + 5] << 8);
+	to = (uint16_t)(p[at + 6] | p[at + 7] << 8);
+	if (lefast_word == 0xffffffffu) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("icebt_le_fast", &v, sizeof(v));
+		lefast_word = v != 0;
+		say("icebt_le_fast=%u: %s\n", lefast_word, lefast_word ?
+		    "an LE interval request of min 6..40 and max 8..64 is sent as 6 and 7 (7.5 / 8.75 ms), latency up to 6 as 0" :
+		    "as before: the intervals macOS asks for are sent unchanged (logged)");
+	}
+	if (lefast_logged < 24) {
+		lefast_logged++;
+		say("icebt_le_fast: %s (%04x) asks interval %u..%u (x 1.25 ms), latency %u, timeout %u (x 10 ms)\n", what, op, mn, mx, lat, to);
+	}
+	if (lefast_word != 0 && mn >= 6 && mn <= 40 && mx >= 8 && mx <= 64 && mn <= mx) {
+		p[at] = 6;
+		p[at + 1] = 0;
+		p[at + 2] = 7;
+		p[at + 3] = 0;
+		if (lat <= 6) {
+			p[at + 4] = 0;
+			p[at + 5] = 0;
+		}
+		if (lefast_rewritten++ < 8) {
+			say("icebt_le_fast: %s sent as interval 6..7, latency %u\n", what, lat <= 6 ? 0u : (unsigned)lat);
+		}
+	}
+}
+
 /* commands from the host: the five set-up commands BlueZ differs on are logged as sent; true: answer here (icebt_lefix) */
 static bool
 lp_cmd(uint8_t *p, uint32_t n, uint16_t op)
@@ -2714,6 +2766,15 @@ lp_cmd(uint8_t *p, uint32_t n, uint16_t op)
 	char hex[16 * 3 + 1];
 	bool here = false;
 
+	if (op == 0x200d) {
+		lp_interval(p, n, op, 4 + 13, "LE Create Connection");
+	} else if (op == 0x2043 && n >= 4 + 10 + 16) {   /* P123-MA-6: filter policy, own type, peer type, peer address (9), PHYs (1): the first block starts at parameter 10 */
+		for (uint32_t blk = 0, at = 4 + 10; blk < 3 && at + 16 <= n; blk++, at += 16) {
+			lp_interval(p, n, op, at + 4, "LE Extended Create Connection");
+		}
+	} else if (op == 0x2013 || op == 0x2020) {
+		lp_interval(p, n, op, 4 + 2, op == 0x2013 ? "LE Connection Update" : "LE Remote Parameter Reply");
+	}
 	if (LP->pb == 0 && LP->fix == 0) {
 		return false;                   /* laneD: the kit off: install65's path, no lines */
 	}

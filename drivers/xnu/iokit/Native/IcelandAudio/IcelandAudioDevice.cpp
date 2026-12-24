@@ -304,6 +304,7 @@ const IOOptionBits kShared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOM
 uint32_t gUnknownLogged;
 const uid_t kAudioServer = 202;         // P123-96: _coreaudiod, the user macOS's audio server runs as
 uint32_t gRefusedLogged;                // ... the lines about others that tried to open "Mic", bounded
+uint64_t gClientsAt;                    // P123-W16: when the last connection opened or closed (uptime, for the worker's line)
 uint32_t gOwnLogged, gVolLogged;        // AUD2: the ownership and volume lines, bounded
 uint32_t gDpVolLogged;                  // DPA3: the TV's volume / mute lines, bounded (400)
 bool gVolCtl;                           // AUD2: icesnd_volctl=1 (INST17R8: the code default)
@@ -1078,6 +1079,7 @@ IcelandAudioUserClient::start(IOService *provider)
 	if (device->isDp) {
 		iceland_audio_dev_dp_clients = iceland_audio_dev_dp_clients + 1;
 	} else {
+		gClientsAt = mach_absolute_time();
 		iceland_audio_dev_clients = iceland_audio_dev_clients + 1;
 	}
 	return true;
@@ -1114,6 +1116,7 @@ IcelandAudioUserClient::stop(IOService *provider)
 	if (device && device->isDp) {
 		iceland_audio_dev_dp_clients = iceland_audio_dev_dp_clients - 1;
 	} else {
+		gClientsAt = mach_absolute_time();
 		iceland_audio_dev_clients = iceland_audio_dev_clients - 1;
 	}
 	super::stop(provider);
@@ -1894,11 +1897,15 @@ worker(void *parameter, wait_result_t)
 		running = runningNow;
 		selectors = iceland_audio_dev_selectors;
 		maps = iceland_audio_dev_maps;
+		// P123-W16: up to 5 s late, so it says by how much (at the restart of 22 Dec this line was read as the sound device
+		// closing last; the audio server had left 4.75 s earlier)
+		uint64_t ago = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - gClientsAt, &ago);
 		IOLog("icesnddev: clients %u, maps %llu, selectors %llu (%llu unknown), %llu starts; speaker %s, periods %llu (%llu "
-		    "with sound, %llu late); mic %s, periods %llu (%llu frames from the source)\n", clients, maps, selectors,
-		    iceland_audio_dev_bad_selectors, iceland_audio_dev_starts, running & 1 ? "running" : "stopped",
+		    "with sound, %llu late); mic %s, periods %llu (%llu frames from the source); clients changed %llu ms ago\n", clients,
+		    maps, selectors, iceland_audio_dev_bad_selectors, iceland_audio_dev_starts, running & 1 ? "running" : "stopped",
 		    iceland_audio_dev_periods, iceland_audio_dev_sound, iceland_audio_dev_late, running & 2 ? "running" :
-		    "stopped", iceland_audio_dev_in_periods, iceland_audio_dev_captured);
+		    "stopped", iceland_audio_dev_in_periods, iceland_audio_dev_captured, ago / 1000000);
 	}
 }
 }  // namespace

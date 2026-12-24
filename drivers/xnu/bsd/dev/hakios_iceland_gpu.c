@@ -3413,6 +3413,7 @@ static volatile uint32_t *fence_view;   /* uncached view of the scratch page (st
  */
 #define GT_SLOTS                64
 static uint64_t gt_sub[GT_SLOTS];       /* mach time of each fence's submission, by fence % GT_SLOTS */
+static uint64_t gt_back[GT_SLOTS];      /* ... and of its end, as gt_account saw it (P123-flipwait) */
 static uint32_t gt_done;                /* the last fence accounted */
 static uint64_t gt_last_end, gt_busy;   /* mach time */
 static uint32_t gt_count, gt_by[7];
@@ -3582,6 +3583,7 @@ gt_account(uint64_t now)
 		unsigned by = 0;
 		static const uint32_t under_us[6] = { 100, 250, 500, 1000, 2000, 4000 };
 
+		gt_back[gt_done % GT_SLOTS] = now;
 		if (gt_done == rot_watch) {
 			rot_end_abs = now;      /* (gpurot: its blit's completion as the interrupt saw it) */
 		}
@@ -3668,7 +3670,7 @@ hakios_iceland_gpu_fence_unwatch(void)
  * manifest submits (agx-manifest=1, methods 19/21) feed it at queue time (recordWrites); Turnip legacy submits still do
  * not, so they count as writers of everything. The display (icep2=1) only reads it at each flip and counts hits
  * and hits whose fence was not back, and never lowers its wait from it: the swap's own fence (every job submitted before the
- * swap) stays the wait until every submission is covered by a manifest.
+ * swap) stays the wait until every submission is covered by a manifest (but for a test: P123-flipwait below, icefence_own=2).
  */
 #define P2_SURFACES             32
 static struct {
@@ -3677,6 +3679,106 @@ static struct {
 } p2_surf[P2_SURFACES];
 static uint32_t p2_surf_next, p2_surf_writes;
 static LCK_SPIN_DECLARE(p2_surf_lock, &icegpu_gt_group);
+
+/*
+ * P123-88-0 (22 Dec 2026), iceubwc_look=1 (on the line of that one RAM boot, never built in; without it every call returns at once): two questions before
+ * compressed pictures are built on the table above and on the write hold below. Is a shown surface found in the table by its first page? Does a GPU job ever
+ * write the picture that is on the screen? Counted only, kern.iceubwc_look; leaves together with hakios_iceland_dpu.c's ub_look().
+ */
+enum { UB0_FIRST, UB0_FOUND, UB0_PUSHED, UB0_NEVER, UB0_SHOWN, UB0_WAITING, UB0_LEFT, UB0_NOLIST, UB0_COUNTS };
+static struct {
+	uint64_t pa;                    /* a surface the display was given: its first page */
+	uint32_t writes, flips;         /* GPU jobs that wrote it since, and its flips */
+} ub0_known[8];
+static uint32_t ub0_word = 2, ub0_next, ub0_n[UB0_COUNTS];     /* ub0_word: 2 = not read yet */
+
+static bool
+ub0_on(void)
+{
+	if (ub0_word == 2) {
+		uint32_t w = 0;
+
+		(void)PE_parse_boot_argn("iceubwc_look", &w, sizeof(w));
+		ub0_word = w == 1;
+	}
+	return ub0_word == 1;
+}
+
+/* with p2_surf_lock: its place among the known ones, 8: none */
+static uint32_t
+ub0_at(uint64_t pa)
+{
+	uint32_t i = 0;
+
+	while (i < 8 && ub0_known[i].pa != pa) {
+		i++;
+	}
+	return i;
+}
+
+/* the panel took a surface whose first page is PA into a slot */
+void agx_ub0_slot(uint64_t pa);
+void
+agx_ub0_slot(uint64_t pa)
+{
+	if (!ub0_on() || pa == 0) {
+		return;
+	}
+	lck_spin_lock(&p2_surf_lock);
+	uint32_t i = ub0_at(pa);
+
+	i = i < 8 ? i : ub0_next++ & 7;
+	ub0_known[i].pa = pa;
+	ub0_known[i].writes = ub0_known[i].flips = 0;
+	lck_spin_unlock(&p2_surf_lock);
+}
+
+/* it is flipped: its first time counts apart; then found in the table, pushed out of it (written since we know it), or never written by a job we saw */
+void agx_ub0_flip(uint64_t pa);
+void
+agx_ub0_flip(uint64_t pa)
+{
+	bool found = false;
+
+	if (!ub0_on() || pa == 0) {
+		return;
+	}
+	lck_spin_lock(&p2_surf_lock);
+	for (uint32_t i = 0; i < P2_SURFACES && !found; i++) {
+		found = p2_surf[i].used && p2_surf[i].first == pa;
+	}
+	const uint32_t k = ub0_at(pa);
+	const bool first = k < 8 && ub0_known[k].flips++ == 0;
+
+	ub0_n[first ? UB0_FIRST : found ? UB0_FOUND : k < 8 && ub0_known[k].writes != 0 ? UB0_PUSHED : UB0_NEVER]++;
+	lck_spin_unlock(&p2_surf_lock);
+}
+
+/* a manifest job of the render server without a complete list (AGXAccelerator.cpp scanoutWait) */
+void agx_ub0_nolist(void);
+void
+agx_ub0_nolist(void)
+{
+	if (ub0_on()) {
+		__atomic_add_fetch(&ub0_n[UB0_NOLIST], 1, __ATOMIC_RELAXED);
+	}
+}
+
+static int
+sysctl_iceubwc_look SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const uint32_t *c = ub0_n;
+	char text[192];
+	const int n = scnprintf(text, sizeof(text), "%sflips %u first %u found %u pushed %u never %u; writes into shown %u waiting %u left %u; jobs without list %u",
+	    ub0_on() ? "" : "off: ", c[UB0_FIRST] + c[UB0_FOUND] + c[UB0_PUSHED] + c[UB0_NEVER], c[UB0_FIRST], c[UB0_FOUND], c[UB0_PUSHED], c[UB0_NEVER],
+	    c[UB0_SHOWN], c[UB0_WAITING], c[UB0_LEFT], c[UB0_NOLIST]);
+
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, iceubwc_look, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_iceubwc_look, "A",
+    "P123-88-0 (iceubwc_look=1): shown surfaces in the GPU's write table, writes into shown pictures");
 
 /* a producer (thread context): FENCE writes the surface whose pages start at FIRST_PA (MID_PA / LAST_PA: 0 = not given) */
 void agx_surface_wrote(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, uint32_t fence);
@@ -3706,6 +3808,9 @@ agx_surface_wrote(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, uint32_t
 	p2_surf[at].fence = fence;
 	p2_surf[at].used = 1;
 	p2_surf_writes++;
+	if (ub0_word == 1 && (i = ub0_at(first_pa)) < 8) {
+		ub0_known[i].writes++;          /* P123-88-0 */
+	}
 	lck_spin_unlock(&p2_surf_lock);
 }
 
@@ -3733,6 +3838,103 @@ agx_surface_fence(uint64_t first_pa, uint32_t *fence)
 }
 
 /*
+ * P123-flipwait (23 Dec 2026): a picture is flipped once its swap's own fence is back: the last job that anybody had sent when the swap came. The jobs
+ * end in the order they were sent, so the picture's own job may be done long before that one. How often that happens is only COUNTED here (kern.iceflip,
+ * read only; ask for it by name); icefence_own=2 on a line, a test, makes the display act on it (NativeLegacyDisplay.cpp gpuWrote).
+ * "Can have drawn it": the newest job whose complete manifest names the surface (agx_surface_wrote), and every later one, up to the swap's own fence,
+ * that has not told all it writes (agx_fence_told: a complete manifest, just recorded). A job of the kernel's, of a program without manifests, or one
+ * that is only being recorded has told nothing, so it counts as one that draws.
+ * Method: UniXNU Adreno740 a5304de (the P2 table above) and zhangxucheng018/UniXNU-iceland ed9dc17c91, dp/NativeLegacyDisplay.cpp gpuWrote
+ * (BSD-2-Clause-Patent): only jobs that wrote the surface are waited for. Nothing of either is copied.
+ */
+static uint32_t fj_told[GT_SLOTS];      /* the fence whose job told all its writes, by fence % GT_SLOTS */
+static struct {
+	uint32_t flips, unknown, waits, others, late, untimed, most_us;
+	uint64_t waits_us, others_us;
+} fj;
+
+/* a producer (thread context), after agx_surface_wrote for every surface that FENCE's job writes */
+void agx_fence_told(uint32_t fence);
+void
+agx_fence_told(uint32_t fence)
+{
+	__atomic_store_n(&fj_told[fence % GT_SLOTS], fence, __ATOMIC_RELEASE);
+}
+
+/* the display (its work loop), once a flip: the last fence that can have drawn the surface at FIRST_PA; OWN when that is not known */
+uint32_t agx_flip_need(uint64_t first_pa, uint32_t own);
+uint32_t
+agx_flip_need(uint64_t first_pa, uint32_t own)
+{
+	const volatile uint32_t *view = fence_view;
+	uint32_t drew = 0;
+
+	fj.flips++;
+	if (view == NULL || !agx_surface_fence(first_pa, &drew) || (int32_t)(own - drew) < 0) {
+		fj.unknown++;
+		return own;
+	}
+	const uint32_t done = view[FENCE_OFF / 4];
+
+	if ((int32_t)(own - done) > GT_SLOTS) {
+		fj.unknown++;
+		return own;
+	}
+	for (uint32_t f = own; (int32_t)(f - drew) > 0 && (int32_t)(f - done) > 0; f--) {
+		if (__atomic_load_n(&fj_told[f % GT_SLOTS], __ATOMIC_ACQUIRE) != f) {
+			return f;
+		}
+	}
+	return drew;
+}
+
+/* the same flip, its fence back: it waited since SINCE (0: not at all); INTO: how long ago the panel's refresh began (0: not known) */
+void agx_flip_waited(uint32_t need, uint32_t own, uint64_t since, uint64_t into);
+void
+agx_flip_waited(uint32_t need, uint32_t own, uint64_t since, uint64_t into)
+{
+	const uint64_t now = mach_absolute_time(), a = gt_back[need % GT_SLOTS];
+	uint64_t ns = 0;
+
+	if (since == 0 || now < since) {
+		return;
+	}
+	fj.waits++;
+	absolutetime_to_nanoseconds(now - since, &ns);
+	fj.waits_us += ns / 1000;
+	if (need == own) {
+		return;
+	}
+	if (a < gt_sub[need % GT_SLOTS] || a > now) {           /* (no interrupt saw its end, or the slot is a newer job's) */
+		fj.untimed++;
+		return;
+	}
+	absolutetime_to_nanoseconds(now - MAX(a, since), &ns);
+	fj.others++;
+	fj.others_us += ns / 1000;
+	fj.most_us = MAX(fj.most_us, (uint32_t)(ns / 1000));
+	fj.late += into != 0 && now - MAX(a, since) > into;     /* the panel's refresh began in between */
+}
+
+/*
+ * kern.iceflip: flips; of them the ones whose surface no complete manifest has named (unknown: they wait for everything); flips that waited, and how
+ * long in all (us); of these the ones that waited on for others' jobs, how long (sum, longest) and how many missed a refresh by it; ends not timed.
+ */
+static int
+sysctl_iceflip SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[192];
+	const int n = scnprintf(text, sizeof(text), "flips=%u unknown=%u waits=%u waits_us=%llu others=%u others_us=%llu others_max_us=%u late=%u untimed=%u",
+	    fj.flips, fj.unknown, fj.waits, fj.waits_us, fj.others, fj.others_us, fj.most_us, fj.late, fj.untimed);
+
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, iceflip, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_iceflip, "A",
+    "pictures that wait for a GPU job that did not draw them");
+
+/*
  * INST18W4 K18, iceagx_scansync (code default 1, =0 off): a GPU job that writes a surface the panel is scanning waits for the
  * display to let go of it. Sheng's way first: UniXNU Adreno740 29ae9924 (MIT) NativeAdrenoUserClient submitManifest marks a
  * manifest write entry on an imported buffer whose first physical page the DPU reports busy (native_adreno_scanout_writer),
@@ -3747,7 +3949,9 @@ agx_surface_fence(uint64_t first_pa, uint32_t *fence)
  * and at every 256th, "icegpu: iceagx_scansync: ...". No register is touched.
  */
 #define SCAN_WAIT_US            16667u
-static uint64_t scan_pa[2];             /* the display's shown / flipped slot, first page (0: none) */
+/* first pages (0: none): the panel's shown / flipped slot; P123-88B: the monitor's shown / flipped window, whose writers wait two refreshes of its own mode */
+static uint64_t scan_pa[4];
+static uint32_t scan_mon_us = SCAN_WAIT_US;
 static uint32_t scan_waiters, scan_stat[5], scan_word = 2;     /* scan_word: 2 = not read yet */
 
 static bool
@@ -3764,18 +3968,45 @@ scan_on(void)
 	return scan_word != 0;
 }
 
-/* the display (its work loop): the surfaces on the screen now; a surface that left wakes the writers waiting for it */
-void agx_scanout_set(uint64_t shown_pa, uint64_t pending_pa);
-void
-agx_scanout_set(uint64_t shown_pa, uint64_t pending_pa)
+/* FIRST_PA is on a screen, or about to be: its place in scan_pa, else -1 */
+static int
+scan_at(uint64_t first_pa)
 {
-	const uint64_t os = __atomic_exchange_n(&scan_pa[0], shown_pa, __ATOMIC_SEQ_CST);
-	const uint64_t op = __atomic_exchange_n(&scan_pa[1], pending_pa, __ATOMIC_SEQ_CST);
+	for (int i = 0; i < 4; i++) {
+		if (__atomic_load_n(&scan_pa[i], __ATOMIC_SEQ_CST) == first_pa) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void
+scan_set(uint32_t at, uint64_t shown_pa, uint64_t pending_pa)
+{
+	const uint64_t os = __atomic_exchange_n(&scan_pa[at], shown_pa, __ATOMIC_SEQ_CST);
+	const uint64_t op = __atomic_exchange_n(&scan_pa[at + 1], pending_pa, __ATOMIC_SEQ_CST);
 
 	if (((os != 0 && os != shown_pa && os != pending_pa) || (op != 0 && op != shown_pa && op != pending_pa)) &&
 	    __atomic_load_n(&scan_waiters, __ATOMIC_SEQ_CST) != 0) {
 		thread_wakeup((event_t)&scan_waiters);
 	}
+}
+
+/* the display (its work loop): the surfaces on the screen now; a surface that left wakes the writers waiting for it */
+void agx_scanout_set(uint64_t shown_pa, uint64_t pending_pa);
+void
+agx_scanout_set(uint64_t shown_pa, uint64_t pending_pa)
+{
+	scan_set(0, shown_pa, pending_pa);
+}
+
+/* P123-88B: the same for the monitor; a writer waits at most LIMIT_US */
+void agx_scanout_monitor(uint64_t shown_pa, uint64_t pending_pa, uint32_t limit_us);
+void
+agx_scanout_monitor(uint64_t shown_pa, uint64_t pending_pa, uint32_t limit_us)
+{
+	scan_mon_us = limit_us;
+	scan_set(2, shown_pa, pending_pa);
 }
 
 /* a submitter (thread context): is the surface whose first page is FIRST_PA on the screen? */
@@ -3787,7 +4018,7 @@ agx_scanout_busy(uint64_t first_pa)
 		return false;
 	}
 	__atomic_add_fetch(&scan_stat[0], 1, __ATOMIC_RELAXED);
-	return __atomic_load_n(&scan_pa[0], __ATOMIC_SEQ_CST) == first_pa || __atomic_load_n(&scan_pa[1], __ATOMIC_SEQ_CST) == first_pa;
+	return scan_at(first_pa) >= 0;
 }
 
 /* a submitter (thread context, no lock held): wait until FIRST_PA leaves the screen or SCAN_WAIT_US ran out (true: it left) */
@@ -3800,22 +4031,25 @@ agx_scanout_wait(uint64_t first_pa)
 	bool busy = true;
 	uint32_t n, us, prev;
 
+	if (ub0_on()) {                         /* P123-88-0: the picture about to be written is shown, waits for its latch, or has just left */
+		n = __atomic_load_n(&scan_pa[0], __ATOMIC_SEQ_CST) == first_pa ? UB0_SHOWN :
+		    __atomic_load_n(&scan_pa[1], __ATOMIC_SEQ_CST) == first_pa ? UB0_WAITING : UB0_LEFT;
+		__atomic_add_fetch(&ub0_n[n], 1, __ATOMIC_RELAXED);
+	}
 	if (!agx_scanout_busy(first_pa)) {
 		return true;
 	}
-	clock_interval_to_deadline(SCAN_WAIT_US, NSEC_PER_USEC, &deadline);
+	clock_interval_to_deadline(scan_at(first_pa) < 2 ? SCAN_WAIT_US : scan_mon_us, NSEC_PER_USEC, &deadline);
 	__atomic_add_fetch(&scan_waiters, 1, __ATOMIC_SEQ_CST);
 	for (;;) {
 		(void)assert_wait_deadline((event_t)&scan_waiters, THREAD_UNINT, deadline);
-		busy = __atomic_load_n(&scan_pa[0], __ATOMIC_SEQ_CST) == first_pa ||
-		    __atomic_load_n(&scan_pa[1], __ATOMIC_SEQ_CST) == first_pa;
+		busy = scan_at(first_pa) >= 0;
 		if (!busy) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 			break;
 		}
 		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
-			busy = __atomic_load_n(&scan_pa[0], __ATOMIC_SEQ_CST) == first_pa ||
-			    __atomic_load_n(&scan_pa[1], __ATOMIC_SEQ_CST) == first_pa;
+			busy = scan_at(first_pa) >= 0;
 			break;
 		}
 	}

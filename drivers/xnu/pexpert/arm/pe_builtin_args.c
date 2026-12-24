@@ -159,8 +159,10 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * P123-96: icemic_od=1: the bottom microphone is macOS's "Mic", opened beside the speakers while macOS records (adsp.c
      * mic_main); icemic_od=0 = "Mic" gives silence, as before. It replaces the test routes' icemic, icerec, icemic_then_snd,
      * icemic_at, icemic_secs, icemic_cmd, icemic_power, icemic_fsgen and icemic_svc (the last four were built in here).
+     * P123-T3: iceamp_khz=400: the amplifiers' two buses, driven by hand, at the owner's Linux's 400 kHz (adsp.c amp_clock);
+     * iceamp_khz=100 = as until then. (icesnd_rest=S, P123-T6, the DSP at rest while nothing plays, is 0 = off without a word.)
      */
-    " icedsp_marks=0 icesnd_secs=0 icesnd_retry=3 icesnd_tone=1 icemic_od=1"
+    " icedsp_marks=0 icesnd_secs=0 icesnd_retry=3 icesnd_tone=1 icemic_od=1 iceamp_khz=400"
     /*
      * install6 (20 Nov): the touch doze return, built in the same way - the line has no room for it (the install-6.2
      * line is 960 of 969 bytes; icetouch_doze=3 there would be 976). icetouch_doze=3 (bsd/dev/hakios_iceland_touch.c
@@ -446,6 +448,12 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " icewifi_5g=0"
     /*
+     * P123-WPA3 (7.21): built in at =2 (owner-approved): join WPA3-only networks by SAE and try SAE first on mixed networks
+     * (WPA2 as fallback in the same join); icewifi_sae=0 on a line turns it off. Reader:
+     *   icewifi_sae     bsd/dev/hakios_iceland_wifimenu.c   hakios_iceland_wifimenu_init(); the station: hakios base/tools/ath12k-sae.py
+     */
+    " icewifi_sae=2"
+    /*
      * WIFI8 (8 Dec, the WCN7860 firmware hang of runs cam3t, elda and i76g): on by default here; name=0 on a line turns
      * it off. Reader:
      *   icewifi_wmiwd   bsd/dev/hakios_iceland_ath12k.c   WMI credits 0 for 5 s after a WMI command timed out: the device
@@ -637,6 +645,18 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " icecpu_boost=45"
     /*
+     * P123-55 (23 Dec 2026): OFF by default here until a start has shown that it costs no time; icecpu_startcap=2219 on a line turns it on.
+     *   icecpu_startcap bsd/dev/hakios_iceland_cpu.c governor   AABB: while the boost runs, domain 0 at most at level AA, domain 1 at BB
+     * icecpu_ceil=2 (the same file: the ceiling looks 50 ms ahead instead of 100) needs no word here: icethermal=2 above means 1.
+     */
+    " icecpu_startcap=0"
+    /*
+     * P123-51 (7.21): built in at =4 (owner-approved); icecpu_gearoff=0 on a line turns it off. Inert without icethermal=2.
+     *   icecpu_gearoff  bsd/dev/hakios_iceland_cpu.c gears_eff()   the CPU caps of the maker's shell gears come 4 gears (6 to 8 C) later, as in
+     *                   his own high-performance mode: the first at a battery of 38 C, not 31; his safety gears and every chip trip as before
+     */
+    " icecpu_gearoff=4"
+    /*
      * PERF1 item 6 (8 Dec, PORTQ O2): launchd's override merge in mode 3 by default (bsd/kern/kern_exec.c
      * native_owner_macos_launchd_disable, render1's mode 3: sheng 2061710 BootWatchdogPolicy.c's measured label list, each
      * label merged on its own -- 25 labels, mode 2 merges ~1 because of its pointer bug). A DATA-VOLUME WRITE as modes 1-2
@@ -820,7 +840,8 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * swaps only, as before. Inert without icedp_out. Readers:
      *   icedpo_mirror   iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp validateSwap / kickOnce / publishDisplayAttributes
      *                   the DP-out display (icedpfake=4) takes scaled / letterboxed swaps (a mirror set's slave frames), the
-     *                   copy scales them into the target, the bars black once per geometry; IOMFBScalingLimits 1/4 .. 4
+     *                   copy scales them into the target, the bars black once per geometry (what the display claims
+     *                   to macOS is icedpo_scale, code default 11, since P123-88A)
      *                   (Linux software mirror, facts; our w6-disp2 scaler; sheng has no second display)
      */
     " icedpo_mirror=1"
@@ -951,11 +972,17 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      */
     " iceidle_busy=1"
     /*
-     * P123-64 (22 Dec 2026): OFF by default here until a boot has proven it; icevrr=30 on a line turns it on. Reader:
-     *   icevrr          bsd/dev/hakios_iceland_dpu.c (its last block): the panel at 30 Hz (=60: 60 Hz) once nothing was drawn, touched or pressed
-     *                   for 1 s, 120 Hz again with the first sign of a picture; checked by the panel's own counters; kern.icevrr
+     * P123-64 (7.21): built in at =60 (owner-approved); icevrr=0 on a line turns it off. Reader:
+     *   icevrr          bsd/dev/hakios_iceland_dpu.c (its last block): the panel at 60 Hz (=30: 30 Hz) once nothing was drawn, touched or pressed
+     *                   for 1 s, full rate again with the first sign of a picture; checked by the panel's own counters; kern.icevrr
      */
-    " icevrr=0"
+    " icevrr=60"
+    /*
+     * P123-65 (7.21): built in at =144 (owner-approved); icepanel_hz=0 on a line turns it off. Reader:
+     *   icepanel_hz     bsd/dev/hakios_iceland_dpu.c (the same block): the panel at 144 Hz from the display's start on, macOS is told so; 120 Hz
+     *                   while a monitor runs, and for the rest of the boot after the first sign of trouble; kern.icevrr (panel=, full_mhz=)
+     */
+    " icepanel_hz=144"
     /*
      * KERNEL C c and item 19 (22 Dec 2026, reviewer's list for kernel C): tested words on by default here; each keeps its off word on a
      * line (the line wins, then an iceset, then this string: pexpert/gen/bootargs.c PE_parse_boot_argn). Readers:
@@ -976,6 +1003,18 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * NOT here: winid (a line word only: on a sealed volume it panics) and icewifi_rxfail (a test: nothing without its word).
      */
     " icegop_fencewait=1 icewifi_rxfill=3 icewifi_wmm=1 icewifi_rts=1 icessbs=1 kern.compressor_pool_multiplier=4"
+    /*
+     * 7.21 built-in defaults (24 Dec 2026, owner-approved); each keeps its =0 off word on a line:
+     *   icecsync_addr=1     osfmk/arm/caches.c: cache sync of pages adopted outside the window by VA instead of set/way
+     *   icecpu_ceil=2       bsd/dev/hakios_iceland_cpu.c: look-ahead ceiling looks 50 ms ahead instead of 100 ms
+     *   icedpo_direct=1     bsd/dev/hakios_iceland_dpu.c: external monitor pipe reads WindowServer's own picture
+     *   icebatt_weak=1      bsd/dev/hakios_iceland_battery.c: report battery power when a weak source cannot keep up
+     *   icebatt_halt=1      bsd/dev/hakios_iceland_battery.c: halt cleanly at critical low battery
+     *   icebatt_haltthr=1   bsd/dev/hakios_iceland_battery.c: current critical low-battery halt threshold rule
+     *   iceram_more=1       osfmk/arm64/arm_vm_init.c: reclaim validated outside RAM runs
+     * Kept off/absent here: iceusbh_t8 (line test in Boot B), icevideo (line word: 0 Boot A / 1 Boot B), iceubwc_look (absent).
+     */
+    " icecsync_addr=1 icecpu_ceil=2 icedpo_direct=1 icebatt_weak=1 icebatt_halt=1 icebatt_haltthr=1 iceram_more=1"
 #endif /* XNU_TARGET_OS_OSX */
     "";
 

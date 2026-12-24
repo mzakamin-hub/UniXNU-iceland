@@ -54,6 +54,7 @@ bool hakios_iceland_dp_link(struct hakios_dp_link *out);   /* false: no DP code 
  * the budget needs it, then seq + 1 with chosen = index); 0 taken, < 0 refused */
 int hakios_iceland_dp_set_mode(uint32_t index);
 void hakios_iceland_dp_stream(bool on);                   /* INTF_0's timing engine is on (true) / about to stop (false) */
+void hakios_iceland_dp_let_go(void);                      /* P123-88A: it has stopped: from now on the pixel clock may change or stop */
 /* hakios_iceland_dpu.c, for DP9's mode picker: the widest active line one layer mixer takes (LM_4 alone, no 3D merge) */
 uint32_t hakios_iceland_dpout_max_width(void);
 #ifdef __cplusplus

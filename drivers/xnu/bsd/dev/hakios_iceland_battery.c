@@ -1769,18 +1769,29 @@ load_test(void)
 /* ---- a low battery (P123-107) ------------------------------------------------------------------------------------ */
 
 /*
- * P123-107: two things, each its own word, both built in (code default 1; =0 on a line = as before).
+ * P123-107: two things, each its own word, both code default 1 on this branch (=0 on a line = as before). In the kernels both
+ * stay off: kernel-c4 / c5 carry the coordinator's 2d3a0d2e (both code defaults 0), and kernel-c6 takes this branch in with the
+ * words off. P123-107 is no longer "not ready": its repairs (CR-1..CR-10, CU-2, CU-3, CU-3-1, CU-9) are in and RC's second check
+ * passed (CONFIRM-2, 23 Dec); the words go on only on the lines of the RAM boots A to C (READY-usbpower.md), and become code
+ * defaults only after those boots.
  * icebatt_weak: a source is in (a weak PC port gives 4.4 W while the tablet takes 6 to 12 W: 22 Dec, 1.7 % lost in 13 minutes
- * with macOS told "AC") but the battery has fallen at 10 % or less for 30 s with a mean below -100 mA: the round reports
- * battery power (b.external 0), so RedwoodBattery's warn / critical marks and macOS's own low-battery warnings work. Back
- * to the source as soon as the mean current is above +20 mA (it charges), the charge is 15 % or more, or the source is gone.
- * icebatt_halt: on battery power (also the weak case above), the charge at 3 % or less with the pack under 3.9 V, or at 10 %
- * or less with 3.30 V or less (our device tree's lowest design voltage), in three rounds in a row and for 60 s: the root
- * domain gets the power emergency, which now asks powerd for an orderly shutdown (IOPMrootDomain.cpp; powerd answers with
- * reboot3(RB_HALT)). Still up 60 s later: the kernel halts itself with RB_HALT (it writes the file systems out), at most 3
- * tries. Never while a source carries the load, never on an unanswered or implausible reading (a reading out of 2800 mV..
- * 3900 mV, or any round without a gauge answer, restarts the count). Reads and the root domain's message only: nothing is
- * written to the charger or the PMIC.
+ * with macOS told "AC") but the battery falls: the round reports battery power (b.external 0), so RedwoodBattery's warn /
+ * critical marks and macOS's own low-battery warnings work. Entered, for 30 s, on the mean of the last two rounds: below -100 mA
+ * at 10 % or less, below -20 mA at 3 % or less, or (CR-5) below -20 mA with the pack at 3300 mV or less at any charge; the first
+ * round after a plug is not used (CR-2). Left at once when the source is gone or clearly charges (+600 mA, mean or newest); at
+ * 15 % only with the panel lit (CR-1) and the pack above 3450 mV (CR-5); after a long good stretch (10 rounds above +20 mA and 5
+ * above +100 mA) only with the panel lit. Details at lowb_weak().
+ * icebatt_halt: on battery power (also the weak case above), the marks (3 % or less with the pack under 3650 mV, or the pack at
+ * 3300 mV or less at any charge, our device tree's lowest design voltage) in three rounds in a row and for 60 s: the root domain
+ * gets the power emergency, which asks powerd for an orderly shutdown (IOPMrootDomain.cpp; powerd answers with reboot3(RB_HALT)).
+ * macOS is told 2 % from the second reading under the marks (CR-4). Still up 60 s after powerd was asked (or 300 s after the first
+ * ask if the root domain never sent it): the kernel halts itself, try 1 RB_HALT (CR-3: in its own thread with icebatt_haltthr=1),
+ * try 2 60 s later RB_HALT | RB_QUICK, no try 3. A sane run of readings is needed first; a bad reading, a round without a gauge
+ * answer, a source that carries the load, or a gain of more than 20000 mA s (from the current) since the first low reading (CR-6,
+ * CU-2) restarts the count. Details at lowb_halt(). Reads and the root domain's message only: nothing is written to the charger or the PMIC.
+ * The repairs of the 22 Dec review (CR-1..CR-6), each its own word: icebatt_darkhold, icebatt_plugskip, icebatt_mvsrc,
+ * icebatt_warn2, icebatt_gainreset (code default 1, =0 the c5f20c03 behaviour), icebatt_haltthr (code default 0; run by RC in
+ * CONFIRM-2: =1 on the first test lines, the code default after RAM boot C). One start line names them.
  * icebatt_testpct=N (1..100, tests only, not built in): N % stands in for the gauge's charge in the round (also for macOS)
  * and the voltage check is skipped, so an unattended RAM boot can show the warning and the shutdown.
  * Method: yzddmr6/onepluspad-2pro-macos 4bf785e47d (BSD-2-Clause-Patent) shuts down at 2 %; macOS's powerd answers the root
@@ -1789,18 +1800,30 @@ load_test(void)
  */
 extern bool hakios_iceland_pm_emergency(void);       /* iokit/Kernel/IOPMrootDomain.cpp */
 extern uint32_t hakios_iceland_pm_sent(void);
+extern int hakios_iceland_backlight_dark(void);      /* hakios_iceland_backlight.c (declared again below) */
+extern bool native_legacy_display_dark(void);        /* iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp (declared again below) */
 #define LOWB_WEAK_S     30
 #define LOWB_HALT_S     60
+#define LOWB_FORCE_S    300     /* from the first ask: the kernel halts even if the root domain never sent the request */
 #define LOWB_SANE_ROUNDS 5      /* sane readings in a row before anything is acted on */
 #define LOWB_NONE       1000
 static struct {
-	bool read, weak_word, halt_word, weak;
+	bool read, weak_word, halt_word, weak, report2, last_ma_ok;
+	bool darkhold, dark15_said;     /* CR-1 icebatt_darkhold; the 15 % hold has been said in this weak stretch */
+	bool plugskip, had_ext;         /* CR-2 icebatt_plugskip; the round before had a source (true at the start) */
+	bool haltthr;                   /* CR-3 icebatt_haltthr */
+	bool warn2;                     /* CR-4 icebatt_warn2 */
+	bool mvsrc;                     /* CR-5 icebatt_mvsrc */
+	bool gainreset;                 /* CR-6 icebatt_gainreset */
 	uint32_t testpct;
-	uint32_t drain_since_s;
-	uint32_t good_n, last_pct;
+	uint32_t drain_since_s, up20_n, up100_n;
+	int32_t last_ma;
+	uint32_t good_n, last_pct, step_pct;
 	uint32_t crit_n, crit_since_s;
-	uint32_t asked, sent_base, sent_at_s, halt_tries;
-} lowb = { .last_pct = LOWB_NONE };
+	int64_t gain_mas;               /* CU-2 (CR-6): the charge gained since the first low reading, from the mean currents (mA s) */
+	uint32_t gain_at_s;             /* the round the gain was last added up to */
+	uint32_t asked_s, sent_base, sent_at_s, halt_tries;
+} lowb = { .last_pct = LOWB_NONE, .step_pct = LOWB_NONE, .had_ext = true };
 
 static void
 lowb_words(void)
@@ -1812,9 +1835,10 @@ lowb_words(void)
 	}
 	lowb.read = true;
 	/*
-	 * KERNEL-C4-FIX (22 Dec 2026, usbpower review): P123-107 is not ready (its repairs follow on p123-usbpower), so in
-	 * kernel-c4 both words are off by default (code default 0) until those repairs are confirmed; icebatt_weak=1 /
-	 * icebatt_halt=1 on a line turn them on for a test. The comment block above still describes the words as built in.
+	 * KERNEL-C4-FIX (22 Dec 2026, usbpower review; brought up to date at the kernel-c6 merge, 23 Dec): P123-107's repairs are
+	 * in (p123-usbpower, RC's second check passed, CONFIRM-2), but both words stay off by default (code default 0) until the
+	 * RAM boots A to C of READY-usbpower.md have run; icebatt_weak=1 / icebatt_halt=1 on a line turn them on for a test. The
+	 * comment block above describes the words as on p123-usbpower (code default 1 there).
 	 */
 	w = 0;
 	(void)PE_parse_boot_argn("icebatt_weak", &w, sizeof(w));
@@ -1827,16 +1851,55 @@ lowb_words(void)
 	lowb.testpct = w >= 1 && w <= 100 ? w : 0;
 	say("low battery: icebatt_weak=%u icebatt_halt=%u%s\n", lowb.weak_word, lowb.halt_word,
 	    lowb.testpct != 0 ? " (icebatt_testpct set: the charge is pretended)" : "");
+	w = 1;
+	(void)PE_parse_boot_argn("icebatt_darkhold", &w, sizeof(w));
+	lowb.darkhold = w != 0;
+	w = 1;
+	(void)PE_parse_boot_argn("icebatt_plugskip", &w, sizeof(w));
+	lowb.plugskip = w != 0;
+	w = 0;
+	(void)PE_parse_boot_argn("icebatt_haltthr", &w, sizeof(w));
+	lowb.haltthr = w != 0;
+	w = 1;
+	(void)PE_parse_boot_argn("icebatt_warn2", &w, sizeof(w));
+	lowb.warn2 = w != 0;
+	w = 1;
+	(void)PE_parse_boot_argn("icebatt_mvsrc", &w, sizeof(w));
+	lowb.mvsrc = w != 0;
+	w = 1;
+	(void)PE_parse_boot_argn("icebatt_gainreset", &w, sizeof(w));
+	lowb.gainreset = w != 0;
+	say("low battery: repairs icebatt_darkhold=%u icebatt_plugskip=%u icebatt_haltthr=%u icebatt_warn2=%u icebatt_mvsrc=%u "
+	    "icebatt_gainreset=%u\n", lowb.darkhold, lowb.plugskip, lowb.haltthr, lowb.warn2, lowb.mvsrc, lowb.gainreset);
 }
 
+/*
+ * P123-107 CR-1 (icebatt_darkhold, code default 1; =0: as c5f20c03): the panel is dark for whatever reason. Our idle timer or the
+ * system's sleep (hakios_iceland_backlight_dark), the power key or any other light-off (hakios_iceland_backlight_level() 0: with the
+ * display branch's P123-107d the level the panel shows, before it the level set; icebl=2 is built in, so after the driver's start 0
+ * is not "no driver"), or macOS's own display sleep (native_legacy_display_dark). With the word 0 only the first, as before.
+ * Pairs with P123-107d (runs/surv10g/p123/display 9f21fdee): that one keeps a level macOS writes into the dark, this one keeps the
+ * weak state (and so the source change and macOS's brightness write that comes with it) from happening while the panel is dark.
+ */
+static bool
+lowb_panel_dark(void)
+{
+	if (hakios_iceland_backlight_dark() != 0) {
+		return true;
+	}
+	return lowb.darkhold && (hakios_iceland_backlight_level() == 0 || native_legacy_display_dark());
+}
+
+/* the marks ended (or never held): the countdown, the ask and the 2 % shown to macOS start again */
 static void
 lowb_clear_halt(void)
 {
 	lowb.crit_n = 0;
 	lowb.crit_since_s = 0;
-	lowb.asked = 0;
+	lowb.asked_s = 0;
 	lowb.sent_at_s = 0;
 	lowb.halt_tries = 0;
+	lowb.report2 = false;
 }
 
 /* a round that has no usable reading: nothing counts any more, the sane run starts again */
@@ -1845,34 +1908,80 @@ lowb_unread(void)
 {
 	lowb.good_n = 0;
 	lowb.last_pct = LOWB_NONE;
+	lowb.last_ma_ok = false;
 	lowb_clear_halt();
 }
 
-/* true while a source is in but the battery falls at 10 % or less: report battery power */
+/*
+ * true while a source is in but the battery falls at 10 % or less (or at 3300 mV or less): report battery power. The source changes
+ * only rarely: on a PC port the real currents lie around the old +20 mA line (replay of 51 recorded starts at 8 %: 15 changes an
+ * hour, each with a banner, a brightness write and the battery helper).
+ *  - the first round with a source after one without is reported as the source and not used at all (CR-2, icebatt_plugskip);
+ *  - enter: the mean of the last two rounds (60 s) below -100 mA at 10 % or less, at 3 % or less already below -20 mA, or below
+ *    -20 mA with the pack at 3300 mV or less at any charge (CR-5, icebatt_mvsrc), for 30 s;
+ *  - leave at once: the source is gone (the caller), or the source is clearly charging (+600 mA, mean or newest);
+ *  - leave at 15 %: only with the panel lit (CR-1, icebatt_darkhold: lowb_panel_dark) and the pack above 3450 mV (CR-5);
+ *  - leave after a long good stretch: 10 rounds in a row above +20 mA AND 5 in a row above +100 mA, and the panel not dark (a
+ *    source change makes macOS write a brightness level; P123-107d of the display branch keeps it out of the idle timer's dark).
+ */
 static bool
-lowb_weak(bool external, uint32_t pct, int32_t mean_ma)
+lowb_weak(bool external, uint32_t pct, uint32_t mv, int32_t mean_ma, int32_t now_ma)
 {
 	const uint32_t now = uptime_s();
+	const int32_t two_ma = lowb.last_ma_ok ? (int32_t)(((int64_t)mean_ma + lowb.last_ma) / 2) : mean_ma;
+	/*
+	 * CR-2 (icebatt_plugskip, code default 1; =0 as c5f20c03): the round in which a source comes in still holds the readings from
+	 * before the plug. It is not used: neither for the 30 s nor in the next round's mean (reported as the source, as before).
+	 */
+	const bool first = lowb.plugskip && external && !lowb.had_ext;
 
-	if (!lowb.weak_word || !external) {
+	lowb.had_ext = external;
+	lowb.last_ma = mean_ma;
+	lowb.last_ma_ok = external && !first;
+	if (first && lowb.weak_word && pct <= 10) {
+		say("low battery: a source came in (%d mA, %u %%): its first round is not counted\n", mean_ma, pct);
+	}
+	if (!lowb.weak_word || !external || first) {
 		lowb.weak = false;
 		lowb.drain_since_s = 0;
+		lowb.up20_n = lowb.up100_n = 0;
 		return false;
 	}
 	if (lowb.weak) {
-		if (mean_ma > 20 || pct >= 15) {
+		const bool dark = lowb_panel_dark();
+		/* CR-1: no leaving at 15 % while the panel is dark; CR-5: nor while the pack is at 3450 mV or less */
+		const bool hold15 = (lowb.darkhold && dark) || (lowb.mvsrc && mv <= 3450);
+
+		lowb.up20_n = mean_ma > 20 ? lowb.up20_n + 1 : 0;
+		lowb.up100_n = mean_ma > 100 ? lowb.up100_n + 1 : 0;
+		if ((pct >= 15 && !hold15) || mean_ma >= 600 || now_ma >= 600 ||
+		    (lowb.up20_n >= 10 && lowb.up100_n >= 5 && !dark)) {
 			lowb.weak = false;
 			lowb.drain_since_s = 0;
-			say("low battery: the source carries the load again (%d mA, %u %%): external power\n", mean_ma, pct);
+			lowb.up20_n = lowb.up100_n = 0;
+			lowb.dark15_said = false;
+			say("low battery: the source carries the load again (%d mA, %u %%, panel %s): external power\n", mean_ma, pct,
+			    dark ? "dark" : "lit");
+		} else if (pct >= 15 && hold15 && !lowb.dark15_said) {
+			lowb.dark15_said = true;
+			say("low battery: %u %%, %u mV, panel %s: battery power stays until the panel is lit and the pack is above 3450 mV, "
+			    "or the source gives +600 mA\n", pct, mv, dark ? "dark" : "lit");
 		}
 		return lowb.weak;
 	}
-	if (pct <= 10 && mean_ma < -100) {
+	/*
+	 * CR-5 (icebatt_mvsrc, code default 1; =0 as c5f20c03): the 3.30 V mark with a source in too. A gauge that reads too high
+	 * (3.20 V at 12 or 25 %) on a weak port: the weak state also from 3300 mV or less while the battery loses more than 20 mA,
+	 * so lowb_halt's 3.30 V mark (any charge, battery power) is reached; it is left at 15 % only above 3450 mV.
+	 */
+	if ((pct <= 10 && two_ma < (pct <= 3 ? -20 : -100)) || (lowb.mvsrc && mv != 0 && mv <= 3300 && two_ma < -20)) {
 		if (lowb.drain_since_s == 0) {
 			lowb.drain_since_s = now;
 		} else if (now - lowb.drain_since_s >= LOWB_WEAK_S) {
 			lowb.weak = true;
-			say("low battery: a source is in but the battery falls (%d mA, %u %%) for %u s: battery power\n", mean_ma, pct,
+			lowb.dark15_said = false;
+			lowb.up20_n = lowb.up100_n = 0;
+			say("low battery: a source is in but the battery falls (%d mA, %u %%) for %u s: battery power\n", two_ma, pct,
 			    now - lowb.drain_since_s);
 		}
 	} else {
@@ -1881,24 +1990,73 @@ lowb_weak(bool external, uint32_t pct, int32_t mean_ma)
 	return lowb.weak;
 }
 
+/* what macOS is told: during the countdown to the shutdown 2 %, so that its last warning (below 3 %) appears before the end */
+static int32_t
+lowb_report(int32_t percent_hundredths)
+{
+	return lowb.report2 && percent_hundredths > 200 ? 200 : percent_hundredths;
+}
+
 /*
- * The orderly shutdown; external is what the round reports (0 = battery power, the weak case included). Everything that can reach
- * the shutdown request, and after it the kernel's own halt (reboot_kernel RB_HALT), is in this function:
- *  - icebatt_halt on, and the round is a battery-power round (never while a source carries the load);
+ * one line per change of the shown percent at 10 % or less on battery power: a real run-down leaves its curve (CU-9, CONFIRM-2:
+ * not "at most ten lines"; a charge hovering around a half percent gave up to 33 lines in 9 hours)
+ */
+static void
+lowb_step(bool external, uint32_t soc_h, uint32_t mv, int32_t mean_ma)
+{
+	const uint32_t pct = (soc_h + 50) / 100;
+
+	if (external || pct > 10) {
+		lowb.step_pct = LOWB_NONE;
+	} else if (pct != lowb.step_pct) {
+		lowb.step_pct = pct;
+		say("low battery: %u.%02u %%, %u mV, %d mA on battery power\n", soc_h / 100, soc_h % 100, mv, mean_ma);
+	}
+}
+
+/*
+ * The orderly shutdown; external is what the round reports (0 = battery power, the weak case included), charging: a source is in
+ * and the round shows charging. Everything that can reach the shutdown request, and after it the kernel's own halt (reboot_kernel
+ * RB_HALT), is in this function:
+ *  - icebatt_halt on, and the round is a battery-power round: a round in which a source carries the load clears the count;
+ *    a charging round of the weak state neither counts nor clears it, except that it ends a count when the marks no longer hold
+ *    (CU-3, with icebatt_warn2) and its current adds to the gain (CU-2);
  *  - the gauge answered this round (a round without an answer calls lowb_unread) with a sane reading: charge 0..100 %, pack
  *    2800..4600 mV, and no drop of more than 10 points since the round before (a battery cannot lose 10 % in 30 s: that is a
  *    broken reading, zero, 0xFFFF or a jump); LOWB_SANE_ROUNDS sane rounds in a row since the thread's start or the last bad
- *    one before any action, so the first readings after a start never count;
- *  - the marks: 3 % or less with the pack under 3650 mV (a pack at 3 % is low; a charge reading of 0 beside 3.8 V is a lie), or
- *    10 % or less with 3300 mV or less (our device tree's lowest design voltage);
- *  - that held in 3 rounds in a row and for 60 s (a bad reading in between restarts it);
+ *    one before any action (a change of the source does not restart this run: the readings are still good);
+ *  - the marks: 3 % or less with the pack under 3650 mV (a pack at 3 % is low; a charge reading of 0 beside 3.8 V is a lie), or the
+ *    pack at 3300 mV or less (our device tree's lowest design voltage) at any charge (the gauge may read too high);
+ *  - that held in 3 rounds in a row and for 60 s (a bad reading in between restarts it; so does a gain of more than 20000 mA s,
+ *    added up from the mean currents since the first low reading, CR-6 / CU-2 icebatt_gainreset); from the second reading macOS is told 2 % (CR-4 icebatt_warn2);
  *  - then the root domain gets the emergency (repeated each round until it has really sent the shutdown request to powerd; it
- *    drops it while booting or shutting down), and only after it has sent it, 60 s later and with the marks still holding in
- *    that round, the kernel halts (RB_HALT), at most 3 tries.
+ *    drops it while booting or shutting down). Powerd asked: 60 s later, with the marks still holding in that round, the kernel
+ *    halts (RB_HALT; reboot_kernel lets only its first caller in, so try 2, 60 s later, is RB_HALT | RB_QUICK), at most 2 tries;
+ *    the line comes before each call (CR-8); with icebatt_haltthr=1 try 1 runs in a thread of its own (CR-3).
+ *    If the root domain has not sent the request LOWB_FORCE_S after the first ask (macOS never finished its start), the kernel
+ *    halts the same way, from the same marks.
  * Nothing else calls hakios_iceland_pm_emergency or reboot_kernel from here.
  */
+/*
+ * CR-3 (icebatt_haltthr, code default 0 until a reviewer has run it; =1 on): try 1 of the kernel's halt in a kernel thread of its own.
+ * If that call hangs (a volume that does not unmount), the battery thread is still free to make try 2 (RB_HALT | RB_QUICK, which
+ * skips the unmount) 60 s later. Without the word the battery thread makes try 1 itself, as c5f20c03: a hang there leaves no try 2.
+ */
+extern void thread_terminate_self(void);        /* osfmk/kern/thread.h (MACH_KERNEL_PRIVATE) */
+
 static void
-lowb_halt(bool external, uint32_t soc_h, uint32_t mv)
+lowb_halt_thread(void *param, __unused wait_result_t w)
+{
+	static char why1[] = "low battery";
+	const int howto = (int)(uintptr_t)param;
+	const int rc = reboot_kernel(howto, why1);
+
+	say("low battery: halt try 1 (flags %#x, own thread) returned %d\n", howto, rc);
+	thread_terminate_self();
+}
+
+static void
+lowb_halt(bool external, uint32_t soc_h, uint32_t mv, int32_t mean_ma, bool charging)
 {
 	static char why[] = "low battery";
 	const uint32_t now = uptime_s(), pct = (soc_h + 50) / 100;
@@ -1906,7 +2064,7 @@ lowb_halt(bool external, uint32_t soc_h, uint32_t mv)
 	const bool jump = lowb.last_pct != LOWB_NONE && lowb.last_pct > pct + 10;
 	bool crit;
 
-	if (!lowb.halt_word || external) {
+	if (!lowb.halt_word) {
 		lowb.good_n = 0;
 		lowb.last_pct = LOWB_NONE;
 		lowb_clear_halt();
@@ -1928,7 +2086,36 @@ lowb_halt(bool external, uint32_t soc_h, uint32_t mv)
 			return;
 		}
 	}
-	crit = (pct <= 3 && (lowb.testpct != 0 || mv < 3650)) || (pct <= 10 && mv <= 3300);
+	if (external) {
+		lowb_clear_halt();
+		return;
+	}
+	crit = (pct <= 3 && (lowb.testpct != 0 || mv < 3650)) || mv <= 3300;
+	/*
+	 * CR-6 / CU-2 (icebatt_gainreset, code default 1; =0 as c5f20c03): a battery that has gained more than 20000 mA s (5.5 mAh,
+	 * about 0.04 %) since the first low reading is not running down: the count starts again. The gain is added up from the mean
+	 * current of every round (charging rounds of the weak state too), not read from the gauge's percent: our gauge shows slow
+	 * charging late (in 43 recorded charging stretches it never rose by more than 0.02 %).
+	 */
+	if (lowb.gainreset && lowb.crit_n != 0) {
+		lowb.gain_mas += (int64_t)mean_ma * (int64_t)(now - lowb.gain_at_s);
+		if (crit && lowb.gain_mas > 20000) {
+			say("low battery: the battery has gained %u mAh since the first low reading (from the current): the count starts "
+			    "again\n", (uint32_t)(lowb.gain_mas / 3600));
+			lowb_clear_halt();
+		}
+	}
+	lowb.gain_at_s = now;
+	/*
+	 * CU-3 (with CR-4's word icebatt_warn2; =0 as c5f20c03): "crit" is worked out before the charging return, so a charging
+	 * round of the weak state in which the marks no longer hold ends the count and the 2 % (below); a charging round with the
+	 * marks still holding, or with no count running, neither counts nor clears, as before. CU-3-1 (CONFIRM-3): nor does a
+	 * charging round with the pack at 3450 mV or less: charging lifts the pack a little above 3300 mV, and a gauge that reads
+	 * several points too high must not let those rounds clear the count of the 3.30 V mark (3450 mV: CR-5's leave mark).
+	 */
+	if (charging && (crit || lowb.crit_n == 0 || !lowb.warn2 || mv <= 3450)) {
+		return;
+	}
 	if (!crit) {
 		if (lowb.crit_n != 0) {
 			say("low battery: %u %%, %u mV: above the marks again\n", pct, mv);
@@ -1937,35 +2124,68 @@ lowb_halt(bool external, uint32_t soc_h, uint32_t mv)
 		return;
 	}
 	if (lowb.crit_n == 0) {
+		lowb.gain_mas = 0;
 		lowb.crit_since_s = now;
 		say("low battery: %u %%, %u mV on battery power: the shutdown comes after 3 readings and %u s\n", pct, mv, LOWB_HALT_S);
 	}
 	if (lowb.crit_n < 1000) {
 		lowb.crit_n++;
 	}
+	/*
+	 * CR-4 (icebatt_warn2, code default 1; =0 as c5f20c03, 2 % only with the request): macOS is told 2 % from the second low
+	 * reading on, so its last warning (below 3 %) comes about 30 s before the shutdown request, not in the same moment.
+	 */
+	if (lowb.warn2 && lowb.crit_n >= 2 && !lowb.report2) {
+		lowb.report2 = true;
+		say("low battery: %u %%, %u mV: macOS is told 2 %% (its last warning); the shutdown request follows in about %u s\n", pct,
+		    mv, now - lowb.crit_since_s < LOWB_HALT_S ? LOWB_HALT_S - (now - lowb.crit_since_s) : 0);
+	}
 	if (lowb.crit_n < 3 || now - lowb.crit_since_s < LOWB_HALT_S) {
 		return;
 	}
+	lowb.report2 = true;
 	if (lowb.sent_at_s == 0) {
-		if (lowb.asked != 0 && hakios_iceland_pm_sent() != lowb.sent_base) {
+		if (lowb.asked_s != 0 && hakios_iceland_pm_sent() != lowb.sent_base) {
 			lowb.sent_at_s = now;           /* the root domain has sent the request to powerd: the 60 s start here */
 			say("low battery: powerd has been asked for the shutdown\n");
 			return;
 		}
-		if (lowb.asked == 0) {
-			lowb.sent_base = hakios_iceland_pm_sent();
-			say("low battery: %u %%, %u mV: asking for an orderly shutdown; the kernel halts %u s after powerd has been asked, "
-			    "if it still runs\n", pct, mv, LOWB_HALT_S);
+		if (lowb.asked_s != 0 && now - lowb.asked_s >= LOWB_FORCE_S) {
+			say("low battery: the root domain has not sent the request in %u s: halting from the kernel\n", LOWB_FORCE_S);
+			lowb.sent_at_s = now - LOWB_HALT_S;
+		} else {
+			if (lowb.asked_s == 0) {
+				lowb.asked_s = now;
+				lowb.sent_base = hakios_iceland_pm_sent();
+				say("low battery: %u %%, %u mV: asking for an orderly shutdown; the kernel halts %u s after powerd has been asked, "
+				    "if it still runs\n", pct, mv, LOWB_HALT_S);
+			}
+			if (!hakios_iceland_pm_emergency()) {
+				say("low battery: the power root domain is not ready yet\n");
+			}
+			return;
 		}
-		lowb.asked++;
-		if (!hakios_iceland_pm_emergency()) {
-			say("low battery: the power root domain is not ready yet\n");
-		}
-	} else if (now - lowb.sent_at_s >= LOWB_HALT_S && lowb.halt_tries < 3) {
+	}
+	if (now - lowb.sent_at_s >= LOWB_HALT_S && lowb.halt_tries < 2) {
+		const int howto = lowb.halt_tries == 0 ? RB_HALT : (RB_HALT | RB_QUICK);
+		int rc;
+
 		lowb.halt_tries++;
 		lowb.sent_at_s = now;
-		say("low battery: still running %u s after powerd was asked: halting (try %u)\n", LOWB_HALT_S, lowb.halt_tries);
-		(void)reboot_kernel(RB_HALT, why);
+		/* CR-8: the line before the call: a halt that works never returns, so a line after it is missing in exactly the good run */
+		say("low battery: still running %u s after the request: halting from the kernel, try %u (flags %#x)%s\n", LOWB_HALT_S,
+		    lowb.halt_tries, howto, lowb.halt_tries == 1 && lowb.haltthr ? " in its own thread" : "");
+		if (lowb.halt_tries == 1 && lowb.haltthr) {
+			thread_t th;
+
+			if (kernel_thread_start(lowb_halt_thread, (void *)(uintptr_t)howto, &th) == KERN_SUCCESS) {
+				thread_deallocate(th);
+				return;                 /* try 2 from here, 60 s later, if the tablet still runs */
+			}
+			say("low battery: no thread for try 1: the battery thread makes it\n");
+		}
+		rc = reboot_kernel(howto, why);
+		say("low battery: halt try %u (flags %#x) returned %d\n", lowb.halt_tries, howto, rc);
 	}
 }
 
@@ -2047,11 +2267,13 @@ battery_round(unsigned round)
 	b.temperature_hundredths = (int32_t)g[0] * 10;
 	b.present = 1;
 	ext_real = usbh_own_bus() ? 0 : have_online ? (online != 0) : (mean_ma > 0);   /* USBH-B: our own VBUS is no charger */
-	b.external = ext_real && !lowb_weak(true, (g[3] + 50) / 100, mean_ma);   /* P123-107: a source that does not carry the load at <= 10 % */
+	b.external = ext_real && !lowb_weak(ext_real, (g[3] + 50) / 100, g[2], mean_ma, now_ma);   /* P123-107: a source that does not carry the load at <= 10 % */
 	if (!ext_real) {
-		(void)lowb_weak(false, 0, 0);
+		(void)lowb_weak(false, 0, 0, 0, 0);
 	}
-	lowb_halt(b.external != 0, g[3], g[2]);
+	lowb_halt(b.external != 0, g[3], g[2], mean_ma, ext_real && (mean_ma > 20 || now_ma >= 600));
+	lowb_step(b.external != 0, g[3], g[2], mean_ma);
+	b.percent_hundredths = lowb_report(b.percent_hundredths);       /* the countdown shows 2 %: macOS's last warning */
 	/* as the owner's Linux driver: the status follows the mean current, with 20 mA either side of 0 as "not charging" */
 	b.status = !b.external ? 2 : g[3] >= 10000 ? 4 : mean_ma > 20 ? 1 : mean_ma < -20 ? 2 : 3;
 	b.full_uah = (int32_t)g[6] * 1000;
@@ -2687,9 +2909,9 @@ usbh_vbus(void)
 		uint32_t now = (uint32_t)vb.on | cid << 1 | online << 3 | (uint32_t)vb.sourcing << 5 | usbh_notif << 6 |
 		    (uint32_t)vb.refused << 10;
 
-		if (now != said || (vb.on && vb.on_s % (vb.limit_s == 0 ? 600 : 60) == 0 && (!now_bits || vb.on_s != said_s))) {
+		if (now != said || (vb.on && vb.on_s / (vb.limit_s == 0 ? 600 : 60) != said_s)) {
 			said = now;
-			said_s = vb.on_s;
+			said_s = vb.on_s / (vb.limit_s == 0 ? 600 : 60);
 			if (now_bits) {
 				say("iceusbh: vbus %u cid %u on %u src %u n %x ref %u %u mV %u%% %d C %u/%u s %u mA; bus %d mV %d mA\n",
 				    vb.on, cid, online, vb.sourcing, usbh_notif, vb.refused, mv, soc, dc, vb.on_s, vb.limit_s, vb.ma,

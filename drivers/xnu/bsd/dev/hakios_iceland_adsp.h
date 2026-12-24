@@ -9,10 +9,23 @@
 #include <stdint.h>
 
 /*
- * The one source of every file the layer takes from outside the kernel: "adsp.mbn", "adsp_dtb.mbn" (today from
- * /chosen), later the sensor tree's files. *ptr stays valid for the whole boot. false: not there.
+ * The one source of every file the layer takes from outside the kernel: "adsp.mbn", "adsp_dtb.mbn" (from the linked pack, else
+ * from /chosen), the sensor tree's files. *ptr stays valid for the whole boot; those two only until the DSP runs (P123-T4), after
+ * that they are unpacked anew when asked for. false: not there.
  */
 bool iceadsp_image(const char *name, const uint8_t **ptr, uint64_t *len);
+
+/*
+ * P123-60: sound around the system's sleep, for the sleep driver (called by nobody yet).
+ * _down, before the sleep, from a thread that may wait: 0 = the amplifiers are powered down, a monitor's stream and a recording are
+ * closed and nothing of sound runs on the DSP any more, nor starts again before _up (also when there is no sound service at all;
+ * within 0.4 s, about 0.8 when the DSP has crashed). ETIMEDOUT = not so after 6 s: the request is withdrawn, sound goes on, the
+ * system should not sleep now.
+ * _up, after the sleep or when it was called off: sound as before; what macOS wrote in between is not played.
+ * The bit clock's vote stays at the DSP all the time (snd_graphs in hakios_iceland_adsp.c says why).
+ */
+int hakios_iceland_snd_down(void);
+void hakios_iceland_snd_up(void);
 
 /*
  * The run's end. _stop: from a thread (reset-after, loader_return_after, "xl stop"): the DSP's clients stop, GLINK
