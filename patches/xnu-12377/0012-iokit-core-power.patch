@@ -810,7 +810,7 @@ index 779de89b45c93d7a3bed2b82ea978b0ad856a1b6..cc2c1afef34f7d6a0884907b0a20e282
  		    && pmap_has_managed_page((ppnum_t) atop_64(physAddr), (ppnum_t) atop_64(physAddr + segLen - 1))) {
  			OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx",
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..77607c6a7262a359ac6185f95848f868375a61ad 100644
+index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8daf6602603 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -574,6 +574,30 @@ static uint32_t         gNoIdleFlag = 0;
@@ -967,7 +967,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..77607c6a7262a359ac6185f95848f868
  void
  IOPMrootDomain::handlePowerNotification( UInt32 msg )
  {
-@@ -8899,8 +8986,24 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+@@ -8899,8 +8986,25 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
  			privateSleepSystem(kIOPMSleepReasonLowPower);
  		}
  #else  /* HIBERNATION && defined(__arm64__) */
@@ -978,10 +978,11 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..77607c6a7262a359ac6185f95848f868
 +			 * P123-107 (iceland): sleep is refused on this board (gSleepDisabledFlag, above), so the sleep a power emergency would
 +			 * ask for never comes and the pack runs down to the cut-out. As the branch above does with hibernation: ask userspace
 +			 * for an orderly shutdown (powerd answers kIOPMMessageRequestSystemShutdown with reboot3(RB_HALT), Apple's published
-+			 * PowerManagement, pmconfigd.m). Once per low-battery state (lowBatteryCondition); not while booting or shutting down.
++			 * PowerManagement, pmconfigd.m). Not while booting or shutting down; the battery thread asks again each round until this
++			 * has sent it (lowBatteryCondition is cleared only on the way into sleep, so it cannot be the once-only flag here).
 +			 * Sent only by bsd/dev/hakios_iceland_battery.c (hakios_iceland_pm_emergency, icebatt_halt, built in, =0 off).
 +			 */
-+			if (!lowBatteryCondition && !systemBooting && !systemShutdown && !gWillShutdown) {
++			if (!systemBooting && !systemShutdown && !gWillShutdown) {
 +				lowBatteryCondition = true;
 +				IOLog("PMRD: power emergency: asking for an orderly shutdown\n");
 +				messageClients(kIOPMMessageRequestSystemShutdown);
@@ -994,7 +995,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..77607c6a7262a359ac6185f95848f868
  #endif /* HIBERNATION && defined(__arm64__) */
  	}
  
-@@ -13540,3 +13643,47 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
+@@ -13540,3 +13644,47 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
  
  #endif /* defined(__i386__) || defined(__x86_64__) */
  

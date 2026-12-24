@@ -2308,10 +2308,10 @@ index 29ea6d86efa0960b8be9a6dffa3a7d62e6dc7dd5..c43f2354d725ff459a9322e853762349
  
  #if HAS_ARM_FEAT_SME
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3e644a3e2 100644
+index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb6895d045b29 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -349,6 +349,71 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_end = (vm_map_address_t)0;
+@@ -349,6 +349,95 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_end = (vm_map_address_t)0;
   */
  SECURITY_READ_ONLY_LATE(addr64_t) first_avail_phys = 0;
  
@@ -2380,18 +2380,46 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
 +SECURITY_READ_ONLY_LATE(unsigned int)                   arm_vm_outside_listed;
 +SECURITY_READ_ONLY_LATE(unsigned int)                   arm_vm_outside_ignored;
 +
++/*
++ * P123-24: iceram_more (0, the default: nothing changes) adds four runs of this tablet's RAM, 425 MiB, that the loader
++ * does not hand over. ABL lists them as RAM (/memory of its device tree); U-Boot's own tree has the large segments only
++ * and calls the rest boot services data "so it stays untouched", and DarwinBoot hands over free memory only. Nobody owns
++ * them: this tablet has no modem (ABL: baseband "apq", modem "disabled"), and the maker's device tree disables every area
++ * inside the first run (modem firmware, modem data, a debug trace buffer) and names none in the other three. Android with
++ * that tree and our Linux both give all four to their page allocators, with nothing reserved inside (/proc/iomem: Android
++ * 28 Sep 2026, Linux in all records of 15 Nov to 23 Dec 2026). XBL's map counts 291 MiB of them as PIL_Reserved
++ * (0x8aa00000 + 0x1d300000), as it does the start of the loader's first run, which macOS has used since November. The three
++ * areas that end this VM when used (machine_routines.c, ml_carveouts_say) are in none of ABL's entries. The runs are tested
++ * before the VM gets a page of them: iceram_more=1 with one cache line a page, a larger value in full and again that many
++ * seconds later.
++ */
++static const struct {
++	uint64_t base;
++	uint64_t end;
++} arm_vm_outside_more[] = {
++	{ 0x82800000, 0x99500000 },     /* 365 MiB, after TrustZone's statistics, before the modem's device tree */
++	{ 0x9ce80000, 0x9fc80000 },     /* 46 MiB, after the compute DSP's tree, before the security processor's memory */
++	{ 0xa0910000, 0xa1380000 },     /* 10.4 MiB, after SoCCP's tree, before the audio DSP's */
++	{ 0xd7c00000, 0xd8000000 },     /* 4 MiB, after global-sync, before TrustZone */
++};
++SECURITY_READ_ONLY_LATE(uint32_t)                       arm_vm_iceram_more;
++
  /*
   * Bounds of the kernelcache; used for accounting.
   */
-@@ -378,6 +443,18 @@ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+@@ -378,6 +467,22 @@ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
  #define ARM64_PAGE_UNGUARDED (0)
  #define ARM64_PAGE_GUARDED   (1)
  
-+/* The aperture address of an address in a run of memory outside the span (arm_vm_outside_table), else 0. */
++/*
++ * The aperture address of an address in a run of memory outside the span (arm_vm_outside_table), else 0. This search, the
++ * one in ml_static_vtop() and pmap_data.h's pmap_outside_page() go from the highest run down: three quarters of these
++ * pages lie in the big run above the window, and nearly all the others, iceram_more's too, lie below it.
++ */
 +static vm_map_address_t
 +arm_vm_outside_ptov(pmap_paddr_t pa)
 +{
-+	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
++	for (unsigned int i = arm_vm_outside_count; i-- > 0;) {
 +		if ((pa >= arm_vm_outside_table[i].base) && (pa < arm_vm_outside_table[i].end)) {
 +			return arm_vm_outside_table[i].va + (pa - arm_vm_outside_table[i].base);
 +		}
@@ -2402,7 +2430,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  /* "physical to kernel virtual" - given a physical address, return the corresponding physical aperture address */
  vm_map_address_t
  phystokv(pmap_paddr_t pa)
-@@ -389,6 +466,11 @@ phystokv(pmap_paddr_t pa)
+@@ -389,6 +494,11 @@ phystokv(pmap_paddr_t pa)
  		}
  	}
  	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
@@ -2414,7 +2442,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
  		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
  	}
-@@ -414,6 +496,12 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+@@ -414,6 +524,12 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
  		*max_len = len;
  	}
  	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
@@ -2427,12 +2455,12 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
  		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
  	}
-@@ -428,6 +516,15 @@ ml_static_vtop(vm_offset_t va)
+@@ -428,6 +544,15 @@ ml_static_vtop(vm_offset_t va)
  			return va - ptov_table[i].va + ptov_table[i].pa;
  		}
  	}
 +	if ((va >= arm_vm_outside_va) && (va < arm_vm_outside_va_end)) {
-+		for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
++		for (unsigned int i = arm_vm_outside_count; i-- > 0;) {
 +			const arm_vm_outside_run_t *run = &arm_vm_outside_table[i];
 +
 +			if ((va >= run->va) && (va - run->va < run->end - run->base)) {
@@ -2443,7 +2471,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  	if (__improbable((va < gVirtBase) || (((vm_address_t)(va) - gVirtBase) >= gPhysSize))) {
  		panic("%s: illegal VA: %p; virt base 0x%llx, size 0x%llx", __func__,
  		    (void*)va, (unsigned long long)gVirtBase, (unsigned long long)gPhysSize);
-@@ -446,6 +543,240 @@ round_up_pte_hint_address(vm_offset_t address)
+@@ -446,6 +571,264 @@ round_up_pte_hint_address(vm_offset_t address)
  	return (address + (hint_size - 1)) & ~(hint_size - 1);
  }
  
@@ -2621,6 +2649,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
 + * memory) and wholly outside the kernel's window [gPhysBase, gPhysBase + real_phys_size), below or above it, however
 + * far from it. The runs' aperture addresses take at most `room` bytes and ARM_VM_OUTSIDE_LIMIT: the runs beyond that
 + * are left alone, the highest first. Returns the bytes the runs taken hold; each run's `va` is its offset in them.
++ * With iceram_more the runs of arm_vm_outside_more follow, under the same rules.
 + */
 +static vm_map_size_t
 +arm_vm_outside_init(vm_map_size_t room)
@@ -2634,6 +2663,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
 +	const pmap_paddr_t dram_end = gDramBase + gDramSize;
 +	vm_map_size_t length = 0;
 +
++	PE_parse_boot_argn("iceram_more", &arm_vm_iceram_more, sizeof(arm_vm_iceram_more));
 +	PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted));
 +	if (!wanted || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
 +	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
@@ -2648,6 +2678,15 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
 +			continue;       /* an unused slot of the table */
 +		}
 +		arm_vm_outside_listed++;
++		if (base < gDramBase || end > dram_end || (base < window_end && end > gPhysBase)) {
++			arm_vm_outside_ignored++;
++			continue;
++		}
++		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
++	}
++	for (unsigned int i = 0; arm_vm_iceram_more != 0 && i < sizeof(arm_vm_outside_more) / sizeof(arm_vm_outside_more[0]); i++) {
++		base = arm_vm_outside_more[i].base;
++		end = arm_vm_outside_more[i].end;
 +		if (base < gDramBase || end > dram_end || (base < window_end && end > gPhysBase)) {
 +			arm_vm_outside_ignored++;
 +			continue;
@@ -2681,10 +2720,23 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
 +	return true;
 +}
 +
++/* Whether run `index` is memory of iceram_more's list. */
++bool
++arm_vm_outside_range_more(unsigned int index)
++{
++	for (unsigned int i = 0; arm_vm_iceram_more != 0 && i < sizeof(arm_vm_outside_more) / sizeof(arm_vm_outside_more[0]); i++) {
++		if (index < arm_vm_outside_count && arm_vm_outside_table[index].base >= arm_vm_outside_more[i].base &&
++		    arm_vm_outside_table[index].end <= arm_vm_outside_more[i].end) {
++			return true;
++		}
++	}
++	return false;
++}
++
  /* allocate a page for a page table: we support static and dynamic mappings.
   *
   * returns a virtual address for the allocated page
-@@ -1031,6 +1362,19 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+@@ -1031,6 +1414,19 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
  
  			ppte = (pt_entry_t*)alloc_ptpage(pa_offset == 0);
  			bzero(ppte, ARM_PGBYTES);
@@ -2704,7 +2756,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  			ppte_phys = kvtophys((vm_offset_t)ppte);
  
  			*tte2 = pa_to_tte(ppte_phys) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
-@@ -1265,9 +1609,75 @@ arm_vm_auxkc_init(void)
+@@ -1265,9 +1661,75 @@ arm_vm_auxkc_init(void)
  	return true;
  }
  
@@ -2780,7 +2832,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  	segLOWESTTEXT = UINT64_MAX;
  	if (segSizePRELINKTEXT && (segPRELINKTEXTB < segLOWESTTEXT)) {
  		segLOWESTTEXT = segPRELINKTEXTB;
-@@ -1541,7 +1951,31 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+@@ -1541,7 +2003,31 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
  	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
  	temp_ptov_table[ptov_index].len = round_page(len);
  	pa_offset = temp_ptov_table[ptov_index].va - orig_va;
@@ -2813,7 +2865,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  	++ptov_index;
  }
  
-@@ -1641,6 +2075,8 @@ arm_vm_physmap_init(boot_args *args)
+@@ -1641,6 +2127,8 @@ arm_vm_physmap_init(boot_args *args)
  
  	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
  
@@ -2822,7 +2874,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
  	// segments should be placed earliest in the table to optimize lookup performance.
  	qsort(temp_ptov_table, PTOV_TABLE_SIZE, sizeof(temp_ptov_table[0]), cmp_ptov_entries);
-@@ -1681,7 +2117,23 @@ arm_vm_prot_finalize(boot_args * args __unused)
+@@ -1681,7 +2169,23 @@ arm_vm_prot_finalize(boot_args * args __unused)
  	}
  
  	/* tighten permissions on kext read only data and code */
@@ -2847,7 +2899,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
  
  	cpu_stack_alloc(&BootCpuData);
-@@ -1888,6 +2340,23 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1888,6 +2392,23 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #else
  	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
  	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
@@ -2871,7 +2923,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  #endif // ARM_LARGE_MEMORY
  #endif
  
-@@ -1939,6 +2408,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1939,6 +2460,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -2879,7 +2931,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
  	arm_replace_identity_map();
-@@ -2167,12 +2637,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2167,12 +2689,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	ml_enable_monitor();
  
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
@@ -2898,7 +2950,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  
  	// From here on out, we're off the bootstrap translation tables.
  
-@@ -2221,8 +2697,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2221,8 +2749,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		flush_mmu_tlb();
  	}
  
@@ -2910,7 +2962,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..8b1570e82aabc88d7f0fe6728914e6a3
  	vm_kernel_slid_base = segLOWESTTEXT;
  	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
  	vm_kernel_stext = segTEXTB;
-@@ -2390,6 +2867,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2390,6 +2919,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	pmap_static_allocations_done();
  #endif
  	first_avail = avail_start;
@@ -6412,7 +6464,7 @@ index 2f5845f8e5c9e6229820ba3d72e8afac9bd61396..1ca99d174498779716532e1b52217ffd
  			mp_disable_preemption();
  			cpu_num = cpu_number();
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d45c5e39b 100644
+index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2aec9dc1a 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -46,6 +46,10 @@
@@ -6672,7 +6724,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
  		return KERN_FAILURE;
  	}
-@@ -2215,6 +2414,724 @@ ml_release_deferred_pages(void)
+@@ -2215,6 +2414,862 @@ ml_release_deferred_pages(void)
  	ml_static_mfree_queue_up = false;
  }
  
@@ -6769,7 +6821,9 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +}
 +
 +extern bool arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end);
++extern bool arm_vm_outside_range_more(unsigned int index);
 +extern unsigned int arm_vm_outside_listed, arm_vm_outside_ignored;
++extern uint32_t arm_vm_iceram_more;
 +extern vm_map_address_t arm_vm_outside_va;
 +/* FIX-685 (osfmk/vm/vm_kern.c): the user wire limits recomputed once max_mem / max_mem_actual grew (icewire_recalc=0: off) */
 +extern void kmem_user_wire_limits_memory_grew(const char *why);
@@ -6783,14 +6837,16 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 + *      guard, so that a store into memory another owner keeps (a synchronous external abort) refuses that page
 + *      instead of panicking;
 + *   2. pass B: cleans and invalidates each page to the point of coherency, so that the check reads DRAM, not the
-+ *      cache, then compares every word; a line per run (pages checked, bad, ms) and the first mismatches
-+ *      (PA, expected, got);
++ *      cache, then compares every word and makes sure that the page is cached and takes an atomic instruction
++ *      (ml_memtest_is_ram); a line per run (pages checked, bad, ms) and the first mismatches (PA, expected, got);
 + *   3. pass C, from a thread call <s> seconds after the adoption began (loader_return_after counts from the same
 + *      point): the same clean, invalidate and check, a line per run with the time since pass B;
 + *   4. hands only the pages still good to the VM (vm_page_create_canonical, the runtime path ml_static_mfree uses),
 + *      grows max_mem and the other sizes by them then, and keeps the bad ones out of the pmap and the aperture;
 + *   5. one line: "outside memtest: pass B N pages, M bad; pass C after S s: N pages, M bad; handed over K pages ...".
 + * outside-memtest-poison=<pa> (a test of the test): flips the word at <pa> between pass B and pass C.
++ * iceram_more=<s> (arm_vm_init.c), <s> above 1, without outside-memtest: the same test for that word's runs alone, the
++ * VM gets the loader's at once. One refused or bad page keeps all of that word's memory out: its list is wrong then.
 + */
 +#define ML_MEMTEST_KEY          0x5aa5c33c0ff0966dULL
 +#define ML_MEMTEST_RUNS         16      /* arm_vm_init.c ARM_VM_OUTSIDE_RANGES */
@@ -6800,6 +6856,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +	pmap_paddr_t base;
 +	pmap_paddr_t end;
 +	uint32_t     first;                 /* the run's first page in ml_memtest_good */
++	bool         more;                  /* iceram_more's: all of these or none */
 +} ml_memtest_run_t;
 +
 +static ml_memtest_run_t ml_memtest_runs[ML_MEMTEST_RUNS];
@@ -6843,32 +6900,78 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +	pmap_release_outside_page((ppnum_t)atop(pa));
 +}
 +
-+/* Write the page's pattern; false when a store faulted. */
++/* Write the pattern of the page's first `bytes`; false when a store faulted. */
 +static bool
-+ml_memtest_fill(pmap_paddr_t pa)
++ml_memtest_fill(pmap_paddr_t pa, vm_size_t bytes)
 +{
 +	volatile uint64_t *p = (volatile uint64_t *)phystokv(pa);
 +
 +	ml_memory_guard_begin();
-+	for (unsigned int i = 0; i < PAGE_SIZE / sizeof(uint64_t); i++) {
++	for (unsigned int i = 0; i < bytes / sizeof(uint64_t); i++) {
 +		p[i] = ml_memtest_word(pa + i * sizeof(uint64_t));
 +	}
 +	return ml_memory_guard_end();
 +}
 +
-+/* Clean and invalidate the page to the point of coherency, then compare every word with its pattern. */
++/* The time of 16 loads of one word, each finished before the next begins, in ns. */
++static uint64_t
++ml_memtest_loads(volatile uint64_t *p)
++{
++	const uint64_t start = mach_absolute_time();
++	uint64_t ns;
++
++	for (unsigned int i = 0; i < 16; i++) {
++		(void)*p;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	return ns;
++}
++
++/*
++ * Whether a page that keeps its values is cached RAM as well. The hypervisor can map memory uncached behind the kernel's
++ * back: plain loads and stores work there, but the first atomic instruction ends this VM without a panic (llcc_lpi, see
++ * ml_carveouts_say). The clock tells before that: a load from the cache takes about 2 ns, one that goes out 50 and more, so
++ * the page may take 20 ns a load longer than this stack. Four slow tries in a row count, for an interrupt may fall into
++ * one. Only then comes one atomic instruction, on a line that is not in the cache; it leaves the value as it is, and the line
++ * goes back to the RAM, so that pass C sees what others did to it.
++ * Memory that must not be executed (adsp_mhi, global_sync) cannot be seen from here: the kernel runs nothing from these pages.
++ */
 +static bool
-+ml_memtest_check(pmap_paddr_t pa, const char *pass)
++ml_memtest_is_ram(pmap_paddr_t pa)
++{
++	volatile uint64_t *p = (volatile uint64_t *)phystokv(pa);
++	volatile uint64_t mine = 0;
++	unsigned int slow = 0;
++
++	while (ml_memtest_loads(p) > ml_memtest_loads(&mine) + 16 * 20) {
++		if (++slow == 4) {
++			return false;
++		}
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)p, sizeof(*p));
++	const uint64_t was = os_atomic_xchg(p, ml_memtest_word(pa), acq_rel);
++
++	FlushPoC_DcacheRegion((vm_offset_t)p, sizeof(*p));
++	return was == ml_memtest_word(pa);
++}
++
++/*
++ * Clean and invalidate the page's first `bytes` to the point of coherency, then compare every word with its pattern. A whole
++ * page has to be cached RAM too; with fewer bytes (iceram_more=1, at every start) the first page of each 64 KiB has to.
++ */
++static bool
++ml_memtest_check(pmap_paddr_t pa, vm_size_t bytes, const char *pass)
 +{
 +	const vm_offset_t va = phystokv(pa);
 +	volatile uint64_t *p = (volatile uint64_t *)va;
 +	unsigned int bad = 0, first = 0;
 +	uint64_t first_got = 0;
-+	bool clean;
++	bool clean, ram;
 +
-+	FlushPoC_DcacheRegion(va, PAGE_SIZE);
++	FlushPoC_DcacheRegion(va, bytes);
 +	ml_memory_guard_begin();
-+	for (unsigned int i = 0; i < PAGE_SIZE / sizeof(uint64_t); i++) {
++	for (unsigned int i = 0; i < bytes / sizeof(uint64_t); i++) {
 +		const uint64_t got = p[i];
 +
 +		if (__improbable(got != ml_memtest_word(pa + i * sizeof(uint64_t)))) {
@@ -6879,7 +6982,8 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +		}
 +	}
 +	clean = ml_memory_guard_end();
-+	if ((bad != 0 || !clean) && ml_memtest_shown < ML_MEMTEST_SHOWN) {
++	ram = bad != 0 || !clean || (bytes < PAGE_SIZE && (pa & 0xffff) != 0) || ml_memtest_is_ram(pa);
++	if ((bad != 0 || !clean || !ram) && ml_memtest_shown < ML_MEMTEST_SHOWN) {
 +		ml_memtest_shown++;
 +		if (bad != 0) {
 +			const pmap_paddr_t at = pa + first * sizeof(uint64_t);
@@ -6888,10 +6992,11 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +			    "page bad)%s\n", pass, (unsigned long long)at, ml_memtest_word(at), first_got, bad,
 +			    clean ? "" : "; a load faulted");
 +		} else {
-+			printf("outside memtest: pass %s: a load of the page at 0x%llx faulted\n", pass, (unsigned long long)pa);
++			printf("outside memtest: pass %s: the page at 0x%llx %s\n", pass, (unsigned long long)pa,
++			    clean ? "is not cached RAM" : "faulted at a load");
 +		}
 +	}
-+	return bad == 0 && clean;
++	return bad == 0 && clean && ram;
 +}
 +
 +/* One pass over the pages still good: each is checked, a bad one kept out; a line per run. */
@@ -6910,7 +7015,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +				continue;
 +			}
 +			checked++;
-+			if (!ml_memtest_check(pa, pass)) {
++			if (!ml_memtest_check(pa, PAGE_SIZE, pass)) {
 +				ml_memtest_keep_out(bit, pa);
 +				bad++;
 +			}
@@ -6941,15 +7046,22 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +	const uint64_t after_s = ns / NSEC_PER_SEC;
 +
 +	ml_memtest_pass("C", after_s, &c_pages, &c_bad);
++	const bool clean = ml_outside_memory_refused + ml_memtest_write_faults + ml_memtest_b_bad + c_bad == 0;
++
 +	for (unsigned int r = 0; r < ml_memtest_nruns; r++) {
 +		const ml_memtest_run_t *run = &ml_memtest_runs[r];
 +		uint32_t bit = run->first;
 +
 +		for (pmap_paddr_t pa = run->base; pa < run->end; pa += PAGE_SIZE, bit++) {
-+			if (ml_memtest_is_good(bit)) {
-+				vm_page_create_canonical((ppnum_t)atop(pa));
-+				handed++;
++			if (!ml_memtest_is_good(bit)) {
++				continue;
 +			}
++			if (run->more && !clean) {
++				ml_memtest_keep_out(bit, pa);
++				continue;
++			}
++			vm_page_create_canonical((ppnum_t)atop(pa));
++			handed++;
 +		}
 +	}
 +	if (handed != 0) {
@@ -6961,7 +7073,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +		sane_size += bytes;
 +		machine_info.max_mem += bytes;
 +	}
-+	ml_outside_memory_pages = handed;
++	ml_outside_memory_pages -= ml_memtest_adopted - handed;
 +	printf("outside memtest: pass B %u pages, %u bad; pass C after %llu s: %u pages, %u bad; handed over %u pages, "
 +	    "%u kept out (%u write faults); max_mem 0x%llx -> 0x%llx\n", ml_memtest_b_pages, ml_memtest_b_bad, after_s,
 +	    c_pages, c_bad, handed, ml_memtest_adopted - handed, ml_memtest_write_faults, max_mem_before, (uint64_t)max_mem);
@@ -6972,17 +7084,25 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +	ml_memtest_good = NULL;
 +}
 +
-+/* The runs and the page map, before the adoption; false leaves the adoption as it is without the test. */
++/*
++ * The runs (all, or iceram_more's alone) and the page map, before the adoption; false leaves the adoption as it is
++ * without the test.
++ */
 +__startup_func
 +static bool
-+ml_memtest_setup(uint32_t seconds)
++ml_memtest_setup(uint32_t seconds, bool more_only)
 +{
 +	pmap_paddr_t base, end;
 +	uint32_t pages = 0;
-+	unsigned int n;
++	unsigned int n = 0;
 +
-+	for (n = 0; n < ML_MEMTEST_RUNS && arm_vm_outside_range(n, &base, &end); n++) {
-+		ml_memtest_runs[n] = (ml_memtest_run_t){ .base = base, .end = end, .first = pages };
++	for (unsigned int i = 0; n < ML_MEMTEST_RUNS && arm_vm_outside_range(i, &base, &end); i++) {
++		const bool more = arm_vm_outside_range_more(i);
++
++		if (more_only && !more) {
++			continue;
++		}
++		ml_memtest_runs[n++] = (ml_memtest_run_t){ .base = base, .end = end, .first = pages, .more = more };
 +		pages += (uint32_t)atop(end - base);
 +	}
 +	if (pages == 0) {
@@ -7020,7 +7140,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +			if (!ml_memtest_is_good(bit)) {
 +				continue;
 +			}
-+			if (ml_memtest_fill(pa)) {
++			if (ml_memtest_fill(pa, PAGE_SIZE)) {
 +				written++;
 +			} else {
 +				ml_memtest_keep_out(bit, pa);
@@ -7108,13 +7228,61 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +	printf("%s\n", line);
 +}
 +
++/*
++ * One run of iceram_more, taken whole or not at all. The loader says its runs are free, so one load a page does for them;
++ * of these ABL, Android and Linux say it, so each page also has to keep a value made from its address in its first cache
++ * line (ml_memtest_check). All of them are in the RAM, out of the cache, before the first is read back: two addresses for
++ * one page show too. The VM gets no page before the last has passed. Returns the pages it got.
++ */
++#define ML_MORE_BYTES           64
++
++__startup_func
++static uint32_t
++ml_adopt_more(pmap_paddr_t base, pmap_paddr_t end, char *note, size_t note_size)
++{
++	const uint64_t start = mach_absolute_time();
++	const char *why = NULL;
++	pmap_paddr_t pa, mapped = base;
++
++	for (pa = base; pa < end; pa += PAGE_SIZE) {
++		if (pmap_adopt_outside_page((ppnum_t)atop(pa)) != KERN_SUCCESS) {
++			why = "cannot map or read";
++			break;
++		}
++		mapped = pa + PAGE_SIZE;
++		if (!ml_memtest_fill(pa, ML_MORE_BYTES)) {
++			why = "cannot write";
++			break;
++		}
++		FlushPoC_DcacheRegion(phystokv(pa), ML_MORE_BYTES);
++	}
++	if (why == NULL) {
++		for (pa = base; pa < end && ml_memtest_check(pa, ML_MORE_BYTES, "0"); pa += PAGE_SIZE) {
++		}
++		why = pa < end ? "check failed at" : NULL;
++	}
++	for (pmap_paddr_t at = base; at < mapped; at += PAGE_SIZE) {
++		if (why == NULL) {
++			vm_page_create_canonical((ppnum_t)atop(at));
++		} else {
++			pmap_release_outside_page((ppnum_t)atop(at));
++		}
++	}
++	if (why != NULL) {
++		snprintf(note, note_size, "; iceram_more: left alone, %s 0x%llx", why, (unsigned long long)pa);
++		return 0;
++	}
++	snprintf(note, note_size, "; iceram_more: written and read back in %llu ms", ml_memtest_ms_since(start));
++	return (uint32_t)atop(end - base);
++}
++
 +__startup_func
 +static void
 +ml_adopt_outside_memory(void)
 +{
 +	pmap_paddr_t base, end;
-+	uint32_t adopted = 0, refused = 0;
-+	unsigned int runs = 0;
++	uint32_t adopted = 0, refused = 0, held = 0, more_pages = 0;
++	unsigned int runs = 0, held_runs = 0, more_runs = 0;
 +	const uint64_t max_mem_before = max_mem;
 +	uint32_t memtest = 0;
 +
@@ -7130,13 +7298,24 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +		    "Device-GRE (stock; counted)");
 +	}
 +	PE_parse_boot_argn("outside-memtest", &memtest, sizeof(memtest));
-+	if (memtest != 0 && !ml_memtest_setup(memtest)) {
++	const bool hold_all = memtest != 0;
++	if (!hold_all && arm_vm_iceram_more > 1) {
++		memtest = arm_vm_iceram_more;
++	}
++	if (memtest != 0 && !ml_memtest_setup(memtest, !hold_all)) {
 +		memtest = 0;
 +	}
 +	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
 +		uint32_t run_adopted = 0, run_refused = 0;
++		const bool more = arm_vm_outside_range_more(i);
++		const bool hold = memtest != 0 && (hold_all || more);
++		char note[80] = "";
 +
-+		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
++		if (more && !hold) {
++			run_adopted = ml_adopt_more(base, end, note, sizeof(note));
++			run_refused = (uint32_t)atop(end - base) - run_adopted;
++		}
++		for (pmap_paddr_t pa = more && !hold ? end : base; pa < end; pa += PAGE_SIZE) {
 +			const ppnum_t pn = (ppnum_t)atop(pa);
 +
 +			const kern_return_t kr = pmap_adopt_outside_page(pn);
@@ -7150,9 +7329,9 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +				run_refused++;
 +				continue;
 +			}
-+			if (memtest != 0) {
++			if (hold) {
 +				/* held for the test: the VM gets it after pass C, if it stays good */
-+				const uint32_t bit = ml_memtest_runs[i].first + (uint32_t)atop(pa - base);
++				const uint32_t bit = ml_memtest_runs[held_runs].first + (uint32_t)atop(pa - base);
 +
 +				ml_memtest_good[bit / 64] |= 1ULL << (bit % 64);
 +			} else {
@@ -7160,15 +7339,24 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +			}
 +			run_adopted++;
 +		}
-+		printf("memory outside the span: run %u 0x%llx + 0x%llx (%s the window): %u pages adopted, %u refused\n", i,
++		printf("memory outside the span: run %u 0x%llx + 0x%llx (%s the window): %u pages adopted, %u refused%s\n", i,
 +		    (unsigned long long)base, (unsigned long long)(end - base), base < gPhysBase ? "below" : "above",
-+		    run_adopted, run_refused);
++		    run_adopted, run_refused, note);
 +		adopted += run_adopted;
 +		refused += run_refused;
-+		runs++;
++		if (hold) {
++			held += run_adopted;
++			held_runs++;
++		}
++		if (more) {
++			more_pages += run_adopted;
++			more_runs += run_adopted != 0;
++		} else {
++			runs++;
++		}
 +	}
-+	if (adopted != 0 && memtest == 0) {
-+		const uint64_t bytes = ptoa_64(adopted);
++	if (adopted != held) {
++		const uint64_t bytes = ptoa_64(adopted - held);
 +
 +		max_mem += bytes;
 +		max_mem_actual += bytes;
@@ -7183,12 +7371,14 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
 +	    "aperture 0x%llx; max_mem 0x%llx -> 0x%llx, max_mem_actual 0x%llx\n", arm_vm_outside_listed, runs,
 +	    arm_vm_outside_ignored, (unsigned long long)gPhysBase, (unsigned long long)gPhysSize,
 +	    (unsigned long long)arm_vm_outside_va, max_mem_before, (uint64_t)max_mem, (uint64_t)max_mem_actual);
-+	if (adopted != 0 && memtest == 0) {
++	printf("iceram_more=%u: %u pages (%u MiB) in %u runs beside the loader's are %s\n", arm_vm_iceram_more, more_pages,
++	    more_pages >> 8, more_runs, memtest != 0 ? "held for the memtest" : "in use");
++	if (adopted != held) {
 +		kmem_user_wire_limits_memory_grew("memory outside the span");        /* FIX-685: the limits follow max_mem */
 +	}
 +	ml_carveouts_say();
 +	if (memtest != 0) {
-+		ml_memtest_boot(adopted);
++		ml_memtest_boot(held);
 +	}
 +}
 +STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, ml_adopt_outside_memory);
@@ -7397,7 +7587,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  /*
   *	Routine:        ml_static_mfree
   *	Function:
-@@ -2232,7 +3149,9 @@ ml_static_mfree(
+@@ -2232,7 +3287,9 @@ ml_static_mfree(
  
  
  	/* It is acceptable (if bad) to fail to free. */
@@ -7408,7 +7598,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  		return;
  	}
  
-@@ -2285,6 +3204,8 @@ ml_static_mfree(
+@@ -2285,6 +3342,8 @@ ml_static_mfree(
  		}
  	}
  
@@ -7417,7 +7607,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  	vm_page_lockspin_queues();
  	vm_page_wire_count -= freed_pages;
  	vm_page_wire_count_initial -= freed_pages;
-@@ -2534,6 +3455,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2534,6 +3593,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -7440,7 +7630,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2541,14 +3478,29 @@ void
+@@ -2541,14 +3616,29 @@ void
  ml_set_decrementer(uint32_t dec_value)
  {
  	cpu_data_t      *cdp = getCpuDatap();
@@ -7472,7 +7662,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  	}
  }
  
-@@ -2559,7 +3511,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2559,7 +3649,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -7481,7 +7671,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  }
  
  /**
-@@ -2571,7 +3523,7 @@ static inline uint64_t
+@@ -2571,7 +3661,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -7490,7 +7680,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2687,6 +3639,12 @@ ml_get_decrementer(void)
+@@ -2687,6 +3777,12 @@ ml_get_decrementer(void)
  		dec = (uint32_t)wide_val;
  		assert(wide_val == (uint64_t)dec);
  	}
@@ -7503,7 +7693,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  
  	return dec;
  }
-@@ -2754,7 +3712,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2754,7 +3850,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -7513,7 +7703,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2838,7 +3797,8 @@ wfe_timeout_configure(void)
+@@ -2838,7 +3935,8 @@ wfe_timeout_configure(void)
  	} else {
  		events_per_sec = USEC_PER_SEC;
  	}
@@ -7523,7 +7713,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -2871,6 +3831,73 @@ wfe_timeout_configure(void)
+@@ -2871,6 +3969,73 @@ wfe_timeout_configure(void)
  	arm64_eventi = bit_index;
  }
  
@@ -7597,7 +7787,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..a49a5b04bd8ea307447ab8f901c59e4d
  boolean_t
  ml_delay_should_spin(uint64_t interval)
  {
-@@ -3022,10 +4049,291 @@ ml_task_set_jop_pid_from_shared_region(task_t task, boolean_t disable_user_jop)
+@@ -3022,10 +4187,291 @@ ml_task_set_jop_pid_from_shared_region(task_t task, boolean_t disable_user_jop)
  	task_unlock(task);
  }
  

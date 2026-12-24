@@ -1136,7 +1136,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..0fa3d4d191584c30327e231b9fb41936
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac74d53f934 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4323345f2 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -1173,13 +1173,14 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  #if CONFIG_DTRACE
  	dtrace_proc_exec(p);
  #endif
-@@ -2928,6 +2948,46 @@ struct execsw {
+@@ -2928,6 +2948,47 @@ struct execsw {
  };
  
  
 +/* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet family 0x20 = no "hakios: posix_spawn" lines for an exec_deny refusal */
 +extern uint32_t hakios_icequiet(uint32_t family);
 +static bool native_exec_denied(struct vnode *vp);
++static bool native_exec_xpc(struct vnode *vp, bool tell);
 +/* The stand-in for a daemon on the deny-exec list: see native_exec_denied. */
 +static TUNABLE_STR(native_exec_stand_in, 128, "exec-stand-in", "/private/var/ngpu/bin/unixnu-absentd");
 +
@@ -1220,7 +1221,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  /*
   * exec_activate_image
   *
-@@ -2956,6 +3016,65 @@ struct execsw {
+@@ -2956,6 +3017,65 @@ struct execsw {
   *	<ex_imgact>:???			[anything an imgact can return]
   *	EDEADLK				Process is being terminated
   */
@@ -1286,7 +1287,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  static int
  exec_activate_image(struct image_params *imgp)
  {
-@@ -2964,6 +3083,7 @@ exec_activate_image(struct image_params *imgp)
+@@ -2964,6 +3084,7 @@ exec_activate_image(struct image_params *imgp)
  	int error;
  	int resid;
  	int once = 1;   /* save SGUID-ness for interpreted files */
@@ -1294,12 +1295,13 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  	int i;
  	int itercount = 0;
  	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
-@@ -3030,6 +3150,24 @@ again:
+@@ -3030,6 +3151,25 @@ again:
  	imgp->ip_ndp = ndp;     /* successful namei(); call nameidone() later */
  	imgp->ip_vp = ndp->ni_vp;       /* if set, need to vnode_put() at some point */
  
-+	/* A daemon on the deny-exec list runs as its stand-in when the board has one (native_exec_stand_in below). */
-+	if (!stood_in && native_exec_denied(imgp->ip_vp) && native_exec_stand_in_present(imgp->ip_vfs_context)) {
++	/* A daemon on the deny-exec list runs as its stand-in when the board has one (native_exec_stand_in below), an XPC service not. */
++	if (!stood_in && native_exec_denied(imgp->ip_vp) && !native_exec_xpc(imgp->ip_vp, false) &&
++	    native_exec_stand_in_present(imgp->ip_vfs_context)) {
 +		stood_in = 1;
 +#if CONFIG_MACF
 +		/* icestandin_asp: mark the thread that will return to user space in the new image (see above). */
@@ -1319,7 +1321,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  	/*
  	 * Before we start the transition from binary A to binary B, make
  	 * sure another thread hasn't started exiting the process.  We grab
-@@ -3160,6 +3298,7 @@ bad:
+@@ -3160,6 +3300,7 @@ bad:
  	proc_transend(p, 0);
  
  bad_notrans:
@@ -1327,7 +1329,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -4435,6 +4574,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -4435,6 +4576,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  {
  	proc_t p = ap;
  	int hk_stage = 0;       /* hakios: which step a failed spawn stopped at (see bad:) */
@@ -1335,7 +1337,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  	user_addr_t pid = uap->pid;
  	int ival[2];            /* dummy retval for setpgid() */
  	char *subsystem_root_path = NULL;
-@@ -4545,6 +4685,19 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -4545,6 +4687,19 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		}
  
  		if (px_args.attr_size != 0) {
@@ -1355,7 +1357,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  			/*
  			 * We are not copying the port_actions pointer,
  			 * because we already have it from px_args.
-@@ -5327,7 +5480,13 @@ bad_px_sa:
+@@ -5327,7 +5482,13 @@ bad_px_sa:
  	}
  
  bad:
@@ -1370,7 +1372,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn %s: error %d at stage %d (uid %d)\n",
  		    imgp && imgp->ip_strings ? imgp->ip_strings : "?", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
  	}
-@@ -5882,7 +6041,7 @@ bad:
+@@ -5882,7 +6043,7 @@ bad:
  #endif
  
  	assert(spawn_no_exec || exec_failure_reason == NULL);
@@ -1379,7 +1381,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn returns %d, last stage %d (uid %d)\n", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
  	}
  	return error;
-@@ -6909,12 +7068,43 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+@@ -6909,12 +7070,43 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
  }
  
  /*
@@ -1428,7 +1430,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  
  static bool
  exec_denied(struct image_params *imgp)
-@@ -6942,6 +7132,34 @@ exec_denied(struct image_params *imgp)
+@@ -6942,6 +7134,34 @@ exec_denied(struct image_params *imgp)
  			    imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL ? imgp->ip_ndp->ni_cnd.cn_pnbuf : "(no path)");
  		}
  	}
@@ -1463,7 +1465,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  	if (*p == 0) {
  		return false;
  	}
-@@ -6957,6 +7175,14 @@ exec_denied(struct image_params *imgp)
+@@ -6957,6 +7177,14 @@ exec_denied(struct image_params *imgp)
  			if (said++ < 8) {
  				printf("exec: %.*s refused (boot-arg exec_deny)\n", (int)namelen, name);
  			}
@@ -1478,7 +1480,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  			return true;
  		}
  		if (*p == ',') {
-@@ -6978,6 +7204,7 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6978,6 +7206,7 @@ exec_extract_strings(struct image_params *imgp)
  	user_addr_t     envv = imgp->ip_user_envv;
  
  	if (exec_denied(imgp)) {
@@ -1486,7 +1488,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  		return EPERM;
  	}
  
-@@ -7736,6 +7963,298 @@ bad:
+@@ -7736,6 +7965,336 @@ bad:
   *	vnode_getattr:???
   *	vnode_authorize:???
   */
@@ -1782,23 +1784,63 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +	return denied;
 +}
 +
++/*
++ * P123-W16, icexpc_fail=1 (code default 0, as before, until a test start has shown it): a denied program that is an XPC service inside a
++ * bundle (".../XPCServices/X.xpc/Contents/MacOS/X": ReportCrashService, IntelligencePlatformComputeService and
++ * BackgroundShortcutRunner of the default list) does not run as the stand-in; its start fails with EBADARCH.
++ * Why: the stand-in cannot answer for one. It takes the Mach services that /System/Library/LaunchDaemons/<label>.plist names
++ * (absentd.c), an XPC service has no such file, so it takes none and sits there. The program that asked waits for ever, and does not
++ * end when launchd tells it to: BiomeAgent and ReportCrash held up log-outs and restarts for launchd's 5 s before it killed them
++ * (the owner's log of 20 to 22 Dec: 13 of 13 and 18 of 18 times with such a stand-in there; the one time without, 0.2 s;
++ * "Userspace teardown took: 5026 ms" at the restart of 22 Dec), and what crashed stays in memory until then.
++ * What a failed start does stands in the same log: an XPC service for x86-64 (CarbonComponentScannerXPC, no Rosetta here) fails with
++ * this very error at every start of the system, launchd says once that it "will not launch until it fires", asks no second time,
++ * and the program that asked goes on (61 of 61). Whether one of ours is asked for again and again, the line's count shows.
++ */
++static bool
++native_exec_xpc(struct vnode *vp, bool tell)
++{
++	static uint32_t said;
++	uint32_t on = 0, n;
++	int len = MAXPATHLEN;
++	bool is;
++	char *path;
++
++	if (!PE_parse_boot_argn("icexpc_fail", &on, sizeof(on)) || on == 0) {
++		return false;
++	}
++	path = zalloc(ZV_NAMEI);
++	is = vn_getpath(vp, path, &len) == 0 && strnstr(path, ".xpc/Contents/MacOS/", (size_t)len) != NULL;
++	if (is && tell) {
++		n = os_atomic_inc(&said, relaxed);
++		if (n < 8 || (n & (n - 1)) == 0) {
++			printf("icexpc_fail: %s does not start for %s[%d], %u so far\n", path, proc_best_name(current_proc()),
++			    proc_pid(current_proc()), n);
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return is;
++}
++
  static int
  exec_check_permissions(struct image_params *imgp)
  {
-@@ -7749,6 +8268,9 @@ exec_check_permissions(struct image_params *imgp)
+@@ -7749,6 +8308,9 @@ exec_check_permissions(struct image_params *imgp)
  	if (!vnode_isreg(vp)) {
  		return EACCES;
  	}
 +	if (native_exec_denied(vp)) {
-+		return EPERM;
++		return native_exec_xpc(vp, true) ? EBADARCH : EPERM;
 +	}
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,53 +8816,3522 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,80 +8856,3549 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
+-static int
+-load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
 +#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
 +#if !DEVELOPMENT && !DEBUG
 +#error The offline owner cache mount is a development instrument
@@ -1828,10 +1870,60 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +void native_owner_cache_checkpoint(int, int);
 +__attribute__((noinline)) void
 +native_owner_cache_checkpoint(int status, int authorized)
-+{
+ {
+-	int retval[2];
+-	int error;
+-	struct execve_args init_exec_args;
+-	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
+-
+-	/*
+-	 * Validate inputs and pre-conditions
+-	 */
+-	assert(p);
+-	assert(scratch_addr);
+-	assert(path);
+-
+-	/*
+-	 * Copy out program name.
+-	 */
+-	size_t path_length = strlen(path) + 1;
+-	argv0 = scratch_addr;
+-	error = copyout(path, argv0, path_length);
+-	if (error) {
+-		return error;
+-	}
+-
+-	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
+-
+-	/*
+-	 * Put out first (and only) argument, similarly.
+-	 * Assumes everything fits in a page as allocated above.
+-	 */
+-	if (boothowto & RB_SINGLE) {
+-		const char *init_args = "-s";
+-		size_t init_args_length = strlen(init_args) + 1;
+-
+-		argv1 = scratch_addr;
+-		error = copyout(init_args, argv1, init_args_length);
+-		if (error) {
+-			return error;
+-		}
+-
+-		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
+-	}
+-
+-	if (proc_is64bit(p)) {
+-		user64_addr_t argv64bit[3] = {};
+-
+-		argv64bit[0] = argv0;
+-		argv64bit[1] = argv1;
+-		argv64bit[2] = USER_ADDR_NULL;
 +	__asm__ volatile("" : : "r"(status), "r"(authorized) : "memory");
 +}
-+
+ 
+-		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
+-		if (error) {
+-			return error;
 +/*
 + * The SystemOS volume is the APFS volume of a verified window of its own. IOKit's matching threads publish its IOMedia and
 + * the BSD node; nothing in bsd_init waits for them (IOFindBSDRoot waits for the root volume only), and
@@ -1842,14 +1934,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 + * owner-volume-wait ms (default 30000; 0 = the one look, as before), and the log names the wait. A volume that never comes
 + * still ends in the caller's panic.
 + */
- static int
--load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
++static int
 +native_owner_volume_device_wait(const char *name, const char *uuid, dev_t *device, char *path, size_t size)
- {
--	int retval[2];
--	int error;
--	struct execve_args init_exec_args;
--	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
++{
 +	extern void IOSleep(unsigned int);
 +	uint32_t limit_ms = 30000, looks = 1;
 +	uint64_t start = mach_absolute_time(), waited_ns = 0;
@@ -1860,11 +1947,21 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +			printf("offline owner: the %s volume %s did not come in %llu ms (%u looks)\n", name, uuid,
 +			    waited_ns / NSEC_PER_MSEC, looks);
 +			return 0;
-+		}
+ 		}
+-	} else {
+-		user32_addr_t argv32bit[3] = {};
+-
+-		argv32bit[0] = (user32_addr_t)argv0;
+-		argv32bit[1] = (user32_addr_t)argv1;
+-		argv32bit[2] = USER_ADDR_NULL;
+-
+-		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
+-		if (error) {
+-			return error;
 +		if (looks == 1) {
 +			printf("offline owner: waiting for the %s volume %s (not published yet; at most %u ms)\n", name, uuid,
 +			    limit_ms);
-+		}
+ 		}
 +		IOSleep(50);
 +		looks++;
 +	}
@@ -1872,16 +1969,16 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +		absolutetime_to_nanoseconds(mach_absolute_time() - start, &waited_ns);
 +		printf("offline owner: the %s volume %s came after %llu ms (%u looks): %s\n", name, uuid,
 +		    waited_ns / NSEC_PER_MSEC, looks, path);
-+	}
+ 	}
 +	return 1;
 +}
  
 -	/*
--	 * Validate inputs and pre-conditions
+-	 * Set up argument block for fake call to execve.
 -	 */
--	assert(p);
--	assert(scratch_addr);
--	assert(path);
+-	init_exec_args.fname = argv0;
+-	init_exec_args.argp = scratch_addr;
+-	init_exec_args.envp = USER_ADDR_NULL;
 +static int
 +native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
 +{
@@ -2012,13 +2109,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +	return error;
 +}
 +#endif
- 
--	/*
--	 * Copy out program name.
--	 */
--	size_t path_length = strlen(path) + 1;
--	argv0 = scratch_addr;
--	error = copyout(path, argv0, path_length);
++
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
 +#if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
 +#error Scratch Data mounting requires the authenticated original OS startup path
@@ -2060,26 +2151,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +	int error;
 +	*stage = 1;
 +	error = vnode_lookup(source, 0, &probe, vfs_context_current());
- 	if (error) {
--		return error;
++	if (error) {
 +		*status = error;
 +		return;
- 	}
--
--	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
--
--	/*
--	 * Put out first (and only) argument, similarly.
--	 * Assumes everything fits in a page as allocated above.
--	 */
--	if (boothowto & RB_SINGLE) {
--		const char *init_args = "-s";
--		size_t init_args_length = strlen(init_args) + 1;
--
--		argv1 = scratch_addr;
--		error = copyout(init_args, argv1, init_args_length);
--		if (error) {
--			return error;
++	}
 +	vnode_put(probe);
 +	probe = NULLVP;
 +	*stage = 2;
@@ -2111,9 +2186,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +			vnode_put(probe);
 +			probe = NULLVP;
 +			*stage = 5;
- 		}
--
--		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
++		}
 +	}
 +	*status = error;
 +}
@@ -5345,27 +5418,42 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
 +		}
 +
 +		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
- 	}
- 
--	if (proc_is64bit(p)) {
--		user64_addr_t argv64bit[3] = {};
--
++	}
++
 +	if (proc_is64bit(p)) {
 +		user64_addr_t argv64bit[3] = {};
 +
- 		argv64bit[0] = argv0;
- 		argv64bit[1] = argv1;
- 		argv64bit[2] = USER_ADDR_NULL;
-@@ -8367,7 +12358,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
- 	 */
- 	init_exec_args.fname = argv0;
- 	init_exec_args.argp = scratch_addr;
--	init_exec_args.envp = USER_ADDR_NULL;
++		argv64bit[0] = argv0;
++		argv64bit[1] = argv1;
++		argv64bit[2] = USER_ADDR_NULL;
++
++		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
++		if (error) {
++			return error;
++		}
++	} else {
++		user32_addr_t argv32bit[3] = {};
++
++		argv32bit[0] = (user32_addr_t)argv0;
++		argv32bit[1] = (user32_addr_t)argv1;
++		argv32bit[2] = USER_ADDR_NULL;
++
++		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
++		if (error) {
++			return error;
++		}
++	}
++
++	/*
++	 * Set up argument block for fake call to execve.
++	 */
++	init_exec_args.fname = argv0;
++	init_exec_args.argp = scratch_addr;
 +	init_exec_args.envp = envp;
  
  	/*
  	 * So that init task is set with uid,gid 0 token
-@@ -8435,6 +12426,20 @@ load_init_program(proc_t p)
+@@ -8435,6 +12466,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -5386,7 +5474,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +12454,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +12494,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -5395,7 +5483,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +12465,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +12505,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -5404,7 +5492,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +12478,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +12518,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -5413,7 +5501,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..750d049aa3ab69503bb7795d10253ac7
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +12826,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +12866,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  
