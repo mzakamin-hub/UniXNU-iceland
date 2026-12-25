@@ -221,6 +221,9 @@ NW_NONE(nw_wifi_txq_taken)      /* WIFIRACE icewifi_spin: a constant = no frame 
 NW_NONE(nw_wifi_chan_list)      /* P123-K5: -1 = the object has no channel list: the menu keeps its fixed one */
 NW_NONE(nw_wifi_country)        /* P123-K6: -1 = the object cannot be asked for a country */
 NW_NONE(nw_wifi_scan_chan)      /* SURV10G W1 icewifi_fj: -1 = no channel call here: the menu sends the plain scan */
+NW_VOID(nw_wifi_awdl_set_events) NW_VOID(nw_wifi_awdl_status_get) NW_VOID(nw_wifi_awdl_sleep_quiesce)
+NW_NONE(nw_wifi_awdl_configure) NW_NONE(nw_wifi_awdl_tx) NW_NONE(nw_wifi_awdl_set_chanseq)
+NW_NONE(nw_wifi_awdl_tx_action) NW_NONE(nw_wifi_awdl_set_service_tlvs)
 
 /* INST17R7D (icewifi_eapol): the two calls eapolclient's keys need (hakios_iceland_wifimenu.c states them). A kernel whose object lacks them
  * gets these stubs: -4096, which wifimenu.c reads as "absent" (a real object refuses the probe's invalid cipher with another value). */

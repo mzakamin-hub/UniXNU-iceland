@@ -5484,3 +5484,15 @@ hakios_iceland_bt_quiesce(void)
 	bt_down("quiesce");
 }
 #endif /* XNU_TARGET_OS_OSX */
+
+/* Wave 7.26 AWDL ch 6 BT coexistence hook */
+static volatile int icebt_awdl_ch6_active;
+void sheng_bt_set_awdl_coex(int active);
+void
+sheng_bt_set_awdl_coex(int active)
+{
+	int next = active ? 1 : 0;
+	if (__atomic_exchange_n(&icebt_awdl_ch6_active, next, __ATOMIC_ACQ_REL) != next) {
+		printf("icebt: awdl ch6 coex=%d\n", next);
+	}
+}

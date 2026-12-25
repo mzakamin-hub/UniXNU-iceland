@@ -90,7 +90,17 @@ int hakios_iceland_net_csum(void);
 // icewifi_menu: bsd/dev/hakios_iceland_wifimenu.c (the word), and for bsd/net and IOUserClient.cpp: is this en0's interface?
 int hakios_iceland_wifimenu_on(void);
 int native_null_ethernet_is_iface(const void *softc);
+int native_null_ethernet_is_awdl_iface(const void *softc);
+int native_null_ethernet_awdl_enabled(void);
+void native_null_ethernet_awdl_ifnet_set(ifnet_t ifp);
+int native_null_ethernet_awdl_ioctl(unsigned long cmd, void *data);
+int native_null_ethernet_awdl_kreq(unsigned long cmd, void *req, void *buffer, uint32_t capacity);
 int native_null_ethernet_menu_ifalloc(const void *softc, const char *name, uint32_t unit);
+bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
+                                int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
+void sheng_ethernet_awdl_link(bool up);
+ifnet_t sheng_ethernet_awdl_ifnet(void);
+bool sheng_ethernet_awdl_mac(uint8_t out[6]);
 }
 
 namespace {
@@ -102,6 +112,13 @@ carrierAsked(void)
 {
 	uint32_t mode = 0;
 	return PE_parse_boot_argn("icewifi_net", &mode, sizeof(mode)) && (mode == 1 || mode == 2);
+}
+
+bool
+awdlAsked(void)
+{
+	uint32_t mode = 0;
+	return carrierAsked() && PE_parse_boot_argn("icewifi_awdl", &mode, sizeof(mode)) && mode == 1;
 }
 
 // op2pro: the device's Wi-Fi MAC from /chosen/mac-address-wifi0 (matches CHRP ROM / IDENTITY.BIN).
@@ -123,6 +140,12 @@ chosenWifiAddress(IOEthernetAddress *address)
 }
 }
 
+namespace {
+int (*volatile gAwdlOutput)(mbuf_t);
+int (*volatile gAwdlRequest)(unsigned long, void *);
+int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
+}
+
 class NativeNullEthernet : public IOEthernetController {
 	OSDeclareDefaultStructors(NativeNullEthernet)
 
@@ -132,6 +155,7 @@ class NativeNullEthernet : public IOEthernetController {
 	// the carrier (icewifi_net): set once, in createWorkLoop() / start()
 	bool fCarrier = false;
 	bool fTxErrno = false;   // icewifi_txerr=1: a refused frame returns its errno (set in start(), carrier only)
+	bool fIsAwdl = false;    // icewifi_awdl=1: virtual awdl0 P2P interface
 	volatile bool fLinkUp = false;
 	IOWorkLoop *fWorkLoop = nullptr;
 	IONetworkMedium *fMedium = nullptr;
@@ -161,6 +185,13 @@ public:
 	UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
 	UInt32 outputPacket(mbuf_t packet, void *) override
 	{
+		if (fIsAwdl) {
+			int (*out)(mbuf_t) = gAwdlOutput;
+			if (!out) { freePacket(packet); ++fTxDrops; return kIOReturnOutputDropped; }
+			if (out(packet) != 0) { ++fTxDrops; return kIOReturnOutputDropped; }
+			++fTxFrames;
+			return kIOReturnOutputSuccess;
+		}
 		const int refused = fCarrier && fLinkUp ? hakios_iceland_net_output(packet) : ENETDOWN;
 		freePacket(packet);
 		if (refused != 0) {
@@ -201,6 +232,8 @@ public:
 	uint32_t fRxHeld = 0, fRxLimit = 0, fRxMaxHeld = 0;
 	uint64_t fRxFrames = 0, fRxFlushes = 0;
 	int carrierName(char *name, size_t size);
+	void setIsAwdl(bool v) { fIsAwdl = v; }
+	void copyAddress(uint8_t out[6]) const { memcpy(out, fAddress.bytes, 6); }
 	void carrierAddress(const uint8_t *address) { memcpy(fAddress.bytes, address, sizeof(fAddress.bytes)); }
 	void carrierCounts(uint64_t *enables, uint64_t *sent, uint64_t *dropped) { *enables = fEnables; *sent = fTxFrames; *dropped = fTxDrops; }
 };
@@ -211,12 +244,90 @@ namespace {
 NativeNullEthernet *gCarrier;   // the one controller, once it is a started carrier; never cleared (it lives as long as the system)
 IOEthernetInterface *gEnIface;     // op2pro: en0's interface, set before it is registered; never cleared
 IOEthernetInterface *gMenuIface;   // icewifi_menu: the carrier's interface, set before it is registered; never cleared
+NativeNullEthernet *gAwdlCarrier;  // icewifi_awdl=1: awdl0 controller (opt-in, default NULL)
+IOEthernetInterface *gAwdlIface;   // icewifi_awdl=1: awdl0 interface
+ifnet_t gAwdlIfnet;
+volatile bool gAwdlEnabled;
+volatile SInt32 gAwdlSpawned;
+void awdlSpawnWorker(void *, wait_result_t);
 }
 
 int
 native_null_ethernet_is_iface(const void *softc)
 {
 	return gMenuIface != nullptr && softc == gMenuIface;
+}
+
+int
+native_null_ethernet_is_awdl_iface(const void *softc)
+{
+	return gAwdlIface != nullptr && softc == gAwdlIface;
+}
+
+int
+native_null_ethernet_awdl_enabled(void)
+{
+	return gAwdlEnabled ? 1 : 0;
+}
+
+void
+native_null_ethernet_awdl_ifnet_set(ifnet_t ifp)
+{
+	gAwdlIfnet = ifp;
+}
+
+int
+native_null_ethernet_awdl_ioctl(unsigned long cmd, void *data)
+{
+	int (*fn)(unsigned long, void *) = gAwdlRequest;
+	return fn ? fn(cmd, data) : ENXIO;
+}
+
+int
+native_null_ethernet_awdl_kreq(unsigned long cmd, void *req, void *buffer, uint32_t capacity)
+{
+	int (*fn)(unsigned long, void *, void *, uint32_t) = gAwdlKernelRequest;
+	return fn ? fn(cmd, req, buffer, capacity) : ENXIO;
+}
+
+bool
+sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
+                           int (*kernelRequest)(unsigned long, void *, void *, uint32_t))
+{
+	if (!awdlAsked() || !output) return false;
+	gAwdlRequest = request;
+	gAwdlKernelRequest = kernelRequest;
+	gAwdlOutput = output;
+	if (gAwdlCarrier != nullptr && gAwdlIfnet != nullptr) { (void)gAwdlCarrier->carrierLink(false); }
+	return true;
+}
+
+void
+sheng_ethernet_awdl_link(bool up)
+{
+	if (gAwdlCarrier) (void)gAwdlCarrier->carrierLink(up);
+}
+
+ifnet_t
+sheng_ethernet_awdl_ifnet(void)
+{
+	return gAwdlIfnet;
+}
+
+bool
+sheng_ethernet_awdl_mac(uint8_t out[6])
+{
+	if (!out) return false;
+	if (gAwdlCarrier) {
+		gAwdlCarrier->copyAddress(out);
+		return true;
+	}
+	IOEthernetAddress addr = {{0x02, 0x49, 0x43, 0x45, 0x4c, 0x01}};
+	(void)chosenWifiAddress(&addr);
+	addr.bytes[0] = uint8_t((addr.bytes[0] & 0xfeu) | 0x02u);
+	addr.bytes[5] ^= 0x01u;
+	memcpy(out, addr.bytes, 6);
+	return true;
 }
 
 // ifnet_allocate_extended(), from the family's attachToDataLinkLayer: en0's ifnet is made now (after setUnitNumber(0)).
@@ -230,12 +341,25 @@ native_null_ethernet_menu_ifalloc(const void *softc, const char *name, uint32_t 
 		return 0;
 	}
 	snprintf(bsd, sizeof(bsd), "%s%u", name, unit);
+	if (gAwdlIface != nullptr && softc == gAwdlIface) {
+		gAwdlIface->setProperty("IOInterfaceName", "awdl0");
+		gAwdlIface->setProperty(kIOBSDNameKey, "awdl0");
+		gAwdlIface->setProperty(kIOBuiltin, kOSBooleanTrue);
+		IOLog("icewifi_awdl: awdl0 is made as a virtual Wi-Fi AWDL interface (subfamily Wi-Fi, IFEF_AWDL)\n");
+		return 2;
+	}
 	if (gEnIface != nullptr && softc == gEnIface) {
 		gEnIface->setProperty("IOInterfaceName", bsd);
 		gEnIface->setProperty(kIOBuiltin, kOSBooleanTrue);
 		gEnIface->setProperty(kIOPrimaryInterface, kOSBooleanTrue);
 		if (gMenuIface != nullptr && softc == gMenuIface) {
 			IOLog("icewifi_menu: %s is made as a primary built-in Wi-Fi interface (subfamily Wi-Fi, IOPrimaryInterface)\n", bsd);
+			if (awdlAsked() && OSCompareAndSwap(0, 1, &gAwdlSpawned)) {
+				thread_t awdlThread = THREAD_NULL;
+				if (kernel_thread_start(awdlSpawnWorker, nullptr, &awdlThread) == KERN_SUCCESS) {
+					thread_deallocate(awdlThread);
+				}
+			}
 			return 1;
 		}
 		IOLog("NullEthernet: %s is built-in, the primary interface (IOBuiltin, IOPrimaryInterface, IOInterfaceName)\n", bsd);
@@ -426,11 +550,13 @@ NativeNullEthernet::start(IOService *provider)
 		// 29.9 s after the join). A reserved unit is honoured before that wait (ifnamer.c:3267-3282): the property
 		// "network-interface-unit-<prefix>", one or two uint32 (first and last unit), searched from the interface up
 		// through its parents (NetworkInterfaceUtil.c:187-226), as a Mac's device tree gives its built-in ports.
-		const uint32_t unit = 0;
-		OSData *reserved = OSData::withBytes(&unit, sizeof(unit));
-		if (reserved) {
-			setProperty("network-interface-unit-en", reserved);
-			reserved->release();
+		{
+			const uint32_t unit = fIsAwdl ? 15u : 0u;
+			OSData *reserved = OSData::withBytes(&unit, sizeof(unit));
+			if (reserved) {
+				setProperty("network-interface-unit-en", reserved);
+				reserved->release();
+			}
 		}
 	} else {
 		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeed);
@@ -441,14 +567,31 @@ NativeNullEthernet::start(IOService *provider)
 		setProperty("IOClassNameOverride", "IO80211Controller");
 	}
 	(void)chosenWifiAddress(&fAddress);
+	if (fIsAwdl) {
+		fAddress.bytes[0] = uint8_t((fAddress.bytes[0] & 0xfeu) | 0x02u);
+		fAddress.bytes[5] ^= 0x01u;
+	}
 	if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
 		IOLog("NullEthernet: cannot attach the interface\n");
 		return false;
 	}
+	if (fIsAwdl) {
+		fInterface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
+		fInterface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
+		fInterface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
+		fInterface->setProperty(kIOBuiltin, true);
+		gAwdlIface = fInterface;
+		gAwdlCarrier = this;
+		gAwdlEnabled = true;
+		fInterface->registerService(kIOServiceSynchronous);
+		IOLog("NullEthernet: icewifi_awdl=1: awdl0 virtual P2P interface attached\n");
+		return true;
+	}
 	if (menu) {
 		fInterface->setProperty("IO80211InterfaceRole", "Infrastructure");
 		// the daemons whose profiles allow only IO80211Family's user client and that open ours (IOUserClient.cpp's grant)
-		fInterface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
+		fInterface->setProperty("NativeSandboxGrantProcess",
+		    awdlAsked() ? "airportd,sharingd,wifivelocityd,wifip2pd,rapportd" : "airportd,sharingd,wifivelocityd");
 		gMenuIface = fInterface;
 		IOLog("NullEthernet: icewifi_menu=1: en0 is shown as Wi-Fi (IO80211Controller, IEEE 802.11 medium)\n");
 	}
@@ -503,6 +646,31 @@ enabled(void)
 }
 
 void
+awdlSpawnWorker(void *, wait_result_t)
+{
+	IOSleep(500);
+	IOService *parent = IOService::getResourceService();
+	NativeNullEthernet *awdlCtrl = OSTypeAlloc(NativeNullEthernet);
+	bool awdlAttached = false;
+	if (awdlCtrl) {
+		awdlCtrl->setIsAwdl(true);
+	}
+	bool awdlInit = parent && awdlCtrl && awdlCtrl->init(nullptr);
+	if (awdlInit) {
+		awdlCtrl->setName("NativeNullAwdl");
+	}
+	if (awdlInit && (awdlAttached = awdlCtrl->attach(parent)) && awdlCtrl->start(parent)) {
+		awdlCtrl->registerService();
+		awdlCtrl->retain();
+	} else {
+		if (awdlAttached && parent) awdlCtrl->detach(parent);
+		IOLog("NullEthernet: icewifi_awdl=1: awdl0 controller start failed\n");
+	}
+	OSSafeReleaseNULL(awdlCtrl);
+	thread_terminate(current_thread());
+}
+
+void
 worker(void *, wait_result_t)
 {
 	// sheng's ShengEthernet worker: the family kext first, so the parent class exists before ours is made.
@@ -529,6 +697,7 @@ worker(void *, wait_result_t)
 			controller->registerService();
 			controller->retain();   // held for the life of the system, as the family's own drivers are
 			native_null_ethernet_state = 1;
+			/* awdl0 spawns asynchronously in awdlSpawnWorker() after en0 is named (zero en0 unit-0 race). */
 		}
 	}
 	if (native_null_ethernet_state != 1) {

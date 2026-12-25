@@ -230,6 +230,8 @@ struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int las
 extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
 extern volatile uint64_t nw_wifi_where[4] __attribute__((weak));
 extern int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) __attribute__((weak));
+extern void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) __attribute__((weak));
+extern void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak));
 extern int nw_wifi_step(void) __attribute__((weak));
 extern void nw_wifi_stop(void) __attribute__((weak));
 
@@ -5137,10 +5139,18 @@ iceland_ath12k_driver(void)
 	(void)hakios_iceland_wifi_twt();        /* icewifi_twt: said once, before the first step */
 	(void)hakios_iceland_wifi_eht();        /* icewifi_eht: said once, before the first step */
 	(void)hakios_iceland_wifi_msisl();      /* PEER1 4.1: said once, before the first step */
+	if (sheng_wifi_awdl_start != NULL) {
+		uint8_t awdl_pmac[6] = {0};
+		struct nw_wifi_status st_awdl;
+		bzero(&st_awdl, sizeof(st_awdl));
+		if (nw_wifi_status_get != NULL) { nw_wifi_status_get(&st_awdl); memcpy(awdl_pmac, st_awdl.mac, 6); }
+		sheng_wifi_awdl_start(awdl_pmac);
+	}
 #endif
 	for (;;) {
 #if defined(XNU_TARGET_OS_OSX)
 		if (hakios_iceland_pcie_stopping()) {   /* the run's end (reset-after): stop cleanly, then the PCIe undo */
+			if (sheng_wifi_awdl_sleep_quiesce != NULL) { sheng_wifi_awdl_sleep_quiesce(); }
 			break;
 		}
 #else

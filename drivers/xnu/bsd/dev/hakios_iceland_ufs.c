@@ -2198,7 +2198,7 @@ out:
  * failed (7: all passed):
  *   1 no icevar, and the unit (READ CAPACITY(16), 4096-byte blocks) holds the windows
  *   2 LUN 0's GPT: header and entry CRCs (gpt_read)
- *   3 exactly one entry "userdata": block 36683776, 25169659 blocks, unique GUID 00000000-0000-0000-0000-000000000000
+ *   3 exactly one entry "userdata": block 36683776, 25169659 blocks, unique GUID 15DDB8B3-C9CF-FD6A-F111-14F46807C91B
  *     (W1-SHEET.md; the plan's section 6: the range check is bound to userdata's GUID)
  *   4 userdata's inner GPT (D-S8a, mk-userdata.py): "EFI PART", 92 bytes and their CRC, at inner block 1, 128 entries of
  *     128 bytes at inner block 2
@@ -2229,8 +2229,8 @@ out:
 #define U_FIRST                 36683776ULL     /* userdata on LUN 0 (W1-SHEET.md) */
 #define U_BLOCKS                25169659ULL
 #define W_TEST                  W_LOG           /* the self-test's scratch block */
-static const uint8_t userdata_guid[16] = {      /* 00000000-0000-0000-0000-000000000000 as a GPT entry holds it */
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+static const uint8_t userdata_guid[16] = {      /* 15DDB8B3-C9CF-FD6A-F111-14F46807C91B as a GPT entry holds it */
+	0xb3, 0xb8, 0xdd, 0x15, 0xcf, 0xc9, 0x6a, 0xfd, 0xf1, 0x11, 0x14, 0xf4, 0x68, 0x07, 0xc9, 0x1b
 };
 static uint32_t win_checked;            /* win_check's answer (7: all passed) */
 static uint64_t n_written;              /* blocks written in this boot */
