@@ -11,6 +11,7 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `configs/install-7.20-sipoff-kernel-args.toml` | (ours) |  |
 | `configs/install-7.23-sipoff-adt-variant.toml` | (ours) |  |
 | `configs/install-7.23-sipoff-kernel-args.toml` | (ours) |  |
+| `configs/install-7.24-sipoff-kernel-args.toml` | (ours) |  |
 | `configs/macos-qemu.config` | (ours) |  |
 | `configs/sm8850-README.md` | (ours) |  |
 | `configs/sm8850-soc.toml` | (ours) |  |

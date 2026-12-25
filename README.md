@@ -10,14 +10,28 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (25 December 2026)
 
-Current installed release on tablet storage: **`install-7.23-sipoff`** (kernel `p123-723-abc` `f816b83e` — 19 commits
-on top of `kernel-c6-721` `97e42576`: 8 `7.22` Apple ID/KeyStore/en0/persona/WindowServer commits through `dc465e7e`
-plus 11 `7.23` Track A + B kernel commits through `f816b83e`), paired with GPU user-space add-on `INSTALLCAND-723`
-(hashes in `configs/gpu-addon.pins`: NativeMetal A840 with PR #122 patch `0213`, `BaldurMetalGL.bundle`, `OPDTune.app`,
-`baldur-osk`), ADT variant `configs/install-7.23-sipoff-adt-variant.toml`, and boot line
-`configs/install-7.23-sipoff-kernel-args.toml` (`937 B`, 66 words). RAM-boot verified across `op2f`, `trka`, `trkb`,
-`trkb5`, and `trkabc`, and flashed to `macos-boot` on 25 Dec 2026 (`ro-baseline` PASS). Earlier `kernel-c6-721` remains
-in git history at `b30c7987`, `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+Current installed release on tablet storage: **`install-7.24-sipoff`** (kernel `p123-724-all` `38a11e2f` — 7 commits
+on top of `install-7.23-sipoff` `f816b83e`), paired with GPU user-space add-on `INSTALLCAND-724` (hashes in
+`configs/gpu-addon.pins`: NativeMetal A840 PR #122 `0213`, `BaldurMetalGL.bundle`, `OPDTune.app`, `baldur-osk`, and
+`org.unixnu.securetoken-disable.plist`), ADT variant `configs/install-7.23-sipoff-adt-variant.toml`, and boot line
+`configs/install-7.24-sipoff-kernel-args.toml` (`952 B`, 67 words). RAM-boot verified 100% PASS in `w724a` and
+`w724b` (including `AGX-GL-PROBE: PASS (fails=0)`), and flashed to `macos-boot` on 25 Dec 2026 (`s4-slot-i795`,
+`ro-baseline` PASS). Earlier `install-7.23-sipoff` remains in git history at `fb159f43`, `kernel-c6-721` at
+`b30c7987`, `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Highlights since `install-7.23-sipoff` (`f816b83e`..`38a11e2f`, 7 commits):
+
+- **Touch GENI SPI reliability + TouchCoalesce**: fixed `GSE_TX_FIFO_STAT` free-word check in `hakios_iceland_touch.c`,
+  lowered download clock to 8 MHz with automatic fallback to GPIO bit-bang SPI (`218 ms` FW download = **28x faster**
+  than bit-bang, 2/2 consecutive PASS in `w724a`/`w724b`), and added `icetouch_coal=8` stationary deadband filter
+  (`UniXNU` PR `#441`).
+- **Scheduler, NVRAM, Power & Daemons**: opt-in `sched-daemon-ecore=1` (`UniXNU` PR `#442` steers launchd daemons to
+  SM8850's 6 M-cores), keep `/options` as live `IODTNVRAM` (`OPPO-Pad-Mini` PR `#150`), `IOServicePM` active queue flags
+  (`UniXNU` PR `#438`), hardware-absent `com.apple.lskdd` disabled (`UniXNU-fuxi` PR `#73`), `RedwoodBattery` 100%-idle
+  `poweradapter` broadcast dedup (`UniXNU-fuxi` PR `#76`), and SIP-safe `org.unixnu.securetoken-disable.plist`
+  (`UniXNU` `68ce043a`).
+- **Live ADSP QSH Sensors (`icesns=1`)**: enabled alongside audio over our lock-free FastRPC RX ring (all 6 sensors
+  discovered; 3,825 accel + 1,553 lux live samples streamed in `w724b`).
 
 Highlights since `kernel-c6-721` (`97e42576`..`f816b83e`, 19 commits):
 

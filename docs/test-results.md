@@ -7,6 +7,15 @@ no panic, no SMMU fault and no unexpected exit, and the case's own rules (`scrip
 "Known artifacts" below are rule rows that fail for reasons outside the kernel (a word the line no longer carries,
 a log line split by another print, the short schedule).
 
+## 25 December 2026 (`install-7.24-sipoff` `38a11e2f` — 100% PASS & Flashed)
+
+| Run | Kernel | Verdict | Key Results |
+| --- | --- | --- | --- |
+| `w724a` | `p123-724-all` (`7058b30f`) | **PASS** | 0 panics/crashes/faults; `icetouch_geni=1` 8 MHz (`218 ms`, 28x speedup, touch ready); `icesns=1` all 6 sensors found (3,320 accel + 1,347 lux samples); `/options` live `IODTNVRAM`; `sched-daemon-ecore=1`; `LSKDD_COUNT=0`; `INSTALLCAND-723` live (`256/256` swaps). |
+| `w724b` | `p123-724-all` (`38a11e2f`) | **PASS** | 0 panics/crashes/faults; **`AGX-GL-PROBE: PASS (fails=0)`** (`SetIDMode(7)`, `SetShape(9)`, `CopyBufferPort(0x14)`, `ReadLock(12) out_sz=88`, `Broker Attach/Query/Present/Unreg`); `icetouch_geni=1` 8 MHz 2/2 PASS; `icetouch_coal=12`; `platform-sleep=1` installed cleanly; `icesns=1` (3,825 accel + 1,553 lux); `/options` `IODTNVRAM`. |
+
+Currently on tablet storage: **`install-7.24-sipoff`** (`38a11e2f` + `INSTALLCAND-724`, flashed 25 Dec 2026 via `s4-slot-i795`, `ro-baseline` PASS).
+
 ## 24 - 25 December 2026 (`install-7.22-sipoff` `dc465e7e` & `install-7.23-sipoff` `f816b83e` — Flashed)
 
 | Run | Kernel | Verdict | Key Results |

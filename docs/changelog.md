@@ -1,5 +1,20 @@
 # Changelog
 
+## install-7.24-sipoff (25 December 2026) — commit `38a11e2f` (flashed to `macos-boot`)
+
+- **RAM-boot verified 100% PASS (`w724a`, `w724b`) and flashed (`s4-slot-i795`, `ro-baseline` PASS)**: zero panics,
+  zero new crashes, zero SMMU/PAC/IRQ-storm faults; `AGX-GL-PROBE: PASS (fails=0)` across both `type=0x20`
+  (`IOGPUSurfaceMTL`) and `type=0x0` (GL Broker).
+- **Touch (`22171146`, `38a11e2f`)**: fixed GENI SPI TX FIFO overflow via `GSE_TX_FIFO_STAT`, lowered download clock to
+  8 MHz (`218 ms`, 28x speedup, 2/2 consecutive PASS) with automatic fallback to GPIO bit-bang SPI, and added
+  `icetouch_coal=8` (`UniXNU` PR `#441` TouchCoalesce deadband).
+- **Platform, Power & Scheduler (`4efe9f91..7058b30f`)**: `/options` kept as live `IODTNVRAM` (`OPPO-Pad-Mini` `#150`),
+  `sched-daemon-ecore=1` (`UniXNU` `#442`), `IOServicePM` queue `kActive` (`UniXNU` `#438`), `com.apple.lskdd` disabled
+  (`UniXNU-fuxi` `#73`), and `RedwoodBattery` 100%-idle `poweradapter` dedup (`UniXNU-fuxi` `#76`).
+- **Sensors & Userland (`icesns=1`, `INSTALLCAND-724`)**: enabled ADSP QSH accel + lux streaming alongside audio over
+  the lock-free FastRPC RX ring (3,825 accel + 1,553 lux live samples), added SIP-safe
+  `org.unixnu.securetoken-disable.plist` (`UniXNU` `68ce043a`), and verified `platform-sleep=1` installs cleanly.
+
 ## install-7.23-sipoff (25 December 2026) — commit `f816b83e` (flashed to `macos-boot`)
 
 - **RAM-boot verified (`trka`, `trkb`, `trkb5`, `trkabc`) and flashed (`s4-slot-i794`, `ro-baseline` PASS)**: zero

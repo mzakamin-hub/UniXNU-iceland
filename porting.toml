@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install-7.23-sipoff (25 Dec 2026, kernel p123-723-abc f816b83e, GPU add-on INSTALLCAND-723 with NativeMetal PR #122 patch 0213 + BaldurMetalGL + OPDTune + baldur-osk, 937 B boot line, ADT insecure_hpr=1 / fp-identity-scrambler-version=2). Verified across op2f, trka, trkb, trkb5, and trkabc. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install-7.24-sipoff (25 Dec 2026, kernel p123-724-all 38a11e2f, GPU add-on INSTALLCAND-724 with NativeMetal PR #122 patch 0213 + BaldurMetalGL + OPDTune + baldur-osk + SecureToken daemon, 952 B boot line with icetouch_geni=1 8MHz + icetouch_coal=8 + sched-daemon-ecore=1 + icesns=1 + icedpu_ubwc=1 + icebatt_slppoll=30000 + iceagx_gl=1). Verified 100% PASS in w724a + w724b. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
