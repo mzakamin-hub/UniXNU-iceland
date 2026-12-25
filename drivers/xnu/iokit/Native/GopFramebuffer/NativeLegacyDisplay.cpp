@@ -382,7 +382,7 @@ static uint8_t *halfTable() {
     if(table)return table;
     uint8_t *made=static_cast<uint8_t *>(IOMalloc(32768));
     if(!made)return nullptr;
-    unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
+    unsigned mode=2;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
     const uint16_t *thresholds=mode==2?native_half::kEncoded:native_half::kLinear;
     unsigned code=0;
     for(unsigned bits=0;bits<32768;++bits) {
@@ -1005,7 +1005,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool gpuRetired=false;
     // How a half-float surface is encoded (boot-arg fb-half=2: values already sRGB-encoded), as the GPU client converts it.
     static uint32_t halfOfferFormat() {
-        static int64_t half=-1;const unsigned mode=argOnce(half,"fb-half",1);       // CHK D5
+        static int64_t half=-1;const unsigned mode=argOnce(half,"fb-half",2);       // CHK D5
         return mode==2?NGP_RGBA16F_ENCODED:NGP_RGBA16F_LINEAR;
     }
     // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the

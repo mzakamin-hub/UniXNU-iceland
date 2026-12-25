@@ -306,7 +306,7 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * Built in so the kit2 tablet line has room for the owner-decision words (STATE 0z255); a line that still carries it
      * behaves as before, and text-fixup0= (empty) or another value on the line wins. "text-fixup: ... applied" shows it.
      */
-    " text-fixup0=dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"
+    " text-fixup0=dyld_shared_cache_arm64e.03,5e8a68c,08060037,1f2003d5"
     /*
      * S16 K4 CL-09 (15 Dec 2026): icepon=1 is no longer built in (STAB C-S9's PMIC power-on log is finished: it was read at
      * every boot, it gave its answer, nothing reads it any more). The reader (hakios_iceland_buttons.c icepon_thread) stays:

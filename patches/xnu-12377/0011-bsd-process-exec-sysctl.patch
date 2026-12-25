@@ -384,7 +384,7 @@ index ebcb79dc7a1152669181bc3112c852184ced5459..00000000000000000000000000000000
 -	return (int)(log2 * 30103 / 65536 / 1000);
 -}
 diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
-index ec19ee79e2209f89647a245107170854741494bd..8c233f6d2380da661ce953da0d084aa9bc1c7fce 100644
+index ec19ee79e2209f89647a245107170854741494bd..40b44b3b24319e83f496224261fffcf8a428b51f 100644
 --- a/bsd/dev/unix_startup.c
 +++ b/bsd/dev/unix_startup.c
 @@ -169,7 +169,21 @@ bsd_startupearly(void)
@@ -401,7 +401,7 @@ index ec19ee79e2209f89647a245107170854741494bd..8c233f6d2380da661ce953da0d084aa9
 +		 * a table of 32768 will recycle. A word of the kernel's own, read before the tree, because the kernel
 +		 * cannot change the ADT. A value under 1024 is ignored. kern.maxvnodes shows what was taken.
 +		 */
-+		uint32_t ice_vnodes = 32768;
++		uint32_t ice_vnodes = 78848;
 +
 +		(void)PE_parse_boot_argn("icevnodes", &ice_vnodes, sizeof(ice_vnodes));
 +		if (ice_vnodes >= 1024) {

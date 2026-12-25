@@ -1021,7 +1021,7 @@ tables_build(uint32_t binmask)
  * firmware": fw_check() says so and the driver stops after its read-only survey instead of starting the GPU, so
  * nothing touches the hardware with an empty image. base/tools/mk-adreno-firmware-object.py writes the strong
  * definitions from the pinned files and xnu-build.sh links them (XNU_GPU_FIRMWARE_OBJECT); the pins are
- * base/configs/gpu-firmware.pins, the bytes stay in ~/mainline/build and are never committed. Since SIZE1 (30 Nov,
+ * base/configs/gpu-firmware.pins, the bytes stay in ${ICELAND_ROOT}/build and are never committed. Since SIZE1 (30 Nov,
  * OD-SZ1 / R2 / R3) the private object puts all three into __BOOTDATA,__icekeep (the shared overflow section; GMU was in
  * __DATA,__data, SQE and zap in __DATA_CONST,__const): __BOOTDATA is never freed on this kernel and every image is only
  * read (memcpy into the TCM, the SQE buffer, the zap metadata), so nothing below depends on the section.

@@ -48,7 +48,7 @@ build/runs/dp3/test), NativeLegacyDisplay.cpp fakeXrLayout / fakeXrFrame, the va
 report's b3a8 counters. Seven more collection bindings in native_gop_{stubs,addresses}_26C5035r.s, written by
 build/runs/dp3/scripts/s08-bind-planes.py the way gen_abi.py writes the fixture's after checking each accessor's bytes in the
 collection: IOSurface's per-plane width, height, the two offset words, bytes per row, size and bytes per element (26C5035r
-0xfffffff00aee2a74 / 2b40 / 2810 / 28dc / 2da4 / 29a8 / 2e70). Without icedpfake nothing changes.
+addresses not published: docs/excluded.md). Without icedpfake nothing changes.
 Changed here (DP5): with icedpfake=1|2|3 the fake display publishes IOMFBSupportsICC = false (NativeLegacyDisplay.cpp startFake), so
 Core Animation does not treat it as ICC-managed and does not give it the 'b3a8' framebuffer SkyLight's compositor aborts on; and
 says, once per connection, the format of the first surface WindowServer swaps to it (fakeFormatSeen). The panel is unchanged.

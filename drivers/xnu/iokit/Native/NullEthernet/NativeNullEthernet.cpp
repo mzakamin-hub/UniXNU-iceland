@@ -568,8 +568,8 @@ NativeNullEthernet::start(IOService *provider)
 	}
 	(void)chosenWifiAddress(&fAddress);
 	if (fIsAwdl) {
-		fAddress.bytes[0] = uint8_t((fAddress.bytes[0] & 0xfeu) | 0x02u);
-		fAddress.bytes[5] ^= 0x01u;
+		/* Matches ShengEthernet.cpp, WifiAwdlCore.h sheng_awdl_derive_mac, and Ath12kWifi nw_p2p_derive_mac */
+		fAddress.bytes[0] = uint8_t(((fAddress.bytes[0] ^ 0x04u) & 0xfcu) | 0x02u);
 	}
 	if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
 		IOLog("NullEthernet: cannot attach the interface\n");

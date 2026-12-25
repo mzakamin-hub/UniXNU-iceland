@@ -206,12 +206,20 @@ struct nw_wifi_awdl_action_meta {
   uint32_t freq_mhz;
   uint64_t rx_ts_us;
 };
+#if defined(__has_feature) && __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+/* ath12k-w726.o is built without -fptrauth-function-pointer-type-discrimination
+ * and invokes these callbacks via blraaz (IA key, discriminator 0). */
+#define NW_AWDL_CB_PTRAUTH __ptrauth(ptrauth_key_function_pointer, 0, 0)
+#else
+#define NW_AWDL_CB_PTRAUTH
+#endif
 struct nw_wifi_awdl_events {
-  void (*rx)(const uint8_t *eth, size_t len);
-  void (*state_changed)(const struct nw_wifi_awdl_status *status);
-  void (*bt_coex_changed)(int ch6_active);
-  void (*action_rx)(const struct nw_wifi_awdl_action_meta *meta,
-                    const uint8_t *action_body, size_t len);
+  void (*NW_AWDL_CB_PTRAUTH rx)(const uint8_t *eth, size_t len);
+  void (*NW_AWDL_CB_PTRAUTH state_changed)(const struct nw_wifi_awdl_status *status);
+  void (*NW_AWDL_CB_PTRAUTH bt_coex_changed)(int ch6_active);
+  void (*NW_AWDL_CB_PTRAUTH action_rx)(const struct nw_wifi_awdl_action_meta *meta,
+                                       const uint8_t *action_body, size_t len);
 };
 void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev) __attribute__((weak_import));
 int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_override) __attribute__((weak_import));

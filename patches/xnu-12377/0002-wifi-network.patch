@@ -4271,7 +4271,7 @@ index e6ba1ec0c2b33b1e6e9e2256c1cdc8497319cf18..6f3d39b309e24b48ff03ece2eb1fe8b5
  
 -/* (as far as they have come by: the names help reading the log) */
 +/* the request names, as iPadOS 26.6.2 (23G90) IO80211.framework has them (its table at DSC 0x279f31998, entry n = request n;
-+ * ~/mainline/research/refs/wifi-native-2026-11-07/ioc-23G90/ioc_map_23G90.txt); 46cn4n */
++ * ${ICELAND_ROOT}/research/refs/wifi-native-2026-11-07/ioc-23G90/ioc_map_23G90.txt); 46cn4n */
 +static const char *const type_names[587] = {
 +	[1] = "SSID",
 +	[2] = "AUTH_TYPE",
@@ -11607,6 +11607,36 @@ index f1e9cf31cd1f0a24fa496907216de967c875f126..00000000000000000000000000000000
 -}
 -
 -#endif
+diff --git a/bsd/net/dlil.c b/bsd/net/dlil.c
+index 4e9ccc24176eac569ef8bc102a0e2462772134ec..e3fd8d6ca5ca70a5fb53ac84cbfd01d0392ac6b8 100644
+--- a/bsd/net/dlil.c
++++ b/bsd/net/dlil.c
+@@ -4854,6 +4854,10 @@ dlil_ifclassq_setup(struct ifnet *ifp, struct ifclassq *ifcq)
+ 	}
+ }
+ 
++#if defined(XNU_TARGET_OS_OSX)
++extern int native_null_ethernet_is_awdl_iface(const void *softc);
++#endif
++
+ errno_t
+ ifnet_attach(ifnet_t ifp, const struct sockaddr_dl *ll_addr)
+ {
+@@ -5332,6 +5336,14 @@ ifnet_attach(ifnet_t ifp, const struct sockaddr_dl *ll_addr)
+ 		ifp->if_na_ops->ni_finalize(ifp->if_na, ifp);
+ 	}
+ #endif /* SKYWALK */
++#if defined(XNU_TARGET_OS_OSX)
++	if (native_null_ethernet_is_awdl_iface(ifnet_softc(ifp))) {
++		if_set_eflags(ifp, IFEF_LOCALNET_PRIVATE | IFEF_IPV6_ND6ALT |
++		    IFEF_RESTRICTED_RECV | IFEF_AWDL | IFEF_NOACKPRI);
++		printf("icewifi_awdl: %s attached with eflags=0x%08x (IFEF_AWDL active)\n",
++		    ifp->if_xname, ifp->if_eflags);
++	}
++#endif
+ 	ifnet_lock_done(ifp);
+ 	dlil_if_unlock();
+ 
 diff --git a/bsd/net/if.c b/bsd/net/if.c
 index a7e643c2948d24fda337038a517a6a560dd08854..7e9cf7ed595d0e91fe4a3b6205886481dab67c64 100644
 --- a/bsd/net/if.c
@@ -11679,23 +11709,24 @@ index a7e643c2948d24fda337038a517a6a560dd08854..7e9cf7ed595d0e91fe4a3b6205886481
  			error = EOPNOTSUPP;
  			break;
 diff --git a/bsd/net/kpi_interface.c b/bsd/net/kpi_interface.c
-index bc7da6f5d4771e00bd31f324f4f2cade6ed5ce56..f74740184d76645acc0cdafe8f43bf4f056f9398 100644
+index bc7da6f5d4771e00bd31f324f4f2cade6ed5ce56..e7f771de3117ea1a329942cad33984cfe374b5c1 100644
 --- a/bsd/net/kpi_interface.c
 +++ b/bsd/net/kpi_interface.c
-@@ -206,6 +206,12 @@ ifnet_set_broadcast_addr(ifnet_t ifp,
+@@ -206,6 +206,13 @@ ifnet_set_broadcast_addr(ifnet_t ifp,
  	}
  }
  
 +#if defined(XNU_TARGET_OS_OSX)
 +/* iceland icewifi_menu + icewifi_awdl: iokit/Native/NullEthernet/NativeNullEthernet.cpp */
 +extern int native_null_ethernet_menu_ifalloc(const void *softc, const char *name, uint32_t unit);
++extern int native_null_ethernet_is_awdl_iface(const void *softc);
 +extern void native_null_ethernet_awdl_ifnet_set(ifnet_t ifp);
 +#endif
 +
  errno_t
  ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
      ifnet_t *interface)
-@@ -230,6 +236,20 @@ ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
+@@ -230,6 +237,20 @@ ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
  	    (einit.type & 0xFFFFFF00) != 0 || einit.type == 0) {
  		return EINVAL;
  	}
@@ -11716,7 +11747,7 @@ index bc7da6f5d4771e00bd31f324f4f2cade6ed5ce56..f74740184d76645acc0cdafe8f43bf4f
  
  #if SKYWALK
  	/* headroom must be a multiple of 8 bytes */
-@@ -341,6 +361,13 @@ ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
+@@ -341,6 +362,13 @@ ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
  		ifp->if_pre_enqueue     = einit.pre_enqueue;
  		ifp->if_start           = einit.start;
  		ifp->if_output_ctl      = einit.output_ctl;
@@ -11730,7 +11761,7 @@ index bc7da6f5d4771e00bd31f324f4f2cade6ed5ce56..f74740184d76645acc0cdafe8f43bf4f
  		ifp->if_output_sched_model = einit.output_sched_model;
  		ifp->if_output_bw.eff_bw = einit.output_bw;
  		ifp->if_output_bw.max_bw = einit.output_bw_max;
-@@ -706,6 +733,22 @@ ifnet_set_flags(ifnet_t interface, u_int16_t new_flags, u_int16_t mask)
+@@ -706,6 +734,22 @@ ifnet_set_flags(ifnet_t interface, u_int16_t new_flags, u_int16_t mask)
  	return 0;
  }
  
@@ -11753,6 +11784,19 @@ index bc7da6f5d4771e00bd31f324f4f2cade6ed5ce56..f74740184d76645acc0cdafe8f43bf4f
  u_int16_t
  ifnet_flags(ifnet_t interface)
  {
+@@ -792,6 +836,12 @@ ifnet_set_eflags(ifnet_t interface, u_int32_t new_flags, u_int32_t mask)
+ 	if (new_flags != 0) {
+ 		if_set_eflags(interface, (new_flags & mask));
+ 	}
++#if defined(XNU_TARGET_OS_OSX)
++	if (native_null_ethernet_is_awdl_iface(ifnet_softc(interface))) {
++		if_set_eflags(interface, IFEF_LOCALNET_PRIVATE | IFEF_IPV6_ND6ALT |
++		    IFEF_RESTRICTED_RECV | IFEF_AWDL | IFEF_NOACKPRI);
++	}
++#endif
+ 	ifnet_lock_done(interface);
+ 	if (interface->if_eflags & IFEF_AWDL_RESTRICTED &&
+ 	    !(oeflags & IFEF_AWDL_RESTRICTED)) {
 diff --git a/bsd/net/necp.c b/bsd/net/necp.c
 index 13e9296a093cd3a93a8eadf1eca4a8c08219f073..b9ffc0974d5786cd1a0bef1360d91d62f2287c0b 100644
 --- a/bsd/net/necp.c
