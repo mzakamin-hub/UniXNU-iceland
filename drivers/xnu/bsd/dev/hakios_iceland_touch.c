@@ -474,6 +474,7 @@ spi_byte_rx(void)
 #define GSE_S_IRQ_CLEAR         0x648u
 #define GSE_TX_FIFO             0x700u
 #define GSE_RX_FIFO             0x780u
+#define GSE_TX_FIFO_STAT        0x800u
 #define GSE_RX_FIFO_STAT        0x804u
 #define GSE_TX_WM               0x80cu
 #define GSE_RX_WM               0x810u
@@ -652,23 +653,27 @@ geni_spi_seg(struct geni_touch *g, const uint8_t *tx, uint8_t *rx, uint32_t len,
 			rx_rem -= bytes;
 		}
 		if ((st & GM_TX_WM) && tx_rem != 0u) {
-			uint32_t chunk = (g->tx_depth > 1u ? g->tx_depth - 1u : 1u) * 4u;
+			const uint32_t tx_used = grd(g->se, GSE_TX_FIFO_STAT) & 0x1ffffffu;
+			const uint32_t free_words = (tx_used < g->tx_depth) ? (g->tx_depth - tx_used) : 0u;
+			uint32_t chunk = free_words * 4u;
 			if (chunk > tx_rem) {
 				chunk = tx_rem;
 			}
-			const uint8_t *src = tx + (len - tx_rem);
-			uint32_t i = 0;
-			while (i < chunk) {
-				uint32_t w = 0;
-				const uint32_t n = chunk - i < 4u ? chunk - i : 4u;
-				for (uint32_t j = 0; j < n; j++) {
-					w |= (uint32_t)src[i++] << (8u * j);
+			if (chunk != 0u) {
+				const uint8_t *src = tx + (len - tx_rem);
+				uint32_t i = 0;
+				while (i < chunk) {
+					uint32_t w = 0;
+					const uint32_t n = chunk - i < 4u ? chunk - i : 4u;
+					for (uint32_t j = 0; j < n; j++) {
+						w |= (uint32_t)src[i++] << (8u * j);
+					}
+					gwr(g->se, GSE_TX_FIFO, w);
 				}
-				gwr(g->se, GSE_TX_FIFO, w);
-			}
-			tx_rem -= chunk;
-			if (tx_rem == 0u) {
-				gwr(g->se, GSE_TX_WM, 0u);
+				tx_rem -= chunk;
+				if (tx_rem == 0u) {
+					gwr(g->se, GSE_TX_WM, 0u);
+				}
 			}
 		}
 		if (st & GM_CMD_DONE) {
@@ -1254,6 +1259,14 @@ nvt_download(void)
 			}
 			if (i == 200) {
 				say("auto copy does not finish (%#x)\n", b[1]);
+				if (geni != NULL && geni->active) {
+					geni_recover(geni);
+					if (retry >= 1) {
+						say("icetouch_geni: download failed over GENI; falling back to bit-bang\n");
+						geni->active = false;
+						pins_to_gpio();
+					}
+				}
 				continue;
 			}
 		}
@@ -1271,6 +1284,14 @@ nvt_download(void)
 		if (tries < 0) {
 			say("download %d: the firmware does not start (reset state %#x)\n", retry, state);
 			read_bld_crc();
+			if (geni != NULL && geni->active) {
+				geni_recover(geni);
+				if (retry >= 1) {
+					say("icetouch_geni: download failed over GENI; falling back to bit-bang\n");
+					geni->active = false;
+					pins_to_gpio();
+				}
+			}
 			continue;
 		}
 		say("download %d: the firmware runs (reset state %#x after %d looks)\n", retry, state, tries);
@@ -1444,6 +1465,8 @@ to_display(uint32_t lx, uint32_t ly, uint32_t *x, uint32_t *y)
 	*y = (uint32_t)uy;
 }
 
+static uint32_t coal_db;                /* icetouch_coal=<deadband> (UniXNU #441): drop static move jitter */
+
 static void
 post(unsigned slot, bool touching, uint32_t lx, uint32_t ly)
 {
@@ -1451,6 +1474,14 @@ post(unsigned slot, bool touching, uint32_t lx, uint32_t ly)
 		uint32_t x, y;
 
 		to_display(lx, ly, &x, &y);
+		/* UniXNU #441 TouchCoalesce: deliver down/up immediately; drop stationary move micro-jitter */
+		if (down[slot] && coal_db != 0u) {
+			const uint32_t dx = x > last_x[slot] ? x - last_x[slot] : last_x[slot] - x;
+			const uint32_t dy = y > last_y[slot] ? y - last_y[slot] : last_y[slot] - y;
+			if (dx <= coal_db && dy <= coal_db) {
+				return;
+			}
+		}
 		/* every touch-down (up to 400), and the first 12 events of any kind */
 		if ((!down[slot] && seen.downs++ < 400) || seen.posted < 12) {
 			say("%s %u %s at %u, %u (chip %u, %u)\n", "finger", slot,
@@ -2160,7 +2191,7 @@ bring_up(uint32_t stage)
 			return false;
 		}
 	} else if (geni != NULL && geni->active) {
-		(void)geni_set_hz(geni, 12000000u);
+		(void)geni_set_hz(geni, 8000000u);
 		say("icetouch_geni: NT36536 identified over GENI SPI (%llu us); clock raised to %u Hz\n", now_us() - t0, geni->cur_hz);
 	}
 	if (stage < 2) {
@@ -2271,6 +2302,10 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 		uint32_t sh = 0;
 
 		PE_parse_boot_argn("icetouch_short", &sh, sizeof(sh));	/* S12-015: built in 1; =0 off */
+		if (PE_parse_boot_argn("icetouch_coal", &coal_db, sizeof(coal_db)) && coal_db > 0u) {
+			if (coal_db > 256u) { coal_db = 256u; }
+			say("icetouch_coal=%u: TouchCoalesce stationary move deadband active (UniXNU #441)\n", coal_db);
+		}
 		short_on = sh == 1;
 		if (short_on) {
 			say("icetouch_short=1: reads of %u bytes (header + slots 0..%u); the other %u bytes only when slot %u has a "
