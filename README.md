@@ -1,24 +1,42 @@
 # UniXNU iceland
 
-macOS 27.3 (26C5035r) on the OnePlus Pad 4, codename `iceland`, with the Qualcomm SM8850 ("kaanapali",
+macOS 27.3.1 (26C91) on the OnePlus Pad 4, codename `iceland`, with the Qualcomm SM8850 ("kaanapali",
 Snapdragon 8 Elite Gen 5). The repository follows the layout of the UniXNU device repositories
 ([UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)): a board description, a porting record, the board's drivers,
 an ordered xnu patch series, tools, scripts and documentation.
 
-The port runs from the tablet's own storage beside Linux (dual boot). It boots Apple's unmodified macOS 27.3 user
+The port runs from the tablet's own storage beside Linux (dual boot). It boots Apple's unmodified macOS 27.3.1 user
 space with an xnu kernel built from Apple's open source release plus the changes in this repository.
 
 ## Status (25 December 2026)
 
-Current installed release on tablet storage: **`install-7.26-sipoff`** (kernel `p123-w726-all` `b4997773` — Wave 7.26
-on top of `install-7.25-sipoff` `d6a0cbe6`), paired with `ath12k-w726.o` (AWDL/AirDrop engine + Peach WCN7880/QCC2072
-RX-descriptor adaptation), GPU user-space add-on `INSTALLCAND-725` (hashes in `configs/gpu-addon.pins`), ADT variant
-`configs/install-7.23-sipoff-adt-variant.toml`, and boot line `configs/install-7.26-sipoff-kernel-args.toml` (`841 B`,
-60 words — 111 B spare headroom, keeping literal `iceappleid=1` for userspace daemons). RAM-boot verified 100% PASS in `w726a` (`icewifi_awdl=0` default) and `w726f`
-(`icewifi_awdl=1` live `en0` + `awdl0` + `wifip2pd`), and flashed to `macos-boot` on 25 Dec 2026 (`s4-slot-i797`,
-`ro-baseline` PASS). Earlier `install-7.25-sipoff` remains in git history at `334d32b4`, `install-7.24-sipoff` at
-`ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at `b30c7987`, `install-7.20-sipoff` at `e7170a70`,
-`install-7.16r5e` at `a059578f`.
+Current installed release on tablet storage: **`install-7.27-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
+`wave727-26C91` `38f67783` — Wave 7.27 on top of `install-7.26-sipoff` `b4997773`), paired with `ss-w727` (`iceos_slot=2`
+zero-GPT-touch A/B slot-B storage support), `ath12k-w726.o` (AWDL/AirDrop engine + Peach WCN7880/QCC2072 RX-descriptor
+adaptation), GPU/user-space add-on `INSTALLCAND-727` (hashes in `configs/gpu-addon.pins`, with `26C91`-targeted
+`bluetoothd` + `QcaBTType0.dylib` and `26C91` trustcache), ADT variant `configs/install-7.27-sipoff-adt-variant.toml`
+(`26C91` OS volume UUID `F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot line
+`configs/install-7.27-sipoff-kernel-args.toml` (`841 B`, 60 words — 111 B spare headroom, adding `iceos_slot=2`).
+RAM-boot verified 20/20 rules PASS in `w727c` against the existing persistent `Data` volume, and flashed to `macos-boot`
+on 25 Dec 2026 (`s4-slot-i798`, `ro-baseline` PASS, keeping Slot A `26C5035r` + `install-7.26-sipoff` intact for
+instant rollback). Earlier `install-7.26-sipoff` remains in git history at `3eb90822`, `install-7.25-sipoff` at
+`334d32b4`, `install-7.24-sipoff` at `ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at `b30c7987`,
+`install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Highlights since `install-7.26-sipoff` (`b4997773`..`38f67783`, Wave 7.27 — macOS 27.3.1 / `26C91` A/B Rebase):
+
+- **macOS 27.3.1 (`26C91`) Kernel & ABI Rebase**: regenerated all 632/632 Native ABI bindings (`*_addresses_26C91.s` +
+  `*_stubs_26C91.s` across `GopFramebuffer`, `IcelandHid`, `IcelandUsbHost`, `IcelandWatchdog`, `NullEthernet`,
+  `SoftwareAES`; 2,211/2,211 vtable slots & PAC diversities verified identical), applied upstream
+  `darwin26-launch-constraint-kpi` (3 new AMFI KPI accessors), updated `XnuPrelink` `fileset-26C91-symbols.json` and
+  `sb-rebind-26C91.py` (`0` unresolved refs, `0 B` `__DATA` growth), and updated `XNU_OWNER_{ROOT,CACHE,APP}_VOLUME_UUID`
+  + ADT `root-matching`/`boot-uuid`/`apfs-preboot-uuid` to `26C91`.
+- **Zero-Risk A/B Slot-B Staging (`iceos_slot=2`)**: extended `RootWindows` (`ss-w727`) to boot `26C91` `OS`, `SystemOS`,
+  `AppOS`, and `SHNGROOT` v2 `VerifiedRoot` policies from reserved `os-b` + `systemos-b` with zero GPT changes, leaving
+  Slot A (`26C5035r`), persistent `Data`, and Fedora (`/dev/sda16`) untouched.
+- **26C91 Userland & Bluetooth (`INSTALLCAND-727`)**: ported `QcaBluetooth` to `26C91` `bluetoothd` (64/64 verified
+  addresses, 52 patches + 11 capability slots) + `arm64e` `QcaBTType0.dylib`, built 4-module `26C91` trustcache
+  (18,828 hashes), and preserved all Wave 7.25/7.26 gains (`awdl0`, Chrome/Claude `26.3.0`, ColorOS ICC, Metal 2).
 
 Highlights since `install-7.25-sipoff` (`d6a0cbe6`..`b4997773`, Wave 7.26):
 

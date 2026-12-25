@@ -1,3 +1,9 @@
+## 25 December 2026 (`install-7.27-sipoff` `38f67783` — macOS 27.3.1 / `26C91`, 20/20 PASS & Flashed)
+
+| Run | Kernel | Verdict | Key Results |
+| --- | --- | --- | --- |
+| `w727c` | `wave727-26C91` (`38f67783`, `6238151b`, `iceos_slot=2`) | **PASS (20/20)** | `PRODUCT_VERSION=27.3.1`, `BUILD_VERSION=26C91`, `OSRELEASE=26.3.0`; all 3 Slot-B `26C91` VerifiedRoot volumes mounted (`OS` 14.39 GB, `SystemOS` 2.92 GB, `App` 52.4 MB) over persistent `Data`; 0 panics/SMMU/PAC/IRQ faults, 0 `.ips` crash reports; `en0` (`lqm 100`, 10/10 pings 0% loss, 3.0 ms avg) + `awdl0` UP + `wifip2pd` live; `26C91 bluetoothd` + `QcaBTType0.dylib` + `BlueTool` `/dev/cu.BLTH` probe clean; `NMAdrenoMetal` / `Metal 2` `3392x2400 @ 120 Hz` (`20/20` swaps accepted, 0 GPU faults); `CHROME_HEADLESS_PASS=1`. |
+
 ## 25 December 2026 (`install-7.26-sipoff` `b4997773` — 100% PASS & Flashed)
 
 | Run | Kernel | Verdict | Key Results |

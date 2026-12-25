@@ -1,5 +1,22 @@
 # Changelog
 
+## install-7.27-sipoff (25 December 2026) — commit `38f67783` (macOS 27.3.1 / `26C91`, flashed to `macos-boot`)
+
+- **RAM-boot verified 20/20 rules PASS (`w727c`) and flashed (`s4-slot-i798`, `ro-baseline` PASS)**: zero panics, zero
+  SMMU/PAC/IRQ-storm faults, zero `.ips` crash reports; `PRODUCT_VERSION=27.3.1`, `BUILD_VERSION=26C91`, `OSRELEASE=26.3.0`,
+  `FizzC26C91.arm64eSystemCryptex` mounted over existing persistent `Data`.
+- **macOS 27.3.1 (`26C91`) Kernel & Prelink Rebase (`b80a0e00`..`38f67783`)**: regenerated all 632/632 Native ABI
+  bindings against `26C91` `kernelcache.release.mac17j`, applied `darwin26-launch-constraint-kpi` for `26C91` AMFI
+  (`launch_constraint_data_get_{is_exec,caller_is_platform_binary,caller_is_xpc_launcher}`), updated `XnuPrelink`
+  (`fileset-26C91-symbols.json`) and `sb-rebind-26C91.py` (`0` unresolved refs, `0 B` `__DATA` growth), and updated
+  `XNU_OWNER_{ROOT,CACHE,APP}_VOLUME_UUID` + ADT (`adt-variant-727.toml`) to `26C91` volume UUIDs.
+- **Zero-Risk A/B Slot-B Staging (`iceos_slot=2`)**: staged `26C91` `OS`, `SystemOS`, `AppOS`, and gen-2 `VerifiedRoot`
+  hash tables into reserved `os-b` + `systemos-b` (full UFS SHA-256 readback PASS), keeping Slot A (`26C5035r`) and
+  `install-7.26-sipoff` (`i797`) intact for instant rollback.
+- **26C91 Bluetooth & Add-on (`INSTALLCAND-727`)**: patched `26C91` `bluetoothd` (64/64 verified addresses) + built
+  `arm64e` `QcaBTType0.dylib` and 4-module `26C91` trustcache (`18,828` hashes); live-verified `/dev/cu.BLTH` probe,
+  `en0` (`lqm 100`, `0%` ping loss), `awdl0` + `wifip2pd`, `NMAdrenoMetal` (`20/20` swaps, `120 Hz`), and `Google Chrome`.
+
 ## install-7.26-sipoff (25 December 2026) — commit `b4997773` (flashed to `macos-boot`)
 
 - **RAM-boot verified 100% PASS (`w726a`, `w726f`) and flashed (`s4-slot-i797`, `ro-baseline` PASS)**: zero panics,

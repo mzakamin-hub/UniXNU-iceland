@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install-7.26-sipoff (25 Dec 2026, kernel p123-w726-all b4997773 with Darwin 26.3.0 Chrome/Claude fix + ath12k-w726 AWDL/AirDrop with Peach QCC2072 RX-desc adaptation + deferred awdl0/IOUC event pipe/BT ch6 coex + ctxoff=0/amsengagementd/real idle sleep + qcomiris-w725 + opt-in pogo-kbd=4, GPU add-on INSTALLCAND-725, 828 B boot line). Verified 100% PASS in w726a + w726f. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3.1 (26C91) from its own storage beside Linux. Installed system: install-7.27-sipoff (25 Dec 2026, macOS 27.3.1 / 26C91 on Slot B via iceos_slot=2, kernel wave727-26C91 38f67783 with 632/632 26C91 Native ABI bindings + darwin26-launch-constraint-kpi + ss-w727 Slot-B RootWindows + Darwin 26.3.0 + ath12k-w726 AWDL/AirDrop + qcomiris-w725, GPU/userland add-on INSTALLCAND-727 with 26C91 bluetoothd/QcaBTType0 + 26C91 trustcache, 841 B boot line). Verified 20/20 PASS in w727c. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
