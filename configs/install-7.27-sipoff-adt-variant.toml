@@ -1,0 +1,21 @@
+# Wave 7.27 (macOS 27.3.1 / 26C91): inherits adt-variant-723.toml + updates
+# root_match_volume_uuid, boot-uuid, and apfs-preboot-uuid to 26C91 OS volume UUID.
+[payload.adt]
+root_match_volume_uuid = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
+
+[adt.chosen.string]
+"boot-uuid" = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
+"apfs-preboot-uuid" = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
+
+[adt.chosen.u64]
+"boot-epoch" = "1796689244"
+
+[adt.chosen.bytes]
+"syscfg-v2-data" = "676643531800000018000000000002000000000000000000"
+
+[adt.defaults.u32]
+"kern.vm_compressor" = 4
+"vmm-present" = 0
+"no-effaceable-storage" = 1
+"insecure_hpr" = 1
+"fp-identity-scrambler-version" = 2

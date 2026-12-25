@@ -7,3 +7,8 @@
 # <sha256>                                                            <bytes>   <name>
 dbcccdff5d5e9e2aaff26892027e45cc1ac04d373dba2d9408c534f048791eb1  20998648  gpu.addon
 4f01067bdfdbc9d544da094f06f3950a36a32e6cd12e55b9b287c1c531b8f792  451772  trustcache.bin
+
+# Wave 7.27 (25 Dec 2026, macOS 27.3.1 / 26C91): INSTALLCAND-727
+# Replaces 26C5035r bluetoothd + QcaBTType0.dylib with 26C91-targeted builds and 4-module 26C91 trustcache (18,828 hashes).
+install-7.27-sipoff gpu.addon       8211252bf37e33dc31f06160eb2a0ed2474356e79c320dc9c75b849ff0fba014  20973696
+install-7.27-sipoff trustcache.bin  311d37237bd38892b1e07c7bef2d34b367c1cef03ef6beb7509910932b1825e1  451988
