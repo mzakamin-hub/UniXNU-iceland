@@ -10,14 +10,33 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (25 December 2026)
 
-Current installed release on tablet storage: **`install-7.24-sipoff`** (kernel `p123-724-all` `38a11e2f` — 7 commits
-on top of `install-7.23-sipoff` `f816b83e`), paired with GPU user-space add-on `INSTALLCAND-724` (hashes in
-`configs/gpu-addon.pins`: NativeMetal A840 PR #122 `0213`, `BaldurMetalGL.bundle`, `OPDTune.app`, `baldur-osk`, and
-`org.unixnu.securetoken-disable.plist`), ADT variant `configs/install-7.23-sipoff-adt-variant.toml`, and boot line
-`configs/install-7.24-sipoff-kernel-args.toml` (`952 B`, 67 words). RAM-boot verified 100% PASS in `w724a` and
-`w724b` (including `AGX-GL-PROBE: PASS (fails=0)`), and flashed to `macos-boot` on 25 Dec 2026 (`s4-slot-i795`,
-`ro-baseline` PASS). Earlier `install-7.23-sipoff` remains in git history at `fb159f43`, `kernel-c6-721` at
+Current installed release on tablet storage: **`install-7.25-sipoff`** (kernel `p123-725-wave` `d6a0cbe6` — Wave 7.25
+on top of `install-7.24-sipoff` `38a11e2f`), paired with GPU user-space add-on `INSTALLCAND-725` (hashes in
+`configs/gpu-addon.pins`: NativeMetal A840 PR #108 patch `0214`, `BaldurMetalGL.bundle`, `OPDTune.app`, `baldur-osk`,
+`org.unixnu.securetoken-disable.plist`, and owner-extracted ColorOS Display P3 ICC profiles via
+`org.unixnu.display-icc.plist`), ADT variant `configs/install-7.23-sipoff-adt-variant.toml`, and boot line
+`configs/install-7.25-sipoff-kernel-args.toml` (`819 B`, 58 words — 133 B spare headroom). RAM-boot verified in
+`w725a` and `w725c`, and flashed to `macos-boot` on 25 Dec 2026 (`s4-slot-i796`, `ro-baseline` PASS). Earlier
+`install-7.24-sipoff` remains in git history at `ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at
 `b30c7987`, `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Highlights since `install-7.24-sipoff` (`38a11e2f`..`d6a0cbe6`, Wave 7.25):
+
+- **NativeMetal A840 virtual 32-lane compute SIMD-groups (`0214`, `UniXNU/NativeMetal` PR `#108`)**: compute kernels
+  see 32-lane virtual SIMD-groups (`threadExecutionWidth == 32`, preserving full A840 hardware wave occupancy cap for
+  barriers) for Apple MPS / MPSGraph / CoreML compatibility; green across all 24 `macos-26` CI steps.
+- **Iris VPU 4.0 (`qcomiris-w725.o`, `OPPO-Pad-Mini` PRs `#147` + `#148`)**: interlaced H.264 streams cleanly fall
+  back to VideoToolbox software decode instead of hanging, and macroblock picture-size session budgeting supports up
+  to 5-7 concurrent 1080p decode sessions while keeping 4K bounded to 2-3 and reserving 1 slot for an encoder.
+- **WCN7860 Wi-Fi (`ath12k-w725.o`, `UniXNU/Ath12kWifi` PR `#27`)**: recovers buffered group RX peer lookups after
+  DTIM during STA power save without fabricating hardware decryption verdicts.
+- **Factory Display Calibration (ColorOS QDCM → macOS ICC v2.4)**: read-only extraction of OnePlus Pad 4 (`XN251`)
+  factory Display P3 primaries, gamma 2.2 (0.3% max fit error), and D65 white balance gains (`1.0 / 0.9785 / 0.9726`)
+  installed automatically into `/Library/ColorSync/Profiles/Displays/` at boot.
+- **Opt-in OPD2513 Magnetic Pogo Keyboard & Trackpad (`pogo-kbd=4`, `zhangxucheng018` PR `#2`)**: full keyboard,
+  pointer, 2-finger scroll, 3/4-finger Mission Control swipes, and brightness keys (0 hardware touch when omitted).
+- **Built-in Boot-Args Headroom (`17d128d0`)**: promoted 9 proven 7.24 kernel-only defaults into `PE_builtin_boot_args`
+  (command line still wins), shrinking the tablet boot line from `952 B` to `819 B`.
 
 Highlights since `install-7.23-sipoff` (`f816b83e`..`38a11e2f`, 7 commits):
 

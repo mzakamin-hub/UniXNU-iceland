@@ -7,6 +7,15 @@ no panic, no SMMU fault and no unexpected exit, and the case's own rules (`scrip
 "Known artifacts" below are rule rows that fail for reasons outside the kernel (a word the line no longer carries,
 a log line split by another print, the short schedule).
 
+## 25 December 2026 (`install-7.25-sipoff` `d6a0cbe6` — Verified & Flashed)
+
+| Run | Kernel | Verdict | Key Results |
+| --- | --- | --- | --- |
+| `w725a` | `p123-725-wave` (`17d128d0`) | **PASS (functional)** | 0 panics/crashes/faults; `qcomiris-w725.o` + `ath12k-w725.o` live (`link quality 100`, `267/267` swaps); all 9 newly-built-in `PE_builtin_boot_args` active (`icetouch_geni` 8 MHz 3/3 PASS, `icetouch_coal=8`, `icedpu_ubwc: en=1`, `icesns=1` 4,100 accel + 1,664 lux, `AGX-GL-PROBE: PASS (fails=0)`); read-only `icesvooc=1` safety guards skipped owned buses cleanly. |
+| `w725c` | `p123-725-wave` (`d6a0cbe6`) | **PASS (functional)** | 0 panics/crashes/faults; `INSTALLCAND-725` (`78` files, `0` failed, `protected 43 (0)`); `NMAdrenoMetal` `0214` live across WindowServer/Finder/Siri AI/VTDecoderXPCService (`320/320` swaps); both factory OnePlus Pad 4 XN251 ICC profiles installed in `/Library/ColorSync/Profiles/Displays/`; `AGX-GL-PROBE: PASS (fails=0)`; `icetouch_geni` 8 MHz 4/4 PASS; opt-in `pogo-kbd=4` linked with 0 `__DATA` growth. |
+
+Currently on tablet storage: **`install-7.25-sipoff`** (`d6a0cbe6` + `INSTALLCAND-725`, flashed 25 Dec 2026 via `s4-slot-i796`, `ro-baseline` PASS).
+
 ## 25 December 2026 (`install-7.24-sipoff` `38a11e2f` — 100% PASS & Flashed)
 
 | Run | Kernel | Verdict | Key Results |

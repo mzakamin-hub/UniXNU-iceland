@@ -1,5 +1,19 @@
 # Changelog
 
+## install-7.25-sipoff (25 December 2026) — commit `d6a0cbe6` (flashed to `macos-boot`)
+
+- **RAM-boot verified (`w725a`, `w725c`) and flashed (`s4-slot-i796`, `ro-baseline` PASS)**: zero panics, zero SMMU/PAC/IRQ-storm
+  faults, zero WindowServer crashes; `320/320` swaps accepted, `AGX-GL-PROBE: PASS (fails=0)`, `icewifi_lqm: link quality 100`.
+- **NativeMetal A840 (`0214`, `UniXNU/NativeMetal` PR `#108`, CI `51767465662`)**: virtual 32-lane compute SIMD-groups
+  (`threadExecutionWidth == 32`, preserving hardware wave barrier cap) for Apple MPS / CoreML; all 24 CI steps green.
+- **Iris VPU 4.0 (`qcomiris-w725.o`) & WCN7860 Wi-Fi (`ath12k-w725.o`)**: interlaced H.264 SW fallback (`OPPO-Pad-Mini` `#147`),
+  macroblock picture-size session budgeting (`OPPO-Pad-Mini` `#148`), and buffered group RX peer recovery after DTIM (`Ath12kWifi` `#27`).
+- **Factory Display Calibration (`INSTALLCAND-725`)**: read-only OnePlus Pad 4 (`XN251`) ColorOS QDCM → macOS ICC v2.4 profiles
+  (`OnePlus-Pad-4-XN251-ColorOS.icc` and `OnePlus-Pad-4-XN251-Warm.icc`) installed automatically to `/Library/ColorSync/Profiles/Displays/`.
+- **Opt-in Magnetic Pogo Keyboard & Boot-Args Headroom (`17d128d0`, `d6a0cbe6`)**: added opt-in OPD2513 magnetic Pogo keyboard &
+  trackpad (`pogo-kbd=4`, `zhangxucheng018` `#2`, 0 `__DATA` growth, inert when omitted) and promoted 9 proven 7.24 defaults into
+  `PE_builtin_boot_args` (shrinking tablet boot line from `952 B` to `819 B`).
+
 ## install-7.24-sipoff (25 December 2026) — commit `38a11e2f` (flashed to `macos-boot`)
 
 - **RAM-boot verified 100% PASS (`w724a`, `w724b`) and flashed (`s4-slot-i795`, `ro-baseline` PASS)**: zero panics,

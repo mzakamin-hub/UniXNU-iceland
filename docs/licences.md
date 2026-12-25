@@ -12,6 +12,7 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `configs/install-7.23-sipoff-adt-variant.toml` | (ours) |  |
 | `configs/install-7.23-sipoff-kernel-args.toml` | (ours) |  |
 | `configs/install-7.24-sipoff-kernel-args.toml` | (ours) |  |
+| `configs/install-7.25-sipoff-kernel-args.toml` | (ours) |  |
 | `configs/macos-qemu.config` | (ours) |  |
 | `configs/sm8850-README.md` | (ours) |  |
 | `configs/sm8850-soc.toml` | (ours) |  |
@@ -100,7 +101,10 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/iokit/Native/IcelandHid/IcelandHidProbe.cpp` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/IcelandHidReports.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/IcelandMtp.h` | BSD-2-Clause-Patent |  |
+| `drivers/xnu/iokit/Native/IcelandHid/IcelandPogoKeyboard.cpp` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/NativeIcelandHid.cpp` | BSD-2-Clause-Patent |  |
+| `drivers/xnu/iokit/Native/IcelandHid/PogoPointer.h` | BSD-2-Clause-Patent |  |
+| `drivers/xnu/iokit/Native/IcelandHid/PogoProtocol.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandHid/gen_bindings.py` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Native/IcelandSleep/IcelandSleep.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Native/IcelandUsbHost/IcelandXhciHost.cpp` | BSD-2-Clause-Patent |  |
