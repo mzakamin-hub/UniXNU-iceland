@@ -1,8 +1,9 @@
-# GPU user-space add-on pins of install-7.24-sipoff (25 Dec 2026, addon-kit2-INSTALLCAND-724). The files are NOT in this
-# repository: INSTALLCAND-723 (NMAdrenoMetal PR #122 patch 0213 + BaldurMetalGL.bundle + OPDTune.app + baldur-osk) plus
-# daemons/org.unixnu.securetoken-disable.plist (UniXNU 68ce043a SIP-safe SecureToken disable LaunchDaemon; 75 members total,
-# zero test clients). trustcache.bin holds 4 modules (Apple modules 1-3 unchanged; 20 owner CDHashes in module 0).
+# GPU user-space add-on pins of install-7.25-sipoff (25 Dec 2026, addon-kit2-INSTALLCAND-725). The files are NOT in this
+# repository: NativeMetal A840 patch 0214 (virtual 32-lane compute SIMD-groups for MPS/CoreML, CI 51767465662) +
+# BaldurMetalGL.bundle + OPDTune.app + baldur-osk + daemons/org.unixnu.securetoken-disable.plist +
+# daemons/org.unixnu.display-icc.plist + owner-extracted factory ColorOS ICC profiles (78 members total, zero test clients).
+# trustcache.bin holds 4 modules (Apple modules 1-3 unchanged; 20 owner CDHashes in module 0).
 #
 # <sha256>                                                            <bytes>   <name>
-946b5edaa69cf33e1cb59a3a1d1e9df447b6900d64f49664ada7cc4d1c7cea83  20961440  gpu.addon
-545179ef09ae8102a1bc558688e30b2cda32752f84ec531c4bb68300e4fe186c  451772  trustcache.bin
+dbcccdff5d5e9e2aaff26892027e45cc1ac04d373dba2d9408c534f048791eb1  20998648  gpu.addon
+4f01067bdfdbc9d544da094f06f3950a36a32e6cd12e55b9b287c1c531b8f792  451772  trustcache.bin
