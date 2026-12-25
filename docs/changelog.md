@@ -13,6 +13,10 @@
 - **Opt-in Magnetic Pogo Keyboard & Boot-Args Headroom (`17d128d0`, `d6a0cbe6`)**: added opt-in OPD2513 magnetic Pogo keyboard &
   trackpad (`pogo-kbd=4`, `zhangxucheng018` `#2`, 0 `__DATA` growth, inert when omitted) and promoted 9 proven 7.24 defaults into
   `PE_builtin_boot_args` (shrinking tablet boot line from `952 B` to `819 B`).
+- **Apple ID userspace guard (`configs/install-7.25-sipoff-kernel-args.toml`)**: kept literal `iceappleid=1` on the
+  production boot-args template (`832 B`, `59` words, `120 B` free) so userspace LaunchDaemons (`org.iceland.sysquiet.plist`
+  and `org.iceland.guiquiet.plist`, which inspect `sysctl -n kern.bootargs` for `com.apple.adid` and `com.apple.amsaccountsd`)
+  always keep Apple ID / App Store daemons enabled; live macOS 27.3 Apple ID 2FA sign-in verified.
 
 ## install-7.24-sipoff (25 December 2026) — commit `38a11e2f` (flashed to `macos-boot`)
 
