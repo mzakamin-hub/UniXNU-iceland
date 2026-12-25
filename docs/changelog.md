@@ -1,5 +1,32 @@
 # Changelog
 
+## install-7.23-sipoff (25 December 2026) — commit `f816b83e` (flashed to `macos-boot`)
+
+- **RAM-boot verified (`trka`, `trkb`, `trkb5`, `trkabc`) and flashed (`s4-slot-i794`, `ro-baseline` PASS)**: zero
+  panics, zero new crashes, zero SMMU/PAC/IRQ-storm faults, zero `verify_swap failed` across all 4 RAM boots.
+- **Track A (`2a728d33..6cca6c8f`)**: `vm_fault` CS bitmap fixup, `SoftwareAES` ECB/CTR + nullable IV + extra
+  FairPlay UID0 selectors (`aes_registered=1`, `fairplay_0x899_uses=2`), GICv3 runaway IRQ storm guard, GPU IFPC-off
+  before reset/SMMU switch, Broadcom `0xFCE9` IRK -> WCN7860 LE Resolving List, and ADT `/defaults`
+  `insecure_hpr=1` + `fp-identity-scrambler-version=2` (`fpdi_42651_count=0`).
+- **Track B (`0142239a..f816b83e`)**: DPU 13.0 UBWC 6.0 (`icedpu_ubwc=1`, `static=0x103e`, 0 errors), lock-free
+  16-slot FastRPC RX ring (`icefrpc_ring=1`, `0-1 ms` sensors PD attach, `22b ATTACH PASS`), dark-unplugged SOCCP
+  battery throttle (`icebatt_slppoll=30000`), and AGX OpenGL surface (`0x20`) + GL Broker (`0x0`) (`iceagx_gl=1`,
+  live-verified `IOSurface` create/lock/unlock/port-mint/release on SM8850P). `icetouch_geni=1` (QUP4 SE0 GENI SPI)
+  is included opt-in and kept OFF by default on `install-7.23-sipoff` after a 1-in-3 boot `reset state 0` failure at
+  12 MHz.
+- **Track C (`INSTALLCAND-723`, 74 members)**: `NMAdrenoMetal.bundle` updated with PR #122 patch `0213` (live-verified
+  across WindowServer, Finder, System Settings, WallpaperAgent, VTDecoderXPCService; `254/254` swaps), plus
+  `BaldurMetalGL.bundle`, `OPDTune.app`, and `baldur-osk` (live-verified under AMFI + AGX).
+
+## install-7.22-sipoff (24 December 2026) — commit `dc465e7e` (`op2f` verified)
+
+- **Native Apple ID / KeyStore / `en0` / `persona` stack (`99adaf2d..dc465e7e`)**: `SoftwareAES` `0x89c`/`0x89d` keys,
+  `MiniAppleKeyStore` KeyStoreStandIn, `en0` `IOPrimaryInterface` aligned with `/chosen/mac-address-wifi0`, audit-token
+  `persona` info, `iceappleid=1` launchd daemon lift, and `hvg_sysctl` returning `hv_vmm_present=1` only to
+  `WindowServer` under `iceappleid=1` so `NativeLegacyDisplay` accepts 100% of swaps with `/defaults/vmm-present=0`.
+- Verified in 20-minute RAM boot `op2f`: `akd` Anisette succeeded, `AppleIDSettings` HTTP 200 (past 403 Unsupported
+  Device), 100% display swaps accepted.
+
 ## kernel-c6-721 (24 December 2026) — commit `97e42576` (RAM-boot verified: `c6perf`, `c721a`, `c721b`)
 
 - **RAM-boot verdict (`GO`)**: zero panics, faults, alarms, or underruns across `c6perf`, `c721a`, and `c721b`;

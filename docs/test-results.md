@@ -7,6 +7,16 @@ no panic, no SMMU fault and no unexpected exit, and the case's own rules (`scrip
 "Known artifacts" below are rule rows that fail for reasons outside the kernel (a word the line no longer carries,
 a log line split by another print, the short schedule).
 
+## 24 - 25 December 2026 (`install-7.22-sipoff` `dc465e7e` & `install-7.23-sipoff` `f816b83e` — Flashed)
+
+| Run | Kernel | Verdict | Key Results |
+| --- | --- | --- | --- |
+| `op2f` | `p123-op2pro-1` (`dc465e7e`) | **PASS** | 20-min RAM boot; 100% display swaps accepted (`283/283`, `231/231`, `206/206`, `131/131`), 0 `verify_swap failed`, `akd` Anisette succeeded, `AppleIDSettings` HTTP 200 (past 403 Unsupported Device). |
+| `trka` | `p123-723-abc` (`f816b83e`) | **PASS** | Track A verified: 0 panics/faults, `229/229` swaps accepted, `SoftwareAES` KAT 1 (`fairplay_0x899_uses=2`), ADT `insecure_hpr=1` & `fp-identity-scrambler-version=2` (`fpdi_42651_count=0`), `en0` MAC match, Wi-Fi LQM `100`, `icevrr=60` `under=0 fails=0`. |
+| `trkb`, `trkb5`, `trkabc` | `p123-723-abc` (`f816b83e`) | **PASS (kernel + Track C)** | 0 panics, 0 new crashes, 0 SMMU/PAC/IRQ-storm faults; B1 `icedpu_ubwc=1` (`static=0x103e`, 0 errors); B3 FastRPC ring `0-1 ms` attach (`22b ATTACH PASS`, `330/330` reqs); B4 `icebatt_slppoll=30000`; B5 live `IOSurface` KPI proof (`open(0x20)`, `GetState(2)`, `SupportsIOSurface=1`, `GetBufferCount=2`, `open(0x0)`, `Attach(23)` `64x64` Mach ports, `Query(20)`, `Present(24)`, `Unreg(22)`); Track C `NMAdrenoMetal` PR #122 (`0213`) live (`254/254` swaps) + `baldur-osk` live under AMFI. B2 `icetouch_geni=1` passed 2/3 boots (`148 ms`, 41x speedup) and failed `reset state 0` on `trkabc` -> kept OFF by default on `install-7.23-sipoff`. |
+
+Currently on tablet storage: **`install-7.23-sipoff`** (`f816b83e` + `INSTALLCAND-723`, flashed 25 Dec 2026 via `s4-slot-i794`, `ro-baseline` PASS).
+
 ## 24 December 2026 (`kernel-c6-721` `97e42576` — RAM-boot `GO`)
 
 | Run | Kernel | Verdict | Key Results |

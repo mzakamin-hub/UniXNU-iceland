@@ -8,13 +8,32 @@ an ordered xnu patch series, tools, scripts and documentation.
 The port runs from the tablet's own storage beside Linux (dual boot). It boots Apple's unmodified macOS 27.3 user
 space with an xnu kernel built from Apple's open source release plus the changes in this repository.
 
-## Status (24 December 2026)
+## Status (25 December 2026)
 
-Published kernel: **`kernel-c6-721` (`97e42576`)** — 94 commits on top of `65d9e954`, **RAM-boot verified** (`c6perf`,
-`c721a`, `c721b`: **GO**, zero panics, zero faults, zero alarms, zero underruns). Currently on tablet storage:
-`install-7.20-sipoff` (`65d9e954`, configs in `configs/install-7.20-sipoff-*.toml` and `configs/gpu-addon.pins`);
-the `install-7.21-sipoff` kit is built awaiting owner write approval. Earlier `install-7.20-sipoff` sources remain
-in git history at `e7170a70`, `install-7.16r5e` at `a059578f`.
+Current installed release on tablet storage: **`install-7.23-sipoff`** (kernel `p123-723-abc` `f816b83e` — 19 commits
+on top of `kernel-c6-721` `97e42576`: 8 `7.22` Apple ID/KeyStore/en0/persona/WindowServer commits through `dc465e7e`
+plus 11 `7.23` Track A + B kernel commits through `f816b83e`), paired with GPU user-space add-on `INSTALLCAND-723`
+(hashes in `configs/gpu-addon.pins`: NativeMetal A840 with PR #122 patch `0213`, `BaldurMetalGL.bundle`, `OPDTune.app`,
+`baldur-osk`), ADT variant `configs/install-7.23-sipoff-adt-variant.toml`, and boot line
+`configs/install-7.23-sipoff-kernel-args.toml` (`937 B`, 66 words). RAM-boot verified across `op2f`, `trka`, `trkb`,
+`trkb5`, and `trkabc`, and flashed to `macos-boot` on 25 Dec 2026 (`ro-baseline` PASS). Earlier `kernel-c6-721` remains
+in git history at `b30c7987`, `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Highlights since `kernel-c6-721` (`97e42576`..`f816b83e`, 19 commits):
+
+- **Apple ID / FairPlay / KeyStore (`7.22` + Track A)**: `SoftwareAES` ECB/CTR + nullable IV + extra FairPlay UID0
+  selectors, `MiniAppleKeyStore` KeyStoreStandIn, `/chosen/mac-address-wifi0` `en0` alignment (`IOPrimaryInterface`),
+  audit-token `persona` lookup, per-process `WindowServer` `hv_vmm_present=1` under `iceappleid=1` (100% display swaps
+  accepted with `/defaults/vmm-present=0`), and `/defaults` `insecure_hpr=1` + `fp-identity-scrambler-version=2`.
+- **Stability & wireless (Track A)**: `vm_fault` CS bitmap fixup, GICv3 runaway IRQ storm guard, GPU IFPC-off before
+  reset/SMMU switch, and Broadcom `0xFCE9` IRK translation to WCN7860 LE Resolving List.
+- **SM8850P hardware drivers (Track B)**: DPU 13.0 UBWC 6.0 (`icedpu_ubwc=1`), lock-free 16-slot FastRPC RX ring
+  (`icefrpc_ring=1`, `0-1 ms` sensors PD attach), dark-unplugged SOCCP battery throttle (`icebatt_slppoll=30000`), and
+  in-kernel AGX OpenGL surface (`0x20`) + GL Broker (`0x0`) (`iceagx_gl=1`, live-verified against macOS 27.3 `IOSurface`
+  KPIs). QUP4 SE0 GENI SPI touch (`icetouch_geni=1`) is shipped opt-in and left OFF by default after a 1-in-3 boot
+  `reset state 0` failure at 12 MHz, keeping 100% reliable bit-bang SPI touch.
+- **GPU & userland (Track C, `INSTALLCAND-723`)**: `NMAdrenoMetal.bundle` updated with PR #122 (`0213`, infeasible
+  workgroup barrier rejection) plus `BaldurMetalGL.bundle`, `OPDTune.app`, and `baldur-osk`.
 
 Verified `kernel-c6-721` (`97e42576`) RAM-boot results (`c6perf`, `c721a`, `c721b`; `SSV=p123sd2`, `LXV=w5g`):
 

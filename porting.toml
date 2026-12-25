@@ -4,7 +4,7 @@ schema_version = 1
 name = "iceland"
 soc = "SM8850P"
 os_profile = "macos-27.3-26C5035r"
-summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Published kernel: kernel-c6-721 (97e42576, 24 Dec 2026, RAM-boot GO: c6perf/c721a/c721b; SSV=p123sd2, LXV=w5g). Currently on storage: install-7.20-sipoff (65d9e954); install-7.21-sipoff kit awaits owner write approval. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
+summary = "OnePlus Pad 4 (OPD2514) running macOS 27.3 (26C5035r) from its own storage beside Linux. Installed system: install-7.23-sipoff (25 Dec 2026, kernel p123-723-abc f816b83e, GPU add-on INSTALLCAND-723 with NativeMetal PR #122 patch 0213 + BaldurMetalGL + OPDTune + baldur-osk, 937 B boot line, ADT insecure_hpr=1 / fp-identity-scrambler-version=2). Verified across op2f, trka, trkb, trkb5, and trkabc. Each area lists its features, status and the evidence from tablet runs; percentages are estimates weighted by how much each feature matters."
 
 [[area]]
 id = "boot-kernel"
@@ -30,7 +30,7 @@ features = [
 [[area.evidence]]
 kind = "device"
 feature = "boot-ram"
-result = "kernel-c6-721 (97e42576) RAM-boot GO (c6perf, c721a, c721b, 24 Dec 2026): 0 panics/faults/alarms/underruns, picture 17.85 s, Finder 19.80 s, hw.memsize=11433934848 (+425.4 MiB via iceram_more=1), 3604 MB 4K free RAM at 480 s, icevrr=60 (0 underruns/FIFO errors), icevideo=1 (stage 6), iceusbh_t8=1, icecpu_gearoff=4, icebatt_weak/halt/haltthr=1, icecsync_addr=1; icepanel_hz=144 and icewifi_sae=2 safely fall back pending display-clock/SAE driver hook (SSV=p123sd2, LXV=w5g). Prior: 40+ tablet boots 17-23 Nov."
+result = "install-7.23-sipoff (p123-723-abc f816b83e, 25 Dec 2026) RAM-boot verified across op2f/trka/trkb/trkb5/trkabc and flashed to macos-boot (ro-baseline PASS): 0 panics/new crashes/SMMU/PAC/IRQ-storm faults, 100% display swaps accepted, SoftwareAES ECB/CTR + FairPlay UID0 + ADT insecure_hpr=1/fp-identity-scrambler-version=2, icedpu_ubwc=1 (static=0x103e), lock-free FastRPC RX ring (0-1 ms attach), icebatt_slppoll=30000, iceagx_gl=1 live IOSurface KPI proof, and NMAdrenoMetal PR #122 (0213) + baldur-osk live under AMFI. icetouch_geni=1 kept opt-in/off by default (2/3 boots passed). Prior: kernel-c6-721 (97e42576) RAM-boot GO."
 next_action = "Find the flaky ABL fastboot hang"
 
 [[area.evidence]]

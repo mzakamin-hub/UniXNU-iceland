@@ -9,6 +9,8 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `configs/gpu-firmware.pins` | (ours) |  |
 | `configs/install-7.20-sipoff-adt-variant.toml` | (ours) |  |
 | `configs/install-7.20-sipoff-kernel-args.toml` | (ours) |  |
+| `configs/install-7.23-sipoff-adt-variant.toml` | (ours) |  |
+| `configs/install-7.23-sipoff-kernel-args.toml` | (ours) |  |
 | `configs/macos-qemu.config` | (ours) |  |
 | `configs/sm8850-README.md` | (ours) |  |
 | `configs/sm8850-soc.toml` | (ours) |  |
@@ -77,6 +79,7 @@ unless they are patches (the licence of the files they change, NOTICE.md).
 | `drivers/xnu/iokit/Kernel/HakiosIcelandThermalLevel.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/HakiosIcelandWifiMenu.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Kernel/IcelandCamera.cpp` | (ours) |  |
+| `drivers/xnu/iokit/Kernel/IcelandGlSurface.h` | BSD-2-Clause-Patent |  |
 | `drivers/xnu/iokit/Kernel/MiniDriversMacOS.cpp` | (ours) |  |
 | `drivers/xnu/iokit/Native/GopFramebuffer/DpFake.h` | BSD-2-Clause-Patent | Copyright (c) 2026, Leo Zhang. All rights reserved. |
 | `drivers/xnu/iokit/Native/GopFramebuffer/DpFakeB3a8.h` | BSD-2-Clause-Patent |  |
