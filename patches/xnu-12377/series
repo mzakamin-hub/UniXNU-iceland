@@ -1,5 +1,5 @@
 # Applied in this order to xnu-12377.121.6 + hakios-arm64e-dada 85896d8 kernel patch, after drivers/xnu/ is copied in.
-# Source: kernel-c6-721 97e42576 (24 Dec 2026; verified in RAM boots c6perf, c721a, c721b).
+# Source: p123-723-abc f816b83e (25 Dec 2026; install-7.23-sipoff flashed and verified).
 0001-build-config.patch
 0002-wifi-network.patch
 0003-gpu.patch

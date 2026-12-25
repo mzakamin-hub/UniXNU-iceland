@@ -1170,7 +1170,7 @@ index c166c9b7ad754b52b53eca6678f31f5e6ae3ff5e..068f74ae6da468a682f4e0bd7657b981
  		} else {
  			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25dcb262fcb 100644
+index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80ce35296d0 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
 @@ -104,8 +104,12 @@
@@ -1426,7 +1426,39 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25d
  
  	/*
  	 * The page must already be wired
-@@ -8901,10 +9110,11 @@ vm_page_validate_cs_fast(
+@@ -8884,6 +9093,31 @@ vm_page_validate_cs_fast(
+ 		page->vmp_cs_validated = VMP_CS_ALL_TRUE;
+ 		page->vmp_cs_tainted = VMP_CS_ALL_FALSE;
+ 		vm_cs_bitmap_validated++;
++#if __arm64__
++		/*
++		 * Track A1 (OPPO-Pad-Mini PR #131 / UniXNU PR #398): clean text pages evicted
++		 * under memory pressure and faulted back in hit the vnode CS bitmap and carry
++		 * raw on-disk bytes. Re-apply cs_text_fixup_page() and ml_timebase_user_fixup()
++		 * before mapping unless icecs_bmfix=0 is set on the boot line.
++		 */
++		{
++			uint32_t bmfix = 1;
++			(void)PE_parse_boot_argn("icecs_bmfix", &bmfix, sizeof(bmfix));
++			if (bmfix != 0 && !vm_page_is_fictitious(page) && !page->vmp_absent &&
++			    object->alive && !object->terminating &&
++			    object->pager != MEMORY_OBJECT_NULL) {
++				struct vnode *bm_vnode = vnode_pager_lookup_vnode(object->pager);
++				memory_object_offset_t bm_off = page->vmp_offset + object->paging_offset;
++				void *bm_kva = (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT);
++				extern unsigned int ml_timebase_user_fixup(void *page);
++				uint32_t bm_fixed = (bm_vnode != NULL) ? cs_text_fixup_page(bm_vnode, bm_off, bm_kva) : 0;
++				bm_fixed += ml_timebase_user_fixup(bm_kva);
++				if (bm_fixed != 0) {
++					cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++				}
++			}
++		}
++#endif
+ 		return TRUE;
+ 	}
+ #endif /* CHECK_CS_VALIDATION_BITMAP */
+@@ -8901,10 +9135,11 @@ vm_page_validate_cs_fast(
  	return FALSE;
  }
  
@@ -1441,7 +1473,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25d
  {
  	vm_object_t             object;
  	memory_object_offset_t  mo_offset;
-@@ -8949,6 +9159,26 @@ vm_page_validate_cs_mapped_slow(
+@@ -8949,6 +9184,26 @@ vm_page_validate_cs_mapped_slow(
  	page->vmp_cs_tainted |= tainted;
  	page->vmp_cs_nx |= nx;
  
@@ -1468,7 +1500,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25d
  #if CHECK_CS_VALIDATION_BITMAP
  	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
  	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
-@@ -8959,6 +9189,14 @@ vm_page_validate_cs_mapped_slow(
+@@ -8959,6 +9214,14 @@ vm_page_validate_cs_mapped_slow(
  #endif /* CHECK_CS_VALIDATION_BITMAP */
  }
  
@@ -1483,7 +1515,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25d
  void
  vm_page_validate_cs_mapped(
  	vm_page_t       page,
-@@ -8974,7 +9212,8 @@ vm_page_validate_cs_mapped(
+@@ -8974,7 +9237,8 @@ vm_page_validate_cs_mapped(
  static void
  vm_page_map_and_validate_cs(
  	vm_object_t     object,
@@ -1493,7 +1525,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25d
  {
  	vm_object_offset_t      offset;
  	vm_map_offset_t         koffset;
-@@ -9020,7 +9259,7 @@ vm_page_map_and_validate_cs(
+@@ -9020,7 +9284,7 @@ vm_page_map_and_validate_cs(
  	kaddr = CAST_DOWN(vm_offset_t, koffset);
  
  	/* validate the mapped page */
@@ -1502,7 +1534,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25d
  
  	assert(page->vmp_busy);
  	assert(object == VM_PAGE_OBJECT(page));
-@@ -9053,7 +9292,7 @@ vm_page_validate_cs(
+@@ -9053,7 +9317,7 @@ vm_page_validate_cs(
  	if (vm_page_validate_cs_fast(page, fault_page_size, fault_phys_offset)) {
  		return;
  	}
@@ -1511,7 +1543,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..f62c3c4d6b255f1b8b02b698db8fc25d
  }
  
  void
-@@ -9628,7 +9867,7 @@ revalidate_text_page(task_t task, vm_map_offset_t code_addr)
+@@ -9628,7 +9892,7 @@ revalidate_text_page(task_t task, vm_map_offset_t code_addr)
  	/*
  	 * Check the code signature of the page in question.
  	 */

@@ -562,7 +562,7 @@ index 6cb65f62a1f2449414c09dfa55e7e2fb1e99170a..d2d2f257f8b2770d9baeaf4a1e838cbb
  bsdinit_task(void)
  {
 diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
-index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..e7624d1aeb3ee6e35fe1866ac7a017edec8ebecb 100644
+index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..8a56d032d53c04814be146fdf60a5ad1729c8fa7 100644
 --- a/bsd/kern/hvg_sysctl.c
 +++ b/bsd/kern/hvg_sysctl.c
 @@ -27,6 +27,8 @@
@@ -646,7 +646,7 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..e7624d1aeb3ee6e35fe1866ac7a017ed
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,9 +214,106 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+@@ -147,9 +214,115 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
  #endif
  
  	vmm_present = !!vmm_present;
@@ -675,6 +675,15 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..e7624d1aeb3ee6e35fe1866ac7a017ed
 +	if (vmm_present && native_vmm_hidden(req)) {    /* GAINS-28 E: vmm-hide / iceappleid=1 */
 +		vmm_present = 0;
 +	}
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++	/* op2pro (vmm-present=0 + iceappleid=1): keep WindowServer on the verified NativeLegacyDisplay
++	 * single-layer swap path (vmm=1) while AMFI, FairPlayIOKit, IOCryptoAcceleratorFamily, and all
++	 * Apple ID / iCloud / App Store daemons see vmm_present=0. */
++	if (!vmm_present && native_appleid_on() && req != NULL && req->p != NULL &&
++	    strcmp(proc_best_name(req->p), "WindowServer") == 0) {
++		vmm_present = 1;
++	}
++#endif
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
  }
  
@@ -753,7 +762,7 @@ index fb0b67cb30be8c823de7f03a2aa76282d8b725fb..e7624d1aeb3ee6e35fe1866ac7a017ed
  static SYSCTL_NODE(_kern, OID_AUTO, hvg,
      CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, 0,
      "hypervisor guest");
-@@ -207,6 +371,9 @@ hvg_sysctl_init(void)
+@@ -207,6 +380,9 @@ hvg_sysctl_init(void)
  			sysctl_register_oid_early(hvg_sysctl[i].oid);
  		}
  	}
@@ -1136,7 +1145,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..0fa3d4d191584c30327e231b9fb41936
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4323345f2 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332b8c29dea 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -1835,7 +1844,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,80 +8856,3549 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,80 +8856,3584 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
@@ -4689,11 +4698,33 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
 + */
 +volatile int native_owner_launchd_disable_status = -1;
 +volatile int native_appleid_launchd_lifted = -1;       /* SGN: labels set back to <false/> this boot; -1 = the lift did not run */
++/* op2pro/oppomini Apple ID, iCloud, FairPlay, and App Store daemons kept enabled under iceappleid=1 */
++static const char *const native_appleid_labels[] = {
++	"com.apple.adid",
++	"com.apple.fairplayd",
++	"com.apple.fairplayd.A2",
++	"com.apple.fairplayd.H2",
++	"com.apple.fairplaydeviceidentityd",
++	"com.apple.identityservicesd",
++	"com.apple.familycircled",
++	"com.apple.amsengagementd",
++	"com.apple.syncdefaultsd",
++	"com.apple.passd",
++	"com.apple.email.maild",
++	"com.apple.mediastream.mstreamd",
++	"com.apple.biomesyncd",
++	"com.apple.coreduetd",
++	"com.apple.icloud.searchpartyd",
++};
 +static bool
 +native_appleid_label(const char *label)
 +{
-+	return strcmp(label, "com.apple.adid") == 0 || strcmp(label, "com.apple.fairplayd.A2") == 0 ||
-+	       strcmp(label, "com.apple.identityservicesd") == 0;
++	for (size_t i = 0; i < sizeof(native_appleid_labels) / sizeof(native_appleid_labels[0]); i++) {
++		if (strcmp(label, native_appleid_labels[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
 +}
 +/* the kernel has no strstr: the first NEEDLE in HAYSTACK, or NULL */
 +static char *
@@ -4928,6 +4959,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
 +			merged += native_launchd_list_each(out, room, native_launchd_diet_ai, mode, appleid, add, add_room, added, flipped,
 +			    kept, list_room);
 +		}
++		if (appleid) {
++			for (size_t i = 0; i < sizeof(native_appleid_labels) / sizeof(native_appleid_labels[0]); i++) {
++				(void)native_launchd_lift(out, room, native_appleid_labels[i], flipped, list_room);
++			}
++			(void)native_launchd_merge(out, "com.apple.ModelCatalogAgent", add, add_room, added, flipped, kept, list_room);
++		}
 +		if (add[0]) {
 +			char *last = NULL;
 +
@@ -5157,11 +5194,18 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
 +			printf("owner Data: launchd-disable: icediet_ai=1: %u of the diet labels %s (mode %u)\n", diet,
 +			    enabled == 4 ? "taken back" : "merged", enabled);
 +		}
-+		/* SGN, iceappleid=1 (any mode): the Apple ID daemons found disabled go back to <false/> */
++		/* SGN + op2pro, iceappleid=1 (any mode): keep Apple ID / iCloud / Store / FairPlay daemons enabled and disable SEP-only / stale daemons */
 +		if (appleid) {
-+			appleid_lifted = (native_launchd_lift(out, room, "com.apple.adid", appleid_names, sizeof(appleid_names)) > 0) +
-+			    (native_launchd_lift(out, room, "com.apple.fairplayd.A2", appleid_names, sizeof(appleid_names)) > 0) +
-+			    (native_launchd_lift(out, room, "com.apple.identityservicesd", appleid_names, sizeof(appleid_names)) > 0);
++			appleid_lifted = 0;
++			for (size_t i = 0; i < sizeof(native_appleid_labels) / sizeof(native_appleid_labels[0]); i++) {
++				if (native_launchd_lift(out, room, native_appleid_labels[i], appleid_names, sizeof(appleid_names)) > 0) {
++					appleid_lifted++;
++				}
++			}
++			(void)native_launchd_merge(out, "com.apple.mobileactivationd", add, add_room, added, flipped, kept, list_room);
++			(void)native_launchd_merge(out, "com.apple.prngseedd", add, add_room, added, flipped, kept, list_room);
++			(void)native_launchd_merge(out, "org.unixnu.anisetted", add, add_room, added, flipped, kept, list_room);
++			(void)native_launchd_merge(out, "org.unixnu.sapd", add, add_room, added, flipped, kept, list_room);
 +		}
 +		if (add[0]) {
 +			char *last = NULL;
@@ -5453,7 +5497,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
  
  	/*
  	 * So that init task is set with uid,gid 0 token
-@@ -8435,6 +12466,20 @@ load_init_program(proc_t p)
+@@ -8435,6 +12501,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -5474,7 +5518,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +12494,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +12529,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -5483,7 +5527,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +12505,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +12540,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -5492,7 +5536,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +12518,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +12553,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -5501,7 +5545,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..a4a0c2b2ddbbdd3d075b46b0cb0b0cd4
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +12866,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +12901,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  
@@ -7152,6 +7196,66 @@ index edac75bcde1765bbd7a500064956b2166473e363..3b7e8bd93dacb0d652411b64879cb9f0
  int
  write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
      off_t offset, int flags, guardid_t *puguard, user_ssize_t *retval)
+diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
+index 8807526fd8eadf0a6f80f52fa87bf536761b5138..7098dfdea094e025d44672a65ad66c8d07167b83 100644
+--- a/bsd/kern/sys_persona.c
++++ b/bsd/kern/sys_persona.c
+@@ -396,6 +396,45 @@ kpersona_pidinfo_syscall(user_addr_t idp, user_addr_t infop)
+ 	return error;
+ }
+ 
++static int
++kpersona_pidinfo_audit_token_syscall(user_addr_t idp, user_addr_t infop)
++{
++	int error;
++	audit_token_t token;
++	proc_t proc;
++	struct persona *persona;
++	struct kpersona_info kinfo;
++
++	error = copyin(idp, &token, sizeof(token));
++	if (error) {
++		return error;
++	}
++
++	proc = proc_find_audit_token(token);
++	if (proc == PROC_NULL) {
++		return ESRCH;
++	}
++
++	if (!kauth_cred_issuser(kauth_cred_get()) && proc != current_proc()) {
++		proc_rele(proc);
++		return EPERM;
++	}
++
++	persona = proc_persona_get(proc);
++	proc_rele(proc);
++	if (!persona) {
++		return ESRCH;
++	}
++
++	kpersona_populate(&kinfo, persona);
++
++	persona_put(persona);
++
++	error = kpersona_copyout(&kinfo, infop);
++
++	return error;
++}
++
+ static int
+ kpersona_find_syscall(user_addr_t infop, user_addr_t idp, user_addr_t idlenp)
+ {
+@@ -496,6 +535,9 @@ persona(__unused proc_t p, struct persona_args *pargs, __unused int32_t *retval)
+ 	case PERSONA_OP_PIDINFO:
+ 		error = kpersona_pidinfo_syscall(idp, infop);
+ 		break;
++	case PERSONA_OP_PIDINFO_AUDIT_TOKEN:
++		error = kpersona_pidinfo_audit_token_syscall(idp, infop);
++		break;
+ 	case PERSONA_OP_FIND:
+ 	case PERSONA_OP_FIND_BY_TYPE:
+ 		error = kpersona_find_syscall(infop, idp, pargs->idlen);
 diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
 index bd682ab6bf8b1d5dc0410516777ca5f4d1dc8ea5..5f18eacfe50e8be3501ea2cc8371ae046152ae42 100644
 --- a/bsd/kern/sys_pipe.c
@@ -9587,6 +9691,18 @@ index 25e577e9fa28cc7107a9ca3c51f71401045ea93c..a82ada05d522f0286b2eb1223757cf37
 +#if (defined(KERNEL) && XNU_TARGET_OS_OSX) || (defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500)
  #define MAP_32BIT       0x8000          /* Return virtual addresses <4G only */
  #endif /* defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500 */
+ 
+diff --git a/bsd/sys/persona.h b/bsd/sys/persona.h
+index 62c96a9bb6edb2e3523c08b226d8332000b0505f..c2ca5d5a6cf29c4393cb411766178782b378b6f7 100644
+--- a/bsd/sys/persona.h
++++ b/bsd/sys/persona.h
+@@ -87,6 +87,7 @@ _Static_assert(sizeof(struct kpersona_info) == 348, "sizeof(kpersona_info) == 34
+ #define PERSONA_OP_FIND     7
+ #define PERSONA_OP_GETPATH  8
+ #define PERSONA_OP_FIND_BY_TYPE  9
++#define PERSONA_OP_PIDINFO_AUDIT_TOKEN 10
+ 
+ #define PERSONA_MGMT_ENTITLEMENT "com.apple.private.persona-mgmt"
  
 diff --git a/bsd/sys/proc_private.h b/bsd/sys/proc_private.h
 index 0bbd8118ac78b1f2cfcecf24fb96521641c76c57..b8a6596a6974d1665c5999ee94fd921b914bb729 100644

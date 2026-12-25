@@ -3330,7 +3330,7 @@ index 43b73c02bf5420f05d8d4d586a76d8a202ff9651..208cb80e86957756f544cfa9e7e28986
  #if XNU_MONITOR
  	DECLARE("PMAP_CPU_DATA_INFLIGHT_PMAP", offsetof(struct pmap_cpu_data, inflight_pmap));
 diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
-index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728e051fd31 100644
+index d4d75ad3f82c4809ae7d8ff94dac56282a944554..bface9b50c75290ddd1de0dee098f4451400dcf1 100644
 --- a/osfmk/arm64/gic_v3_irq.c
 +++ b/osfmk/arm64/gic_v3_irq.c
 @@ -12,9 +12,9 @@
@@ -4014,7 +4014,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  /* How many have arrived since it was attached. */
  uint64_t
  gic_v3_spi_count(uint32_t intid)
-@@ -298,34 +767,103 @@ gic_v3_spi_count(uint32_t intid)
+@@ -298,34 +767,132 @@ gic_v3_spi_count(uint32_t intid)
  	return 0;
  }
  
@@ -4057,6 +4057,10 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  {
  	int cpu = cpu_number();
 +	bool first = true;
++	/* Track A5 (ArmCpu PR #16): always-on runaway IRQ storm protection (pure stack, zero __DATA) */
++	uint32_t drained = 0;
++	uint32_t storm_spi = 0;
++	uint32_t storm_votes = 0;
  
  	for (;;) {
  		uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
@@ -4079,6 +4083,10 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  		}
 +		first = false;
  		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
++		if (++drained > 200000u) {
++			panic("gic_v3_irq: runaway IRQ drain > 200000 on cpu %d intid=%u storm_spi=%u",
++			    cpu, intid, storm_spi);
++		}
  
 +		if (gic_census_on) {
 +			/* S16-K7 / S15-04 census: what this core took, by kind (its own row) */
@@ -4109,8 +4117,30 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  			/* comes back only if nobody has in fact asked for that */
  			psci_smp_stop_here();
 -		} else if (intid >= GIC_INTID_SPI_MIN && gic_spi_handle(intid)) {
-+		} else if (intid >= GIC_INTID_SPI_MIN && gic_spi_handle(intid, cpu)) {
- 			/* a driver's */
+-			/* a driver's */
++		} else if (intid >= GIC_INTID_SPI_MIN) {
++			if (storm_votes == 0) {
++				storm_spi = intid;
++				storm_votes = 1;
++			} else if (storm_spi == intid) {
++				storm_votes++;
++			} else {
++				storm_votes--;
++			}
++			if (storm_spi == intid && storm_votes >= 16384u) {
++				gic_mask(intid);
++				gic_unhandled_count++;
++				gic_last_unhandled = intid;
++				storm_spi = 0;
++				storm_votes = 0;
++			} else if (!gic_spi_handle(intid, cpu)) {
++				gic_mask(intid);
++				if (gic_census_on) {
++					gic_cpu_kind[cpu & (GIC_CENSUS_CPUS - 1)][GIC_K_UNHANDLED]++;
++				}
++				gic_unhandled_count++;
++				gic_last_unhandled = intid;
++			}
  		} else {
  			/* nobody owns this interrupt yet: keep it from storming */
  			gic_mask(intid);
@@ -4120,7 +4150,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  			gic_unhandled_count++;
  			gic_last_unhandled = intid;
  		}
-@@ -351,6 +889,7 @@ gic_v3_irq_quiesce(void)
+@@ -351,6 +918,7 @@ gic_v3_irq_quiesce(void)
  		return;         /* as early as this there is no interrupt, nor a cpu number to ask for */
  	}
  	cpu = cpu_number();
@@ -4128,7 +4158,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  	/* (what drivers had of the shared interrupts goes with this kernel: none of them may fire under the loader) */
  	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
  		uint32_t intid = gic_spi[i].intid;
-@@ -405,7 +944,7 @@ gic_find_redistributor(void)
+@@ -405,7 +973,7 @@ gic_find_redistributor(void)
  	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
  
  	for (vm_offset_t frame = gicr_base; frame + GICR_FRAME_SIZE <= gicr_base + gicr_size;) {
@@ -4137,7 +4167,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  
  		if ((uint32_t)(typer >> 32) == affinity) {
  			return frame;
-@@ -440,6 +979,20 @@ gic_v3_irq_cpu_init(void)
+@@ -440,6 +1008,20 @@ gic_v3_irq_cpu_init(void)
  		vm_offset_t soc_base = pe_arm_get_soc_base_phys();
  
  		simple_lock_init(&gic_spi_lock, 0);
@@ -4158,7 +4188,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
  		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
  		gicr_size = reg[3];
-@@ -450,6 +1003,17 @@ gic_v3_irq_cpu_init(void)
+@@ -450,6 +1032,17 @@ gic_v3_irq_cpu_init(void)
  		if (gicd_base == 0 || gicr_base == 0) {
  			panic("gic: cannot map the distributor/redistributor");
  		}
@@ -4176,7 +4206,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  	} else if (gicr_cpu_base[cpu] != 0) {
  		return;
  	}
-@@ -459,6 +1023,12 @@ gic_v3_irq_cpu_init(void)
+@@ -459,6 +1052,12 @@ gic_v3_irq_cpu_init(void)
  	__builtin_arm_isb(ISB_SY);
  
  	gicr = gicr_cpu_base[cpu] = gic_find_redistributor();
@@ -4189,7 +4219,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  
  	uint32_t waker = gic_read32(gicr + GICR_WAKER);
  	if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
-@@ -478,15 +1048,15 @@ gic_v3_irq_cpu_init(void)
+@@ -478,15 +1077,15 @@ gic_v3_irq_cpu_init(void)
  
  		gic_write32(gicr + GICR_ICACTIVER0, sgis);
  		gic_write32(gicr + GICR_ICPENDR0, sgis);        /* ... or one that it never took */
@@ -4208,7 +4238,7 @@ index d4d75ad3f82c4809ae7d8ff94dac56282a944554..47c971d9204a974a08253e335f64f728
  	gic_write32(gicr + GICR_ISENABLER0, mine);
  
  	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
-@@ -511,8 +1081,17 @@ gic_v3_irq_cpu_init(void)
+@@ -511,8 +1110,17 @@ gic_v3_irq_cpu_init(void)
  	__builtin_arm_isb(ISB_SY);
  
  	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
