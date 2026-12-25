@@ -177,6 +177,7 @@ extern "C" bool native_iceland_hid_is_pen(IOService *device);
 extern "C" IOService *native_iceland_hid_allocate_mtp(void);
 extern "C" bool native_iceland_hid_is_mtp(IOService *device);
 extern "C" IOReturn native_iceland_hid_send(IOService *device, const uint8_t *bytes, uint32_t length);
+extern "C" void iceland_pogo_probe(void);
 extern "C" void native_wait_for_launchd(const char *who);   // NativeGopDisplayProbe.cpp
 extern "C" void proc_selfname(char *, int);
 extern "C" {
@@ -2162,6 +2163,7 @@ worker(void *, wait_result_t)
 	thread_deallocate(thread);
 	gStage = 10;
 	__atomic_store_n(&gOpen, true, __ATOMIC_RELEASE);
+	iceland_pogo_probe();
 	IOLog("icehid: keyboard started: vendor %#x product %#x, %u-byte descriptor, registry ID %#llx, IOHIDEventDriver personality "
 	    "%s; hold %u ms, power key %s\n", keyboardVendorId(), kProductId, (unsigned)sizeof(kDescriptor), device->getRegistryEntryID(),
 	    personality ? "added" : "NOT added", gHoldMs, gPower == 1 ? "consumer Power" : gPower == 2 ? "short = lock, long = dialog" :
@@ -2496,3 +2498,50 @@ native_iceland_hid_probe(void)
 }
 
 #endif /* XNU_TARGET_OS_OSX */
+
+// Wave 7.25: OPD2513 magnetic pogo keyboard + trackpad callbacks (opt-in pogo-kbd=4, zhangxucheng018 PR #2).
+extern "C" int
+iceland_pogo_report(const uint8_t *keys)
+{
+	if (!gDevice || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
+		return -1;
+	}
+	uint8_t report[icelandhid::kKeyboardReportBytes] = {icelandhid::kReportKeyboard};
+	memcpy(report + 1, keys, 8);
+	return native_iceland_hid_send(gDevice, report, sizeof(report)) == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int
+iceland_pogo_consumer(uint8_t bits)
+{
+	if (!gDevice || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
+		return -1;
+	}
+	static const struct { uint8_t mask; uint16_t usage; } kMap[] = {
+		{ 4u, 0x00e9u },   /* Volume Up */
+		{ 8u, 0x00eau },   /* Volume Down */
+		{ 16u, 0x00e2u },  /* Mute */
+		{ 32u, 0x00cdu },  /* Play/Pause */
+		{ 64u, 0x00b5u },  /* Scan Next Track */
+		{ 128u, 0x00b6u }, /* Scan Previous Track */
+	};
+	uint8_t report[icelandhid::kConsumerReportBytes] = {icelandhid::kReportConsumer};
+	unsigned slot = 0;
+	for (unsigned i = 0; i < sizeof(kMap) / sizeof(kMap[0]) && slot < icelandhid::kConsumerSlots; ++i) {
+		if (bits & kMap[i].mask) {
+			report[1 + slot * 2] = uint8_t(kMap[i].usage & 0xffu);
+			report[2 + slot * 2] = uint8_t(kMap[i].usage >> 8);
+			++slot;
+		}
+	}
+	return native_iceland_hid_send(gDevice, report, sizeof(report)) == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int
+iceland_pogo_pointer(const uint8_t *report)
+{
+	if (!gDevice || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
+		return -1;
+	}
+	return native_iceland_hid_send(gDevice, report, 6) == kIOReturnSuccess ? 0 : -1;
+}

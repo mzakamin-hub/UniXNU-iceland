@@ -1015,6 +1015,20 @@ const char PE_builtin_boot_args[] =   /* SIZE1 R13: const (read only) */
      * Kept off/absent here: iceusbh_t8 (line test in Boot B), icevideo (line word: 0 Boot A / 1 Boot B), iceubwc_look (absent).
      */
     " icecsync_addr=1 icecpu_ceil=2 icedpo_direct=1 icebatt_weak=1 icebatt_halt=1 icebatt_haltthr=1 iceram_more=1"
+    /*
+     * 7.25 built-in defaults (25 Dec 2026, proven across 7.23+7.24 RAM boots and installed on 7.24);
+     * each is read via PE_parse_boot_argn() only so =0 (or another value) on the boot line still wins:
+     *   icedpu_ubwc=1       bsd/dev/hakios_iceland_dpu.c: hardware UBWC 6.0 decompression on DPU
+     *   icebatt_slppoll=30000 bsd/dev/hakios_iceland_battery.c: 30s dark-wake battery poll
+     *   iceagx_gl=1         iokit/Kernel/AGXAccelerator.cpp: OpenGL AGXSharedUserClient + AccelSurface
+     *   icetouch_geni=1     bsd/dev/hakios_iceland_touch.c: 8 MHz QUP4 SE0 GENI SPI (with auto bit-bang fallback)
+     *   icetouch_coal=8     bsd/dev/hakios_iceland_touch.c: TouchCoalesce stationary deadband (UniXNU #441)
+     *   sched-daemon-ecore=1 osfmk/kern/sched_clutch.c: steer background daemons onto E-cores (UniXNU #442)
+     *   icesns=1            bsd/dev/hakios_iceland_sensors.c: live ADSP QSH accel + lux ring
+     *   iceappleid=1        kern_exec/hvg_sysctl/wlan/NativeAES: Apple ID / App Store auth support
+     *   icehvvt=1           bsd/kern/hvg_sysctl.c: WindowServer vmm=1 under vmm-present=0 ADT
+     */
+    " icedpu_ubwc=1 icebatt_slppoll=30000 iceagx_gl=1 icetouch_geni=1 icetouch_coal=8 sched-daemon-ecore=1 icesns=1 iceappleid=1 icehvvt=1"
 #endif /* XNU_TARGET_OS_OSX */
     "";
 
