@@ -10,18 +10,38 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (25 December 2026)
 
-Current installed release on tablet storage: **`install-7.27-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
-`wave727-26C91` `38f67783` — Wave 7.27 on top of `install-7.26-sipoff` `b4997773`), paired with `ss-w727` (`iceos_slot=2`
-zero-GPT-touch A/B slot-B storage support), `ath12k-w726.o` (AWDL/AirDrop engine + Peach WCN7880/QCC2072 RX-descriptor
-adaptation), GPU/user-space add-on `INSTALLCAND-727` (hashes in `configs/gpu-addon.pins`, with `26C91`-targeted
-`bluetoothd` + `QcaBTType0.dylib` and `26C91` trustcache), ADT variant `configs/install-7.27-sipoff-adt-variant.toml`
-(`26C91` OS volume UUID `F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot line
-`configs/install-7.27-sipoff-kernel-args.toml` (`841 B`, 60 words — 111 B spare headroom, adding `iceos_slot=2`).
-RAM-boot verified 20/20 rules PASS in `w727c` against the existing persistent `Data` volume, and flashed to `macos-boot`
-on 25 Dec 2026 (`s4-slot-i798`, `ro-baseline` PASS, keeping Slot A `26C5035r` + `install-7.26-sipoff` intact for
-instant rollback). Earlier `install-7.26-sipoff` remains in git history at `3eb90822`, `install-7.25-sipoff` at
+Current installed release on tablet storage: **`install-7.27r2-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
+`wave727-26C91` `689ad12b` — Wave 7.27r2 on top of `install-7.27-sipoff` `38f67783`), paired with `ss-w727` (`iceos_slot=2`
+zero-GPT-touch A/B slot-B storage support), `ath12k-w727.o` (`878bce6d`, AWDL/AirDrop engine + Peach WCN7880/QCC2072
+RX-descriptor adaptation + 20 s unassociated-idle `awdl-only` debounce + STA scan/vdev monitor preemption +
+`ath12k_mac_op_hw_scan` NULL-`ar` abort guard), GPU/user-space add-on `INSTALLCAND-727` (hashes in
+`configs/gpu-addon.pins`, with `26C91`-targeted `bluetoothd` + `QcaBTType0.dylib` and `26C91` trustcache), ADT variant
+`configs/install-7.27-sipoff-adt-variant.toml` (`26C91` OS volume UUID `F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot
+line `configs/install-7.27r2-sipoff-kernel-args.toml` (`887 B`, 63 words — 65 B spare headroom). RAM-boot verified
+36/36 rules PASS + full 420 s USB console (`0` panics, `0` PAC faults, `0` firmware RDDMs) in `w727f`, and flashed to
+`macos-boot` on 25 Dec 2026 (`s4-slot-i799`, `outside v2 = 68fa088a`, `ro-baseline` PASS, keeping `install-7.27-sipoff`
+in `i798` and Slot A `26C5035r` + `install-7.26-sipoff` in `i797` intact for instant rollback). Earlier
+`install-7.27-sipoff` remains in git history at `a14ab9cf`, `install-7.26-sipoff` at `3eb90822`, `install-7.25-sipoff` at
 `334d32b4`, `install-7.24-sipoff` at `ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at `b30c7987`,
 `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Highlights since `install-7.27-sipoff` (`38f67783`..`689ad12b`, Wave 7.27r2 — Display Zero-Copy, AWDL Live Activation & System Tuning):
+
+- **100% DPU Zero-Copy `'BGRA'` & Accurate sRGB Colors**: updated `text-fixup0` in `pe_builtin_args.c` to the `26C91`
+  `QuartzCore` offset (`dyld_shared_cache_arm64e.03+0x5e8a68c`, `08060037 -> 1f2003d5`) and switched
+  `NativeLegacyDisplay.cpp` `fb-half` default from `1` (`kLinear`) to `2` (`kEncoded`), eliminating washed-out
+  double-gamma colors and restoring **100% DPU direct zero-copy** (`0` CPU-converted frames, `WindowServer` CPU down
+  to `<1%`).
+- **Live AWDL / AirDrop Activation & Stability**: preserved `IFEF_AWDL` (`0x003e0000`) on `awdl0` in `bsd/net/dlil.c`
+  and `bsd/net/kpi_interface.c`, matched `NativeNullEthernet.cpp` `awdl0` MAC derivation (`((b[0]^0x04)&0xfc)|0x02`) to
+  `Ath12kWifi`, annotated `struct nw_wifi_awdl_events` callbacks in `nw_abi.h` with
+  `__ptrauth(ptrauth_key_function_pointer, 0, 0)` to match `ath12k`'s `blraaz` (IA discriminator `0`), and hardened
+  `ath12k-w727.o` (`20 s` unassociated-idle debounce before `awdl-only` monitor vdev, synchronous STA scan/vdev monitor
+  preemption, and `if (!ar)` guard in `ath12k_mac_op_hw_scan()` abort cleanup).
+- **VFS, Memory, Apple ID & Subsystem Tuning**: raised `ice_vnodes` default from `32768` to `78848` (`unix_startup.c`),
+  dropped `vm_compressor=2` (restoring ADT `kern.vm_compressor=4`) and failing `icetouch_doze=3`, restored explicit
+  `iceappleid=1` on the boot line (keeping `com.apple.adid` & `com.apple.amsaccountsd` live for Apple ID/Anisette), and
+  enabled `iceiris_enc=1` (H.264/HEVC HW encode), `icewifi_scanask=1`, `icewifi_live=1`, and `icecpu_boostend=1`.
 
 Highlights since `install-7.26-sipoff` (`b4997773`..`38f67783`, Wave 7.27 — macOS 27.3.1 / `26C91` A/B Rebase):
 

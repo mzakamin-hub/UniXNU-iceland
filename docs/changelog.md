@@ -1,5 +1,23 @@
 # Changelog
 
+## install-7.27r2-sipoff (25 December 2026) — commit `689ad12b`
+
+- **macOS 27.3.1 (`26C91`) Display Zero-Copy & Color Fix**: updated `pe_builtin_args.c` `text-fixup0` to `26C91`
+  `QuartzCore` offset `0x5e8a68c` (`08060037 -> 1f2003d5`) and defaulted `NativeLegacyDisplay.cpp` `fb-half` to `2`
+  (`kEncoded`), restoring 100% DPU zero-copy `'BGRA'` (`0` CPU copies, `WindowServer` CPU `<1%`) and accurate sRGB
+  gamma.
+- **AWDL / AirDrop Live Activation & Hardening**: preserved `IFEF_AWDL` (`0x003e0000`) on `awdl0` in `dlil.c` /
+  `kpi_interface.c`, aligned `NativeNullEthernet.cpp` `awdl0` MAC derivation with `Ath12kWifi`, fixed arm64e PAC IA
+  discriminator mismatch on `struct nw_wifi_awdl_events` (`__ptrauth(ptrauth_key_function_pointer, 0, 0)` in `nw_abi.h`),
+  and rebuilt `ath12k-w727.o` (`878bce6d`) with a 20 s unassociated-idle debounce before `awdl-only` monitor vdev,
+  synchronous STA scan/vdev monitor preemption, and a NULL `ar` guard in `ath12k_mac_op_hw_scan()` abort cleanup.
+- **System & Boot-Line Gains (`887 B`, 63 words)**: raised `ice_vnodes` default to `78848` (`unix_startup.c`); dropped
+  `vm_compressor=2` (restoring ADT `vm_compressor=4`) and `icetouch_doze=3`; added explicit `iceappleid=1` (keeping
+  `adid` and `amsaccountsd` enabled), `iceiris_enc=1`, `icewifi_scanask=1`, `icewifi_live=1`, and `icecpu_boostend=1`.
+- **Verification & Storage Flash**: RAM-boot `w727f` passed 36/36 rules + full 420 s USB console (`0` panics, `0` PAC
+  faults, `0` RDDMs); flashed to `macos-boot` (`s4-slot-i799`, `a6571f77...`, `outside v2 = 68fa088a`, `ro-baseline`
+  PASS; exact kernel source reconstruction verified across 6332 files).
+
 ## install-7.27-sipoff (25 December 2026) — commit `38f67783` (macOS 27.3.1 / `26C91`, flashed to `macos-boot`)
 
 - **RAM-boot verified 20/20 rules PASS (`w727c`) and flashed (`s4-slot-i798`, `ro-baseline` PASS)**: zero panics, zero
