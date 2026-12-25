@@ -20,7 +20,14 @@ struct IOAESKeyData {
   unsigned char bytes[32];
   uint32_t selector;
 };
-enum IOAESOperation : unsigned { IOAESEncrypt = 0, IOAESDecrypt = 1 };
+enum IOAESOperation : unsigned {
+  IOAESEncrypt = 0,
+  IOAESDecrypt = 1,
+  IOAESEncryptECB = 2,
+  IOAESDecryptECB = 3,
+  IOAESEncryptCTR = 4,
+  IOAESDecryptCTR = 5
+};
 class IOAESAcceleratorCommand;
 using IOAESCompletion = void (*)(void *, int);
 class IOAESAccelerator : public IOCryptoAccelerator {

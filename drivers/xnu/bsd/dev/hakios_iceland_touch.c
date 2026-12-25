@@ -424,12 +424,413 @@ spi_byte_rx(void)
 /* ---- the chip's SPI protocol (nt36xxx.c) ----------------------------------------------------------------------- */
 
 /*
+ * Track B2 (icetouch_geni=1, opt-in default 0): QUP4 SE0 GENI SPI pure PIO/FIFO transport for NT36536 on OPD2513
+ * (SM8850P). Zero SMMU / DMA writes (Gunyah EL2 safe); board facts from zhangxucheng018/UniXNU-iceland
+ * IcelandTouchBoard.h and FIFO protocol from UniXNU/QcomGeniSpi (BSD-2-Clause-Patent). Falls back cleanly to
+ * GPIO bit-bang on any init, clock, or identify failure. State is heap-allocated only when icetouch_geni=1.
+ */
+#define GTB_GCC_BASE            0x00100000UL
+#define GTB_GCC_VOTE_OFF        0x52018u
+#define GTB_VOTE_ALL            0x07c00000u     /* wrap4 m_ahb, s_ahb, core, core_2x, s0 */
+#define GTB_HALT_M_AHB          0x23548u
+#define GTB_HALT_S_AHB          0x2354cu
+#define GTB_HALT_CORE           0x23550u
+#define GTB_HALT_CORE_2X        0x23564u
+#define GTB_HALT_S0             0xa9004u
+#define GTB_CBCR_CLK_OFF        (1u << 31)
+#define GTB_S0_RCG              0xa9014u
+#define GTB_QUP_WRAPPER_PA      0x01ac0000UL
+#define GTB_SE_PA               0x01a80000UL
+#define GTB_SE_SIZE             0x4000UL
+
+#define GSE_FORCE_DEFAULT       0x20u
+#define GSE_OUTPUT_CTRL         0x24u
+#define GSE_CGC_CTRL            0x28u
+#define GSE_SER_M_CLK_CFG       0x48u
+#define GSE_IF_DISABLE_RO       0x64u
+#define GSE_FW_REV_RO           0x68u
+#define GSE_CLK_SEL             0x7cu
+#define GSE_SPI_CPHA            0x224u
+#define GSE_SPI_LOOPBACK        0x22cu
+#define GSE_SPI_CPOL            0x230u
+#define GSE_SPI_DEMUX_INV       0x24cu
+#define GSE_SPI_DEMUX_SEL       0x250u
+#define GSE_BYTE_GRAN           0x254u
+#define GSE_DMA_MODE_EN         0x258u
+#define GSE_SPI_TRANS_CFG       0x25cu
+#define GSE_TX_PACK0            0x260u
+#define GSE_TX_PACK1            0x264u
+#define GSE_SPI_WORD_LEN        0x268u
+#define GSE_SPI_TX_LEN          0x26cu
+#define GSE_SPI_RX_LEN          0x270u
+#define GSE_RX_PACK0            0x284u
+#define GSE_RX_PACK1            0x288u
+#define GSE_M_CMD0              0x600u
+#define GSE_M_CMD_CTRL          0x604u
+#define GSE_M_IRQ_STATUS        0x610u
+#define GSE_M_IRQ_EN            0x614u
+#define GSE_M_IRQ_CLEAR         0x618u
+#define GSE_S_IRQ_EN            0x644u
+#define GSE_S_IRQ_CLEAR         0x648u
+#define GSE_TX_FIFO             0x700u
+#define GSE_RX_FIFO             0x780u
+#define GSE_RX_FIFO_STAT        0x804u
+#define GSE_TX_WM               0x80cu
+#define GSE_RX_WM               0x810u
+#define GSE_RX_RFR_WM           0x814u
+#define GSE_DMA_TX_IRQ_CLR      0xc44u
+#define GSE_DMA_RX_IRQ_CLR      0xd44u
+#define GSE_GSI_EVENT_EN        0xe18u
+#define GSE_IRQ_EN              0xe1cu
+#define GSE_HW_PARAM_0          0xe24u
+#define GSE_DMA_GEN_CFG         0xe30u
+
+#define GM_CMD_DONE             (1u << 0)
+#define GM_CMD_CANCEL_DONE      (1u << 4)
+#define GM_CMD_ABORT_DONE       (1u << 5)
+#define GM_RX_WM                (1u << 26)
+#define GM_RX_LAST              (1u << 27)
+#define GM_TX_WM                (1u << 30)
+#define GM_ERRORS               ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29))
+
+struct geni_touch {
+	vm_offset_t gcc_vote, gcc_halt, gcc_s0, wrap, se;
+	uint64_t dfs_hz[8];
+	uint32_t tx_depth, os, cur_hz, xfers, errs;
+	bool active;
+};
+static struct geni_touch *geni;         /* heap-allocated only when icetouch_geni=1 */
+
+static inline uint32_t
+grd(vm_offset_t b, uint32_t o)
+{
+	uint32_t v = *(volatile uint32_t *)(b + o);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+static inline void
+gwr(vm_offset_t b, uint32_t o, uint32_t v)
+{
+	*(volatile uint32_t *)(b + o) = v;
+	__asm__ volatile("dsb st" ::: "memory");
+}
+
+static uint64_t
+geni_dfs_hz(uint32_t cfg, uint32_t mr, uint32_t nr)
+{
+	const unsigned src = (cfg >> 8) & 7u, mode = (cfg >> 12) & 3u, hid = cfg & 0x1fu;
+	uint64_t rate = src == 0 ? 19200000ULL : src == 1 ? 600000000ULL : src == 6 ? 300000000ULL : 0ULL;
+
+	if (hid != 0u) {
+		rate = (rate * 2ULL) / (hid + 1u);
+	}
+	if (mode != 0u) {
+		const uint32_t m = mr & 0xffffu;
+		const uint32_t n = ((~nr) & 0xffffu) + m;
+		if (n != 0u) {
+			rate = (rate * m) / n;
+		}
+	}
+	return rate;
+}
+
+static bool
+geni_set_hz(struct geni_touch *g, uint32_t target_hz)
+{
+	unsigned best_l = 0, best_div = 0;
+	uint64_t best_hz = 0;
+
+	for (unsigned l = 0; l < 8; l++) {
+		const uint64_t f = g->dfs_hz[l];
+		if (f == 0) {
+			continue;
+		}
+		uint64_t div = (f + (uint64_t)g->os * target_hz - 1ULL) / ((uint64_t)g->os * target_hz);
+		if (div < 1ULL) {
+			div = 1ULL;
+		}
+		if (div > 0xfffULL) {
+			continue;
+		}
+		const uint64_t actual = f / (g->os * div);
+		if (actual > target_hz) {
+			continue;
+		}
+		if (best_hz == 0 || actual > best_hz || (actual == best_hz && div < best_div)) {
+			best_l = l;
+			best_div = (unsigned)div;
+			best_hz = actual;
+		}
+	}
+	if (best_hz == 0) {
+		return false;
+	}
+	gwr(g->se, GSE_CLK_SEL, best_l);
+	gwr(g->se, GSE_SER_M_CLK_CFG, (best_div << 4) | 1u);
+	g->cur_hz = (uint32_t)best_hz;
+	return true;
+}
+
+static void
+geni_recover(struct geni_touch *g)
+{
+	gwr(g->se, GSE_TX_WM, 0);
+	gwr(g->se, GSE_M_CMD_CTRL, 1u << 2);    /* CANCEL */
+	for (unsigned i = 0; i < 10000; i++) {
+		const uint32_t st = grd(g->se, GSE_M_IRQ_STATUS);
+		if (st & (GM_CMD_CANCEL_DONE | GM_CMD_DONE)) {
+			gwr(g->se, GSE_M_IRQ_CLEAR, st);
+			return;
+		}
+		delay(1);
+	}
+	gwr(g->se, GSE_M_CMD_CTRL, 1u << 1);    /* ABORT */
+	for (unsigned i = 0; i < 10000; i++) {
+		const uint32_t st = grd(g->se, GSE_M_IRQ_STATUS);
+		if (st & (GM_CMD_ABORT_DONE | GM_CMD_DONE)) {
+			gwr(g->se, GSE_M_IRQ_CLEAR, st);
+			return;
+		}
+		delay(1);
+	}
+}
+
+/* Single GENI SPI PIO/FIFO segment: tx-only (rx==NULL) or rx-only (tx==NULL), keep_cs=1 asserts CS across next segment */
+static bool
+geni_spi_seg(struct geni_touch *g, const uint8_t *tx, uint8_t *rx, uint32_t len, bool keep_cs)
+{
+	if (len == 0 || len > 0xffffffu) {
+		return false;
+	}
+	uint32_t tx_rem = tx != NULL ? len : 0u;
+	uint32_t rx_rem = rx != NULL ? len : 0u;
+	const uint32_t opcode = (tx != NULL && rx != NULL) ? 3u : (tx != NULL ? 1u : 2u);
+
+	gwr(g->se, GSE_M_IRQ_CLEAR, 0xffffffffu);
+	if (tx != NULL) {
+		gwr(g->se, GSE_SPI_TX_LEN, len);
+	}
+	if (rx != NULL) {
+		gwr(g->se, GSE_SPI_RX_LEN, len);
+	}
+	gwr(g->se, GSE_M_CMD0, (opcode << 27) | (keep_cs ? (1u << 2) : 0u));
+	if (tx != NULL) {
+		gwr(g->se, GSE_TX_WM, 1u);
+	}
+	for (unsigned poll = 0; poll < 500000u; poll++) {
+		const uint32_t st = grd(g->se, GSE_M_IRQ_STATUS);
+		if (st != 0u) {
+			gwr(g->se, GSE_M_IRQ_CLEAR, st);
+		}
+		if (st & GM_ERRORS) {
+			g->errs++;
+			geni_recover(g);
+			return false;
+		}
+		if ((st & (GM_RX_WM | GM_RX_LAST)) && rx_rem != 0u) {
+			const uint32_t rfs = grd(g->se, GSE_RX_FIFO_STAT);
+			uint32_t bytes = (rfs & 0x1ffffffu) * 4u;
+			if (rfs & (1u << 31)) {
+				const uint32_t valid = (rfs >> 28) & 7u;
+				if (valid != 0u && valid < 4u && bytes >= 4u - valid) {
+					bytes -= 4u - valid;
+				}
+			}
+			if (bytes > rx_rem) {
+				bytes = rx_rem;
+			}
+			uint8_t *dst = rx + (len - rx_rem);
+			uint32_t i = 0;
+			while (i < bytes) {
+				const uint32_t w = grd(g->se, GSE_RX_FIFO);
+				const uint32_t n = bytes - i < 4u ? bytes - i : 4u;
+				for (uint32_t j = 0; j < n; j++) {
+					dst[i++] = (uint8_t)(w >> (8u * j));
+				}
+			}
+			rx_rem -= bytes;
+		}
+		if ((st & GM_TX_WM) && tx_rem != 0u) {
+			uint32_t chunk = (g->tx_depth > 1u ? g->tx_depth - 1u : 1u) * 4u;
+			if (chunk > tx_rem) {
+				chunk = tx_rem;
+			}
+			const uint8_t *src = tx + (len - tx_rem);
+			uint32_t i = 0;
+			while (i < chunk) {
+				uint32_t w = 0;
+				const uint32_t n = chunk - i < 4u ? chunk - i : 4u;
+				for (uint32_t j = 0; j < n; j++) {
+					w |= (uint32_t)src[i++] << (8u * j);
+				}
+				gwr(g->se, GSE_TX_FIFO, w);
+			}
+			tx_rem -= chunk;
+			if (tx_rem == 0u) {
+				gwr(g->se, GSE_TX_WM, 0u);
+			}
+		}
+		if (st & GM_CMD_DONE) {
+			while (rx_rem != 0u) {
+				const uint32_t rfs = grd(g->se, GSE_RX_FIFO_STAT);
+				uint32_t bytes = (rfs & 0x1ffffffu) * 4u;
+				if (rfs & (1u << 31)) {
+					const uint32_t valid = (rfs >> 28) & 7u;
+					if (valid != 0u && valid < 4u && bytes >= 4u - valid) {
+						bytes -= 4u - valid;
+					}
+				}
+				if (bytes == 0u) {
+					break;
+				}
+				if (bytes > rx_rem) {
+					bytes = rx_rem;
+				}
+				uint8_t *dst = rx + (len - rx_rem);
+				uint32_t i = 0;
+				while (i < bytes) {
+					const uint32_t w = grd(g->se, GSE_RX_FIFO);
+					const uint32_t n = bytes - i < 4u ? bytes - i : 4u;
+					for (uint32_t j = 0; j < n; j++) {
+						dst[i++] = (uint8_t)(w >> (8u * j));
+					}
+				}
+				rx_rem -= bytes;
+			}
+			g->xfers++;
+			return tx_rem == 0u && rx_rem == 0u;
+		}
+		delay(1);
+	}
+	g->errs++;
+	geni_recover(g);
+	return false;
+}
+
+static bool
+geni_init_bus(void)
+{
+	uint32_t want = 0;
+
+	if (!PE_parse_boot_argn("icetouch_geni", &want, sizeof(want)) || want == 0u) {
+		return false;
+	}
+	if (geni == NULL) {
+		geni = kalloc_data(sizeof(*geni), Z_WAITOK | Z_ZERO);
+		if (geni == NULL) {
+			return false;
+		}
+		geni->gcc_vote = ml_io_map((vm_offset_t)(GTB_GCC_BASE + (GTB_GCC_VOTE_OFF & ~0xfffu)), 0x1000);
+		geni->gcc_halt = ml_io_map((vm_offset_t)(GTB_GCC_BASE + (GTB_HALT_M_AHB & ~0xfffu)), 0x1000);
+		geni->gcc_s0 = ml_io_map((vm_offset_t)(GTB_GCC_BASE + (GTB_HALT_S0 & ~0xfffu)), 0x1000);
+		geni->wrap = ml_io_map((vm_offset_t)GTB_QUP_WRAPPER_PA, 0x1000);
+		geni->se = ml_io_map((vm_offset_t)GTB_SE_PA, GTB_SE_SIZE);
+	}
+	if (geni->gcc_vote == 0 || geni->gcc_halt == 0 || geni->gcc_s0 == 0 || geni->wrap == 0 || geni->se == 0) {
+		say("icetouch_geni: MMIO map failed; falling back to bit-bang\n");
+		return false;
+	}
+	const uint32_t voff = GTB_GCC_VOTE_OFF & 0xfffu;
+	gwr(geni->gcc_vote, voff, grd(geni->gcc_vote, voff) | GTB_VOTE_ALL);
+	bool clk_ok = false;
+	for (unsigned t = 0; t < 200u; t++) {
+		if ((grd(geni->gcc_s0, GTB_HALT_S0 & 0xfffu) & GTB_CBCR_CLK_OFF) == 0u &&
+		    (grd(geni->gcc_halt, GTB_HALT_M_AHB & 0xfffu) & GTB_CBCR_CLK_OFF) == 0u &&
+		    (grd(geni->gcc_halt, GTB_HALT_S_AHB & 0xfffu) & GTB_CBCR_CLK_OFF) == 0u &&
+		    (grd(geni->gcc_halt, GTB_HALT_CORE & 0xfffu) & GTB_CBCR_CLK_OFF) == 0u &&
+		    (grd(geni->gcc_halt, GTB_HALT_CORE_2X & 0xfffu) & GTB_CBCR_CLK_OFF) == 0u) {
+			clk_ok = true;
+			break;
+		}
+		delay(20);
+	}
+	if (!clk_ok) {
+		say("icetouch_geni: QUP4 clocks did not unhalt; falling back to bit-bang\n");
+		return false;
+	}
+	const uint32_t rcg = GTB_S0_RCG & 0xfffu;
+	for (unsigned l = 0; l < 8u; l++) {
+		geni->dfs_hz[l] = geni_dfs_hz(grd(geni->gcc_s0, rcg + 0x1cu + 4u * l),
+		    grd(geni->gcc_s0, rcg + 0x5cu + 4u * l), grd(geni->gcc_s0, rcg + 0x9cu + 4u * l));
+	}
+	/* Claim APPS TLMM ownership and mux GPIO 48..51 to QUP4 SE0 */
+	pin_config(PIN_MISO, FUNC_QUP4_SE0, PULL_NONE, 6, false);
+	pin_config(PIN_MOSI, FUNC_QUP4_SE0, PULL_NONE, 6, false);
+	pin_config(PIN_CLK, FUNC_QUP4_SE0, PULL_NONE, 6, false);
+	pin_config(PIN_CS, FUNC_QUP4_SE0, PULL_NONE, 6, false);
+	wr(PIN_CTL(PIN_INT), found_ctl[4] & ~(0xfu << 2 | 1u << 9));
+
+	const uint32_t fw_rev = grd(geni->se, GSE_FW_REV_RO);
+	const uint32_t proto = (fw_rev >> 8) & 0xffu;
+	const uint32_t qup_ver = grd(geni->wrap, 0x4u);
+	const uint32_t hwp0 = grd(geni->se, GSE_HW_PARAM_0);
+	const uint32_t maj = qup_ver >> 28, min = (qup_ver >> 16) & 0xfffu;
+	const uint32_t dmask = ((maj == 3u && min >= 10u) || maj > 3u) ? 0xff0000u : 0x3f0000u;
+	geni->tx_depth = (hwp0 & dmask) >> 16;
+	const uint32_t fwidth = (hwp0 >> 24) & 0x3fu;
+	geni->os = (maj == 1u && min == 0u) ? 2u : 1u;
+	if (proto != 1u || geni->tx_depth < 4u || fwidth != 32u) {
+		say("icetouch_geni: unsupported SE (proto=%u fifo=%ux%u qup=%#x); falling back\n",
+		    proto, geni->tx_depth, fwidth, qup_ver);
+		return false;
+	}
+	/* Pure PIO/FIFO mode, polled (SE_IRQ_EN=0 so GIC never sees an unhandled SE IRQ) */
+	gwr(geni->se, GSE_GSI_EVENT_EN, 0u);
+	gwr(geni->se, GSE_M_IRQ_CLEAR, 0xffffffffu);
+	gwr(geni->se, GSE_S_IRQ_CLEAR, 0xffffffffu);
+	gwr(geni->se, GSE_DMA_TX_IRQ_CLR, 0xffffffffu);
+	gwr(geni->se, GSE_DMA_RX_IRQ_CLR, 0xffffffffu);
+	gwr(geni->se, GSE_CGC_CTRL, grd(geni->se, GSE_CGC_CTRL) | 0x7fu);
+	gwr(geni->se, GSE_DMA_GEN_CFG, grd(geni->se, GSE_DMA_GEN_CFG) | 0xfu);
+	gwr(geni->se, GSE_OUTPUT_CTRL, 0x7fu);
+	gwr(geni->se, GSE_FORCE_DEFAULT, 1u);
+	gwr(geni->se, GSE_DMA_MODE_EN, grd(geni->se, GSE_DMA_MODE_EN) & ~1u);
+	gwr(geni->se, GSE_RX_WM, geni->tx_depth - 3u);
+	gwr(geni->se, GSE_RX_RFR_WM, geni->tx_depth - 2u);
+	gwr(geni->se, GSE_M_IRQ_EN, GM_CMD_DONE | GM_TX_WM | GM_RX_WM | GM_RX_LAST | GM_ERRORS);
+	gwr(geni->se, GSE_S_IRQ_EN, 0u);
+	gwr(geni->se, GSE_SPI_LOOPBACK, 0u);
+	gwr(geni->se, GSE_SPI_DEMUX_SEL, 0u);
+	gwr(geni->se, GSE_SPI_CPHA, 0u);
+	gwr(geni->se, GSE_SPI_CPOL, 0u);
+	gwr(geni->se, GSE_SPI_DEMUX_INV, 0u);
+	gwr(geni->se, GSE_SPI_TRANS_CFG, grd(geni->se, GSE_SPI_TRANS_CFG) & ~(1u << 1));
+	/* 8-bit MSB-first, 4 bytes per 32-bit FIFO word */
+	const uint32_t p0 = ((7u << 5) | (1u << 4) | (7u << 1)) | (((15u << 5) | (1u << 4) | (7u << 1)) << 10);
+	const uint32_t p1 = ((23u << 5) | (1u << 4) | (7u << 1)) | (((31u << 5) | (1u << 4) | (7u << 1) | 1u) << 10);
+	gwr(geni->se, GSE_TX_PACK0, p0);
+	gwr(geni->se, GSE_TX_PACK1, p1);
+	gwr(geni->se, GSE_RX_PACK0, p0);
+	gwr(geni->se, GSE_RX_PACK1, p1);
+	gwr(geni->se, GSE_BYTE_GRAN, 0u);
+	gwr(geni->se, GSE_SPI_WORD_LEN, 8u - 4u);
+	gwr(geni->se, GSE_IRQ_EN, 0u);
+	if (!geni_set_hz(geni, 4000000u)) {
+		say("icetouch_geni: clock setup failed; falling back to bit-bang\n");
+		return false;
+	}
+	geni->active = true;
+	say("icetouch_geni: QUP4 SE0 PIO/FIFO active (qup=%#x fifo=%u hz=%u)\n", qup_ver, geni->tx_depth, geni->cur_hz);
+	return true;
+}
+
+/*
  * CTP_SPI_WRITE: buf[0] | 0x80, then buf[1..len-1]. CTP_SPI_READ: buf[0] & 0x7f, a dummy byte, and len - 1 bytes
  * into buf[1..] (Linux's transfer is len + 1 bytes, the data from rbuf[2]).
  */
 static void
 ctp_write(const uint8_t *buf, uint32_t len)
 {
+	if (geni != NULL && geni->active && len > 0u) {
+		uint8_t cmd = buf[0] | 0x80u;
+		if (len == 1u) {
+			(void)geni_spi_seg(geni, &cmd, NULL, 1u, false);
+		} else if (geni_spi_seg(geni, &cmd, NULL, 1u, true)) {
+			(void)geni_spi_seg(geni, buf + 1, NULL, len - 1u, false);
+		}
+		return;
+	}
 	spi_select(true);
 	spi_byte(buf[0] | 0x80, false);
 	for (uint32_t i = 1; i < len; i++) {
@@ -444,6 +845,17 @@ ctp_read(uint8_t *buf, uint32_t len)
 	const bool rx = spirx_on();
 	uint64_t t0 = now_us();
 
+	if (geni != NULL && geni->active && len > 0u) {
+		uint8_t hdr[2] = { (uint8_t)(buf[0] & 0x7fu), 0u };
+		if (len == 1u) {
+			(void)geni_spi_seg(geni, hdr, NULL, 2u, false);
+		} else if (geni_spi_seg(geni, hdr, NULL, 2u, true)) {
+			(void)geni_spi_seg(geni, NULL, buf + 1, len - 1u, false);
+		}
+		spirx_reads++;
+		spirx_us += now_us() - t0;
+		return;
+	}
 	spi_select(true);
 	spi_byte(buf[0] & 0x7f, false);
 	spi_byte(0, false);
@@ -713,12 +1125,28 @@ write_sram(uint32_t sram, uint32_t size, uint32_t bin)
 		uint32_t len = size < NVT_TRANSFER_LEN ? size : NVT_TRANSFER_LEN;
 
 		nvt_set_page(sram);
-		spi_select(true);
-		spi_byte((sram & 0x7f) | 0x80, false);
-		for (uint32_t i = 0; i < len; i++) {
-			spi_byte(bin + i < fw_size ? fw[bin + i] : 0, false);
+		if (geni != NULL && geni->active) {
+			uint8_t cmd = (uint8_t)((sram & 0x7fu) | 0x80u);
+			if (bin + len <= fw_size) {
+				if (geni_spi_seg(geni, &cmd, NULL, 1u, true)) {
+					(void)geni_spi_seg(geni, fw + bin, NULL, len, false);
+				}
+			} else {
+				uint8_t z = 0;
+				(void)geni_spi_seg(geni, &cmd, NULL, 1u, true);
+				for (uint32_t i = 0; i < len; i++) {
+					const uint8_t b = bin + i < fw_size ? fw[bin + i] : z;
+					(void)geni_spi_seg(geni, &b, NULL, 1u, i + 1 < len);
+				}
+			}
+		} else {
+			spi_select(true);
+			spi_byte((sram & 0x7f) | 0x80, false);
+			for (uint32_t i = 0; i < len; i++) {
+				spi_byte(bin + i < fw_size ? fw[bin + i] : 0, false);
+			}
+			spi_select(false);
 		}
-		spi_select(false);
 		sram += len;
 		bin += len;
 		size -= len;
@@ -1705,15 +2133,35 @@ bring_up(uint32_t stage)
 {
 	uint64_t t0;
 
-	pins_to_gpio();
-	pins_report("pins as GPIOs");
+	const bool try_geni = geni_init_bus();
+	if (!try_geni) {
+		pins_to_gpio();
+		pins_report("pins as GPIOs");
+	}
 	/* nvt_ts_probe: eng reset before anything, 10 ms after it */
 	nvt_write_addr(ENG_RST_ADDR, 0x5a);
 	sleep_ms(11);
 	t0 = now_us();
 	if (!nvt_identify()) {
-		say("no NT36536 answers (the bus by hand, %llu us for the looks)\n", now_us() - t0);
-		return false;
+		if (try_geni && geni != NULL) {
+			say("icetouch_geni: NT36536 did not answer over GENI SPI (%llu us); falling back to bit-bang\n", now_us() - t0);
+			geni->active = false;
+			pins_to_gpio();
+			pins_report("pins as GPIOs");
+			nvt_write_addr(ENG_RST_ADDR, 0x5a);
+			sleep_ms(11);
+			t0 = now_us();
+			if (!nvt_identify()) {
+				say("no NT36536 answers (the bus by hand, %llu us for the looks)\n", now_us() - t0);
+				return false;
+			}
+		} else {
+			say("no NT36536 answers (the bus by hand, %llu us for the looks)\n", now_us() - t0);
+			return false;
+		}
+	} else if (geni != NULL && geni->active) {
+		(void)geni_set_hz(geni, 12000000u);
+		say("icetouch_geni: NT36536 identified over GENI SPI (%llu us); clock raised to %u Hz\n", now_us() - t0, geni->cur_hz);
 	}
 	if (stage < 2) {
 		say("icetouch=1: identified; stopping here\n");

@@ -104,6 +104,10 @@ bool hakios_iceland_dpu_cursor_arm(void);
 uint32_t hakios_iceland_dpu_cursor_map(const uint64_t *pages, unsigned count);
 bool hakios_iceland_dpu_cursor_put(uint32_t iova, uint32_t stride, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, int32_t x, int32_t y);
 void hakios_iceland_dpu_cursor_hide(void);
+/* Track B1 (icedpu_ubwc=1, opt-in default 0): OPD2513 DPU 13.0 UBWC 6.0 direct scanout */
+bool hakios_iceland_dpu_ubwc_on(void);
+bool hakios_iceland_dpu_ubwc_flip(uint32_t iova, uint32_t meta_off);
+void hakios_iceland_dpu_ubwc_restore_linear(void);
 
 #define MDSS_PA         0x9800000ull
 #define MDSS_SIZE       0x1c9000u
@@ -131,6 +135,31 @@ void hakios_iceland_dpu_cursor_hide(void);
 #define LEAF(pa)        (((pa) & 0xfffffffff000ull) | 3 | 1ull << 10 | 2ull << 8 | 3ull << 6 | 1ull << 11 | 3ull << 53)
 
 static const uint32_t rec0[4] = { 0x2d000, 0x36000, 0x3f000, 0x48000 };    /* VIG0..3 REC0 (MDSS offsets) */
+/* Track B1: OPD2513 DPU 13.0 UBWC 6.0 constants (verified against SM8850P msm_drm & ub_look) */
+#define REC_FMT                 0x00u
+#define REC_UNPACK              0x04u
+#define REC_OP_MODE             0x08u
+#define REC_META_ADDR           0x54u
+#define REC_STRIDE1             0x60u
+#define REC_UBWC_CTL            0x90u
+#define REC_UBWC_ERR            0xd0u
+#define MDSS_UBWC_STATIC        0x144u
+#define UBWC_FMT_XB24           0x800237ffu
+#define UBWC_UNPACK_AB24        0x03010002u
+#define UBWC_CTL_RGB32          0xc0000000u
+#define UBWC_YSTRIDE0           0x01003500u     /* 13568 B pixel pitch | (256 B flag pitch << 16) */
+#define UBWC_META_BYTES_DEF     0x26000u        /* align(256 * align(2400/4, 16), 4096) */
+
+struct dpu_ubwc_state {
+	bool enabled, active, err;
+	uint32_t flips, errs;
+	uint32_t lin_fmt[4], lin_unpack[4], lin_op[4], lin_uctl[4];
+	uint32_t lin_str0[4], lin_str1[4], lin_meta[4], lin_xy[4];
+	uint32_t last_err[4];
+};
+static struct dpu_ubwc_state *ub;       /* heap-allocated only when icedpu_ubwc=1 (zero static __DATA) */
+static void ubwc_setup(void);
+static void ubwc_restore_linear_regs(void);
 /* DP10: DP-out's IOVA window (two 32 MiB halves: A the self-test pattern, B the second display), after the four slots */
 #define DPO_IOVA        (SLOT_BASE + SLOTS * SLOT_BYTES)
 #define DPO_HALF        (32u << 20)
@@ -285,6 +314,9 @@ window(uint32_t t, const uint64_t *pages, uint32_t count)
 static bool
 pipes_to_panel(bool wait)
 {
+	if (ub != NULL && ub->active) {
+		ubwc_restore_linear_regs();
+	}
 	for (unsigned p = 0; p < 4; p++) {
 		wr(d.mdss, rec0[p] + REC_ADDR, d.panel);
 	}
@@ -518,6 +550,7 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 	native_ufs_dpu_state = 1u << 31 | d.bank;
 	l2_setup();                     /* CHK D2: icegop_latch2=1 */
 	ub_look();                      /* P123-88-0: the pipes are still as the boot chain left them */
+	ubwc_setup();                   /* Track B1: opt-in icedpu_ubwc=1 (saves linear VIG0..3 baseline) */
 	return true;
 }
 
@@ -569,6 +602,9 @@ hakios_iceland_dpu_flip(uint32_t iova)
 	hakios_iceland_dpu_awake();     /* P123-64: 120 Hz again before the picture is on the screen (icevrr) */
 	dtr_flip(iova);                 /* gains2: icedtr (and icedtr_fix's wait for a flush still pending) */
 	l2_flip();                      /* CHK D2: each link's frame counter before the addresses are written */
+	if (ub != NULL && ub->active) {
+		ubwc_restore_linear_regs();
+	}
 	for (unsigned p = 0; p < 4; p++) {
 		wr(d.mdss, rec0[p] + REC_ADDR, iova);
 	}
@@ -4878,4 +4914,150 @@ sysctl_icevrr SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, icevrr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_icevrr, "A",
     "the Pad 4's panel at rest (icevrr): rates, returns to 120 Hz, late pictures");
+
+/* ---- Track B1: OPD2513 DPU 13.0 UBWC 6.0 direct scanout (opt-in icedpu_ubwc=1, default 0) ---------------------- */
+
+static void
+ubwc_setup(void)
+{
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("icedpu_ubwc", &on, sizeof(on)) || on == 0 || !d.live) {
+		return;
+	}
+	if (ub == NULL) {
+		ub = kalloc_data(sizeof(*ub), Z_WAITOK | Z_ZERO);
+		if (ub == NULL) {
+			printf("icedpu: ubwc: allocation failed\n");
+			return;
+		}
+	}
+	for (unsigned p = 0; p < 4; p++) {
+		const uint32_t r = rec0[p];
+
+		ub->lin_fmt[p] = rd(d.mdss, r + REC_FMT);
+		ub->lin_unpack[p] = rd(d.mdss, r + REC_UNPACK);
+		ub->lin_op[p] = rd(d.mdss, r + REC_OP_MODE);
+		ub->lin_uctl[p] = rd(d.mdss, r + REC_UBWC_CTL);
+		ub->lin_str0[p] = rd(d.mdss, r + REC_STRIDE);
+		ub->lin_str1[p] = rd(d.mdss, r + REC_STRIDE1);
+		ub->lin_meta[p] = rd(d.mdss, r + REC_META_ADDR);
+		ub->lin_xy[p] = rd(d.mdss, r + REC_XY);
+	}
+	ub->enabled = true;
+	ub->active = false;
+	ub->err = false;
+	printf("icedpu: ubwc: armed (icedpu_ubwc=1, mdss_static=%#x, lin_fmt0=%#x, lin_op0=%#x)\n",
+	    rd(d.mdss, MDSS_UBWC_STATIC), ub->lin_fmt[0], ub->lin_op[0]);
+}
+
+static void
+ubwc_restore_linear_regs(void)
+{
+	if (ub == NULL || !d.live) {
+		return;
+	}
+	for (unsigned p = 0; p < 4; p++) {
+		const uint32_t r = rec0[p];
+
+		wr(d.mdss, r + REC_UBWC_ERR, 0x80000000u);
+		wr(d.mdss, r + REC_FMT, ub->lin_fmt[p]);
+		wr(d.mdss, r + REC_UNPACK, ub->lin_unpack[p]);
+		wr(d.mdss, r + REC_OP_MODE, ub->lin_op[p]);
+		wr(d.mdss, r + REC_UBWC_CTL, ub->lin_uctl[p]);
+		wr(d.mdss, r + REC_STRIDE, ub->lin_str0[p]);
+		wr(d.mdss, r + REC_STRIDE1, ub->lin_str1[p]);
+		wr(d.mdss, r + REC_META_ADDR, ub->lin_meta[p]);
+		wr(d.mdss, r + REC_XY, ub->lin_xy[p]);
+	}
+	ub->active = false;
+}
+
+bool
+hakios_iceland_dpu_ubwc_on(void)
+{
+	return d.live && ub != NULL && ub->enabled && !ub->err;
+}
+
+void
+hakios_iceland_dpu_ubwc_restore_linear(void)
+{
+	if (ub != NULL && ub->active && d.live) {
+		ubwc_restore_linear_regs();
+		ctl0_flush(d.flush_mask, false);
+	}
+}
+
+bool
+hakios_iceland_dpu_ubwc_flip(uint32_t iova, uint32_t meta_off)
+{
+	if (!hakios_iceland_dpu_ubwc_on() || hakios_iceland_dpu_faulted()) {
+		return false;
+	}
+	if (ub->active) {
+		bool any_err = false;
+
+		for (unsigned p = 0; p < 4; p++) {
+			const uint32_t e = rd(d.mdss, rec0[p] + REC_UBWC_ERR) & 0x7fffffffu;
+
+			if (e != 0u) {
+				ub->last_err[p] = e;
+				any_err = true;
+			}
+		}
+		if (any_err) {
+			ub->errs++;
+			ub->err = true;
+			ubwc_restore_linear_regs();
+			ctl0_flush(d.flush_mask, false);
+			printf("icedpu: ubwc: decode error (%x/%x/%x/%x): falling back to linear\n",
+			    ub->last_err[0], ub->last_err[1], ub->last_err[2], ub->last_err[3]);
+			return false;
+		}
+	}
+	const uint32_t pix_off = meta_off != 0u ? meta_off : UBWC_META_BYTES_DEF;
+
+	hakios_iceland_dpu_awake();
+	dtr_flip(iova + pix_off);
+	l2_flip();
+	for (unsigned p = 0; p < 4; p++) {
+		const uint32_t r = rec0[p];
+
+		wr(d.mdss, r + REC_UBWC_ERR, 0x80000000u);
+		wr(d.mdss, r + REC_FMT, UBWC_FMT_XB24);
+		wr(d.mdss, r + REC_UNPACK, UBWC_UNPACK_AB24);
+		wr(d.mdss, r + REC_OP_MODE, ub->lin_op[p] | 0x0001u);
+		wr(d.mdss, r + REC_UBWC_CTL, UBWC_CTL_RGB32);
+		wr(d.mdss, r + REC_STRIDE, UBWC_YSTRIDE0);
+		wr(d.mdss, r + REC_STRIDE1, 0u);
+		wr(d.mdss, r + REC_META_ADDR, iova);
+		wr(d.mdss, r + REC_ADDR, iova + pix_off);
+	}
+	ub->active = true;
+	ub->flips++;
+	ctl0_flush(d.flush_mask, false);
+	vrr_late();
+	return true;
+}
+
+static int
+sysctl_icedpu_ubwc SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[192];
+	const uint32_t st = d.mdss != 0 ? rd(d.mdss, MDSS_UBWC_STATIC) : 0u;
+	int n;
+
+	if (ub == NULL) {
+		n = scnprintf(text, sizeof(text), "en=0 act=0 err=0 errs=0 flips=0 static=%#x last=0/0/0/0", st);
+	} else {
+		n = scnprintf(text, sizeof(text), "en=%u act=%u err=%u errs=%u flips=%u static=%#x last=%x/%x/%x/%x",
+		    (unsigned)ub->enabled, (unsigned)ub->active, (unsigned)ub->err, ub->errs, ub->flips, st,
+		    ub->last_err[0], ub->last_err[1], ub->last_err[2], ub->last_err[3]);
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icedpu_ubwc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_icedpu_ubwc, "A",
+    "OPD2513 DPU 13.0 UBWC 6.0 direct scanout status (icedpu_ubwc=1)");
 #endif /* XNU_TARGET_OS_OSX */

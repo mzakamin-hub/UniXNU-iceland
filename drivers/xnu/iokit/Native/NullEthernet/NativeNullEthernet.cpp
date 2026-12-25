@@ -50,6 +50,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOBSD.h>   // kIOBSDNameKey
+#include <IOKit/IODeviceTreeSupport.h>   // IORegistryEntry::fromPath, gIODTPlane, /chosen
 #include <IOKit/IOWorkLoop.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/OSKextLib.h>
@@ -101,6 +102,24 @@ carrierAsked(void)
 {
 	uint32_t mode = 0;
 	return PE_parse_boot_argn("icewifi_net", &mode, sizeof(mode)) && (mode == 1 || mode == 2);
+}
+
+// op2pro: the device's Wi-Fi MAC from /chosen/mac-address-wifi0 (matches CHRP ROM / IDENTITY.BIN).
+bool
+chosenWifiAddress(IOEthernetAddress *address)
+{
+	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	OSData *mac = chosen ? OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0")) : nullptr;
+	bool ok = false;
+	if (mac && mac->getLength() == sizeof(address->bytes)) {
+		const UInt8 *b = static_cast<const UInt8 *>(mac->getBytesNoCopy());
+		if (b && b[0] != 0 && (b[0] & 0x01) == 0) {
+			memcpy(address->bytes, b, sizeof(address->bytes));
+			ok = true;
+		}
+	}
+	OSSafeReleaseNULL(chosen);
+	return ok;
 }
 }
 
@@ -190,6 +209,7 @@ OSDefineMetaClassAndStructors(NativeNullEthernet, IOEthernetController)
 
 namespace {
 NativeNullEthernet *gCarrier;   // the one controller, once it is a started carrier; never cleared (it lives as long as the system)
+IOEthernetInterface *gEnIface;     // op2pro: en0's interface, set before it is registered; never cleared
 IOEthernetInterface *gMenuIface;   // icewifi_menu: the carrier's interface, set before it is registered; never cleared
 }
 
@@ -199,19 +219,29 @@ native_null_ethernet_is_iface(const void *softc)
 	return gMenuIface != nullptr && softc == gMenuIface;
 }
 
-// ifnet_allocate_extended(), from the family's attachToDataLinkLayer: en0's ifnet is made now. True: make it Wi-Fi.
+// ifnet_allocate_extended(), from the family's attachToDataLinkLayer: en0's ifnet is made now (after setUnitNumber(0)).
+// Re-assert IOBuiltin and IOPrimaryInterface here so setUnitNumber's provider lookup cannot clear IOPrimaryInterface on Wi-Fi en0.
 int
 native_null_ethernet_menu_ifalloc(const void *softc, const char *name, uint32_t unit)
 {
 	char bsd[16];
 
-	if (!native_null_ethernet_is_iface(softc) || name == nullptr) {
+	if (name == nullptr) {
 		return 0;
 	}
 	snprintf(bsd, sizeof(bsd), "%s%u", name, unit);
-	gMenuIface->setProperty("IOInterfaceName", bsd);
-	IOLog("icewifi_menu: %s is made as a Wi-Fi interface (subfamily Wi-Fi, IOInterfaceName)\n", bsd);
-	return 1;
+	if (gEnIface != nullptr && softc == gEnIface) {
+		gEnIface->setProperty("IOInterfaceName", bsd);
+		gEnIface->setProperty(kIOBuiltin, kOSBooleanTrue);
+		gEnIface->setProperty(kIOPrimaryInterface, kOSBooleanTrue);
+		if (gMenuIface != nullptr && softc == gMenuIface) {
+			IOLog("icewifi_menu: %s is made as a primary built-in Wi-Fi interface (subfamily Wi-Fi, IOPrimaryInterface)\n", bsd);
+			return 1;
+		}
+		IOLog("NullEthernet: %s is built-in, the primary interface (IOBuiltin, IOPrimaryInterface, IOInterfaceName)\n", bsd);
+		return 0;
+	}
+	return 0;
 }
 
 // The link's state, from the station's side: active once its port is open, valid but not active when the network is gone.
@@ -410,6 +440,7 @@ NativeNullEthernet::start(IOService *provider)
 		// IOKit's IOObjectConformsTo reads it: SystemConfiguration and the wireless framework take en0 for Wi-Fi
 		setProperty("IOClassNameOverride", "IO80211Controller");
 	}
+	(void)chosenWifiAddress(&fAddress);
 	if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
 		IOLog("NullEthernet: cannot attach the interface\n");
 		return false;
@@ -423,7 +454,9 @@ NativeNullEthernet::start(IOService *provider)
 	}
 	// IOTimeSyncClockManager takes the clock identifier from the built-in interfaces only (the interface copies IOBuiltin from the
 	// controller's provider, IOResources here): mark it built-in, register it, then release IOTimeSyncRootService's gate.
+	gEnIface = fInterface;
 	fInterface->setProperty(kIOBuiltin, true);
+	fInterface->setProperty(kIOPrimaryInterface, true);
 	fInterface->registerService(kIOServiceSynchronous);
 	publishResource("NativeNullEthernet");
 	const uint8_t *m = fAddress.bytes;

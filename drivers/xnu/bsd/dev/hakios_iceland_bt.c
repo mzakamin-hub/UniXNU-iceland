@@ -1607,6 +1607,11 @@ struct lp_state {
 	uint32_t pbn[4], rewritten, shown, logged;
 	uint32_t h1[LP_N];              /* the LE links' handles + 1 */
 	uint32_t out[LP_N], done[LP_N], in[LP_N];       /* bt2c: per link ACL from the host, completed by the chip, to the host */
+	/* Track A3 (OPPO-Pad-Mini PR #123): Broadcom 0xFCE9 IRK -> standard LE Resolving List (0x2027..0x202D) */
+	uint8_t  rpa_init;              /* 0=unparsed, 1=off, 2=on (icebt_rpa, default 1) */
+	uint8_t  rpa_res_en;            /* 1 once LE_Set_Address_Resolution_Enable(1) was sent */
+	uint16_t rpa_swallow_cnt[4];    /* pending internal CCs to swallow: [0]=2027 [1]=2028 [2]=2029 [3]=202d */
+	uint32_t rpa_adds, rpa_rems, rpa_clears, rpa_swallowed;
 };
 #define LP      ((struct lp_state *)(void *)(LS + 1))
 
@@ -3570,6 +3575,87 @@ ret_len(uint16_t op)
 	return -1;
 }
 
+/*
+ * Track A3 (OPPO-Pad-Mini PR #123): macOS bluetoothd (emulating BCM4378 via 0xFC79->0x98) sends Peer IRKs via
+ * Broadcom VSC 0xFCE9 (sub-op 0x02 AddIrk, 0x03 RemoveIrk, 0x04 ClearIrk) instead of standard HCI Resolving List
+ * commands (0x2027..0x2029, 0x202D). Forward them as standard LE Resolving List commands to WCN7860 and swallow
+ * only our own internal Command Completes so RPA peripherals auto-reconnect cleanly.
+ */
+static int
+rpa_slot_for_op(uint16_t op)
+{
+	switch (op) {
+	case 0x2027: return 0;
+	case 0x2028: return 1;
+	case 0x2029: return 2;
+	case 0x202d: return 3;
+	default: return -1;
+	}
+}
+
+static void
+rpa_send_internal(const uint8_t *cmd, uint32_t len, uint16_t op)
+{
+	int slot = rpa_slot_for_op(op);
+
+	if (slot < 0 || ops == NULL) {
+		return;
+	}
+	if (link_tx(cmd, len)) {
+		if (LP->rpa_swallow_cnt[slot] < 0xffffu) {
+			LP->rpa_swallow_cnt[slot]++;
+		}
+	}
+}
+
+static void
+rpa_forward_fce9(const uint8_t *p, uint32_t n)
+{
+	if (ops == NULL || n < 5) {
+		return;
+	}
+	if (LP->rpa_init == 0) {
+		uint32_t v = 1;
+		(void)PE_parse_boot_argn("icebt_rpa", &v, sizeof(v));
+		LP->rpa_init = v != 0 ? 2 : 1;
+	}
+	if (LP->rpa_init != 2) {
+		return;
+	}
+	uint8_t sub = p[4];
+	if (sub == 0x02 && n >= 28) {
+		/* 0xFCE9 sub 0x02 AddIrk: p[5..20]=peer IRK(16), p[21]=addr_type, p[22..27]=peer addr(6) */
+		uint8_t c[4 + 39];
+		memset(c, 0, sizeof(c));
+		c[0] = 0x01; c[1] = 0x27; c[2] = 0x20; c[3] = 39;
+		c[4] = p[21] & 1u;              /* Peer_Identity_Address_Type (0=public, 1=random) */
+		memcpy(c + 5, p + 22, 6);       /* Peer_Identity_Address */
+		memcpy(c + 11, p + 5, 16);      /* Peer_IRK */
+		/* Local_IRK stays zero (standard for central-side RPA resolution) */
+		rpa_send_internal(c, sizeof(c), 0x2027);
+		LP->rpa_adds++;
+		if (!LP->rpa_res_en) {
+			static const uint8_t en[5] = { 0x01, 0x2d, 0x20, 0x01, 0x01 };
+			rpa_send_internal(en, sizeof(en), 0x202d);
+			LP->rpa_res_en = 1;
+		}
+	} else if (sub == 0x03 && n >= 12) {
+		/* 0xFCE9 sub 0x03 RemoveIrk: p[5]=addr_type, p[6..11]=peer addr(6) */
+		uint8_t c[4 + 7];
+		c[0] = 0x01; c[1] = 0x28; c[2] = 0x20; c[3] = 7;
+		c[4] = p[5] & 1u;
+		memcpy(c + 5, p + 6, 6);
+		rpa_send_internal(c, sizeof(c), 0x2028);
+		LP->rpa_rems++;
+	} else if (sub == 0x04) {
+		/* 0xFCE9 sub 0x04 ClearIrk */
+		static const uint8_t clr[4] = { 0x01, 0x29, 0x20, 0x00 };
+		rpa_send_internal(clr, sizeof(clr), 0x2029);
+		LP->rpa_clears++;
+		LP->rpa_res_en = 0;
+	}
+}
+
 static void
 answer_here(const uint8_t *p, uint32_t n, const char *why)
 {
@@ -3581,6 +3667,8 @@ answer_here(const uint8_t *p, uint32_t n, const char *why)
 		e[7] = n > 4 ? p[4] : 0;                /* often the sub-opcode; then 8 zero bytes */
 		if (op == 0xfc79 && chipid != 0) {
 			e[7] = (uint8_t)chipid;         /* Read Verbose Config Version Info: chip id, then 0s */
+		} else if (op == 0xfce9) {
+			rpa_forward_fce9(p, n);         /* Track A3: mirror IRK updates to WCN7860 HW Resolving List */
 		}
 		len = 7 + 9;
 	} else {
@@ -3804,8 +3892,17 @@ c2h_packet(uint8_t *p, uint32_t n)
 	if (p[1] == 0x0e && p[2] >= 3) {
 		int st = p[2] >= 4 ? p[6] : 0;
 
-		sd.cc++;
 		op = (uint16_t)(p[4] | p[5] << 8);
+		if (ops != NULL) {
+			int rslot = rpa_slot_for_op(op);
+			if (rslot >= 0 && LP->rpa_swallow_cnt[rslot] > 0) {
+				LP->rpa_swallow_cnt[rslot]--;
+				LP->rpa_swallowed++;
+				tr("< cc", op, st, NULL, 0, " (internal 0xFCE9->rlist swallowed)");
+				return;
+			}
+		}
+		sd.cc++;
 		o = op != 0 ? op_slot(op) : NULL;
 		if (o != NULL) {
 			o->st = (uint8_t)st;
@@ -3822,6 +3919,8 @@ c2h_packet(uint8_t *p, uint32_t n)
 			}
 			if (ops != NULL) {
 				memset(LP->h1, 0, sizeof(LP->h1));
+				memset(LP->rpa_swallow_cnt, 0, sizeof(LP->rpa_swallow_cnt));
+				LP->rpa_res_en = 0;
 				memset(KB->le, 0, sizeof(KB->le));      /* KBT G2b */
 			}
 		}

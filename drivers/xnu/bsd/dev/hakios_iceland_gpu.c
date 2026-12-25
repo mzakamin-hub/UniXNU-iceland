@@ -5651,7 +5651,7 @@ static int
 submit_ex(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence, bool full)
 {
 	struct gspace *s = id == SPACE_KERNEL ? NULL : space_get(id);
-	uint32_t need = 16 + 4 * n + 5 + (full ? 40 : 0) + ctxreset_dwords() + aots_dwords(), rp_start;     /* (Q1: the switch grows with icegpu_ctxreset; P3-1: the stamps) */
+	uint32_t need = 16 + 4 * n + 5 + (full ? 42 : 0) + ctxreset_dwords() + aots_dwords(), rp_start;     /* (Q1: the switch grows with icegpu_ctxreset; P3-1: the stamps) */
 
 	if (!api_up || n > 128 || (id != SPACE_KERNEL && s == NULL) || (id != SPACE_KERNEL && !aperture_ok)) {
 		return -1;
@@ -5716,6 +5716,15 @@ submit_ex(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, u
 		return 0;
 	}
 	if (full) {
+		/*
+		 * Track A4 (Adreno740 PR #43 / Linux a7xx_submit): disable IFPC (CP_SET_MARKER 0x101)
+		 * BEFORE context reset and CP_SMMU_TABLE_UPDATE so GMU cannot collapse GX mid-prologue.
+		 * Total ring dwords unchanged (same 6 dwords, reordered ahead of ring_table_switch).
+		 */
+		ring_pkt7(CP_THREAD_CONTROL, 1);
+		ring(THREAD_BOTH);
+		ring_pkt7(CP_SET_MARKER_OP, 1);
+		ring(0x101);                    /* IFPC off before reset/SMMU switch */
 		ring_pkt7(CP_THREAD_CONTROL, 1);
 		ring(THREAD_SYNC | THREAD_BR);
 	}
@@ -5726,8 +5735,6 @@ submit_ex(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, u
 	if (full) {
 		ring_pkt7(CP_THREAD_CONTROL, 1);
 		ring(THREAD_BOTH);
-		ring_pkt7(CP_SET_MARKER_OP, 1);
-		ring(0x101);                    /* IFPC off */
 		if (n > 0) {
 			last_ib_iova = ib[0];
 			last_ib_dwords = dwords[0];

@@ -2438,6 +2438,10 @@ usbh_pd_contract(void)
 static uint32_t usbh_head, usbh_tail, usbh_lost, usbh_busy, usbh_ticks, usbh_restarts, usbh_said_gen = ~0u, usbh_said_status;
 static uint32_t usbh_ev_gen = ~0u, usbh_ev_status;     /* R5 A2: the last UCSI status handed on at once */
 static uint32_t usbh_notif;             /* VBUS: battery manager notifications seen (bits: 0 OTG enable, 1 disable, 2 cable) */
+/* Track B4 (OPPO-Pad-Mini PR #130, opt-in icebatt_slppoll=<ms>, default 0): dark-unplugged routine SOCCP notif throttle */
+static uint32_t slppoll_ms, slppoll_throttled;
+static uint64_t slppoll_last_us;
+static bool slppoll_dark_unplugged;
 static uint64_t usbh_last_rx;
 static struct {
 	uint32_t ma, limit_s, on_s, retries;
@@ -2487,6 +2491,16 @@ usbh_queue(const uint8_t *p, uint32_t n, uint32_t owner, uint32_t type, uint32_t
 		}
 		uint32_t code = p[12];
 
+		if (slppoll_ms != 0u && slppoll_dark_unplugged && (code == 0x80u || code == 0x30u || code == 0x81u)) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			const uint64_t now = ns / 1000ULL;
+			if (slppoll_last_us != 0u && now - slppoll_last_us < (uint64_t)slppoll_ms * 1000ULL) {
+				slppoll_throttled++;
+				return true;
+			}
+			slppoll_last_us = now;
+		}
 		usbh_notif |= code == 0x50 ? 1u : code == 0x51 ? 2u : code == 0x53 ? 4u : 0u;
 		if (code == 0x50) {
 			vb.sourcing = true;
@@ -2978,6 +2992,18 @@ icebatt_thread(void *parameter, __unused wait_result_t result)
 	 */
 	PE_parse_boot_argn("icebatt_dark", &dark_s, sizeof(dark_s));
 	dark_s = dark_s < 5 || dark_s > 3600 ? 0 : dark_s;
+	PE_parse_boot_argn("icebatt_slppoll", &slppoll_ms, sizeof(slppoll_ms));
+	if (slppoll_ms != 0u) {
+		if (slppoll_ms < 5000u) {
+			slppoll_ms = 5000u;
+		} else if (slppoll_ms > 300000u) {
+			slppoll_ms = 300000u;
+		}
+		if (dark_s == 0u) {
+			dark_s = slppoll_ms / 1000u;
+		}
+		say("icebatt_slppoll=%u ms (dark-unplugged SOCCP routine notif throttle active)\n", slppoll_ms);
+	}
 	PE_parse_boot_argn("icebatt_s", &every_s, sizeof(every_s));
 	if (every_s < 5 || every_s > 3600) {
 		every_s = 30;
@@ -3130,13 +3156,14 @@ icebatt_thread(void *parameter, __unused wait_result_t result)
 			if (s + 5 <= every_s) {         /* (the round itself reads the last one) */
 				bool got;
 
-				if (dark_s != 0) {      /* PWR EL-P5 */
+				if (dark_s != 0) {      /* PWR EL-P5 + Track B4 icebatt_slppoll */
 					bool dark = !chg.ours_9v && (hakios_iceland_backlight_dark() || native_legacy_display_dark());
 
+					slppoll_dark_unplugged = dark && !chg.seen && chg.vbus_uv < 4000000u;
 					if (dark != was_dark) {
 						was_dark = dark;
 						dark_w = 0;
-						say("dark %u: gauge every %u s\n", dark, dark ? dark_s : 5);
+						say("dark %u: gauge every %u s (slppoll_throttled=%u)\n", dark, dark ? dark_s : 5, slppoll_throttled);
 					}
 					if (dark && (dark_w += 5) < dark_s) {
 						continue;

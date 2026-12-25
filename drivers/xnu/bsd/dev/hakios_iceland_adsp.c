@@ -43,6 +43,7 @@
 #include <kern/kalloc.h>
 #include <machine/machine_routines.h>   /* ml_get_interrupts_enabled */
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -5360,6 +5361,50 @@ static volatile uint32_t frpc_rsp_seq;
 static uint32_t frpc_seq;
 static bool frpc_outstanding;
 
+/* Track B3 (QcomQshSensors PR #3, off-switch icefrpc_ring=0, default 1): lock-free 16-slot atomic FastRPC RX ring
+ * + thread_wakeup() so concurrent GLINK RX bursts never overwrite an unread response or block the GLINK pump. */
+#define FRPC_RX_SLOTS           16u
+struct frpc_rx_ring {
+	struct {
+		uint64_t ctx;
+		int32_t ret;
+	} slot[FRPC_RX_SLOTS];
+	uint32_t head;
+	uint32_t tail;
+	uint32_t dropped;
+	uint32_t stray;
+};
+static struct frpc_rx_ring *frpc_ring;  /* heap-allocated on first invoke (zero static __DATA) */
+
+static bool
+frpc_ring_enabled(void)
+{
+	uint32_t on = 1u;
+
+	(void)PE_parse_boot_argn("icefrpc_ring", &on, sizeof(on));
+	return on != 0u;
+}
+
+static struct frpc_rx_ring *
+frpc_ring_get(void)
+{
+	struct frpc_rx_ring *r = __atomic_load_n(&frpc_ring, __ATOMIC_ACQUIRE);
+
+	if (r != NULL || !frpc_ring_enabled()) {
+		return r;
+	}
+	struct frpc_rx_ring *n = kalloc_data(sizeof(*n), Z_WAITOK | Z_ZERO);
+	if (n == NULL) {
+		return NULL;
+	}
+	struct frpc_rx_ring *expected = NULL;
+	if (!__atomic_compare_exchange_n(&frpc_ring, &expected, n, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+		kfree_data(n, sizeof(*n));
+		return expected;
+	}
+	return n;
+}
+
 static void
 frpc_rx(const uint8_t *p, uint32_t len)
 {
@@ -5367,9 +5412,25 @@ frpc_rx(const uint8_t *p, uint32_t len)
 		say("frpc: < %u bytes (too short for an answer)\n", len);
 		return;
 	}
-	frpc_rsp_ctx = (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
-	frpc_rsp_ret = (int32_t)le32(p + 8);
-	frpc_rsp_seq++;
+	const uint64_t ctx = (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
+	const int32_t ret = (int32_t)le32(p + 8);
+	struct frpc_rx_ring *r = __atomic_load_n(&frpc_ring, __ATOMIC_ACQUIRE);
+
+	if (r != NULL) {
+		const uint32_t head = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+		const uint32_t tail = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+		if ((uint32_t)(head - tail) < FRPC_RX_SLOTS) {
+			r->slot[head & (FRPC_RX_SLOTS - 1u)].ctx = ctx;
+			r->slot[head & (FRPC_RX_SLOTS - 1u)].ret = ret;
+			__atomic_store_n(&r->head, head + 1u, __ATOMIC_RELEASE);
+		} else {
+			__atomic_fetch_add(&r->dropped, 1u, __ATOMIC_RELAXED);
+		}
+	}
+	__atomic_store_n(&frpc_rsp_ctx, ctx, __ATOMIC_RELEASE);
+	__atomic_store_n(&frpc_rsp_ret, ret, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&frpc_rsp_seq, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)(uintptr_t)&frpc_rsp_seq);
 }
 
 struct frpc_buf {
@@ -5434,7 +5495,16 @@ frpc_invoke(struct gchan *ch, uint32_t client_id, uint32_t handle, uint32_t meth
 	w[7] = (uint32_t)(dsp >> 32);
 	w[8] = (off + 0xfffu) & ~0xfffu;      /* roundup(msg_sz, PAGE_SIZE) */
 	w[9] = 0;
-	seq = frpc_rsp_seq;
+	struct frpc_rx_ring *ring = frpc_ring_get();
+	if (ring != NULL) {
+		const uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+		const uint32_t tail = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
+		if (tail != head) {
+			__atomic_fetch_add(&ring->stray, (uint32_t)(head - tail), __ATOMIC_RELAXED);
+			__atomic_store_n(&ring->tail, head, __ATOMIC_RELEASE);
+		}
+	}
+	seq = __atomic_load_n(&frpc_rsp_seq, __ATOMIC_ACQUIRE);
 	/* S12-014: the adsp_listener pairs (every few ms, ~330 pairs per boot) are family 0x100's; every other call prints */
 	const bool listener = hakios_icequiet(0x100u) && strncmp(what, "adsp_listener", 13) == 0;
 
@@ -5448,11 +5518,32 @@ frpc_invoke(struct gchan *ch, uint32_t client_id, uint32_t handle, uint32_t meth
 	}
 	frpc_outstanding = true;
 	for (t0 = now_us(); now_us() - t0 < (uint64_t)wait_ms * 1000ull && !g_broken && !adsp_stop_req;) {
+		bool got = false;
+		uint64_t got_ctx = 0;
+		int32_t got_ret = 0;
+
 		g_pump();
-		if (frpc_rsp_seq != seq) {
-			seq = frpc_rsp_seq;
-			if (frpc_rsp_ctx != ctx) {
-				say("frpc: < an answer for ctx %#llx (not ours %#llx), retval %d\n", frpc_rsp_ctx, ctx, frpc_rsp_ret);
+		if (ring != NULL) {
+			const uint32_t tail = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
+			const uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+			if (tail != head) {
+				got_ctx = ring->slot[tail & (FRPC_RX_SLOTS - 1u)].ctx;
+				got_ret = ring->slot[tail & (FRPC_RX_SLOTS - 1u)].ret;
+				__atomic_store_n(&ring->tail, tail + 1u, __ATOMIC_RELEASE);
+				got = true;
+			}
+		} else {
+			const uint32_t cur_seq = __atomic_load_n(&frpc_rsp_seq, __ATOMIC_ACQUIRE);
+			if (cur_seq != seq) {
+				seq = cur_seq;
+				got_ctx = __atomic_load_n(&frpc_rsp_ctx, __ATOMIC_ACQUIRE);
+				got_ret = __atomic_load_n(&frpc_rsp_ret, __ATOMIC_ACQUIRE);
+				got = true;
+			}
+		}
+		if (got) {
+			if (got_ctx != ctx) {
+				say("frpc: < an answer for ctx %#llx (not ours %#llx), retval %d\n", got_ctx, ctx, got_ret);
 				continue;
 			}
 			frpc_outstanding = false;
@@ -5470,9 +5561,9 @@ frpc_invoke(struct gchan *ch, uint32_t client_id, uint32_t handle, uint32_t meth
 				}
 			}
 			if (!listener) {
-				say("frpc: < %s: retval %d after %llu ms\n", what, frpc_rsp_ret, (now_us() - t0) / 1000);
+				say("frpc: < %s: retval %d after %llu ms\n", what, got_ret, (now_us() - t0) / 1000);
 			}
-			return frpc_rsp_ret;
+			return got_ret;
 		}
 		sleep_ms(1);
 	}

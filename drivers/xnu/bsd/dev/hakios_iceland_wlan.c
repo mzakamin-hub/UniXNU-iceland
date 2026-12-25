@@ -35,6 +35,7 @@
 #include <net/if.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
@@ -268,7 +269,38 @@ wlan_mac_word(uint8_t *out)
 	return good;
 }
 
-/* en0's and the radio's address, the same: decided once (wifi_mac=, else md1 fw/wlan_mac.bin, else a local one) */
+/* op2pro/oppomini (iceappleid=1): use /chosen/mac-address-wifi0 (IDENTITY.BIN == NVRAM ROM) so Wi-Fi en0 MAC matches NVRAM ROM */
+static bool
+address_from_chosen_wifi0(uint8_t *out)
+{
+#if defined(XNU_TARGET_OS_OSX)
+	uint32_t aid = 0;
+	DTEntry chosen = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	if (!PE_parse_boot_argn("iceappleid", &aid, sizeof(aid)) || aid != 1) {
+		return false;
+	}
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess || chosen == NULL) {
+		return false;
+	}
+	if (SecureDTGetProperty(chosen, "mac-address-wifi0", &prop, &size) != kSuccess || prop == NULL || size != 6) {
+		return false;
+	}
+	const uint8_t *b = (const uint8_t *)prop;
+	if ((b[0] & 0x01) != 0 || (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) == 0) {
+		return false;
+	}
+	memcpy(out, b, 6);
+	return true;
+#else
+	(void)out;
+	return false;
+#endif
+}
+
+/* en0's and the radio's address, the same: decided once (wifi_mac=, else md1 fw/wlan_mac.bin, else /chosen/mac-address-wifi0 under iceappleid=1, else unit id) */
 static void
 address(uint8_t *out)
 {
@@ -277,6 +309,8 @@ address(uint8_t *out)
 			say("the radio's address: given (wifi_mac)\n");
 		} else if (address_from_file(wlan_address)) {
 			say("the radio's address: the tablet's own (fw/wlan_mac.bin)\n");
+		} else if (address_from_chosen_wifi0(wlan_address)) {
+			say("the radio's address: /chosen/mac-address-wifi0 (iceappleid=1, matches NVRAM ROM)\n");
 		} else if (wlan_mac_fix() && address_from_unit(wlan_address)) {
 			say("the radio's address: made from the unit's id (icewifi_mac)\n");   /* no tag: with the Bluetooth tag it gave the serial away */
 		} else if (!hakios_iceland_wlan_owns()) {
