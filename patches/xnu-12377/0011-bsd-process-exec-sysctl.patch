@@ -1145,7 +1145,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..0fa3d4d191584c30327e231b9fb41936
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332b8c29dea 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28c2ab3cf2 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -1844,7 +1844,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,80 +8856,3584 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,80 +8856,3585 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
@@ -5204,6 +5204,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332
 +			}
 +			(void)native_launchd_merge(out, "com.apple.mobileactivationd", add, add_room, added, flipped, kept, list_room);
 +			(void)native_launchd_merge(out, "com.apple.prngseedd", add, add_room, added, flipped, kept, list_room);
++			(void)native_launchd_merge(out, "com.apple.lskdd", add, add_room, added, flipped, kept, list_room);
 +			(void)native_launchd_merge(out, "org.unixnu.anisetted", add, add_room, added, flipped, kept, list_room);
 +			(void)native_launchd_merge(out, "org.unixnu.sapd", add, add_room, added, flipped, kept, list_room);
 +		}
@@ -5497,7 +5498,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332
  
  	/*
  	 * So that init task is set with uid,gid 0 token
-@@ -8435,6 +12501,20 @@ load_init_program(proc_t p)
+@@ -8435,6 +12502,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -5518,7 +5519,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +12529,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +12530,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -5527,7 +5528,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +12540,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +12541,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -5536,7 +5537,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +12553,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +12554,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -5545,7 +5546,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..038325dd7f94f4362759d210e4049332
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +12901,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +12902,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  

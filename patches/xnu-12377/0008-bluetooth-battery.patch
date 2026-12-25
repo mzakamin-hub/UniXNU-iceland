@@ -955,7 +955,7 @@ index b11ab26e7e4b7c48087bb94db88751a07b856eb9..d033ef797c9bfda4ad603d11a9f77304
 +}
 +#endif /* XNU_TARGET_OS_OSX */
 diff --git a/iokit/Kernel/RedwoodBattery.cpp b/iokit/Kernel/RedwoodBattery.cpp
-index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e3248903bf720b1 100644
+index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c1ee2e7ad 100644
 --- a/iokit/Kernel/RedwoodBattery.cpp
 +++ b/iokit/Kernel/RedwoodBattery.cpp
 @@ -23,10 +23,17 @@
@@ -1018,7 +1018,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e324890
  
  class RedwoodBattery : public IOPMPowerSource
  {
-@@ -49,11 +88,24 @@ class RedwoodBattery : public IOPMPowerSource
+@@ -49,11 +88,27 @@ class RedwoodBattery : public IOPMPowerSource
  
  public:
  	void report(const struct redwood_battery_state * b);
@@ -1034,6 +1034,9 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e324890
 +
 +	AppleSmartBatteryPack * packNode = nullptr;			/* PEER1 3.3 (uke's shape) */
 +	AppleSmartBatteryBank * bankNode = nullptr;			/* INST17R5 F1: the pack's bank 0 */
++	uint64_t lastAdapterPushNs = 0;					/* Wave1 fuxi #76: dedup identical 100%-idle broadcasts */
++	uint64_t lastAdapterSig = 0;
++	bool hasAdapterSig = false;
 +	bool packLive = false;						/* registered already */
 +	uint32_t packCycles = 0;					/* PERF11A rank3: latched cycle count (object state, not __DATA) */
 +	bool packCyclesKnown = false;					/* a positive gauge reading has been latched */
@@ -1043,7 +1046,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e324890
  };
  
  OSDefineMetaClassAndStructors(RedwoodBattery, IOPMPowerSource);
-@@ -95,6 +147,20 @@ RedwoodBattery::object(const char * key, OSObject * value)
+@@ -95,6 +150,20 @@ RedwoodBattery::object(const char * key, OSObject * value)
  	OSSafeReleaseNULL(symbol);
  }
  
@@ -1064,7 +1067,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e324890
  /*
   * What iOS calls the charger by (IOPSKeysPrivate.h's kIOPSFamilyCode*, iokit_family_err(sub_iokit_usb, n)),
   * from Linux's POWER_SUPPLY_USB_TYPE_*, as the DSP gives it.
-@@ -112,6 +178,304 @@ family_code(int usb_type)
+@@ -112,6 +181,304 @@ family_code(int usb_type)
  	}
  }
  
@@ -1369,7 +1372,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e324890
  void
  RedwoodBattery::report(const struct redwood_battery_state * b)
  {
-@@ -144,6 +508,157 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
+@@ -144,6 +511,157 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
  	if (b->cycles > 0) {
  		setCycleCount((unsigned) b->cycles);
  	}
@@ -1527,7 +1530,34 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e324890
  
  	if (b->external) {
  		OSDictionary * adapter = OSDictionary::withCapacity(6);
-@@ -220,6 +735,9 @@ RedwoodBatteryReport(const void * state, unsigned size)
+@@ -182,7 +700,25 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
+ 		OSSafeReleaseNULL(n);
+ 		OSSafeReleaseNULL(none);
+ 	}
+-	updateStatus();
++	/* Wave1 (UniXNU-fuxi #76): at 100% idle (fully charged & not charging), skip redundant
++	 * updateStatus() poweradapter broadcasts when key state is unchanged (60 s max heartbeat). */
++	const uint64_t sig = ((uint64_t)(b->present != 0) << 63) |
++	    ((uint64_t)(b->external != 0) << 62) |
++	    (((uint64_t)(b->status & 0xf)) << 58) |
++	    (((uint64_t)((b->percent_hundredths / 100) & 0xff)) << 50) |
++	    (((uint64_t)(b->usb_type & 0x3f)) << 44) |
++	    (((uint64_t)((b->usb_voltage_uv / 100000) & 0xfff)) << 32) |
++	    (((uint64_t)((b->usb_current_ua / 100000) & 0xfff)) << 20) |
++	    ((uint64_t)((b->temperature_hundredths / 100) & 0xffff));
++	uint64_t now_ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	const bool idle_full = (b->status == 4 && b->percent_hundredths >= 9900);
++	if (!idle_full || !hasAdapterSig || sig != lastAdapterSig || (now_ns - lastAdapterPushNs) >= 60ULL * NSEC_PER_SEC) {
++		lastAdapterSig = sig;
++		lastAdapterPushNs = now_ns;
++		hasAdapterSig = true;
++		updateStatus();
++	}
+ }
+ 
+ /* With every reading of the battery (bsd/dev/redwood_battery.c); the first one makes the service. One caller at a time. */
+@@ -220,6 +756,9 @@ RedwoodBatteryReport(const void * state, unsigned size)
  			made->release();
  			return;
  		}
@@ -1537,7 +1567,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..449e67b60ce65d50b1ae3fa62e324890
  		made->registerService();
  		battery = made;
  		IOLog("RedwoodBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
-@@ -227,4 +745,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
+@@ -227,4 +766,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
  		return;
  	}
  	battery->report(b);

@@ -1044,7 +1044,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
 +}
 +
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
-index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..6872580eede4d2dd96332332d8aacba3868af1cc 100644
+index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..8486512dbad1ef796957ebfd6ef41c482f10a550 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
 @@ -871,6 +871,8 @@ getCStringForObject(OSObject *inObj, char *outStr, size_t outStrLen)
@@ -1074,7 +1074,19 @@ index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..6872580eede4d2dd96332332d8aacba3
  	/* 30 seconds has elapsed - panic */
  	panic("Halt/Restart Timed Out");
  
-@@ -2083,6 +2096,149 @@ IOPlatformExpertDevice::compareName( OSString * name,
+@@ -1668,6 +1681,11 @@ IODTPlatformExpert::createNubs( IOService * parent, OSIterator * iter )
+ 		while ((next = (IORegistryEntry *) iter->getNextObject())) {
+ 			OSSafeReleaseNULL(nub);
+ 
++			/* Keep /options as the live IODTNVRAM created by createNVRAM() (OPPO-Pad-Mini #150). */
++			if (OSDynamicCast(IODTNVRAM, next) != NULL) {
++				continue;
++			}
++
+ 			if (NULL == (nub = createNub( next ))) {
+ 				continue;
+ 			}
+@@ -2083,6 +2101,149 @@ IOPlatformExpertDevice::compareName( OSString * name,
  	return IODTCompareNubName( this, name, matched );
  }
  
@@ -1224,7 +1236,7 @@ index 35fdbcc042d4feb770c7a184ccb61f7d699e1d0f..6872580eede4d2dd96332332d8aacba3
  bool
  IOPlatformExpertDevice::init(void *dtRoot)
  {
-@@ -2090,6 +2246,8 @@ IOPlatformExpertDevice::init(void *dtRoot)
+@@ -2090,6 +2251,8 @@ IOPlatformExpertDevice::init(void *dtRoot)
  	bool                ok;
  
  	if ((dtRoot != NULL) && (dt = IODeviceTreeAlloc(dtRoot))) {
@@ -1418,7 +1430,7 @@ index 53f7ca366bf51b3f97684167b3cf050b74072443..cef2303f839f8fda5ae7c096fc2db73a
  		dopanic = (dopanic && (loops >= (timeoutExtensions - 1)));
  #endif
 diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
-index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..5d341c0a6635f27f39821579e0eb4653fd9a3ca4 100644
+index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..0436852feb35ed975334b9d226165bfa73d88298 100644
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp
 @@ -61,6 +61,141 @@
@@ -1617,6 +1629,30 @@ index cd18d0d015267fc6d2ce6a4ef0b9c387e639d155..5d341c0a6635f27f39821579e0eb4653
  	// Forks to either Driver or Parent initiated power change paths.
  
  	fHeadNoteChangeFlags      = changeFlags;
+@@ -9035,6 +9194,7 @@ IOPMRequestQueue::init( IOService * inOwner, Action inAction )
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	queue_init(&fQueue);
+ 	fLock = IOLockAlloc();
+ 	return fLock != NULL;
+@@ -9148,6 +9308,7 @@ IOPMWorkQueue::init( IOService * inOwner, Action invoke, Action retire )
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	queue_init(&fWorkQueue);
+ 
+ 	fInvokeAction  = invoke;
+@@ -9397,6 +9558,7 @@ IOPMCompletionQueue::init( IOService * inOwner, Action inAction )
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	queue_init(&fQueue);
+ 	return true;
+ }
 diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
 index 95553a027b490c4a6904c948809b3a5e74da1452..42f6dff2f62e3c5e87a799249e49a3b90a0ec17c 100644
 --- a/iokit/Kernel/IOStartIOKit.cpp

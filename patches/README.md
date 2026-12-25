@@ -15,11 +15,11 @@ the base files the kernel removes (the Xiaomi 15 drivers of the dada layer, SIZE
 exactly one patch, so the patches are independent. New files are in `drivers/xnu/`, not here. Base + `drivers/xnu/`
 + this series is checked identical to the source tree (less the excluded generated bindings).
 
-This kernel is **`p123-723-abc` (`f816b83e`, `install-7.23-sipoff`)**: 19 commits on top of `kernel-c6-721`
-(`97e42576`, kept in history at `b30c7987`): 8 `7.22` Apple ID / KeyStore / `en0` / `persona` / WindowServer commits
-through `dc465e7e` plus 11 `7.23` Track A + B commits through `f816b83e`. RAM-boot verified in `op2f`, `trka`, `trkb`,
-`trkb5`, and `trkabc`, and flashed to `macos-boot` on 25 Dec 2026. Earlier `install-7.20-sipoff` is at `e7170a70` and
-`install-7.16r5e` at `a059578f`. Previously, install 7.6k's (`kern-4` f0c52b1b) plus 272 commits, installed as 7.7 to 7.16r5e: DisplayPort out,
+This kernel is **`p123-724-all` (`38a11e2f`, `install-7.24-sipoff`)**: 7 commits on top of `install-7.23-sipoff`
+(`f816b83e`, kept in history at `fb159f43`): GENI SPI TX FIFO fix + 8 MHz + auto-fallback, TouchCoalesce
+(`icetouch_coal`), `/options` live `IODTNVRAM`, `sched-daemon-ecore`, `IOServicePM` active queues, `lskdd` disable,
+and `RedwoodBattery` 100%-idle dedup. RAM-boot verified 100% PASS in `w724a` and `w724b`, and flashed to
+`macos-boot` on 25 Dec 2026. Previously, install 7.6k's (`kern-4` f0c52b1b) plus 272 commits, installed as 7.7 to 7.16r5e: DisplayPort out,
 Wi-Fi 6 / 7 and receive batching, GPU recovery and fence-deadline boost, the CPU and display timing work, the camera PLL
 reset, the touch trackpad and pen, UFS reset and queued tags, the SysCfg service and the quieter launch-daemon lists.
 (Install 7.6k's kernel is at commit 7988e677 of this repository; install 7.2 / 7.3's is at 7b1c951.) The tablet runs
