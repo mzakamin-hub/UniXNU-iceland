@@ -1,9 +1,8 @@
-# GPU user-space add-on pins of install-7.23-sipoff (25 Dec 2026, addon-kit2-INSTALLCAND-723). The files are NOT in this
-# repository: base INSTALLCAND-720b (67 members) with NMAdrenoMetal.bundle updated to PR #122 patch 0213 (CI 51734901270,
-# binary sha256 a440a1a8b242eac697a98d7a5fe4b94e840f917188a00b95cc5d4f50eaac6d23) plus Track C production components
-# (GPUBundles/BaldurMetalGL.bundle, bin/OPDTune.app, bin/baldur-osk from CI 51738062280; 74 members total, zero test
-# clients). trustcache.bin holds 4 modules (Apple modules 1-3 unchanged; 20 owner CDHashes in module 0).
+# GPU user-space add-on pins of install-7.24-sipoff (25 Dec 2026, addon-kit2-INSTALLCAND-724). The files are NOT in this
+# repository: INSTALLCAND-723 (NMAdrenoMetal PR #122 patch 0213 + BaldurMetalGL.bundle + OPDTune.app + baldur-osk) plus
+# daemons/org.unixnu.securetoken-disable.plist (UniXNU 68ce043a SIP-safe SecureToken disable LaunchDaemon; 75 members total,
+# zero test clients). trustcache.bin holds 4 modules (Apple modules 1-3 unchanged; 20 owner CDHashes in module 0).
 #
 # <sha256>                                                            <bytes>   <name>
-a081267be3adf04e8ebab298dcd05061a8ef3dd6f79e8db08d346200a79e47e6  20960864  gpu.addon
+946b5edaa69cf33e1cb59a3a1d1e9df447b6900d64f49664ada7cc4d1c7cea83  20961440  gpu.addon
 545179ef09ae8102a1bc558688e30b2cda32752f84ec531c4bb68300e4fe186c  451772  trustcache.bin
