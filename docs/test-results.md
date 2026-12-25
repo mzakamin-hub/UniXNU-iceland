@@ -1,3 +1,10 @@
+## 25 December 2026 (`install-7.26-sipoff` `b4997773` — 100% PASS & Flashed)
+
+| Run | Kernel | Verdict | Key Results |
+| --- | --- | --- | --- |
+| `w726a` | `p123-w726-all` (`c2f794c0`, `icewifi_awdl=0`) | **PASS** | 0 panics/SMMU/PAC/IRQ faults across 30,495 kernel lines; `OSRELEASE=26.3.0`; `Google Chrome 159.0.8154.113` (`CHROME_HEADLESS_PASS=1`) & `Claude 19.56994.1` (`CLAUDE_NO_SIGTRAP=1`); `DASD_4099_LAST2M=0` (`ctxoff=0`); `amsaccountsd` 0% CPU; `PreventSystemSleep=0`; `638/638` swaps; `icewifi_lqm: 100`; `AGX-GL-PROBE: PASS (fails=0)`. |
+| `w726f` | `p123-w726-all` (`b4997773`, `icewifi_awdl=1`) | **PASS** | 0 panics/SMMU/PAC/IRQ faults across 12,632 kernel lines; `en0` (`DHCP IPv4`, `lqm 100`, 0% ping loss) + `awdl0` (`UP`, `fe80:: link-local`, `IFEF_AWDL`) live simultaneously; `wifi-awdl: started awdl0`; `wifip2pd` bound (`ctrl-set 120/164`, `chanseq 129`, `0.0%` CPU); `CHROME_HEADLESS_PASS=1`; `539/539` swaps; load avg `1.98`. |
+
 # Test results
 
 Every test boots the tablet from RAM or from its storage, runs unattended (or with the owner present where a person

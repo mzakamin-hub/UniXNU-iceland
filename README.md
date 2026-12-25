@@ -10,15 +10,29 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (25 December 2026)
 
-Current installed release on tablet storage: **`install-7.25-sipoff`** (kernel `p123-725-wave` `d6a0cbe6` — Wave 7.25
-on top of `install-7.24-sipoff` `38a11e2f`), paired with GPU user-space add-on `INSTALLCAND-725` (hashes in
-`configs/gpu-addon.pins`: NativeMetal A840 PR #108 patch `0214`, `BaldurMetalGL.bundle`, `OPDTune.app`, `baldur-osk`,
-`org.unixnu.securetoken-disable.plist`, and owner-extracted ColorOS Display P3 ICC profiles via
-`org.unixnu.display-icc.plist`), ADT variant `configs/install-7.23-sipoff-adt-variant.toml`, and boot line
-`configs/install-7.25-sipoff-kernel-args.toml` (`819 B`, 58 words — 133 B spare headroom). RAM-boot verified in
-`w725a` and `w725c`, and flashed to `macos-boot` on 25 Dec 2026 (`s4-slot-i796`, `ro-baseline` PASS). Earlier
-`install-7.24-sipoff` remains in git history at `ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at
-`b30c7987`, `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+Current installed release on tablet storage: **`install-7.26-sipoff`** (kernel `p123-w726-all` `b4997773` — Wave 7.26
+on top of `install-7.25-sipoff` `d6a0cbe6`), paired with `ath12k-w726.o` (AWDL/AirDrop engine + Peach WCN7880/QCC2072
+RX-descriptor adaptation), GPU user-space add-on `INSTALLCAND-725` (hashes in `configs/gpu-addon.pins`), ADT variant
+`configs/install-7.23-sipoff-adt-variant.toml`, and boot line `configs/install-7.26-sipoff-kernel-args.toml` (`841 B`,
+60 words — 111 B spare headroom, keeping literal `iceappleid=1` for userspace daemons). RAM-boot verified 100% PASS in `w726a` (`icewifi_awdl=0` default) and `w726f`
+(`icewifi_awdl=1` live `en0` + `awdl0` + `wifip2pd`), and flashed to `macos-boot` on 25 Dec 2026 (`s4-slot-i797`,
+`ro-baseline` PASS). Earlier `install-7.25-sipoff` remains in git history at `334d32b4`, `install-7.24-sipoff` at
+`ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at `b30c7987`, `install-7.20-sipoff` at `e7170a70`,
+`install-7.16r5e` at `a059578f`.
+
+Highlights since `install-7.25-sipoff` (`d6a0cbe6`..`b4997773`, Wave 7.26):
+
+- **Chromium / Electron App Launch Fix (`RC_DARWIN_KERNEL_VERSION=26.3.0`)**: fixed `uname -r` reporting 5-digit XNU
+  source version `12377.121.6` (which tripped Chromium's `MacOSMajorVersion()` `len <= 4` `brk #0` check), unblocking
+  Google Chrome (`159.0.8154.113`) and Claude Desktop (`19.56994.1`) with zero `SIGTRAP`.
+- **AWDL / AirDrop (`awdl0`) Bring-Up (`icewifi_awdl=1`)**: ported `UniXNU/Ath12kWifi` AWDL engine (`main` + PRs `#25`
+  and `#26`) with Peach/WCN7880 (`ATH12K_HW_QCC2072_HW10`) monitor-ring RX-descriptor adaptation, plus `UniXNU-sheng`
+  `awdl0` virtual P2P interface (`IcelandWifiAwdl.cpp`), `IO80211APIUserClient` shared-memory event pipe, and BT ch6
+  coex; spawns under distinct `NativeNullAwdl` strictly after `en0` is named so `en0` and `awdl0` coexist cleanly.
+- **Background Daemon & Idle Power Tuning**: auto-allows `amsengagementd` under `iceappleid=1` (drops `amsaccountsd`
+  from 100% to 0% CPU), auto-allows `wifip2pd` under `icewifi_awdl=1`, lifts `com.apple.contextstored` under
+  `ctxoff=0` (eliminates ~15,000 `dasd` `coreduet:context 4099` errors), and drops `iceidle_lock=0` to restore real
+  display auto-dim and idle sleep (`PreventUserIdleDisplaySleep = 0`, `PreventSystemSleep = 0`).
 
 Highlights since `install-7.24-sipoff` (`38a11e2f`..`d6a0cbe6`, Wave 7.25):
 

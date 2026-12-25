@@ -1,5 +1,21 @@
 # Changelog
 
+## install-7.26-sipoff (25 December 2026) — commit `b4997773` (flashed to `macos-boot`)
+
+- **RAM-boot verified 100% PASS (`w726a`, `w726f`) and flashed (`s4-slot-i797`, `ro-baseline` PASS)**: zero panics,
+  zero SMMU/PAC/IRQ-storm faults; `539/539` display swaps accepted, `icewifi_lqm: link quality 100`, `AGX-GL-PROBE: PASS (fails=0)`.
+- **Chrome / Claude / Electron Fix (`RC_DARWIN_KERNEL_VERSION=26.3.0`)**: switched kernel `osrelease` from 5-digit
+  `12377.121.6` to `26.3.0` so Chromium's `MacOSMajorVersion()` (`len <= 4` check) succeeds (`Google Chrome 159.0.8154.113`
+  and `Claude 19.56994.1` verified live in `w726a` and `w726f`).
+- **AWDL / AirDrop (`icewifi_awdl=1`, `ath12k-w726.o` + `IcelandWifiAwdl.cpp`)**: ported `UniXNU/Ath12kWifi` AWDL
+  engine (`main` + PRs `#25`/`#26`) with Peach/WCN7880 (`ATH12K_HW_QCC2072_HW10`) RX-descriptor adaptation and
+  `UniXNU-sheng` `awdl0` virtual interface + IOUC event pipe + BT ch6 coex (`1,913` Ath12kWifi + `1,657` sheng host
+  assertions PASS). Deferred `NativeNullAwdl` spawn until after `en0` is named guarantees zero `IONetworkStack` unit-0
+  collision (`awdl0` UP with `fe80::`, `IFEF_AWDL`, `wifip2pd` bound, `en0` 0% ping loss in `w726f`).
+- **Background Daemon & Power Tuning (`kern_exec.c`, `ctxoff=0`, real idle sleep)**: auto-allows `amsengagementd` under
+  `iceappleid=1` (`amsaccountsd` `100% -> 0%` CPU), auto-allows `wifip2pd` under `icewifi_awdl=1`, lifts `contextstored`
+  under `ctxoff=0` (`dasd` `coreduet:context 4099` errors `~15,000 -> 0`), and drops `iceidle_lock=0` (`PreventSystemSleep = 0`).
+
 ## install-7.25-sipoff (25 December 2026) — commit `d6a0cbe6` (flashed to `macos-boot`)
 
 - **RAM-boot verified (`w725a`, `w725c`) and flashed (`s4-slot-i796`, `ro-baseline` PASS)**: zero panics, zero SMMU/PAC/IRQ-storm
