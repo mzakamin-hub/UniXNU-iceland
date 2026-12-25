@@ -1,0 +1,14 @@
+# Track A (7.23): install-7.22-sipoff adt-variant-op2pro.toml + UniXNU /defaults
+# (insecure_hpr=1 for ACM in-kernel KE[0]; fp-identity-scrambler-version=2 for fairplaydeviceidentityd).
+[adt.chosen.u64]
+"boot-epoch" = "1796689244"
+
+[adt.chosen.bytes]
+"syscfg-v2-data" = "676643531800000018000000000002000000000000000000"
+
+[adt.defaults.u32]
+"kern.vm_compressor" = 4
+"vmm-present" = 0
+"no-effaceable-storage" = 1
+"insecure_hpr" = 1
+"fp-identity-scrambler-version" = 2
