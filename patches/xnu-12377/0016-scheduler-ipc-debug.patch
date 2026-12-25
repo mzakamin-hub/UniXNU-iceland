@@ -113,6 +113,20 @@ index 6a00f0e957000463bea6ff24f68542ab38807228..90a49ba97bcf43928dd04eb94b701ea0
  		if (rv == KERN_SUCCESS) {
  			rv = mach_copyout(&addr, args->addr, sizeof(addr));
  		}
+diff --git a/osfmk/kern/cs_blobs.h b/osfmk/kern/cs_blobs.h
+index 9d36c1af4a00548fd47b1da6d95c0635326a6ff6..35b83636afd3a3ec82ca94e090a24a01d9db604a 100644
+--- a/osfmk/kern/cs_blobs.h
++++ b/osfmk/kern/cs_blobs.h
+@@ -311,6 +311,9 @@ __enum_decl(cs_launch_type_t, uint8_t, {
+ 
+ struct launch_constraint_data {
+ 	cs_launch_type_t launch_type;
++	uint8_t is_exec;
++	uint8_t caller_is_platform_binary;
++	uint8_t caller_is_xpc_launcher;
+ };
+ typedef struct launch_constraint_data* launch_constraint_data_t;
+ 
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 index c6db7cb5033f16ed9fc46cd18983c7879fa9d643..c43f29d7052018958d70ebcc8e66a3c3ac4f3389 100644
 --- a/osfmk/kern/debug.c

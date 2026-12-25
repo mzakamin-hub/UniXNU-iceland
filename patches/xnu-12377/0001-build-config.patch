@@ -245,7 +245,7 @@ index f767c86c8277a10b4e1b1ae75e07b135a3ecab74..38d9b8bfda32104bb1e8453b13d9dcfe
  _sched_enable_acc_rail
  _sched_perfcontrol_abandon_preemption_disable_measurement
 diff --git a/config/Private.exports b/config/Private.exports
-index 9c32b7960e28b9af86a55f51640b985d7eba8dc1..b67174c02242751234cecb5993b29bd5f3225794 100644
+index 9c32b7960e28b9af86a55f51640b985d7eba8dc1..c33ee3ccef48ad0ffa91c756b17e84b4e4bd3727 100644
 --- a/config/Private.exports
 +++ b/config/Private.exports
 @@ -392,6 +392,10 @@ _csblob_register_profile_uuid
@@ -310,6 +310,16 @@ index 9c32b7960e28b9af86a55f51640b985d7eba8dc1..b67174c02242751234cecb5993b29bd5
  _vnode_getfromfd
  _vnode_parent
  _vnode_getparent_and_name
+@@ -1454,6 +1470,9 @@ _SecureDTRestartPropertyIteration
+ __ZN9os_detail19GetOSValueObjectKTVEv
+ _gIOTrackingLeakScanCallback
+ _launch_constraint_data_get_launch_type
++_launch_constraint_data_get_is_exec
++_launch_constraint_data_get_caller_is_platform_binary
++_launch_constraint_data_get_caller_is_xpc_launcher
+ 
+ __ZNK8OSNumber10floatValueEv
+ __ZN8OSNumber9withFloatEf
 diff --git a/config/newvers.pl b/config/newvers.pl
 index 443e76d8451fdb47a042cba2d3f217f90d48cbd7..3dd969ca1560500de50623881a50c17c082b73d8 100755
 --- a/config/newvers.pl
@@ -459,7 +469,7 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..0670f7bf4324346e04b2bd245060e8b9
  	$(_v)for obj in ${OBJS}; do	\
  		 $(ECHO) $(TARGET)/$(CURRENT_KERNEL_CONFIG)/$${obj}; \
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 197834c6ea2c4959072af49010d170c79bfdefba..2708520b0c5b7a257149a5026336bc876e17634c 100644
+index 197834c6ea2c4959072af49010d170c79bfdefba..373cde3a9278aab1d51c1eafedf1dfa6047679d4 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
 @@ -81,16 +81,67 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
@@ -487,21 +497,21 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..2708520b0c5b7a257149a5026336bc87
 +# iceland S7 item 8: UniXNU SoftwareAES (NativeAES, an IOAESAccelerator of the 26C5035r collection's own family)
 +iokit/Native/SoftwareAES/NativeAES.cpp			optional iokitcpp
 +iokit/Native/SoftwareAES/SoftwareAesProbe.cpp		optional iokitcpp
-+iokit/Native/SoftwareAES/native_aes_stubs_26C5035r.s	optional iokitcpp
-+iokit/Native/SoftwareAES/native_aes_addresses_26C5035r.s	optional iokitcpp
++iokit/Native/SoftwareAES/native_aes_stubs_26C91.s	optional iokitcpp
++iokit/Native/SoftwareAES/native_aes_addresses_26C91.s	optional iokitcpp
 +
 +# iceland S7 item 9: piano's PianoNullEthernet, a built-in en0 (an IOEthernetController of the collection's own family)
 +iokit/Native/NullEthernet/NativeNullEthernet.cpp	optional iokitcpp
 +iokit/Native/NullEthernet/IcelandWifiAwdl.cpp		optional iokitcpp
-+iokit/Native/NullEthernet/native_eth_stubs_26C5035r.s	optional iokitcpp
-+iokit/Native/NullEthernet/native_eth_addresses_26C5035r.s	optional iokitcpp
++iokit/Native/NullEthernet/native_eth_stubs_26C91.s	optional iokitcpp
++iokit/Native/NullEthernet/native_eth_addresses_26C91.s	optional iokitcpp
 +
 +# iceland disp-1: UniXNU GopFramebuffer b0d812d's NativeLegacyDisplay, an IOMobileFramebufferLegacy of the collection's own
 +# IOMobileGraphicsFamily, on the boot framebuffer; and piano's NativeSoftGpu, the Metal accelerator without a GPU (soft-gpu=1)
 +iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp	optional iokitcpp
 +iokit/Native/GopFramebuffer/NativeGopDisplayProbe.cpp	optional iokitcpp
-+iokit/Native/GopFramebuffer/native_gop_stubs_26C5035r.s	optional iokitcpp
-+iokit/Native/GopFramebuffer/native_gop_addresses_26C5035r.s	optional iokitcpp
++iokit/Native/GopFramebuffer/native_gop_stubs_26C91.s	optional iokitcpp
++iokit/Native/GopFramebuffer/native_gop_addresses_26C91.s	optional iokitcpp
 +iokit/Native/SoftGpu/NativeSoftGpu.cpp			optional iokitcpp
 +
 +# iceland input step 1-2: a keyboard and consumer keys for macOS (an IOHIDDevice of the collection's own IOHIDFamily), fed by
@@ -509,19 +519,19 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..2708520b0c5b7a257149a5026336bc87
 +iokit/Native/IcelandHid/NativeIcelandHid.cpp		optional iokitcpp
 +iokit/Native/IcelandHid/IcelandHidProbe.cpp		optional iokitcpp
 +iokit/Native/IcelandHid/IcelandPogoKeyboard.cpp		optional iokitcpp
-+iokit/Native/IcelandHid/native_hid_stubs_26C5035r.s	optional iokitcpp
-+iokit/Native/IcelandHid/native_hid_addresses_26C5035r.s	optional iokitcpp
++iokit/Native/IcelandHid/native_hid_stubs_26C91.s	optional iokitcpp
++iokit/Native/IcelandHid/native_hid_addresses_26C91.s	optional iokitcpp
 +
 +# USBH-B: macOS's own USB host stack on our DWC3 (an AppleUSBXHCI of the collection's own kext; iceusbh 0x80, default off)
 +iokit/Native/IcelandUsbHost/IcelandXhciHost.cpp		optional iokitcpp
-+iokit/Native/IcelandUsbHost/native_xhci_stubs_26C5035r.s	optional iokitcpp
-+iokit/Native/IcelandUsbHost/native_xhci_addresses_26C5035r.s	optional iokitcpp
++iokit/Native/IcelandUsbHost/native_xhci_stubs_26C91.s	optional iokitcpp
++iokit/Native/IcelandUsbHost/native_xhci_addresses_26C91.s	optional iokitcpp
 +
 +# CH2 item 2: the collection's own IOWatchdog (com.apple.driver.AppleARMWatchdogTimer) with the Gunyah watchdog behind it
 +# (icewdt_apple=1, default off)
 +iokit/Native/IcelandWatchdog/IcelandWatchdog.cpp	optional iokitcpp
-+iokit/Native/IcelandWatchdog/native_wdt_stubs_26C5035r.s	optional iokitcpp
-+iokit/Native/IcelandWatchdog/native_wdt_addresses_26C5035r.s	optional iokitcpp
++iokit/Native/IcelandWatchdog/native_wdt_stubs_26C91.s	optional iokitcpp
++iokit/Native/IcelandWatchdog/native_wdt_addresses_26C91.s	optional iokitcpp
 +
 +# iceland audio stage 1: the speakers as macOS's built-in output device (an IOAudio2Device after piano's PianoAudioDevice.cpp,
 +# linked under the collection's own IOAudio2Family at run time), on a null transport (icesnddev=1)

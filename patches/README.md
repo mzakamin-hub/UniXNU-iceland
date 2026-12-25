@@ -15,7 +15,11 @@ the base files the kernel removes (the Xiaomi 15 drivers of the dada layer, SIZE
 exactly one patch, so the patches are independent. New files are in `drivers/xnu/`, not here. Base + `drivers/xnu/`
 + this series is checked identical to the source tree (less the excluded generated bindings).
 
-This kernel is **`p123-w726-all` (`b4997773`, `install-7.26-sipoff`)**: Wave 7.26 on top of `install-7.25-sipoff`
+This kernel is **`wave727-26C91` (`38f67783`, `install-7.27-sipoff`)**: Wave 7.27 (**macOS 27.3.1 / `26C91`**) on top of
+`install-7.26-sipoff` (`b4997773`, kept in history at `3eb90822`): 632/632 `26C91` Native ABI bindings + upstream
+`darwin26-launch-constraint-kpi` for `26C91` AMFI + `ss-w727` `iceos_slot=2` zero-GPT-touch A/B slot-B root windows.
+
+Earlier `p123-w726-all` (`b4997773`, `install-7.26-sipoff`): Wave 7.26 on top of `install-7.25-sipoff`
 (`d6a0cbe6`, kept in history at `ae173117`): Darwin `26.3.0` release string (fixes Chrome/Claude `SIGTRAP`), opt-in
 `awdl0` virtual P2P interface (`icewifi_awdl=1`, `IcelandWifiAwdl.cpp` + IOUC shared-memory event pipe + BT ch6 coex +
 deferred `NativeNullAwdl` spawn after `en0`), and `kern_exec.c` daemon auto-allow for `wifip2pd`/`amsengagementd`/`contextstored`.
