@@ -457,10 +457,10 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e
  	$(_v)for obj in ${OBJS}; do	\
  		 $(ECHO) $(TARGET)/$(CURRENT_KERNEL_CONFIG)/$${obj}; \
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 197834c6ea2c4959072af49010d170c79bfdefba..075d1e2b7e931afab9619aa710907ef99cc41d32 100644
+index 197834c6ea2c4959072af49010d170c79bfdefba..333a7dcf20544625f4579396dea2c65f8e369dfc 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -81,16 +81,65 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+@@ -81,16 +81,66 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
  iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
@@ -505,6 +505,7 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..075d1e2b7e931afab9619aa710907ef9
 +# command lines (the PC through the USB console) and by the tablet's side keys (icehid=1)
 +iokit/Native/IcelandHid/NativeIcelandHid.cpp		optional iokitcpp
 +iokit/Native/IcelandHid/IcelandHidProbe.cpp		optional iokitcpp
++iokit/Native/IcelandHid/IcelandPogoKeyboard.cpp		optional iokitcpp
 +iokit/Native/IcelandHid/native_hid_stubs_26C5035r.s	optional iokitcpp
 +iokit/Native/IcelandHid/native_hid_addresses_26C5035r.s	optional iokitcpp
 +
@@ -530,7 +531,7 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..075d1e2b7e931afab9619aa710907ef9
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
  iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp
  
-@@ -120,8 +169,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -120,8 +170,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
