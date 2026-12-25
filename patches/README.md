@@ -15,7 +15,12 @@ the base files the kernel removes (the Xiaomi 15 drivers of the dada layer, SIZE
 exactly one patch, so the patches are independent. New files are in `drivers/xnu/`, not here. Base + `drivers/xnu/`
 + this series is checked identical to the source tree (less the excluded generated bindings).
 
-This kernel is **`p123-725-wave` (`d6a0cbe6`, `install-7.25-sipoff`)**: Wave 7.25 on top of `install-7.24-sipoff`
+This kernel is **`p123-w726-all` (`b4997773`, `install-7.26-sipoff`)**: Wave 7.26 on top of `install-7.25-sipoff`
+(`d6a0cbe6`, kept in history at `ae173117`): Darwin `26.3.0` release string (fixes Chrome/Claude `SIGTRAP`), opt-in
+`awdl0` virtual P2P interface (`icewifi_awdl=1`, `IcelandWifiAwdl.cpp` + IOUC shared-memory event pipe + BT ch6 coex +
+deferred `NativeNullAwdl` spawn after `en0`), and `kern_exec.c` daemon auto-allow for `wifip2pd`/`amsengagementd`/`contextstored`.
+
+Earlier `p123-725-wave` (`d6a0cbe6`, `install-7.25-sipoff`): Wave 7.25 on top of `install-7.24-sipoff`
 (`38a11e2f`, kept in history at `ccf43d8f`): 9 proven 7.24 defaults promoted into `PE_builtin_boot_args` (`819 B`
 boot line), opt-in OPD2513 magnetic Pogo keyboard & trackpad (`pogo-kbd=4`, `zhangxucheng018` PR `#2`), paired with
 `qcomiris-w725.o` (`OPPO-Pad-Mini` `#147`+`#148`) and `ath12k-w725.o` (`Ath12kWifi` `#27`). RAM-boot verified in

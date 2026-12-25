@@ -368,10 +368,10 @@ index 50a1df0eda9c378c6e2d3c361fc43696cd614354..7d02c1e4b989dda06e7910f575b8e2b3
 +
  __private_extern__ const char compiler_version[] = __VERSION__;
 diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
-index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e0c6531da 100644
+index 1a2bbebc52805d45855085d36a7e91d59388085e..0670f7bf4324346e04b2bd245060e8b97a77bdca 100644
 --- a/iokit/conf/Makefile.template
 +++ b/iokit/conf/Makefile.template
-@@ -202,6 +202,67 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+@@ -202,6 +202,69 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  Tests.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  IODMACommand.iig.cpo_CXXWARNFLAGS_ADD += -Wno-duplicate-decl-specifier
  
@@ -398,6 +398,8 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e
 +NativeNullEthernet.cpo_INCFLAGS += -I$(NATIVE_IONET_INCLUDE)
 +NativeNullEthernet.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes -Wno-deprecated-anon-enum-enum-conversion -Wno-documentation
 +NATIVE_LATE_FILES += NativeNullEthernet.cpo
++IcelandWifiAwdl.cpo_INCFLAGS += -I$(SRCROOT)/iokit/Native/NullEthernet
++IcelandWifiAwdl.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter -Wno-shadow -Wno-sign-conversion -Wno-cast-qual -Wno-missing-prototypes -Wno-documentation -Wno-old-style-cast
 +
 +# iceland disp-1: UniXNU GopFramebuffer b0d812d's NativeLegacyDisplay (unchanged) on the 26C5035r collection's
 +# IOMobileFramebufferLegacy; OriginalLegacyFramebufferABI.h and the bindings are gen_abi.py's from UniXNU-sheng 6880068's fixture
@@ -439,7 +441,7 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e
  # Rebuild if per-file overrides change
  ${OBJS}: $(firstword $(MAKEFILE_LIST))
  
-@@ -222,6 +283,16 @@ $(COMPONENT).filelist: $(OBJS)
+@@ -222,6 +285,16 @@ $(COMPONENT).filelist: $(OBJS)
                  $(SEG_HACK) -n __HIB -o $${hib_file}__ $${hib_file} || exit 1; \
                  mv $${hib_file}__ $${hib_file} || exit 1; \
  	done
@@ -457,10 +459,10 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..8ae666d4534a7f15cec9395057ced80e
  	$(_v)for obj in ${OBJS}; do	\
  		 $(ECHO) $(TARGET)/$(CURRENT_KERNEL_CONFIG)/$${obj}; \
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 197834c6ea2c4959072af49010d170c79bfdefba..333a7dcf20544625f4579396dea2c65f8e369dfc 100644
+index 197834c6ea2c4959072af49010d170c79bfdefba..2708520b0c5b7a257149a5026336bc876e17634c 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -81,16 +81,66 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+@@ -81,16 +81,67 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
  iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
@@ -490,6 +492,7 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..333a7dcf20544625f4579396dea2c65f
 +
 +# iceland S7 item 9: piano's PianoNullEthernet, a built-in en0 (an IOEthernetController of the collection's own family)
 +iokit/Native/NullEthernet/NativeNullEthernet.cpp	optional iokitcpp
++iokit/Native/NullEthernet/IcelandWifiAwdl.cpp		optional iokitcpp
 +iokit/Native/NullEthernet/native_eth_stubs_26C5035r.s	optional iokitcpp
 +iokit/Native/NullEthernet/native_eth_addresses_26C5035r.s	optional iokitcpp
 +
@@ -531,7 +534,7 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..333a7dcf20544625f4579396dea2c65f
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
  iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp
  
-@@ -120,8 +170,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -120,8 +171,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp

@@ -1145,7 +1145,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..0fa3d4d191584c30327e231b9fb41936
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28c2ab3cf2 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..7a51b8ff33db386075d66d016d0aff8680c445a8 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -1497,7 +1497,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
  		return EPERM;
  	}
  
-@@ -7736,6 +7965,336 @@ bad:
+@@ -7736,6 +7965,348 @@ bad:
   *	vnode_getattr:???
   *	vnode_authorize:???
   */
@@ -1618,6 +1618,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
 +	if (l < n || strcmp(path + l - n, name) != 0) {
 +		return false;
 +	}
++	{
++		uint32_t awdl_on = 0;
++		if (PE_parse_boot_argn("icewifi_awdl", &awdl_on, sizeof(awdl_on)) && awdl_on != 0) {
++			on = 0;
++		}
++	}
 +	(void)PE_parse_boot_argn("icewifip2p_deny", &on, sizeof(on));
 +	if (on == 0) {
 +		return false;
@@ -1716,6 +1722,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
 +		}
 +		uint32_t on = tab[i].dflt;
 +
++		if (strcmp(tab[i].word, "amsoff") == 0) {
++			uint32_t aid = 0;
++			if (PE_parse_boot_argn("iceappleid", &aid, sizeof(aid)) && aid != 0) {
++				on = 0;
++			}
++		}
 +		(void)PE_parse_boot_argn(tab[i].word, &on, sizeof(on));
 +		if (on == 0) {
 +			return false;
@@ -1834,7 +1846,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
  static int
  exec_check_permissions(struct image_params *imgp)
  {
-@@ -7749,6 +8308,9 @@ exec_check_permissions(struct image_params *imgp)
+@@ -7749,6 +8320,9 @@ exec_check_permissions(struct image_params *imgp)
  	if (!vnode_isreg(vp)) {
  		return EACCES;
  	}
@@ -1844,7 +1856,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,80 +8856,3585 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,71 +8868,3581 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
@@ -1970,7 +1982,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
 +		if (looks == 1) {
 +			printf("offline owner: waiting for the %s volume %s (not published yet; at most %u ms)\n", name, uuid,
 +			    limit_ms);
- 		}
++		}
 +		IOSleep(50);
 +		looks++;
 +	}
@@ -1978,16 +1990,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
 +		absolutetime_to_nanoseconds(mach_absolute_time() - start, &waited_ns);
 +		printf("offline owner: the %s volume %s came after %llu ms (%u looks): %s\n", name, uuid,
 +		    waited_ns / NSEC_PER_MSEC, looks, path);
- 	}
++	}
 +	return 1;
 +}
- 
--	/*
--	 * Set up argument block for fake call to execve.
--	 */
--	init_exec_args.fname = argv0;
--	init_exec_args.argp = scratch_addr;
--	init_exec_args.envp = USER_ADDR_NULL;
++
 +static int
 +native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
 +{
@@ -5147,7 +5153,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
 +				char one[64];
 +
 +				snprintf(one, sizeof(one), "%.*s", (int)(length < 64 ? length : 0), n);
-+				if (appleid && native_appleid_label(one)) {
++				uint32_t ctxoff_arg = 1;
++				const bool ctx_allow = (strcmp(one, "com.apple.contextstored") == 0 &&
++				    PE_parse_boot_argn("ctxoff", &ctxoff_arg, sizeof(ctxoff_arg)) && ctxoff_arg == 0);
++				if (ctx_allow) {
++					curated_seen += native_launchd_lift(out, room, one, flipped, list_room) > 0;
++				} else if (appleid && native_appleid_label(one)) {
 +					/* SGN: iceappleid=1: never merged; lifted below in every mode */
 +				} else if (length != 0 && length < 64 && crash_on && length >= 21 &&
 +				    strncmp(n, "com.apple.ReportCrash", 21) == 0) {
@@ -5486,19 +5497,19 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
 +		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
 +		if (error) {
 +			return error;
-+		}
-+	}
-+
-+	/*
-+	 * Set up argument block for fake call to execve.
-+	 */
-+	init_exec_args.fname = argv0;
-+	init_exec_args.argp = scratch_addr;
+ 		}
+ 	}
+ 
+@@ -8367,7 +12451,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	 */
+ 	init_exec_args.fname = argv0;
+ 	init_exec_args.argp = scratch_addr;
+-	init_exec_args.envp = USER_ADDR_NULL;
 +	init_exec_args.envp = envp;
  
  	/*
  	 * So that init task is set with uid,gid 0 token
-@@ -8435,6 +12502,20 @@ load_init_program(proc_t p)
+@@ -8435,6 +12519,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -5519,7 +5530,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +12530,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +12547,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -5528,7 +5539,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +12541,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +12558,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -5537,7 +5548,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +12554,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +12571,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -5546,7 +5557,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..2a1c883a5e0b6317e7d7941d273cce28
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +12902,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +12919,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  
