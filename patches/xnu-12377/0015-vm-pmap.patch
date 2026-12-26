@@ -1170,7 +1170,7 @@ index c166c9b7ad754b52b53eca6678f31f5e6ae3ff5e..068f74ae6da468a682f4e0bd7657b981
  		} else {
  			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80ce35296d0 100644
+index 79f983bbf57b5a7486aa59826076001f2e8a06d1..9e4eb9fcbc3d0535c0ac1cb24aec30efcb1fab04 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
 @@ -104,8 +104,12 @@
@@ -1426,7 +1426,17 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
  
  	/*
  	 * The page must already be wired
-@@ -8884,6 +9093,31 @@ vm_page_validate_cs_fast(
+@@ -8880,10 +9089,40 @@ vm_page_validate_cs_fast(
+ 		object->pager,
+ 		page->vmp_offset + object->paging_offset,
+ 		CS_BITMAP_CHECK);
+-	if (kr == KERN_SUCCESS) {
++	if (kr == KERN_SUCCESS
++#if __arm64__
++	    && !cs_text_fixup_page_targeted(vnode_pager_lookup_vnode(object->pager),
++	        page->vmp_offset + object->paging_offset)
++#endif
++	    ) {
  		page->vmp_cs_validated = VMP_CS_ALL_TRUE;
  		page->vmp_cs_tainted = VMP_CS_ALL_FALSE;
  		vm_cs_bitmap_validated++;
@@ -1458,7 +1468,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
  		return TRUE;
  	}
  #endif /* CHECK_CS_VALIDATION_BITMAP */
-@@ -8901,10 +9135,11 @@ vm_page_validate_cs_fast(
+@@ -8901,10 +9140,11 @@ vm_page_validate_cs_fast(
  	return FALSE;
  }
  
@@ -1473,7 +1483,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
  {
  	vm_object_t             object;
  	memory_object_offset_t  mo_offset;
-@@ -8949,6 +9184,26 @@ vm_page_validate_cs_mapped_slow(
+@@ -8949,9 +9189,39 @@ vm_page_validate_cs_mapped_slow(
  	page->vmp_cs_tainted |= tainted;
  	page->vmp_cs_nx |= nx;
  
@@ -1484,23 +1494,37 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
 +	}
 +
 +#if __arm64__
++	void *fixup_kva = (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT);
++	bool fixup_skip_bitmap = false;
 +	/* Boot-argument fixups of signed text land after validation, through the physical aperture, before any mapping. */
 +	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
-+	    cs_text_fixup_page(vnode, mo_offset, (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
++	    cs_text_fixup_page(vnode, mo_offset, fixup_kva) != 0) {
 +		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++		fixup_skip_bitmap = true;
 +	}
 +	/* kit2 g-mem K5: the scaled user timebase read (machine_routines.c ml_timebase_user_fixup, timebase-user), the same way */
 +	extern unsigned int ml_timebase_user_fixup(void *page);
 +	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
-+	    ml_timebase_user_fixup((void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
++	    ml_timebase_user_fixup(fixup_kva) != 0) {
 +		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++		fixup_skip_bitmap = true;
 +	}
 +#endif
 +
  #if CHECK_CS_VALIDATION_BITMAP
  	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
- 	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
-@@ -8959,6 +9214,14 @@ vm_page_validate_cs_mapped_slow(
+-	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
++	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE
++#if __arm64__
++	    && !fixup_skip_bitmap &&
++	    !cs_text_fixup_page_targeted(vnode, mo_offset) &&
++	    !ml_timebase_page_has_fixup(fixup_kva)
++#endif
++	    ) {
+ 		vnode_pager_cs_check_validation_bitmap(object->pager,
+ 		    mo_offset,
+ 		    CS_BITMAP_SET);
+@@ -8959,6 +9229,14 @@ vm_page_validate_cs_mapped_slow(
  #endif /* CHECK_CS_VALIDATION_BITMAP */
  }
  
@@ -1515,7 +1539,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
  void
  vm_page_validate_cs_mapped(
  	vm_page_t       page,
-@@ -8974,7 +9237,8 @@ vm_page_validate_cs_mapped(
+@@ -8974,7 +9252,8 @@ vm_page_validate_cs_mapped(
  static void
  vm_page_map_and_validate_cs(
  	vm_object_t     object,
@@ -1525,7 +1549,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
  {
  	vm_object_offset_t      offset;
  	vm_map_offset_t         koffset;
-@@ -9020,7 +9284,7 @@ vm_page_map_and_validate_cs(
+@@ -9020,7 +9299,7 @@ vm_page_map_and_validate_cs(
  	kaddr = CAST_DOWN(vm_offset_t, koffset);
  
  	/* validate the mapped page */
@@ -1534,7 +1558,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
  
  	assert(page->vmp_busy);
  	assert(object == VM_PAGE_OBJECT(page));
-@@ -9053,7 +9317,7 @@ vm_page_validate_cs(
+@@ -9053,7 +9332,7 @@ vm_page_validate_cs(
  	if (vm_page_validate_cs_fast(page, fault_page_size, fault_phys_offset)) {
  		return;
  	}
@@ -1543,7 +1567,7 @@ index 79f983bbf57b5a7486aa59826076001f2e8a06d1..82dfcbea03f388faeb1b487819a0c80c
  }
  
  void
-@@ -9628,7 +9892,7 @@ revalidate_text_page(task_t task, vm_map_offset_t code_addr)
+@@ -9628,7 +9907,7 @@ revalidate_text_page(task_t task, vm_map_offset_t code_addr)
  	/*
  	 * Check the code signature of the page in question.
  	 */
@@ -2539,14 +2563,18 @@ index c082d1afcaa835006fafc08b785c78d8843125ed..23e8e8a81368c902983e612f7b41d0c3
 +	pf = f;
 +}
 diff --git a/osfmk/vm/vm_protos.h b/osfmk/vm/vm_protos.h
-index b8b9efab39a29ae84d273882a3eb785d310aafe3..3d7c45e8afebe3e8a6db273dcde05e7d67826179 100644
+index b8b9efab39a29ae84d273882a3eb785d310aafe3..725c99be493b197e2a0cf16ae3a17c3fcda20fef 100644
 --- a/osfmk/vm/vm_protos.h
 +++ b/osfmk/vm/vm_protos.h
-@@ -285,6 +285,39 @@ extern boolean_t cs_validate_range(struct vnode *vp,
+@@ -285,6 +285,43 @@ extern boolean_t cs_validate_range(struct vnode *vp,
      const void *data,
      vm_size_t size,
      unsigned *result);
 +extern uint32_t cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *kva);
++extern bool cs_text_fixup_page_targeted(struct vnode *vp, memory_object_offset_t page_offset);
++#if __arm64__
++extern bool ml_timebase_page_has_fixup(const void *page);
++#endif
 +/*
 + * Signatures with 16 KiB hash pages on 4 KiB pages, boot argument cs-lazy=1 (bsd/kern/ubc_subr.c): an original 16 KiB
 + * block is authenticated against the code directory when one of its pages is first validated. cs_native4k_lazy_pending

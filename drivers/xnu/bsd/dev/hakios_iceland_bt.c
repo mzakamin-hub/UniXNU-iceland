@@ -77,6 +77,7 @@
 #include <machine/machine_routines.h>
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
+#include "hakios_iceland_bt_rpa.h"
 #include <libkern/crypto/sha2.h>
 #include <sys/redwood_input.h>
 #include <sys/conf.h>
@@ -1999,6 +2000,14 @@ struct kb_state {
 	struct kb_le le[KB_LE_N];
 	/* BTT1 icebt_irq (bti_*): the pump's interrupt waits, those a kick ended, the RX-wake pin's arms; the same at the last line */
 	uint32_t irq_waits, irq_woke, irq_rxw, iw_last, ik_last, ir_last;
+	uint32_t rpa_adv_pad;
+	struct rpa_adv_state *rpa_adv;          /* Wave 7.28 (QcaBluetooth PR #8): Continuity RPA + 16-slot ext-adv tracker */
+};
+struct rpa_adv_state {
+	struct qbt_rpa_engine eng;
+	struct qbt_adv_stats stats;
+	uint32_t mode;
+	uint32_t upgraded_logged;
 };
 #define KB      ((struct kb_state *)(void *)(B4 + 1))
 /*
@@ -3811,6 +3820,18 @@ h2c_packet(uint8_t *p, uint32_t n)
 		}
 		return;
 	}
+	if (ops != NULL && KB->rpa_adv != NULL && KB->rpa_adv->mode != QBT_RPA_OFF && n >= 4) {
+		uint64_t rpa_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &rpa_ns);
+		if (qbt_rpa_process_tx_cmd(&KB->rpa_adv->eng, p + 1, n - 1, rpa_ns, &KB->rpa_adv->stats) &&
+		    KB->rpa_adv->upgraded_logged < 8) {
+			KB->rpa_adv->upgraded_logged++;
+			say("(d) Continuity RPA upgraded NRPA->RPA on op %04x (upgraded=%llu active=%u cont=%llu)\n",
+			    op, (unsigned long long)KB->rpa_adv->stats.rpa_upgraded,
+			    KB->rpa_adv->stats.active_sets,
+			    (unsigned long long)KB->rpa_adv->stats.continuity_payloads);
+		}
+	}
 	sd.cmd_sent++;
 	if (!link_tx(p, n)) {
 		sd.tx_fail++;
@@ -3888,6 +3909,9 @@ c2h_packet(uint8_t *p, uint32_t n)
 	}
 	if (ops != NULL) {
 		lp_evt(p, n);
+		if (KB->rpa_adv != NULL && KB->rpa_adv->mode != QBT_RPA_OFF && p[0] == 0x04 && n >= 3) {
+			qbt_rpa_process_rx_event(&KB->rpa_adv->eng, p + 1, n - 1, &KB->rpa_adv->stats);
+		}
 	}
 	if (p[1] == 0x0e && p[2] >= 3) {
 		int st = p[2] >= 4 ? p[6] : 0;
@@ -4510,6 +4534,20 @@ sv_prepare(void)
 	if (sv.rx == NULL || sv.tx == NULL || hp == NULL || cp == NULL || ops == NULL || (sv.sim && simr == NULL)) {
 		say("(d) no memory for the node's buffers\n");
 		return false;
+	}
+	{
+		uint32_t rpa_mode = QBT_RPA_AUTO;
+		(void)PE_parse_boot_argn("icebt_rpa_adv", &rpa_mode, sizeof(rpa_mode));
+		if (rpa_mode > QBT_RPA_SEEDED) {
+			rpa_mode = QBT_RPA_AUTO;
+		}
+		KB->rpa_adv = kalloc_data(sizeof(struct rpa_adv_state), Z_WAITOK | Z_ZERO);
+		if (KB->rpa_adv != NULL) {
+			qbt_rpa_init(&KB->rpa_adv->eng);
+			(void)qbt_rpa_set_mode(&KB->rpa_adv->eng, rpa_mode, &KB->rpa_adv->stats);
+			KB->rpa_adv->mode = rpa_mode;
+			say("(d) Continuity RPA synthesis + 16-slot ext-adv tracker active (icebt_rpa_adv=%u)\n", rpa_mode);
+		}
 	}
 	(void)PE_parse_boot_argn("icebt_vsc", &vsc_local, sizeof(vsc_local));
 	(void)PE_parse_boot_argn("icebt_soft", &soft, sizeof(soft));

@@ -2357,6 +2357,28 @@ s2_aux(void)
 	say("s2 aux: DPCD rev %u.%u, max link rate %#x (%u Mbit/s a lane), %u lanes%s%s, downspread %u, downstream port %u, "
 	    "training aux interval %u, extended caps %u\n", c[0] >> 4, c[0] & 0xf, c[1], c[1] * 270, c[2] & 0x1f,
 	    (c[2] & 0x40) ? ", TPS3" : "", (c[2] & 0x80) ? ", enhanced framing" : "", c[3] & 1, c[5] & 1, c[14] & 0x7f, c[14] >> 7);
+	/* DP 1.3+ Extended Receiver Capability Field (0x02200, UniXNU-sheng #316): docks that advertise HBR3 (0x1e) only in
+	 * extended caps leave base DPCD 0x001 at 0x14 (HBR2) and set bit 7 of 0x00e. Read 0x02200 only when advertised and
+	 * validate strictly before adopting so legacy sinks stay untouched. */
+	if (c[14] & 0x80u) {
+		uint8_t ext[16] = { 0 };
+		uint32_t est = aux_try(true, true, 0x02200u, ext, 16);
+		if (est == 0) {
+			const uint8_t el = ext[2] & 0x1fu;
+			const bool rev_ok = ext[0] >= c[0] && (ext[0] == 0x13u || ext[0] == 0x14u || ext[0] == 0x20u || ext[0] == 0x21u);
+			const bool bw_ok = ext[1] == 0x06u || ext[1] == 0x0au || ext[1] == 0x14u || (ext[1] == 0x1eu && (ext[3] & 0x80u));
+			const bool ln_ok = (el == 1u || el == 2u || el == 4u) && (ext[14] & 0x7fu) <= 4u;
+			if (rev_ok && bw_ok && ln_ok) {
+				memcpy(c, ext, sizeof(ext));
+				say("s2 aux: extended DPCD 0x02200 adopted: rev %u.%u, max rate %#x (%u Mbit/s), %u lanes%s%s\n",
+				    c[0] >> 4, c[0] & 0xf, c[1], c[1] * 270, c[2] & 0x1f,
+				    (c[2] & 0x40) ? ", TPS3" : "", (c[3] & 0x80) ? ", TPS4" : "");
+			} else {
+				say("s2 aux: extended DPCD 0x02200 rejected (rev %#x bw %#x ln %u aux14 %#x), keeping base\n",
+				    ext[0], ext[1], el, ext[14]);
+			}
+		}
+	}
 	memcpy(dp->dpcd, c, sizeof(dp->dpcd));          /* DP9: S3's caps */
 	dpcd_status("plug");
 	return true;

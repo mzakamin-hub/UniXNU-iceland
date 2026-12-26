@@ -7583,7 +7583,7 @@ index c08a74c6db77561e0c6f37b82f3efea71c87b673..50c319433c0aa6b04e71f325dae72b69
  #else
  435     AUE_NULL        ALL     { int nosys(void); }
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index baefe958d775315c9745c7174fa1fcb787681c97..b1985ba85b7cd9b0e26812ab4655cef4ea5e833e 100644
+index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125af13a8acf 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
 @@ -67,6 +67,9 @@
@@ -9214,7 +9214,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..b1985ba85b7cd9b0e26812ab4655cef4
  			if (cs_debug) {
  				printf("CODE SIGNING: cs_validate_page: "
  				    "mobj %p off 0x%llx size 0x%lx: "
-@@ -6018,6 +7414,344 @@ cs_validate_hash(
+@@ -6018,6 +7414,363 @@ cs_validate_hash(
  	return validated;
  }
  
@@ -9439,6 +9439,25 @@ index baefe958d775315c9745c7174fa1fcb787681c97..b1985ba85b7cd9b0e26812ab4655cef4
 +	return false;
 +}
 +
++bool
++cs_text_fixup_page_targeted(struct vnode *vp, memory_object_offset_t page_offset)
++{
++	if (cs_text_fixup_count == 0 || vp == NULLVP || vp->v_name == NULL) {
++		return false;
++	}
++	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
++		const struct cs_text_fixup *f = &cs_text_fixups[i];
++		if (f->offset < page_offset || (f->offset - page_offset) >= PAGE_SIZE ||
++		    f->length > PAGE_SIZE - (f->offset - page_offset)) {
++			continue;
++		}
++		if (strcmp(vp->v_name, f->name) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
 +uint32_t
 +cs_text_fixup_restore(struct vnode *vp, off_t offset, uint8_t *copy, size_t size)
 +{
@@ -9559,7 +9578,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..b1985ba85b7cd9b0e26812ab4655cef4
  boolean_t
  cs_validate_range(
  	struct vnode    *vp,
-@@ -6070,13 +7804,20 @@ cs_validate_range(
+@@ -6070,13 +7823,20 @@ cs_validate_range(
  		boolean_t subrange_validated;
  		vm_size_t bytes_processed = 0;
  
@@ -9581,7 +9600,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..b1985ba85b7cd9b0e26812ab4655cef4
  		*tainted |= subrange_tainted;
  
  		if (bytes_processed == 0) {
-@@ -6150,7 +7891,7 @@ cs_validate_page(
+@@ -6150,7 +7910,7 @@ cs_validate_page(
  		vm_size_t bytes_processed = 0;
  		int sub_bit;
  

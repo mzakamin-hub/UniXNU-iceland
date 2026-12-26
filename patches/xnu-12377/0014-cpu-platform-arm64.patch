@@ -6494,7 +6494,7 @@ index 2f5845f8e5c9e6229820ba3d72e8afac9bd61396..1ca99d174498779716532e1b52217ffd
  			mp_disable_preemption();
  			cpu_num = cpu_number();
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2aec9dc1a 100644
+index e129f384ff3b60904aa09cd57eb13773bf80623b..ed9cc6bcca53dc1cb8bd160bc0d92a43e5eb563d 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -46,6 +46,10 @@
@@ -6508,7 +6508,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  #include <kern/timer_queue.h>
  #include <mach/machine.h>
  #include <machine/atomic.h>
-@@ -469,6 +473,113 @@ ml_feature_supported(uint64_t feature_bit)
+@@ -469,6 +473,142 @@ ml_feature_supported(uint64_t feature_bit)
  	return aidr_el1_value & feature_bit;
  }
  
@@ -6619,10 +6619,39 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
 +	return changed;
 +}
 +
++bool ml_timebase_page_has_fixup(const void *page);
++bool
++ml_timebase_page_has_fixup(const void *page)
++{
++	static const uint32_t patched[9] = {
++		0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b400800, 0x8b010000, 0xd65f03c0
++	};
++	static const uint32_t orig[10] = {
++		0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0, 0xf9400061, 0xd53be0c0
++	};
++	const uint32_t *words = (const uint32_t *)page;
++
++	if (!ml_timebase_user_scaled()) {
++		return false;
++	}
++	for (unsigned int i = 0; i + 9 <= PAGE_SIZE / sizeof(uint32_t); i++) {
++		if (words[i] != patched[0]) {
++			continue;
++		}
++		if (memcmp(&words[i], patched, sizeof(patched)) == 0) {
++			return true;
++		}
++		if (i + 10 <= PAGE_SIZE / sizeof(uint32_t) && memcmp(&words[i], orig, sizeof(orig)) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
  /*
   * user_cont_hwclock_allowed()
   *
-@@ -499,6 +610,14 @@ user_cont_hwclock_allowed(void)
+@@ -499,6 +639,14 @@ user_cont_hwclock_allowed(void)
  uint8_t
  user_timebase_type(void)
  {
@@ -6637,7 +6666,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
  #elif HAS_APPLE_GENERIC_TIMER
-@@ -1201,6 +1320,10 @@ ml_cpu_idle_time(int cpu_id, uint64_t *idle)
+@@ -1201,6 +1349,10 @@ ml_cpu_idle_time(int cpu_id, uint64_t *idle)
  	return true;
  }
  
@@ -6648,7 +6677,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  void
  ml_parse_cpu_topology(void)
  {
-@@ -1231,6 +1354,39 @@ ml_parse_cpu_topology(void)
+@@ -1231,6 +1383,39 @@ ml_parse_cpu_topology(void)
  	err = SecureDTLookupEntry(NULL, "/cpus", &entry);
  	assert(err == kSuccess);
  
@@ -6688,7 +6717,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  	err = SecureDTInitEntryIterator(entry, &iter);
  	assert(err == kSuccess);
  
-@@ -1298,6 +1454,11 @@ ml_parse_cpu_topology(void)
+@@ -1298,6 +1483,11 @@ ml_parse_cpu_topology(void)
  		} else if (cluster_type == 'P') {
  			cpu->cluster_type = CLUSTER_TYPE_P;
  		}
@@ -6700,7 +6729,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  
  		if (ml_readprop(child, "cluster-power-down", 0)) {
  			topology_info.cluster_power_down = 1;
-@@ -2018,6 +2179,44 @@ ml_static_unslide(
+@@ -2018,6 +2208,44 @@ ml_static_unslide(
  
  extern tt_entry_t *arm_kva_to_tte(vm_offset_t va);
  
@@ -6745,7 +6774,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  kern_return_t
  ml_static_protect(
  	vm_offset_t vaddr, /* kernel virtual address */
-@@ -2046,7 +2245,7 @@ ml_static_protect(
+@@ -2046,7 +2274,7 @@ ml_static_protect(
  	ppnum_t       ppn;
  	kern_return_t result = KERN_SUCCESS;
  
@@ -6754,7 +6783,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
  		return KERN_FAILURE;
  	}
-@@ -2215,6 +2414,862 @@ ml_release_deferred_pages(void)
+@@ -2215,6 +2443,862 @@ ml_release_deferred_pages(void)
  	ml_static_mfree_queue_up = false;
  }
  
@@ -7617,7 +7646,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  /*
   *	Routine:        ml_static_mfree
   *	Function:
-@@ -2232,7 +3287,9 @@ ml_static_mfree(
+@@ -2232,7 +3316,9 @@ ml_static_mfree(
  
  
  	/* It is acceptable (if bad) to fail to free. */
@@ -7628,7 +7657,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  		return;
  	}
  
-@@ -2285,6 +3342,8 @@ ml_static_mfree(
+@@ -2285,6 +3371,8 @@ ml_static_mfree(
  		}
  	}
  
@@ -7637,7 +7666,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  	vm_page_lockspin_queues();
  	vm_page_wire_count -= freed_pages;
  	vm_page_wire_count_initial -= freed_pages;
-@@ -2534,6 +3593,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2534,6 +3622,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -7660,7 +7689,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2541,14 +3616,29 @@ void
+@@ -2541,14 +3645,29 @@ void
  ml_set_decrementer(uint32_t dec_value)
  {
  	cpu_data_t      *cdp = getCpuDatap();
@@ -7692,7 +7721,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  	}
  }
  
-@@ -2559,7 +3649,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2559,7 +3678,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -7701,7 +7730,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  }
  
  /**
-@@ -2571,7 +3661,7 @@ static inline uint64_t
+@@ -2571,7 +3690,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -7710,7 +7739,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2687,6 +3777,12 @@ ml_get_decrementer(void)
+@@ -2687,6 +3806,12 @@ ml_get_decrementer(void)
  		dec = (uint32_t)wide_val;
  		assert(wide_val == (uint64_t)dec);
  	}
@@ -7723,7 +7752,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  
  	return dec;
  }
-@@ -2754,7 +3850,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2754,7 +3879,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -7733,7 +7762,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2838,7 +3935,8 @@ wfe_timeout_configure(void)
+@@ -2838,7 +3964,8 @@ wfe_timeout_configure(void)
  	} else {
  		events_per_sec = USEC_PER_SEC;
  	}
@@ -7743,7 +7772,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -2871,6 +3969,73 @@ wfe_timeout_configure(void)
+@@ -2871,6 +3998,73 @@ wfe_timeout_configure(void)
  	arm64_eventi = bit_index;
  }
  
@@ -7817,7 +7846,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..310978e4847aeb5babb6d93d91011ff2
  boolean_t
  ml_delay_should_spin(uint64_t interval)
  {
-@@ -3022,10 +4187,291 @@ ml_task_set_jop_pid_from_shared_region(task_t task, boolean_t disable_user_jop)
+@@ -3022,10 +4216,291 @@ ml_task_set_jop_pid_from_shared_region(task_t task, boolean_t disable_user_jop)
  	task_unlock(task);
  }
  
