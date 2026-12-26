@@ -1,5 +1,25 @@
 # Changelog
 
+## install-7.28-sipoff (26 December 2026) — commit `f41017d7`
+
+- **Continuity BLE RPA Synthesis & 16-Slot Ext-Adv (`QcaBluetooth #8`)**: ported freestanding `hakios_iceland_bt_rpa.h`
+  into `hakios_iceland_bt.c` (`icebt_rpa_adv=1` default, zero `__DATA` growth) for `ah(Local_IRK, prand)` RPA upgrade
+  on Continuity/AirDrop LE advertising sets.
+- **DP 1.3+ Extended Receiver Caps `0x02200` (`UniXNU-sheng #316`)**: parsed and validated Extended DPCD `0x02200` in
+  `hakios_iceland_dp.c` when `DPCD 0x00e[7]` is set, enabling HBR3 4K60 on USB-C docks that advertise HBR3 only in
+  extended caps.
+- **CS Validation Bitmap Fixup Protection (`OPPO-Pad-Mini #107`)**: skipped `CS_BITMAP_SET` and rejected
+  `CS_BITMAP_CHECK` on `cs_text_fixup` / user timebase pages (`ubc_subr.c`, `machine_routines.c`, `vm_protos.h`,
+  `vm_fault.c`).
+- **`MiniAppleKeyStore` macOS 27.3 Selectors (`AppleKeyStoreState #12`)**: handled selectors `57`, `88`, `94`, `105`,
+  and `107` in `MiniAppleKeyStore.cpp`.
+- **Video & AuthStore**: rebuilt `qcomiris-w728.o` (`46962ccd`, `QcomIris` `#3` NOSHOW frame recycling + `#5` encoder
+  `420f` full-range color) and composed `INSTALLCAND-728` (`AppleAuthStore` PRs `#6`–`#10` `6721554e`, 6/6 CI ASan+UBSan
+  tests PASS).
+- **Verification & Storage Flash**: RAM-boot `w728a` passed 37/37 rules + full 420 s USB console (`0` panics, `0` PAC
+  faults, `0` data aborts, `0` RDDMs, `0` SMMU faults); flashed to `macos-boot` (`s4-slot-i800`, `e2700ed9…`,
+  `outside v2 = 68fa088a`, `ro-baseline` PASS; exact kernel source reconstruction verified across 6333 files).
+
 ## install-7.27r2-sipoff (25 December 2026) — commit `689ad12b`
 
 - **macOS 27.3.1 (`26C91`) Display Zero-Copy & Color Fix**: updated `pe_builtin_args.c` `text-fixup0` to `26C91`

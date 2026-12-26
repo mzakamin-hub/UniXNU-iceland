@@ -10,20 +10,43 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (25 December 2026)
 
-Current installed release on tablet storage: **`install-7.27r2-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
-`wave727-26C91` `689ad12b` — Wave 7.27r2 on top of `install-7.27-sipoff` `38f67783`), paired with `ss-w727` (`iceos_slot=2`
+Current installed release on tablet storage: **`install-7.28-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
+`wave728-26C91` `f41017d7` — Wave 7.28 on top of `install-7.27r2-sipoff` `689ad12b`), paired with `ss-w727` (`iceos_slot=2`
 zero-GPT-touch A/B slot-B storage support), `ath12k-w727.o` (`878bce6d`, AWDL/AirDrop engine + Peach WCN7880/QCC2072
-RX-descriptor adaptation + 20 s unassociated-idle `awdl-only` debounce + STA scan/vdev monitor preemption +
-`ath12k_mac_op_hw_scan` NULL-`ar` abort guard), GPU/user-space add-on `INSTALLCAND-727` (hashes in
-`configs/gpu-addon.pins`, with `26C91`-targeted `bluetoothd` + `QcaBTType0.dylib` and `26C91` trustcache), ADT variant
+RX-descriptor adaptation + `mon_vdev`/`hw_scan` hardening), `qcomiris-w728.o` (`46962ccd`, `QcomIris` PR #3 NOSHOW
+frame recycling + PR #5 encoder `420f` full-range color), GPU/user-space add-on `INSTALLCAND-728` (`925daa67…` /
+trustcache `54d2e57b…`, adding `UniXNU/AppleAuthStore` PRs `#6`–`#10` `6721554e` built on macOS CI alongside
+`26C91`-targeted `bluetoothd` + `QcaBTType0.dylib` and `26C91` Apple trustcache modules), ADT variant
 `configs/install-7.27-sipoff-adt-variant.toml` (`26C91` OS volume UUID `F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot
-line `configs/install-7.27r2-sipoff-kernel-args.toml` (`887 B`, 63 words — 65 B spare headroom). RAM-boot verified
-36/36 rules PASS + full 420 s USB console (`0` panics, `0` PAC faults, `0` firmware RDDMs) in `w727f`, and flashed to
-`macos-boot` on 25 Dec 2026 (`s4-slot-i799`, `outside v2 = 68fa088a`, `ro-baseline` PASS, keeping `install-7.27-sipoff`
-in `i798` and Slot A `26C5035r` + `install-7.26-sipoff` in `i797` intact for instant rollback). Earlier
-`install-7.27-sipoff` remains in git history at `a14ab9cf`, `install-7.26-sipoff` at `3eb90822`, `install-7.25-sipoff` at
+line `configs/install-7.28-sipoff-kernel-args.toml` (`887 B`, 63 words — 65 B spare headroom). RAM-boot verified
+37/37 rules PASS + full 420 s USB console (`0` panics, `0` PAC faults, `0` data aborts, `0` firmware RDDMs) in `w728a`,
+and flashed to `macos-boot` on 26 Dec 2026 (`s4-slot-i800`, `outside v2 = 68fa088a`, `ro-baseline` PASS, keeping
+`install-7.27r2-sipoff` in `i799` and `install-7.27-sipoff` in `i798` intact for instant rollback). Earlier
+`install-7.27r2-sipoff` remains in git history at `c5cacc2`, `install-7.27-sipoff` at `a14ab9cf`, `install-7.26-sipoff`
+at `3eb90822`, `install-7.25-sipoff` at
 `334d32b4`, `install-7.24-sipoff` at `ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at `b30c7987`,
 `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Highlights since `install-7.27r2-sipoff` (`689ad12b`..`f41017d7`, Wave 7.28 — Continuity BLE RPA, Extended DPCD 4K60, CS Bitmap Hardening, QcomIris & AuthStore):
+
+- **Bluetooth Continuity AES-128 RPA Synthesis & 16-Slot Extended Advertising (`QcaBluetooth #8`)**: ported freestanding
+  FIPS-197 AES-128 `ah(Local_IRK, prand)` RPA synthesis and 16-slot WCN7880 LE Extended Advertising tracking into
+  `bsd/dev/hakios_iceland_bt_rpa.h` and `hakios_iceland_bt.c` (`icebt_rpa_adv=1` default, heap-allocated with zero
+  `__DATA` growth), upgrading NRPA `0x2035` Continuity/AirDrop beacons to iCloud-resolvable RPAs once `Local_IRK` is
+  learned.
+- **USB-C DisplayPort 4K60 Extended Receiver Caps (`UniXNU-sheng #316`)**: `hakios_iceland_dp.c` now reads and strictly
+  validates DP 1.3+ Extended Receiver Capability Field (`DPCD 0x02200`) when advertised in `DPCD 0x00e[7]`, unlocking
+  2-lane HBR3 (`8.1 Gbps/lane`) 4K60 on USB-C docks that expose HBR3 only in extended DPCD.
+- **Permanent CS Validation Bitmap Protection (`OPPO-Pad-Mini #107`)**: `ubc_subr.c`, `machine_routines.c`, `vm_protos.h`,
+  and `vm_fault.c` never set `CS_BITMAP_SET` on `cs_text_fixup` or user timebase pages and reject `CS_BITMAP_CHECK` hits
+  on `cs_text_fixup_page_targeted()`, preventing memory-pressure clean-page eviction from ever reverting the `26C91`
+  `QuartzCore+0x5e8a68c` BGRA zero-copy fixup.
+- **macOS 27.3 `MiniAppleKeyStore` Selectors (`AppleKeyStoreState #12`)**: added selectors `57` (`_aks_remote_peer_get_state`
+  for `sharingd`/AirDrop), `88`/`105` (passcode change epilogue), and `94`/`107` (`SeSupportInRm`).
+- **Video (`qcomiris-w728.o`, `QcomIris #3/#5`) & AuthStore (`INSTALLCAND-728`, `AppleAuthStore #6`–`#10`)**:
+  `qcomiris-w728.o` recycles `HFI_GEN2_PICTURE_NOSHOW` frames cleanly without erroring and supports explicit encoder
+  `420f` full-range color signaling; `INSTALLCAND-728` bundles fresh macOS 27.3 4K-signed `AppleAuthStore` (`6721554e`,
+  dead-XPC `fairplayd` hardening, `sapd` fallback engine dir, and compat policy updates).
 
 Highlights since `install-7.27-sipoff` (`38f67783`..`689ad12b`, Wave 7.27r2 — Display Zero-Copy, AWDL Live Activation & System Tuning):
 
