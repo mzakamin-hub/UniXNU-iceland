@@ -1,7 +1,7 @@
 /*
  * Host unit test for bsd/dev/hakios_iceland_charger_plan.h: every icechg_plan() case and the helpers.
  * It runs on the PC, with no kernel and no hardware, and prints one line per check.
- * Build and run from the repository root:
+ * Build and run from drivers/xnu
  * cc -std=c11 -Wall -Wextra -Werror -pedantic -I bsd/dev \
  *    -o /tmp/w4-battery-plan-test tools/tests/hakios_iceland/charger_plan_test.c \
  *    && /tmp/w4-battery-plan-test
@@ -20,75 +20,101 @@ struct plan_case {
 	const char *why;	/* a substring of plan.why; NULL: not checked */
 };
 
+/* Inputs start with have, adapter, VBUS, source and input limit. Name the remaining fields
+ * so each case opts in to the relevant flags and leaves the others clear. */
 static const struct plan_case cases[] = {
 	{ "stage A: computer USB-A port, adapter 9, lowest VBUS",
-	  { true, 9, 4536, 2000, 2000, 3800, false, false }, false, 0, "BrickID" },
+	  { true, 9, 4536, 2000, 2000, .batt_mv = 3800 }, false, 0, "BrickID" },
 	{ "stage A, highest VBUS",
-	  { true, 9, 4683, 2000, 2000, 3800, false, false }, false, 0, "BrickID" },
+	  { true, 9, 4683, 2000, 2000, .batt_mv = 3800 }, false, 0, "BrickID" },
 	{ "stage A, the passed run 053910: 4735 mV, battery 3850 mV",
-	  { true, 9, 4735, 2000, 2000, 3850, false, false }, false, 0, "BrickID" },
+	  { true, 9, 4735, 2000, 2000, .batt_mv = 3850 }, false, 0, "BrickID" },
 	{ "adapter 9 with a low firmware limit: still no write",
-	  { true, 9, 4900, 2000, 500, 3800, false, false }, false, 0, "BrickID" },
+	  { true, 9, 4900, 2000, 500, .batt_mv = 3800 }, false, 0, "BrickID" },
 	{ "SDP at 500 mA, source max 900",
-	  { true, 1, 4900, 900, 500, 3800, false, false }, false, 0, "computer" },
+	  { true, 1, 4900, 900, 500, .batt_mv = 3800 }, false, 0, "computer" },
+	{ "SDP at 500 mA with the 900 mA step enabled",
+	  { true, 1, 4900, 900, 500, .batt_mv = 3800, .sdp900 = true }, false, 900, "SDP port" },
+	{ "SDP below 900 mA source capability",
+	  { true, 1, 4900, 899, 500, .batt_mv = 3800, .sdp900 = true }, false, 0, "computer" },
+	{ "SDP guard blocks the 900 mA step",
+	  { true, 1, 4900, 900, 500, .batt_mv = 3800, .hold = true, .sdp900 = true }, false, 0, "computer" },
+	{ "SDP with a PD contract takes the PD path before the 900 mA step",
+	  { true, 1, 5000, 3000, 500, .batt_mv = 3800, .pd_contract = true, .sdp900 = true }, true, 0, "9 V asked" },
+	{ "BrickID with a PD contract at 9 V",
+	  { true, 9, 9000, 3000, 2000, .batt_mv = 3800, .pd_contract = true, .pd27w = true }, false, 3000, "raised" },
 	{ "CDP",
-	  { true, 3, 4900, 1500, 500, 3800, false, false }, false, 0, "computer" },
+	  { true, 3, 4900, 1500, 500, .batt_mv = 3800 }, false, 0, "computer" },
 	{ "PD host (17)",
-	  { true, 17, 5000, 3000, 500, 3800, false, false }, false, 0, "computer" },
+	  { true, 17, 5000, 3000, 500, .batt_mv = 3800 }, false, 0, "computer" },
 	{ "unknown (0) at 100 mA",
-	  { true, 0, 5000, 2000, 100, 3800, false, false }, false, 0, "not a Type-C or PD" },
+	  { true, 0, 5000, 2000, 100, .batt_mv = 3800 }, false, 0, "not a Type-C or PD" },
 	{ "DCP (2)",
-	  { true, 2, 5000, 2000, 500, 3800, false, false }, false, 0, "not a Type-C or PD" },
+	  { true, 2, 5000, 2000, 500, .batt_mv = 3800 }, false, 0, "not a Type-C or PD" },
 	{ "SVOOC (13)",
-	  { true, 13, 5000, 3000, 500, 3800, false, false }, false, 0, "not a Type-C or PD" },
+	  { true, 13, 5000, 3000, 500, .batt_mv = 3800 }, false, 0, "not a Type-C or PD" },
 	{ "HVDCP (0x80)",
-	  { true, 0x80, 5000, 3000, 500, 3800, false, false }, false, 0, "not a Type-C or PD" },
+	  { true, 0x80, 5000, 3000, 500, .batt_mv = 3800 }, false, 0, "not a Type-C or PD" },
 	{ "PD 9 V / 2 A source, at 5 V, firmware at 2000 mA",
-	  { true, 6, 5000, 2000, 2000, 3800, false, false }, true, 0, "9 V asked" },
+	  { true, 6, 5000, 2000, 2000, .batt_mv = 3800 }, true, 0, "9 V asked" },
 	{ "PD source, after 9 V holds: nothing more",
-	  { true, 6, 9000, 2000, 2000, 3800, false, true }, false, 0, "already" },
+	  { true, 6, 9000, 2000, 2000, .batt_mv = 3800, .tried_9v = true }, false, 0, "already" },
 	{ "PD at 9 V, firmware took 1500 of 2000 mA: raise",
-	  { true, 6, 8900, 2000, 1500, 3800, false, true }, false, 2000, "raised" },
+	  { true, 6, 8900, 2000, 1500, .batt_mv = 3800, .tried_9v = true }, false, 2000, "raised" },
+	{ "PD at 9 V with 27 W disabled stops at 2 A",
+	  { true, 6, 9000, 3000, 1500, .batt_mv = 3800, .tried_9v = true }, false, 2000, "raised" },
+	{ "PD at 9 V with 27 W enabled stops at 3 A",
+	  { true, 6, 9000, 3500, 2000, .batt_mv = 3800, .pd27w = true }, false, 3000, "raised" },
+	{ "PD already at 3 A leaves the input limit alone",
+	  { true, 6, 9000, 3000, 3000, .batt_mv = 3800, .pd27w = true }, false, 0, "already" },
+	{ "PD DRP rounds down to the last step within the source limit",
+	  { true, 7, 9000, 2749, 2000, .batt_mv = 3800, .pd27w = true }, false, 2500, "raised" },
+	{ "PD PPS at the high VBUS threshold still stops at 2 A",
+	  { true, 8, 7000, 3000, 1500, .batt_mv = 3800, .tried_9v = true, .pd27w = true }, false, 2000, "raised" },
+	{ "PD PPS at 9 V with the guard set",
+	  { true, 8, 9000, 3000, 2000, .batt_mv = 3800, .hold = true, .pd27w = true }, false, 0, "guard" },
+	{ "27 W enabled at high VBUS without PD",
+	  { true, 5, 9000, 3000, 1500, .batt_mv = 3800, .pd27w = true }, false, 2000, "raised" },
 	{ "PD at 5 V, battery at 4500 mV: no 9 V",
-	  { true, 6, 5000, 2000, 2000, 4500, false, false }, false, 0, "4500 mV or more" },
+	  { true, 6, 5000, 2000, 2000, .batt_mv = 4500 }, false, 0, "4500 mV or more" },
 	{ "PD at 5 V, firmware at 3000 mA: no 9 V (would lower)",
-	  { true, 6, 5000, 3000, 3000, 3800, false, false }, false, 0, "above 2000 mA" },
+	  { true, 6, 5000, 3000, 3000, .batt_mv = 3800 }, false, 0, "above 2000 mA" },
 	{ "PD at 5 V, 9 V was tried and failed, firmware 2000",
-	  { true, 6, 5000, 2000, 2000, 3800, false, true }, false, 0, "already" },
+	  { true, 6, 5000, 2000, 2000, .batt_mv = 3800, .tried_9v = true }, false, 0, "already" },
 	{ "PD at 5 V, 9 V failed, firmware 500 of 3000: raise 5 V",
-	  { true, 6, 5000, 3000, 500, 3800, false, true }, false, 2000, "raised" },
+	  { true, 6, 5000, 3000, 500, .batt_mv = 3800, .tried_9v = true }, false, 2000, "raised" },
 	{ "PD DRP (7) at 5 V",
-	  { true, 7, 5000, 3000, 1500, 3800, false, false }, true, 0, "9 V asked" },
+	  { true, 7, 5000, 3000, 1500, .batt_mv = 3800 }, true, 0, "9 V asked" },
 	{ "PD PPS (8) at 5 V",
-	  { true, 8, 5000, 3000, 2000, 3800, false, false }, true, 0, "9 V asked" },
+	  { true, 8, 5000, 3000, 2000, .batt_mv = 3800 }, true, 0, "9 V asked" },
 	{ "PD, gauge not read (battery 0 mV): no 9 V",
-	  { true, 6, 5000, 2000, 2000, 0, false, false }, false, 0, "5 V stays" },
+	  { true, 6, 5000, 2000, 2000, .batt_mv = 0 }, false, 0, "5 V stays" },
 	{ "Type-C 5 V / 3 A source, firmware at 2000 mA",
-	  { true, 5, 5000, 3000, 2000, 3800, false, false }, false, 0, "already" },
+	  { true, 5, 5000, 3000, 2000, .batt_mv = 3800 }, false, 0, "already" },
 	{ "Type-C 5 V / 3 A source, firmware at 500 mA: raise",
-	  { true, 5, 5000, 3000, 500, 3800, false, false }, false, 2000, "raised" },
+	  { true, 5, 5000, 3000, 500, .batt_mv = 3800 }, false, 2000, "raised" },
 	{ "Type-C 5 V / 1.5 A source, firmware at 500 mA",
-	  { true, 5, 5000, 1500, 500, 3800, false, false }, false, 1500, "raised" },
+	  { true, 5, 5000, 1500, 500, .batt_mv = 3800 }, false, 1500, "raised" },
 	{ "Type-C 1.6 A source: the step below it",
-	  { true, 5, 5000, 1600, 500, 3800, false, false }, false, 1500, "raised" },
+	  { true, 5, 5000, 1600, 500, .batt_mv = 3800 }, false, 1500, "raised" },
 	{ "Type-C, firmware at 3000 mA: never lowered",
-	  { true, 5, 5000, 3000, 3000, 3800, false, false }, false, 0, "already" },
+	  { true, 5, 5000, 3000, 3000, .batt_mv = 3800 }, false, 0, "already" },
 	{ "Type-C, source 900, firmware 900",
-	  { true, 5, 5000, 900, 900, 3800, false, false }, false, 0, "already" },
+	  { true, 5, 5000, 900, 900, .batt_mv = 3800 }, false, 0, "already" },
 	{ "Type-C, source 500, firmware 900 (firmware above): no",
-	  { true, 5, 5000, 500, 900, 3800, false, false }, false, 0, "already" },
+	  { true, 5, 5000, 500, 900, .batt_mv = 3800 }, false, 0, "already" },
 	{ "Type-C never gets 9 V",
-	  { true, 5, 5000, 3000, 2000, 3800, false, false }, false, 0, NULL },
+	  { true, 5, 5000, 3000, 2000, .batt_mv = 3800 }, false, 0, NULL },
 	{ "PD, the guard holds",
-	  { true, 6, 5000, 3000, 500, 3800, true, false }, false, 0, "guard" },
+	  { true, 6, 5000, 3000, 500, .batt_mv = 3800, .hold = true }, false, 0, "guard" },
 	{ "PD, a value not answered",
-	  { false, 6, 5000, 3000, 500, 3800, false, false }, false, 0, "not answered" },
+	  { false, 6, 5000, 3000, 500, .batt_mv = 3800 }, false, 0, "not answered" },
 	{ "PD, input suspended by the firmware (0)",
-	  { true, 6, 5000, 3000, 0, 3800, false, false }, false, 0, "suspended" },
+	  { true, 6, 5000, 3000, 0, .batt_mv = 3800 }, false, 0, "suspended" },
 	{ "PD, no source maximum named",
-	  { true, 6, 5000, 0, 500, 3800, false, false }, false, 0, "no source maximum" },
+	  { true, 6, 5000, 0, 500, .batt_mv = 3800 }, false, 0, "no source maximum" },
 	{ "PD, input limit reads 0xffffffff uA (4294967 mA)",
-	  { true, 6, 5000, 3000, 4294967, 3800, false, false }, false, 0, "above 2000 mA" },
+	  { true, 6, 5000, 3000, 4294967, .batt_mv = 3800 }, false, 0, "above 2000 mA" },
 };
 
 static const struct {
@@ -122,7 +148,12 @@ static const struct {
 	{ 1500, 2000, 1750 },
 	{ 1750, 2000, 2000 },
 	{ 2000, 2000, 0 },
-	{ 2000, 3000, 0 },
+	{ 2000, 2249, 0 },
+	{ 2000, 3000, 2250 },
+	{ 2250, 3000, 2500 },
+	{ 2500, 3000, 2750 },
+	{ 2750, 3000, 3000 },
+	{ 3000, 3500, 0 },
 	{ 500, 800, 0 },
 	{ 1499, 1500, 1500 },
 	{ 100, 400, 0 },
@@ -228,10 +259,15 @@ check_invariant(const struct plan_case *c, const struct icechg_plan *p)
 	char detail[160];
 	const char *which = "";
 	bool pass = true;
+	uint32_t adapter = c->in.adapter;
+	bool pd = (adapter >= 6 && adapter <= 8) || (c->in.pd_contract && (adapter == 1 || adapter == 9));
+	uint32_t ceiling = pd && c->in.pd27w && c->in.vbus_mv > 7000 ? 3000 : 2000;
 
-	if (p->icl_ma > ICECHG_TOP_MA) {
+	if (adapter == 1 && !pd)
+		ceiling = 900;
+	if (p->icl_ma > ceiling) {
 		pass = false;
-		which = "above 2000 mA";
+		which = "above the input current ceiling";
 	} else if (p->icl_ma > c->in.source_ma) {
 		pass = false;
 		which = "above the source maximum";
@@ -498,7 +534,9 @@ static const struct {
 	{ 3, 2500, 1600 },      /* CDP */
 	{ 2, 2500, 2200 },      /* DCP */
 	{ 6, 2500, 0 },         /* PD: row 3300, the firmware's 2500 stands */
+	{ 6, 5000, 3300 },      /* battery FCC stays capped independently of the 27 W input ladder */
 	{ 7, 4000, 3300 },
+	{ 8, 3301, 3300 },
 	{ 8, 3300, 0 },
 	{ 17, 3000, 2200 },     /* a PD host */
 	{ 0x80, 3000, 2200 },   /* HVDCP */
