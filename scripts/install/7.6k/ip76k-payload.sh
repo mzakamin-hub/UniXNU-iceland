@@ -81,10 +81,10 @@
 # changed - xnu install64 dbf0efb6 (render1 6188f576 = r8g's kernel + icewi_any=1 icesched=1 icehid_power=2 built in;
 # strong-pmk kernel-dc 574189d9), the line install-6.4-args-tablet.toml (ff9a5734, 967 B), addon-install64-1 (1a857ee5 /
 # trust 422312eb) - and OUT install-6.4. The kernel-strings check also asks for the install64 built-in words. The v6 header follows.
-# install-6.3 (Claude orchestrator, 21 Nov; the all-gains kit; written only after the gk1 tablet test PASSES - D0 standing
+# install-6.3 (maintainer, 21 Nov; the all-gains kit; written only after the gk1 tablet test PASSES - D0 standing
 # approval + the owner "test and install all"): ip6-payload-v5.sh with ONLY the kernel changed - xnu gains1 95e95759 (strong-pmk
 # kernel-dc 39a2b0f8) - and OUT install-6.3. The add-on is a parameter: addon-gains1-1. The v5 header follows.
-# install-6.2e (Claude orchestrator, 20 Nov; written only after the e62t tablet test PASSES - the D0 standing approval): a copy of
+# install-6.2e (maintainer, 20 Nov; written only after the e62t tablet test PASSES - the D0 standing approval): a copy of
 # ip6-payload-v4.sh with ONLY the kernel changed - xnu install6 7d548777 (c0d2b98 + "icenet: ask again for the radio address while
 # en0 is still attaching": the DHCP race of macos-diag-1) - and OUT install-6.2e. The add-on is a parameter: addon-install6-8
 # (0c61d01b = install6-4 + the PC key job + the password-job prune). The original v4 header follows.

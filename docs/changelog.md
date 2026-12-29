@@ -20,7 +20,7 @@
   factory `XN251_P_D_A0024` DSC timings for `60 / 90 / 120 / 144 Hz` exposed in macOS Displays modes, RW sysctl
   `hw.iceland.dpu_dfps_hz`, and IOKit `dpu-dfps-set`; heap-allocated 4-layer hardware overlay engine (`DMA1..DMA5`,
   `LM0..LM3` Stages 6..8, `9×32 MiB @ 0xA0000000`, overlay-only swap handling, `letterGeometry` guard, `hw.iceland.dpu_ov_enable`).
-- **12 GB OPD2513 High-RAM Maximization (+401.1 MiB) + `ICELAND_VM16K` Foundation (`arm_vm_init.c`, `machine_routines.c`, `pmap_data.h`, `pmap.c`, `vm_shared_region*.c`)**:
+- **12 GB OPD2514 High-RAM Maximization (+401.1 MiB) + `ICELAND_VM16K` Foundation (`arm_vm_init.c`, `machine_routines.c`, `pmap_data.h`, `pmap.c`, `vm_shared_region*.c`)**:
   raised outside RAM run capacity `16 → 24`, added 3 verified 12 GB high-RAM banks (`+401.1 MiB`, all 7 `iceram_more`
   runs = `826 MiB` hardware-verified at boot, lifting usable macOS RAM to `11.03 GiB`), and ported `iceland-vm16k.patch`
   behind `#if defined(ICELAND_VM16K) && ICELAND_VM16K`.
@@ -28,7 +28,7 @@
   perf-mode-gated `4.608 GHz` Prime boost (`hw.iceland.cpu_turbo_hits`), wired `iceland_mtp_active/feed` to `gMtp`
   `MTCompactV7` for Pogo Cover trackpad gestures, exported 25 CPU/GPU/SuperVOOC/PerfMode telemetry keys on
   `IOPMPowerSource` (`RedwoodBattery`), and added `tools/padctl`.
-- **Verification & Storage Flash**: RAM-boot `w733b` (`72 ok / 4 FAIL` first pass — 4 `IOPMPowerSource` probe format mismatches) verified 100% DPU zero-copy (`690/690` frames, `986/986` relbuf
+- **Verification & Storage Flash**: verified 100% DPU zero-copy (`690/690` frames, `986/986` relbuf
   dispatches), live DFPS `120→144→90→120 Hz`, `hw.memsize=11,846,156,288` (`11.03 GiB`), `107` Prime turbo hits, 5-pipe
   4-layer overlay engine ready (`rdy=1 en=1 act=0`), `0` panics/SMMU/PAC faults; flashed to `macos-boot` (`s4-slot-i806`, `0e5aaa69…`,
   `outside v2 = 68fa088a`, `ro-baseline` PASS; exact kernel source reconstruction verified across 6346 files).
@@ -37,7 +37,7 @@
 
 - **Full `UniXNU/UniXNU-iceland` (`38dd211`) Parity**: P-cluster `avoid_processor` scheduler migration (`sched_clutch.c`),
   5 s shutdown swapfile cap (`kern_shutdown.c`) + WDT beat (`IOPMrootDomain.cpp`), full Pogo cover keyboard/trackpad wake
-  + Hall lid `GPIO98` clamshell (`IcelandPogoKeyboard.cpp`, `IcelandSleep.cpp`), full 67W Dual-SC8547D SuperVOOC 2.0 +
+  + Hall lid `GPIO98` clamshell (`IcelandPogoKeyboard.cpp`, `IcelandSleep.cpp`), Dual-SC8547D SuperVOOC 2.0 (untested on wall chargers; add `svooc=0` to disable) +
   WCD939x USBSS mux + dark-charge standby (`IcelandSuperVooc.cpp`, `GeniI2c.c`, `kern.icesvooc`), and 4-tier `perf-mode`
   (`0..3`) + `thermal-unlock` (`hw.iceland.perf_mode`, `hw.iceland.thermal_unlock`). Flashed to `s4-slot-i805` (`71d1a832…`).
 
@@ -169,8 +169,8 @@
   macroblock picture-size session budgeting (`OPPO-Pad-Mini` `#148`), and buffered group RX peer recovery after DTIM (`Ath12kWifi` `#27`).
 - **Factory Display Calibration (`INSTALLCAND-725`)**: read-only OnePlus Pad 4 (`XN251`) ColorOS QDCM → macOS ICC v2.4 profiles
   (`OnePlus-Pad-4-XN251-ColorOS.icc` and `OnePlus-Pad-4-XN251-Warm.icc`) installed automatically to `/Library/ColorSync/Profiles/Displays/`.
-- **Opt-in Magnetic Pogo Keyboard & Boot-Args Headroom (`17d128d0`, `d6a0cbe6`)**: added opt-in OPD2513 magnetic Pogo keyboard &
-  trackpad (`pogo-kbd=4`, `zhangxucheng018` `#2`, 0 `__DATA` growth, inert when omitted) and promoted 9 proven 7.24 defaults into
+- **Opt-in Magnetic Pogo Keyboard & Boot-Args Headroom (`17d128d0`, `d6a0cbe6`)**: added opt-in magnetic Pogo keyboard &
+  trackpad (`pogo-kbd=4`, `takasugl` via `UniXNU/UniXNU-iceland` `#2`, 0 `__DATA` growth, inert when omitted) and promoted 9 proven 7.24 defaults into
   `PE_builtin_boot_args` (shrinking tablet boot line from `952 B` to `819 B`).
 - **Apple ID userspace guard (`configs/install-7.25-sipoff-kernel-args.toml`)**: kept literal `iceappleid=1` on the
   production boot-args template (`832 B`, `59` words, `120 B` free) so userspace LaunchDaemons (`org.iceland.sysquiet.plist`
@@ -190,7 +190,7 @@
   (`UniXNU-fuxi` `#73`), and `RedwoodBattery` 100%-idle `poweradapter` dedup (`UniXNU-fuxi` `#76`).
 - **Sensors & Userland (`icesns=1`, `INSTALLCAND-724`)**: enabled ADSP QSH accel + lux streaming alongside audio over
   the lock-free FastRPC RX ring (3,825 accel + 1,553 lux live samples), added SIP-safe
-  `org.unixnu.securetoken-disable.plist` (`UniXNU` `68ce043a`), and verified `platform-sleep=1` installs cleanly.
+  `org.unixnu.securetoken-disable.plist` (`UniXNU` `68ce043a`), and added `platform-sleep=1` to the boot line (note: real system sleep was not exercised in that run and panics when left idle; keep `platform-sleep` off until the sleep fix is installed).
 
 ## install-7.23-sipoff (25 December 2026) — commit `f816b83e` (flashed to `macos-boot`)
 

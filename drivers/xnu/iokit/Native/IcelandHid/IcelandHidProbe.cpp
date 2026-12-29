@@ -2499,7 +2499,7 @@ native_iceland_hid_probe(void)
 
 #endif /* XNU_TARGET_OS_OSX */
 
-// Wave 7.25: OPD2513 magnetic pogo keyboard + trackpad callbacks (opt-in pogo-kbd=4, zhangxucheng018 PR #2).
+// Wave 7.25: magnetic pogo keyboard + trackpad callbacks (opt-in pogo-kbd=4, takasugl via UniXNU/UniXNU-iceland PR #2).
 extern "C" bool iceland_swipe_ready(void) { return false; }
 extern "C" void iceland_swipe_send(uint32_t value) { (void)value; }
 

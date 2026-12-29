@@ -188,7 +188,7 @@ next_action = "Faster: port the queued, interrupt-driven UFS driver from the iPa
 [[area.evidence]]
 kind = "device"
 feature = "data-persist"
-result = "Install seed install61: 61 GiB Data, Cairo, auto-login, camera pre-approved; fresh + resume proven; RAM cost < 5 MB"
+result = "Install seed install61: 61 GiB Data, auto-login, camera pre-approved; fresh + resume proven; RAM cost < 5 MB"
 
 [[area]]
 id = "display-gpu"

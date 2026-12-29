@@ -1,13 +1,14 @@
+# WARNING: Remove platform-sleep=1 (macOS crashes when left idle) and add svooc=0 (SuperVOOC starts by default in 7.33r2 and is untested on wall chargers).
 # install-7.33r2-sipoff-args-tablet.toml (27 Dec 2026): Wave 7.33 production boot line (macOS 27.3.1 / 26C91).
 # Paired with kernel wave733-26C91 b5bba991 (3.3 A PD FCC cap fix) + INSTALLCAND-731 (gpu.addon 8bceef63 / trustcache 7170d2c6):
-#   - Wave 7.33 upgrades tailored for 12 GB OPD2513 hardware:
+#   - Wave 7.33 upgrades tailored for 12 GB OPD2514 hardware:
 #     * DPU 13.0 live 60/90/120/144 Hz DFPS switching (native Displays modes + hw.iceland.dpu_dfps_hz + IOKit dpu-dfps-set)
 #     * DPU 13.0 4-layer hardware overlay engine (DMA1..DMA5, LM0..LM3 Stages 6..8, 9x32MiB @ 0xA0000000, hw.iceland.dpu_ov_enable)
-#     * 12 GB OPD2513 high-RAM maximization (+401.1 MiB verified banks -> ~11.04 GiB usable, 24 outside runs) + ICELAND_VM16K base
+#     * 12 GB OPD2514 high-RAM maximization (+401.1 MiB verified banks -> ~11.04 GiB usable, 24 outside runs) + ICELAND_VM16K base
 #     * Native MTCompactV7 Apple Trackpad gestures for Pogo Cover touchpad (iceland_mtp_active/feed)
 #     * Prime-core 4.608 GHz perf-mode-gated turbo boost (hw.iceland.cpu_turbo_hits, default ON, icecpu_turbo=0 opt-out)
 #     * Full IOPMPowerSource CPU/GPU/SuperVOOC/PerfMode telemetry for PadMonitor & PadFpsHud + staged tools-src/ & padctl
-#   - All Wave 7.32/7.31/7.30/7.29 gains intact: 67W Dual-SC8547D SuperVOOC 2.0, Pogo wake + Hall lid GPIO98,
+#   - All Wave 7.32/7.31/7.30/7.29 gains intact: Dual-SC8547D SuperVOOC 2.0 (untested; add svooc=0 to disable), Pogo wake + Hall lid GPIO98,
 #     P-cluster avoid_processor, perf-mode 0..3, iceappleid=1, icedpu_pcc=0, AWDL/AirDrop, Continuity BT,
 #     NMAdrenoMetal + CoreFP + MusicBridge, SpeakerBoost 7.0 (opt-in iceamp_sboost=2), NT36536 D2W, 5 GHz Wi-Fi.
 [payload]

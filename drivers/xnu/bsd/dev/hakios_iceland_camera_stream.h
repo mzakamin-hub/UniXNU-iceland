@@ -1994,7 +1994,7 @@ cam_defaults(uint32_t nbufs)
 	cam.exp = MIN(MAX(cam.exp, 1u), CAM_VTS - 5);
 	/* S18-CAM: both on by default (the camera is only brought up by icecam=3..5; probe-only icecam=1/2 is untouched) */
 	cam.pllreset = 1;
-	cam.band = 50;                  /* the owner's mains (Cairo); icecam_band=60 for 60 Hz, 0 = off */
+	cam.band = 50;                  /* 50 Hz mains; icecam_band=60 for 60 Hz, 0 = off */
 	PE_parse_boot_argn("icecam_pllreset", &cam.pllreset, sizeof(cam.pllreset));
 	PE_parse_boot_argn("icecam_band", &cam.band, sizeof(cam.band));
 	cam.band_lines = cam_band_lines(cam.band, 3000);

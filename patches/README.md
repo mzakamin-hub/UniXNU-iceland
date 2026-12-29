@@ -26,7 +26,7 @@ deferred `NativeNullAwdl` spawn after `en0`), and `kern_exec.c` daemon auto-allo
 
 Earlier `p123-725-wave` (`d6a0cbe6`, `install-7.25-sipoff`): Wave 7.25 on top of `install-7.24-sipoff`
 (`38a11e2f`, kept in history at `ccf43d8f`): 9 proven 7.24 defaults promoted into `PE_builtin_boot_args` (`819 B`
-boot line), opt-in OPD2513 magnetic Pogo keyboard & trackpad (`pogo-kbd=4`, `zhangxucheng018` PR `#2`), paired with
+boot line), opt-in magnetic Pogo keyboard & trackpad (`pogo-kbd=4`, `takasugl` via `UniXNU/UniXNU-iceland` PR `#2`), paired with
 `qcomiris-w725.o` (`OPPO-Pad-Mini` `#147`+`#148`) and `ath12k-w725.o` (`Ath12kWifi` `#27`). RAM-boot verified in
 `w725a` and `w725c`, and flashed to `macos-boot` on 25 Dec 2026. Previously, install 7.6k's (`kern-4` f0c52b1b) plus 272 commits, installed as 7.7 to 7.16r5e: DisplayPort out,
 Wi-Fi 6 / 7 and receive batching, GPU recovery and fence-deadline boost, the CPU and display timing work, the camera PLL

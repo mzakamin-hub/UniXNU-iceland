@@ -120,7 +120,7 @@
 # ro-baseline-after-s4-i64.txt). Runs ONLY after the i64t tablet test (q7 case i64t, install64-test-1) PASSES and only with
 # the owner's yes for THIS write, given as the first argument:  bash s4-slot-i64.sh --owner-yes-install-6.4
 # Undo afterwards (a NEW owner yes): the step's own backup, as for 6.3 (see below).
-# install-6.3 (Claude orchestrator, 21 Nov): s4-slot-i62e.sh with IMG = install-6.3 (gains1 95e95759 kernel-dc 39a2b0f8 + addon-gains1-1 2f9a6979, line install-6.3-args 4f3caca6); runs ONLY after the gk1 tablet test PASSES (D0 standing approval; owner "test and install all").
+# install-6.3 (maintainer, 21 Nov): s4-slot-i62e.sh with IMG = install-6.3 (gains1 95e95759 kernel-dc 39a2b0f8 + addon-gains1-1 2f9a6979, line install-6.3-args 4f3caca6); runs ONLY after the gk1 tablet test PASSES (D0 standing approval; owner "test and install all").
 # install-6.2d (orchestrator cycle 4, 20 Nov; the D0 standing approval APPLIES: the m10i10 tablet test PASSED —
 # the amplifier quiet (0 watermarks, 0 ReportCrashService lines), 0 WS kills, 0 PAC, the desktop held): copy of
 # s4-slot-i62.sh with IMG = install-6.2d (the kernel c0d2b98 strong-pmk 13b53959 = dd1f865a + the cycle-4

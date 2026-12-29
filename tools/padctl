@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# padctl — Zero-dependency Wave 7.33 live telemetry & hardware control CLI for OPD2513 macOS
+# padctl — Zero-dependency Wave 7.33 live telemetry & hardware control CLI for OPD2514 macOS
 set -euo pipefail
 cmd="${1:-status}"
 case "$cmd" in
   status)
-    echo "=== OPD2513 Wave 7.33 Live Telemetry ==="
+    echo "=== OPD2514 Wave 7.33 Live Telemetry ==="
     sysctl -n hw.memsize 2>/dev/null | awk '{printf "Usable RAM:     %.2f GiB (%s bytes)\n", $1/1073741824, $1}'
     echo "Perf Mode:      $(sysctl -n hw.iceland.perf_mode 2>/dev/null || echo n/a)  (0=PowerSave 1=Balanced 2=Performance 3=Extreme)"
     echo "Thermal Unlock: $(sysctl -n hw.iceland.thermal_unlock 2>/dev/null || echo n/a)"

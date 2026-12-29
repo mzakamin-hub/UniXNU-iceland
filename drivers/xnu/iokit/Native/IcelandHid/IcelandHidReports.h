@@ -84,7 +84,7 @@ constexpr uint8_t kDescriptor[] = {
 	0x95, 0x04,         //   Report Count (4)
 	0x81, 0x00,         //   Input (Data, Array)
 	0xc0,               // End Collection
-	// Pogo magnetic keyboard trackpad (zhangxucheng018/UniXNU-iceland PR #2, opt-in pogo-kbd=4):
+	// Pogo magnetic keyboard trackpad (takasugl via UniXNU/UniXNU-iceland PR #2, opt-in pogo-kbd=4):
 	// Report ID (4): 2 buttons, relative X/Y, vertical wheel and Consumer AC Pan.
 	0x05, 0x01,         // Usage Page (Generic Desktop)
 	0x09, 0x02,         // Usage (Mouse)

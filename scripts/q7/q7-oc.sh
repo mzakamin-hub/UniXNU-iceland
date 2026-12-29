@@ -6,7 +6,7 @@
 # merge8 strong-pmk b24c86fc, m10-nosnd + icecam=5 icewi_any=1, the camera add-on, L4_SEED=install61, the install61 kit route
 S=${LEAD_DIR}
 M=${ICELAND_ROOT}/build; D=$M/runs/lead5/device; GA=$M/gpu-addon
-export L4_SEED=cairo L4_BOOT=$S/lead6/l6-tab-boot.sh
+export L4_SEED=seed1 L4_BOOT=$S/lead6/l6-tab-boot.sh
 unset L6_AD L6_ADPIN L6_TCPIN L4_RESET_OK
 SOUND=; KIT=login
 case "${2:?which}" in

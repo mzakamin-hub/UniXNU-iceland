@@ -26,7 +26,7 @@ schema_version = 2
 name = "iceland"
 soc = "SM8850P"
 soc_source = "sm8850"                     # device/sm8850/soc.toml
-os_profile = "macos-27.3-26C5035r"
+os_profile = "macos-27.3.1-26C91"  # aligned with porting.toml
 description = "OnePlus Pad 4 (OPD2514, project 25978 \"iceland-O IN\"), Snapdragon 8 Elite Gen 5 (CanoeP, soc_id 661 r2.0), 12 GB"
 identity = "K114c / Mac17,11 (base/xnuloader/loader.c IDENTITY_MAC, loader.c:38-53)"
 # The board DTS is not in this tree yet (S1): it starts from the mainline flat copy

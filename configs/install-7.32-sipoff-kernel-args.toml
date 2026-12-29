@@ -3,7 +3,7 @@
 #   - Full UniXNU-iceland parity (38dd211, 27 Dec 2026) while keeping 100% of our Wave 7.31 stack:
 #     * P-cluster avoid_processor scheduler migration (sched_clutch.c) + 5s shutdown swapfile cap + WDT beat
 #     * Full Pogo cover keyboard/trackpad wake + Hall lid GPIO98 (INTID 240) clamshell sleep/wake (pogo-kbd=4 pogo-w=1)
-#     * Full 67W Dual-SC8547D SuperVOOC 2.0 + WCD939x USBSS mux + battmgr/USB guards + live kern.icesvooc + dark-charge standby
+#     * Dual-SC8547D SuperVOOC 2.0 (untested on wall chargers; add svooc=0 to disable) + WCD939x USBSS mux + battmgr/USB guards + live kern.icesvooc + dark-charge standby
 #     * 4-tier perf-mode (0..3) & thermal-unlock (hw.iceland.perf_mode / hw.iceland.thermal_unlock + IOKit setProperties)
 #   - All verified Wave 7.31/7.30/7.29 gains intact: icedpu_pcc=0 (no blue hue), iceappleid=1, AWDL/AirDrop, Continuity BT,
 #     NMAdrenoMetal (5b5e2af2) + CoreFP + MusicBridge, SpeakerBoost 7.0 (opt-in iceamp_sboost=2), NT36536 D2W, 5 GHz Wi-Fi.
