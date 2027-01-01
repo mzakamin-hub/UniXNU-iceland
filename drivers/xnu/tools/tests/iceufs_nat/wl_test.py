@@ -72,9 +72,19 @@ p_ok = re.search(r'\n\tif \(!ufs_permitted\(check, d\[0\]\)\) \{\n[\s\S]*?\n\t\t
 checks.append(('nat_prepare judges the command with ufs_permitted: refused -> nat_refused, its only NULL after it',
                p_ok is not None and prep.count('return NULL;') == 1))
 checks.append(('nat_prepare does not ring', 'REG_UTRLDBR' not in prep))
-rw = func('nat_rw_fua')         # kit1: nat_rw's body (nat_rw is its FUA wrapper)
-checks.append(('nat_rw_fua rings only after nat_prepare said NULL',
-               rw.find('nat_prepare(') > 0 and rw.find('nat_prepare(') < rw.find('nat_ring_wait(')))
+# Both queue widths go through nat_rw_core, including a possible retry with a bounce buffer.
+fua = func('nat_rw_fua')
+checks.append(('nat_rw_fua forwards FUA to nat_rw_core with and without queue accounting',
+               'nat_rw_core(lba, blocks, p, write, cap, fua, NULL)' in fua and
+               'nat_rw_core(lba, blocks, p, write, cap, fua, &st)' in fua and 'nat_ring_wait(' not in fua))
+rw = func('nat_rw_core')
+refused = rw.find('if (problem != NULL)')
+checks.append(('nat_rw_core skips a refused tag before adding it to the doorbell mask',
+               0 < rw.rfind('nat_prepare(') < refused < rw.find('continue;', refused) <
+               rw.find('mask |= 1u << tags[i]') < rw.find('nat_ring_wait(')))
+checks.append(('rst_nop returns on a refused tag 0 before ringing',
+               re.search(r'if \(nat_prepare\(0, &c, buffer\) != NULL\) \{\s*return false;\s*\}\s*nat_ring_wait\(1u,',
+                         func('rst_nop')) is not None))
 checks.append(('nat_rw is only nat_rw_fua with FUA',
                re.fullmatch(r'[\s\S]*\{\n\treturn nat_rw_fua\(lba, blocks, p, write, cap, true\);\n\}', func('nat_rw')) is not None))
 run0 = func('nat_run0')
@@ -97,9 +107,14 @@ checks.append(('hakios_iceland_ufs_win_write is win_write_fua with FUA',
 checks.append(('hakios_iceland_ufs_win_write_cached is win_write_fua, FUA only with data-fua',
                re.search(r'PE_parse_boot_argn\("data-fua"[\s\S]*return win_write_fua\(lba, blocks, src, fua != 0\);',
                          func('hakios_iceland_ufs_win_write_cached')) is not None))
-checks.append(('nat_start returns at once without iceufs_native=1|2',
-               re.search(r'\{\n(\tconst [^\n]*\n)?\tuint32_t want = 0,[^\n]*\n(\t[^\n]*\n)*?\n\tif \(!PE_parse_boot_argn\("iceufs_native", &want, '
-                         r'sizeof\(want\)\) \|\| want == 0 \|\| want > 2\) \{\n\t\treturn;', func('nat_start')) is not None))
+# Allow local declarations and the optional ignored-mq diagnostic before the early return.
+start = re.sub(r'/\*.*?\*/', '', func('nat_start'), flags=re.S)
+checks.append(('nat_start returns without iceufs_native=1|2',
+               'uint32_t want = 0,' in start and
+               re.search(r'\n\{\s*(?:(?:uint32_t|uint64_t|bool|vm_offset_t|const char|char|struct nat) [^;(){}]+;\s*)+'
+                         r'if \(!PE_parse_boot_argn\("iceufs_native", &want, sizeof\(want\)\) \|\| want == 0 \|\| want > 2\) '
+                         r'\{\s*(?:if \(PE_parse_boot_argn\("iceufs_mq", &mq, sizeof\(mq\)\) && mq != 0\) '
+                         r'\{\s*say\("[^"]*", mq\);\s*\}\s*)?return;\s*\}', start) is not None))
 
 parts = [
     '#include <stdbool.h>', '#include <stdint.h>', '#include <stdio.h>', '#include <stdlib.h>', '#include <string.h>',
@@ -114,13 +129,15 @@ parts.append(block('struct cmd {', '};'))
 parts.append(block('struct var_ext {', '} var;'))
 parts.append(decl('static volatile bool win_armed;         /* iceufs_write=1 and every check passed: WRITE may pass, '
                   'inside one window */'))
-parts.append('static volatile bool closing, dead;')
+parts.append('static volatile bool closing;')
 parts.append('static bool waking;')
 parts.append(decl('static bool wb_setting;                 /* kit2 g-hw: native-ufs-wb=1\'s SET FLAG is in the slot (dev_state) */'))
 parts.append(decl('static volatile bool nat_on;'))
 parts.append(decl('static vm_offset_t buffer;              /* BUF_SIZE of ours, one PRDT entry per page */'))
 parts.append(block_to('} trim;'))
-for f in ('put_be32', 'be32', 'be64', 'var_inside', 'var_write_permitted', 'win_inside', 'win_permitted', 'make',
+# Only the field read by the driver's rst_active() is needed on the host.
+parts.append('static struct nat { volatile uint32_t rst_running; } *nat;')
+for f in ('rst_active', 'put_be32', 'be32', 'be64', 'var_inside', 'var_write_permitted', 'win_inside', 'win_permitted', 'make',
           'query_permitted', 'unmap_permitted', 'trim_cmd', 'ufs_permitted', 'win_cmd', 'nat_read16'):
     parts.append(func(f))
 parts.append('#include "%s"' % nat_h.resolve())
@@ -149,6 +166,37 @@ judged(const struct cmd *c, uint32_t t, bool irq)
 	memcpy(u, c->upiu, 32);
 	u[3] = (uint8_t)t;
 	return ufs_permitted(u, dw0);
+}
+
+/* S2 reset uses NOP OUT and READ/SET FLAG fDeviceInit. It must not enable unrelated writes. */
+static void
+reset_tests(void)
+{
+	struct nat host = { 0 };
+
+	/* No queue, idle, resetting, back to idle. */
+	win_armed = wb_setting = false;
+	for (unsigned phase = 0; phase < 4; phase++) {
+		struct cmd c = { 0 };
+		bool active = phase == 2;
+
+		nat = phase == 0 ? NULL : &host;
+		host.rst_running = active;
+		CHECK(judged(&c, 0, false) == active, "NOP OUT phase %u", phase);
+		c.upiu[0] = 0x16;       /* QUERY REQUEST */
+		c.upiu[5] = 0x01;
+		c.upiu[12] = 0x05;      /* READ FLAG */
+		c.upiu[13] = 0x01;      /* fDeviceInit */
+		CHECK(judged(&c, 0, true) == active, "READ FLAG fDeviceInit phase %u", phase);
+		c.upiu[5] = 0x81;
+		c.upiu[12] = 0x06;      /* SET FLAG */
+		CHECK(judged(&c, 0, false) == active, "SET FLAG fDeviceInit phase %u", phase);
+		c.upiu[13] = 0x0e;      /* WriteBooster has its own gate */
+		CHECK(!judged(&c, 0, false), "WriteBooster SET FLAG passed in phase %u", phase);
+		win_cmd(&c, 0x2a, W_DATA, 1, 0);
+		CHECK(!judged(&c, 1, true), "unarmed write passed in phase %u", phase);
+	}
+	nat = NULL;
 }
 
 /* stor-1: the UNMAP rule, said independently: only the driver's own command in tag 0 (now), armed, not closing, the native
@@ -292,6 +340,7 @@ main(void)
 	struct cmd c;
 	unsigned passed_writes = 0, passed_unmaps;
 
+	reset_tests();
 	passed_unmaps = unmap_tests();
 	for (int armed = 0; armed < 2; armed++) {
 		for (int cl = 0; cl < 2; cl++) {
